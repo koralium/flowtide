@@ -153,6 +153,9 @@ namespace FlowtideDotNet.Benchmarks.LateMaterialization
             return Math.Max(20, (long)(rows * scale));
         }
 
+        // Set by --payload-bytes: every payload text gets this length
+        public static int? PayloadBytes { get; set; }
+
         private static LmTable Dimension(string name, long rows, double scale)
         {
             var columns = new List<LmColumn>()
@@ -163,7 +166,7 @@ namespace FlowtideDotNet.Benchmarks.LateMaterialization
             // About one kilobyte of payload
             for (int i = 1; i <= 8; i++)
             {
-                columns.Add(new LmColumn($"p{i}", LmColumnKind.Text, 125, payload: true));
+                columns.Add(new LmColumn($"p{i}", LmColumnKind.Text, PayloadBytes ?? 125, payload: true));
             }
             return new LmTable(name, Scaled(rows, scale), false, columns.ToArray());
         }
@@ -182,7 +185,7 @@ namespace FlowtideDotNet.Benchmarks.LateMaterialization
             // Two hundred bytes of payload
             for (int i = 1; i <= 4; i++)
             {
-                columns.Add(new LmColumn($"p{i}", LmColumnKind.Text, 50, payload: true));
+                columns.Add(new LmColumn($"p{i}", LmColumnKind.Text, PayloadBytes ?? 50, payload: true));
             }
             if (extra != null)
             {

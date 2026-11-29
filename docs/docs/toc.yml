@@ -188,6 +188,8 @@
       href: internal/dataconsistency.md
     - name: Multi Join
       href: internal/multijoin.md
+    - name: Late Materialization
+      href: internal/latematerialization.md
     - name: Storage
       items:
         - name: Persistent Storage Rules

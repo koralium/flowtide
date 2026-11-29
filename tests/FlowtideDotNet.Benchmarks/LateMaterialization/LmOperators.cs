@@ -203,10 +203,13 @@ namespace FlowtideDotNet.Benchmarks.LateMaterialization
         private readonly LmWorkload _workload;
         private readonly LmControl _control;
 
-        public LmSourceFactory(LmWorkload workload, LmControl control) : base("*")
+        private readonly bool _canHost;
+
+        public LmSourceFactory(LmWorkload workload, LmControl control, bool canHost = true) : base("*")
         {
             _workload = workload;
             _control = control;
+            _canHost = canHost;
         }
 
         public override IStreamIngressVertex CreateSource(ReadRelation readRelation, IFunctionsRegister functionsRegister, DataflowBlockOptions dataflowBlockOptions)
@@ -245,7 +248,7 @@ namespace FlowtideDotNet.Benchmarks.LateMaterialization
 
         public override IReadOnlyList<string>? GetRowStoreKeyColumns(ReadRelation readRelation)
         {
-            return [LmSourceOperator.KeyColumn];
+            return _canHost ? [LmSourceOperator.KeyColumn] : null;
         }
     }
 

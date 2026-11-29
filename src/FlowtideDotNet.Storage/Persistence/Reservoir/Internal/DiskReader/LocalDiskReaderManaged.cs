@@ -26,51 +26,102 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal.DiskReader
         private readonly FileStream fileStream;
         private SemaphoreSlim semaphoreSlim;
         private bool disposedValue;
-        private byte[] _buffer;
+        private readonly Microsoft.Win32.SafeHandles.SafeFileHandle _handle;
+        private readonly LocalDiskReadManager? _owner;
+        // One for the owner, one per read in flight
+        private int _rents = 1;
 
-        public LocalDiskReaderManaged(string fileName)
+        public LocalDiskReaderManaged(string fileName, LocalDiskReadManager? owner = null)
         {
+            _owner = owner;
             this.fileName = fileName;
-            fileStream = new FileStream(fileName, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite, 4096, FileOptions.RandomAccess);
+            fileStream = new FileStream(fileName, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.RandomAccess | FileOptions.Asynchronous);
             semaphoreSlim = new SemaphoreSlim(1, 1);
-            _buffer = new byte[4096];
+            _handle = fileStream.SafeFileHandle;
         }
 
         public async ValueTask<ReadOnlyMemory<byte>> Read(long position, int length, uint crc32)
         {
-            await semaphoreSlim.WaitAsync();
-            try
-            {
-                var bytes = new byte[length];
-                fileStream.Position = position;
-                await fileStream.ReadExactlyAsync(bytes);
-                CrcUtils.CheckCrc32(bytes, crc32);
-                return bytes;
-            }
-            finally
-            {
-                semaphoreSlim.Release();
-            }
+            var bytes = new byte[length];
+            await ReadAt(bytes, position);
+            CrcUtils.CheckCrc32(bytes, crc32);
+            return bytes;
         }
 
         public async ValueTask<T> Read<T>(long position, int length, uint crc32, IStateSerializer<T> serializer) where T : ICacheObject
         {
-            await semaphoreSlim.WaitAsync();
+            // A buffer per read, so reads of one file run side by side
+            var buffer = ArrayPool<byte>.Shared.Rent(length);
             try
             {
-                if (_buffer.Length < length)
-                {
-                    _buffer = new byte[length];
-                }
-                fileStream.Position = position;
-                var slice = _buffer.AsMemory().Slice(0, length);
-                await fileStream.ReadExactlyAsync(slice);
+                var slice = buffer.AsMemory(0, length);
+                await ReadAt(slice, position);
                 CrcUtils.CheckCrc32(slice.Span, crc32);
                 return serializer.Deserialize(new ReadOnlySequence<byte>(slice), length);
             }
             finally
             {
-                semaphoreSlim.Release();
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
+
+        // Reads at a position of its own, the stream's position is not used
+        private async ValueTask ReadAt(Memory<byte> destination, long position)
+        {
+            // Held for the whole read: a dispose closes the file after it
+            if (!TryRent())
+            {
+                throw new ObjectDisposedException(nameof(LocalDiskReaderManaged));
+            }
+            try
+            {
+                var hook = _owner?.ReadHookForTests;
+                if (hook != null)
+                {
+                    // Off the caller's thread, a test may hold the read here
+                    await Task.Run(hook);
+                }
+                int read = 0;
+                while (read < destination.Length)
+                {
+                    int count = await RandomAccess.ReadAsync(_handle, destination.Slice(read), position + read);
+                    if (count == 0)
+                    {
+                        throw new EndOfStreamException($"File '{fileName}' ends before position {position + destination.Length}.");
+                    }
+                    read += count;
+                }
+            }
+            finally
+            {
+                Return();
+            }
+        }
+
+        private bool TryRent()
+        {
+            int current = Volatile.Read(ref _rents);
+            while (true)
+            {
+                if (current == 0)
+                {
+                    return false;
+                }
+                int old = Interlocked.CompareExchange(ref _rents, current + 1, current);
+                if (old == current)
+                {
+                    return true;
+                }
+                current = old;
+            }
+        }
+
+        private void Return()
+        {
+            // The stream also disposes the handle's thread pool binding on Windows
+            if (Interlocked.Decrement(ref _rents) == 0)
+            {
+                fileStream.Dispose();
             }
         }
 
@@ -78,13 +129,20 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal.DiskReader
         {
             if (!disposedValue)
             {
+                // First, so a failed close is not tried again
+                disposedValue = true;
                 if (disposing)
                 {
                     semaphoreSlim.Wait();
-                    fileStream.Dispose();
-                    semaphoreSlim.Release();
+                    try
+                    {
+                        Return();
+                    }
+                    finally
+                    {
+                        semaphoreSlim.Release();
+                    }
                 }
-                disposedValue = true;
             }
         }
 
@@ -102,6 +160,8 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal.DiskReader
             {
                 fileStream.Seek(0, SeekOrigin.Begin);
                 await reader.CopyToAsync(fileStream);
+                // A file written again shorter keeps no old tail
+                fileStream.SetLength(fileStream.Position);
                 await fileStream.FlushAsync();
                 reader.Complete();
             }
@@ -113,7 +173,7 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal.DiskReader
 
         public Task<PipeReader> ReadFile(CancellationToken cancellationToken = default)
         {
-            return Task.FromResult(PipeReader.Create(new FileStream(fileName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096)));
+            return Task.FromResult(PipeReader.Create(new FileStream(fileName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096)));
         }
     }
 }

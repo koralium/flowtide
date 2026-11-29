@@ -55,5 +55,11 @@ namespace FlowtideDotNet.DependencyInjection
         IFlowtideDIBuilder AddVersioningFromPlanHash();
 
         IFlowtideDIBuilder SetOptimizerSettings(PlanOptimizerSettings planOptimizerSettings);
+
+        /// <summary>
+        /// Sets how the stream places row stores for wide columns, the default is Auto.
+        /// Changing it changes the plan, so the stream starts from new state.
+        /// </summary>
+        IFlowtideDIBuilder SetLateMaterialization(LateMaterializationMode mode);
     }
 }

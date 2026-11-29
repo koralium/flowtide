@@ -23,6 +23,7 @@ using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Storage.StateManager.Internal;
 using Microsoft.Extensions.Logging.Abstractions;
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.IO.Hashing;
 using System.IO.Pipelines;
 
@@ -167,6 +168,22 @@ namespace FlowtideDotNet.Core.Tests.Reservoir
             }
         }
 
+        // Counts whole files fetched from it
+        private sealed class CountingMemoryProvider : MemoryFileProvider
+        {
+            private readonly ConcurrentDictionary<ulong, int> _fetched = new ConcurrentDictionary<ulong, int>();
+
+            public int Fetches => _fetched.Values.Sum();
+
+            public int FilesFetched => _fetched.Count;
+
+            public override Task<PipeReader> ReadDataFileAsync(ulong fileId, int fileSize, CancellationToken cancellationToken = default)
+            {
+                _fetched.AddOrUpdate(fileId, 1, (_, count) => count + 1);
+                return base.ReadDataFileAsync(fileId, fileSize, cancellationToken);
+            }
+        }
+
         // Runs a hook before every page read
         private sealed class HookedMemoryProvider : MemoryFileProvider
         {
@@ -234,9 +251,14 @@ namespace FlowtideDotNet.Core.Tests.Reservoir
             return bytes;
         }
 
-        private static async Task<ReservoirPersistentStorage> Open(IReservoirStorageProvider provider, int maxFileSize = 64 * 1024 * 1024, IReservoirStorageProvider? cache = null)
+        private static async Task<ReservoirPersistentStorage> Open(IReservoirStorageProvider provider, int maxFileSize = 64 * 1024 * 1024, IReservoirStorageProvider? cache = null, long? cacheBytes = null)
         {
-            var storage = new ReservoirPersistentStorage(new ReservoirStorageOptions() { FileProvider = provider, CacheProvider = cache, MaxFileSize = maxFileSize });
+            var options = new ReservoirStorageOptions() { FileProvider = provider, CacheProvider = cache, MaxFileSize = maxFileSize };
+            if (cacheBytes.HasValue)
+            {
+                options.MaxCacheSizeBytes = cacheBytes.Value;
+            }
+            var storage = new ReservoirPersistentStorage(options);
             await storage.InitializeAsync(new StorageInitializationMetadata("manyReaders", NullLoggerFactory.Instance, GlobalMemoryManager.Instance));
             return storage;
         }
@@ -336,15 +358,13 @@ namespace FlowtideDotNet.Core.Tests.Reservoir
             Assert.Equal(Bytes(101), first.Bytes);
         }
 
-        [Fact]
-        public async Task AReaderPausedInTheDiskReadHoldsUpNoOtherReaderAndNoWriter()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AReaderPausedInTheDiskReadHoldsUpNoOtherReaderAndNoWriter(bool managedReader)
         {
-            if (!OperatingSystem.IsLinux())
-            {
-                return;
-            }
             using var folder = new Folder();
-            var provider = new LocalDiskProvider(folder.Path);
+            var provider = new LocalDiskProvider(folder.Path) { ManagedReaderForTests = managedReader };
             using var storage = await Open(provider);
             using var session = storage.CreateSession();
             await StoreTwoPagesApart(storage, session);
@@ -372,6 +392,7 @@ namespace FlowtideDotNet.Core.Tests.Reservoir
             var first = await paused.WaitAsync(Limit);
 
             Assert.False(gate.TimedOut);
+            Assert.Equal(managedReader || Environment.OSVersion.Platform != PlatformID.Unix, provider.ManagedReadersForTests > 0);
             Assert.Equal(Bytes(102), other.Bytes);
             Assert.Equal(Bytes(101), same.Bytes);
             Assert.Equal(Bytes(102), throughSession.Bytes);
@@ -379,15 +400,17 @@ namespace FlowtideDotNet.Core.Tests.Reservoir
             Assert.Equal(Bytes(101), first.Bytes);
         }
 
-        [Fact]
-        public async Task AFileDeletedUnderAReadIsStillReadAndThenClosed()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AFileDeletedUnderAReadIsStillReadAndThenClosed(bool managedReader)
         {
             if (!OperatingSystem.IsLinux())
             {
                 return;
             }
             using var folder = new Folder();
-            var provider = new LocalDiskProvider(folder.Path);
+            var provider = new LocalDiskProvider(folder.Path) { ManagedReaderForTests = managedReader };
             using var storage = await Open(provider);
             using var session = storage.CreateSession();
             await StoreTwoPagesApart(storage, session);
@@ -411,10 +434,72 @@ namespace FlowtideDotNet.Core.Tests.Reservoir
             var page = await paused.WaitAsync(Limit);
 
             Assert.False(gate.TimedOut);
+            Assert.Equal(managedReader, provider.ManagedReadersForTests > 0);
             Assert.False(File.Exists(path));
             Assert.Equal(1, openWhileRead);
             Assert.Equal(Bytes(101), page.Bytes);
             Assert.Equal(0, OpenDescriptors(path));
+        }
+
+        [Fact]
+        public async Task AFileDeletedUnderAManagedReadIsStillRead()
+        {
+            using var folder = new Folder();
+            var provider = new LocalDiskProvider(folder.Path) { ManagedReaderForTests = true };
+            using var storage = await Open(provider);
+            using var session = storage.CreateSession();
+            await StoreTwoPagesApart(storage, session);
+            ulong fileId = storage.PageFileLocationsForTests[101].FileId;
+            var path = Directory.GetFiles(folder.Path, "*.data", SearchOption.AllDirectories).Single();
+            var gate = new Gate();
+            provider.ReadHookForTests = gate.Pass;
+
+            var paused = Read(storage, 101);
+            try
+            {
+                Assert.True(gate.Entered.Wait(Limit));
+                await Run(() => provider.DeleteDataFileAsync(fileId));
+            }
+            finally
+            {
+                gate.Release.Set();
+            }
+            var page = await paused.WaitAsync(Limit);
+
+            Assert.False(gate.TimedOut);
+            Assert.True(provider.ManagedReadersForTests > 0);
+            Assert.False(File.Exists(path));
+            Assert.Equal(Bytes(101), page.Bytes);
+        }
+
+        [Fact]
+        public async Task AManagedReaderDisposedUnderAReadStillReturnsThePage()
+        {
+            using var folder = new Folder();
+            var provider = new LocalDiskProvider(folder.Path) { ManagedReaderForTests = true };
+            using var storage = await Open(provider);
+            using var session = storage.CreateSession();
+            await StoreTwoPagesApart(storage, session);
+            var gate = new Gate();
+            provider.ReadHookForTests = gate.Pass;
+
+            var paused = Read(storage, 101);
+            int managedBefore;
+            try
+            {
+                Assert.True(gate.Entered.Wait(Limit));
+                managedBefore = provider.ManagedReadersForTests;
+                await Run(() => provider.InitializeAsync(new StorageProviderContext("manyReaders", "default", GlobalMemoryManager.Instance)));
+            }
+            finally
+            {
+                gate.Release.Set();
+            }
+            var page = await paused.WaitAsync(Limit);
+
+            Assert.False(gate.TimedOut);
+            Assert.True(managedBefore > 0);
+            Assert.Equal(Bytes(101), page.Bytes);
         }
 
         [Theory]
@@ -473,6 +558,87 @@ namespace FlowtideDotNet.Core.Tests.Reservoir
                 Assert.True(bytes.AsSpan(offset, length).SequenceEqual(raw.Span));
             }
             await Assert.ThrowsAsync<FlowtideChecksumMismatchException>(async () => await manager.Read(path, 0, 100, 1, new BytesSerializer()));
+        }
+
+        [Fact]
+        public async Task PagesOfEverySizeAreReadByTheManagedReader()
+        {
+            using var folder = new Folder();
+            var path = Path.Join(folder.Path, "file.data");
+            Directory.CreateDirectory(folder.Path);
+            var bytes = Bytes(5, 3_000_000);
+            using var manager = new LocalDiskReadManager(GlobalMemoryManager.Instance) { ManagedReaderForTests = true };
+            await manager.Write(path, PipeReader.Create(new ReadOnlySequence<byte>(bytes)));
+            (int offset, int length)[] reads = [(0, 100), (4000, 200), (5000, 70_000), (100, 300), (65_536, 1_500_000), (2_999_000, 1000), (1, 2_999_999), (4096, 4096)];
+
+            foreach (var (offset, length) in reads)
+            {
+                uint crc = Crc32.HashToUInt32(bytes.AsSpan(offset, length));
+                var page = await manager.Read(path, offset, length, crc, new BytesSerializer());
+                var raw = await manager.Read(path, offset, length, crc);
+                Assert.True(bytes.AsSpan(offset, length).SequenceEqual(page.Bytes));
+                Assert.True(bytes.AsSpan(offset, length).SequenceEqual(raw.Span));
+            }
+            await Assert.ThrowsAsync<FlowtideChecksumMismatchException>(async () => await manager.Read(path, 0, 100, 1, new BytesSerializer()));
+            await Assert.ThrowsAsync<EndOfStreamException>(async () => await manager.Read(path, 2_999_000, 2000, 0, new BytesSerializer()));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AFileWrittenAgainShorterKeepsOnlyItsNewBytes(bool managedReader)
+        {
+            if (!managedReader && !OperatingSystem.IsLinux())
+            {
+                return;
+            }
+            using var folder = new Folder();
+            var path = Path.Join(folder.Path, "file.data");
+            Directory.CreateDirectory(folder.Path);
+            using (var first = new LocalDiskReadManager(GlobalMemoryManager.Instance) { ManagedReaderForTests = managedReader })
+            {
+                await first.Write(path, PipeReader.Create(new ReadOnlySequence<byte>(Bytes(1, 30_000))));
+            }
+            var shorter = Bytes(2, 10_000);
+            using var second = new LocalDiskReadManager(GlobalMemoryManager.Instance) { ManagedReaderForTests = managedReader };
+            await second.Write(path, PipeReader.Create(new ReadOnlySequence<byte>(shorter)));
+
+            Assert.Equal(shorter.Length, new FileInfo(path).Length);
+        }
+
+        [Fact]
+        public async Task AMissingCachedFileIsFetchedAgainWithTheManagedReader()
+        {
+            using var folder = new Folder();
+            var store = Path.Join(folder.Path, "store");
+            var cache = Path.Join(folder.Path, "cache");
+            using (var storage = await Open(new LocalDiskProvider(store) { ManagedReaderForTests = true }, 256, new LocalDiskProvider(cache) { ManagedReaderForTests = true }))
+            {
+                using var session = storage.CreateSession();
+                await session.Write(101, new SerializableObject(Bytes(101)));
+                await session.Commit();
+                await storage.CheckpointAsync(new byte[] { 1 }, false);
+            }
+
+            var secondCache = new LocalDiskProvider(cache) { ManagedReaderForTests = true };
+            int cacheReads = 0;
+            using (var storage = await Open(new LocalDiskProvider(store) { ManagedReaderForTests = true }, 256, secondCache))
+            {
+                secondCache.ReadHookForTests = () => Interlocked.Increment(ref cacheReads);
+                var cachedFiles = Directory.GetFiles(cache, "dataFile_*.data", SearchOption.AllDirectories);
+                foreach (var file in cachedFiles)
+                {
+                    File.Delete(file);
+                }
+                using var session = storage.CreateSession();
+                var page = await storage.ReadConcurrentAsync(101, new BytesSerializer());
+                var raw = await session.Read(101);
+
+                Assert.NotEmpty(cachedFiles);
+                Assert.Equal(Bytes(101), raw.ToArray());
+                Assert.Equal(Bytes(101), page.Bytes);
+                Assert.True(cacheReads > 0 && secondCache.ManagedReadersForTests > 0, $"cache reads {cacheReads}, managed {secondCache.ManagedReadersForTests}");
+            }
         }
 
         [Fact]
@@ -679,16 +845,26 @@ namespace FlowtideDotNet.Core.Tests.Reservoir
         }
 
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task ManyReadersGetEveryPageRightWhileFilesRoll(bool onDisk)
+        [InlineData("memory")]
+        [InlineData("disk")]
+        [InlineData("managed")]
+        [InlineData("cached")]
+        [InlineData("cached-managed")]
+        public async Task ManyReadersGetEveryPageRightWhileFilesRoll(string provider)
         {
-            if (onDisk && !OperatingSystem.IsLinux())
-            {
-                return;
-            }
             using var folder = new Folder();
-            using var storage = await Open(onDisk ? new LocalDiskProvider(folder.Path) : new MemoryFileProvider(), 64 * 1024);
+            int cacheReads = 0;
+            var remote = new CountingMemoryProvider();
+            var cache = new LocalDiskProvider(Path.Join(folder.Path, "cache")) { ManagedReaderForTests = provider == "cached-managed" };
+            using var storage = provider switch
+            {
+                "memory" => await Open(new MemoryFileProvider(), 64 * 1024),
+                "cached" or "cached-managed" => await Open(remote, 64 * 1024, cache, 256 * 1024),
+                _ => await Open(new LocalDiskProvider(folder.Path) { ManagedReaderForTests = provider == "managed" }, 64 * 1024)
+            };
+            cache.ReadHookForTests = () => Interlocked.Increment(ref cacheReads);
+            // A file fetched again costs a write to disk, so fewer reads
+            int reads = provider.StartsWith("cached") ? 150 : 2000;
             using var session = storage.CreateSession();
             await StoreInAFile(storage, session, Enumerable.Range(1000, 200).ToArray());
             int stored = 1200;
@@ -704,7 +880,7 @@ namespace FlowtideDotNet.Core.Tests.Reservoir
                     var serializer = new BytesSerializer();
                     int wrong = 0;
                     start.Wait();
-                    for (int i = 0; i < 2000; i++)
+                    for (int i = 0; i < reads; i++)
                     {
                         int last = Volatile.Read(ref stored);
                         int page = random.Next(2) == 0 ? random.Next(1000, last) : random.Next(Math.Max(1000, last - 20), last);
@@ -731,21 +907,14 @@ namespace FlowtideDotNet.Core.Tests.Reservoir
 
             Assert.All(results, wrong => Assert.Equal(0, wrong));
             Assert.True(notYetInAFile > 0);
-        }
-
-        [Fact]
-        public async Task OnlyProvidersThatReadWithoutAFileLockSaySo()
-        {
-            using var folder = new Folder();
-            using var memory = await Open(new MemoryFileProvider());
-            using var disk = await Open(new LocalDiskProvider(Path.Join(folder.Path, "disk")));
-            using var other = await Open(new HookedMemoryProvider());
-            using var cached = await Open(new MemoryFileProvider(), cache: new LocalDiskProvider(Path.Join(folder.Path, "cache")));
-
-            Assert.True(memory.ReadsPagesWithoutFileLock);
-            Assert.Equal(OperatingSystem.IsLinux(), disk.ReadsPagesWithoutFileLock);
-            Assert.False(other.ReadsPagesWithoutFileLock);
-            Assert.False(cached.ReadsPagesWithoutFileLock);
+            if (provider.StartsWith("cached"))
+            {
+                // A cache of four files: files are evicted and fetched again under the readers
+                Assert.True(cacheReads > 0);
+                Assert.True(Directory.GetFiles(Path.Join(folder.Path, "cache"), "*.data", SearchOption.AllDirectories).Length < 20);
+                Assert.True(remote.Fetches > remote.FilesFetched, $"{remote.Fetches} fetches of {remote.FilesFetched} files");
+                Assert.Equal(provider == "cached-managed" || Environment.OSVersion.Platform != PlatformID.Unix, cache.ManagedReadersForTests > 0);
+            }
         }
 
         [Theory]

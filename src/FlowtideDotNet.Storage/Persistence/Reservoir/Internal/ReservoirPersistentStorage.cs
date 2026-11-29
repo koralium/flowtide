@@ -488,20 +488,6 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
         }
 
         /// <summary>
-        /// True when many readers can read pages side by side.
-        /// </summary>
-        internal bool ReadsPagesWithoutFileLock
-        {
-            get
-            {
-                var provider = _fileProvider is MetricsFileStorageProvider metrics ? metrics.InternalProvider : _fileProvider;
-                // Exact types only, a subclass may read differently
-                return provider.GetType() == typeof(MemoryFileProvider) ||
-                    (provider.GetType() == typeof(LocalDiskProvider) && LocalDiskReadManager.ReadsWithoutFileLock);
-            }
-        }
-
-        /// <summary>
         /// The file map, for tests.
         /// </summary>
         internal ConcurrentDictionary<long, PageFileLocation> PageFileLocationsForTests => _checkpointHandler!.PageFileLocations_Test;
@@ -515,7 +501,6 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
         /// Reads a page for many readers, no lock over read or decode.
         /// </summary>
         /// <remarks>
-        /// Some providers still lock, see <see cref="ReadsPagesWithoutFileLock"/>.
         /// Each reader needs its own serializer, or one safe to share.
         /// A deleted page stays readable until a checkpoint, so read none.
         /// </remarks>
