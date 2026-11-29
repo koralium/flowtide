@@ -33,7 +33,21 @@ namespace FlowtideDotNet.Core.Engine
             }
 
             var sourceFactory = connectorManager.GetSourceFactory(readRelation);
-            return sourceFactory.ModifyPlan(readRelation);
+            // Counted before a row store, as an emit counts
+            int width = readRelation.EmitSet ? readRelation.Emit.Count : readRelation.BaseSchema.Names.Count;
+            var modified = sourceFactory.ModifyPlan(readRelation);
+            int widthNow = modified is ReadRelation read ? read.BaseSchema.Names.Count : modified.OutputLength;
+            if (!modified.EmitSet && widthNow > width)
+            {
+                // The plan above counts on the width before the connector
+                var emit = new List<int>(width);
+                for (int i = 0; i < width; i++)
+                {
+                    emit.Add(i);
+                }
+                modified.Emit = emit;
+            }
+            return modified;
         }
 
         public override Relation VisitWriteRelation(WriteRelation writeRelation, object state)

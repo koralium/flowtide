@@ -134,6 +134,25 @@ jobs:
             -- RunConfiguration.TreatNoTestsAsError=true
         done
 
+    # Key declarations for row stores, these need no containers
+    - name: Test connector row store keys
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      timeout-minutes: 5
+      run: |
+        for project in Kafka.Tests/FlowtideDotNet.Connector.Kafka.Tests ElasticSearch.Tests/FlowtideDotNet.Connector.ElasticSearch.Tests Qdrant.Tests/FlowtideDotNet.Connector.Qdrant.Tests Starrocks.Tests/FlowtideDotNet.Connector.StarRocks.Tests; do
+          dotnet test ./tests/FlowtideDotNet.Connector.$project.csproj \
+            --no-build --framework net10.0 --filter "FullyQualifiedName~RowStore" \
+            -- RunConfiguration.TreatNoTestsAsError=true
+        done
+
+    - name: Test SQL Server row store keys
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      timeout-minutes: 5
+      run: |
+        dotnet test ./tests/FlowtideDotNet.SqlServer.Tests/FlowtideDotNet.SqlServer.Tests.csproj \
+          --no-build --framework net10.0 --filter "FullyQualifiedName~SqlServerRowStoreKey" \
+          -- RunConfiguration.TreatNoTestsAsError=true
+
     # Every thread's frames, without downloading the dump
     - name: Print crash reports
       if: failure()

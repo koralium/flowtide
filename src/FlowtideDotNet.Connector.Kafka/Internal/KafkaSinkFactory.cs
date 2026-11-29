@@ -40,6 +40,12 @@ namespace FlowtideDotNet.Connector.Kafka.Internal
             return new KafkaSink(options, executionMode, writeRelation, dataflowBlockOptions);
         }
 
+        public override IReadOnlyList<int>? GetRowStoreFetchKeyColumns(WriteRelation writeRelation)
+        {
+            int index = writeRelation.TableSchema.Names.FindIndex(x => x.ToLower() == "_key");
+            return index < 0 ? null : [index];
+        }
+
         public override TableLineageMetadata GetLineageMetadata(WriteRelation writeRelation, bool includeSchema)
         {
             return new TableLineageMetadata($"kafka://{options.ProducerConfig.BootstrapServers}", writeRelation.NamedObject.DotSeperated, default);

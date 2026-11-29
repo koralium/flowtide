@@ -53,6 +53,12 @@ namespace FlowtideDotNet.Connector.MongoDB.Internal
             return new MongoDbSource(options, database, collection, readRelation, functionsRegister, dataflowBlockOptions);
         }
 
+        public override IReadOnlyList<string>? GetRowStoreKeyColumns(ReadRelation readRelation)
+        {
+            // The source matches its key exactly
+            return readRelation.BaseSchema.Names.Contains("_id") ? ["_id"] : null;
+        }
+
         public override TableLineageMetadata GetLineageMetadata(ReadRelation readRelation, bool includeSchema)
         {
             return new TableLineageMetadata("mongodb", readRelation.NamedTable.DotSeperated, default);

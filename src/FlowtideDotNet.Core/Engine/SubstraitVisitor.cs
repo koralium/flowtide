@@ -591,7 +591,9 @@ namespace FlowtideDotNet.Core.Engine
             if (connectorManager != null)
             {
                 var sinkFactory = connectorManager.GetSinkFactory(writeRelation);
-                fetchAtSink = LateMaterialization.RowStoreRoles.FetchesAtSink(writeRelation, sinkFactory.GetRowStoreFetchKeyColumns(writeRelation));
+                // Asked only with a fetch below, keys may cost a lookup
+                fetchAtSink = writeRelation.Input is FetchRequiredColumnsRelation && !writeRelation.EmitSet
+                    && LateMaterialization.RowStoreRoles.FetchesAtSink(writeRelation, LateMaterialization.LateMaterializationPass.AskConnector(writeRelation.NamedObject.DotSeperated, () => sinkFactory.GetRowStoreFetchKeyColumns(writeRelation)));
                 if (writeRelation.PrimaryKeyNames != null && !sinkFactory.SupportsPrimaryKeyDeclaration)
                 {
                     throw new FlowtidePrimaryKeyDeclarationNotSupportedException(

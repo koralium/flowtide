@@ -63,6 +63,12 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
             return new GenericReadOperator<T>(dataSourceFunc(readRelation), readRelation, functionsRegister, dataflowBlockOptions);
         }
 
+        public override IReadOnlyList<string>? GetRowStoreKeyColumns(ReadRelation readRelation)
+        {
+            // The key ModifyPlan adds, the source matches it exactly
+            return readRelation.BaseSchema.Names.Contains("__key") ? ["__key"] : null;
+        }
+
         public override TableLineageMetadata GetLineageMetadata(ReadRelation readRelation, bool includeSchema)
         {
             if (includeSchema)

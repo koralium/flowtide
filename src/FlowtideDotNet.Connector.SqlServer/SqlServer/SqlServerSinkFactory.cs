@@ -19,6 +19,7 @@ using FlowtideDotNet.Substrait.Relations;
 using FlowtideDotNet.Substrait.Sql;
 using FlowtideDotNet.Substrait.Tests.SqlServer;
 using Microsoft.Data.SqlClient;
+using System.Collections.Concurrent;
 using System.Threading.Tasks.Dataflow;
 
 namespace FlowtideDotNet.Connector.SqlServer.SqlServer
@@ -60,6 +61,69 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                 throw new NotSupportedException("SQL Server sink does not support overwrite.");
             }
             return new ColumnSqlServerSink(sqlServerSinkOptions, writeRelation, dataflowBlockOptions);
+        }
+
+        // Asked several times per build, a failed lookup is not kept
+        private readonly ConcurrentDictionary<string, Lazy<List<string>?>> _rowStoreKeys = new ConcurrentDictionary<string, Lazy<List<string>?>>(StringComparer.Ordinal);
+
+        private List<string>? LookUpRowStoreKeys(string table)
+        {
+            try
+            {
+                // On the pool, a caller's scheduler may be busy with us
+                return Task.Run(async () =>
+                {
+                    using var conn = new SqlConnection(sqlServerSinkOptions.ConnectionStringFunc());
+                    await conn.OpenAsync();
+                    return await SqlServerUtils.GetPrimaryKeys(conn, table);
+                }).GetAwaiter().GetResult();
+            }
+            catch (Exception e)
+            {
+                // Without its keys the plan would change between builds
+                throw new RowStoreKeyLookupException($"Could not look up the primary keys of '{table}' for late materialization.", e);
+            }
+        }
+
+
+        private List<string>? CachedRowStoreKeys(string table, Func<List<string>?> lookup)
+        {
+            var entry = _rowStoreKeys.GetOrAdd(table, _ => new Lazy<List<string>?>(lookup));
+            try
+            {
+                return entry.Value;
+            }
+            catch
+            {
+                // The next build asks again
+                _rowStoreKeys.TryRemove(new KeyValuePair<string, Lazy<List<string>?>>(table, entry));
+                throw;
+            }
+        }
+
+        public override IReadOnlyList<int>? GetRowStoreFetchKeyColumns(WriteRelation writeRelation)
+        {
+            List<string>? names = writeRelation.PrimaryKeyNames;
+#pragma warning disable CS0618 // Obsolete option must keep working until removed.
+            names ??= sqlServerSinkOptions.CustomPrimaryKeys;
+#pragma warning restore CS0618
+            if (names == null)
+            {
+                names = CachedRowStoreKeys(writeRelation.NamedObject.DotSeperated, () => LookUpRowStoreKeys(writeRelation.NamedObject.DotSeperated));
+            }
+            if (names == null || names.Count == 0)
+            {
+                return null;
+            }
+            try
+            {
+                // The sink resolves its keys with the same call
+                return SqlServerUtils.ResolvePrimaryKeyColumns(writeRelation.TableSchema.Names, names, writeRelation.NamedObject.DotSeperated).Indices;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
         }
 
         public override TableLineageMetadata GetLineageMetadata(WriteRelation writeRelation, bool includeSchema)

@@ -20,6 +20,7 @@ using FlowtideDotNet.Substrait.Sql;
 using FlowtideDotNet.Substrait.Tests.SqlServer;
 using FlowtideDotNet.Substrait.Type;
 using Microsoft.Data.SqlClient;
+using System.Collections.Concurrent;
 using System.Threading.Tasks.Dataflow;
 
 namespace FlowtideDotNet.Connector.SqlServer.SqlServer
@@ -67,6 +68,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
             using var conn = new SqlConnection(_options.ConnectionStringFunc());
             conn.Open();
             var primaryKeys = SqlServerUtils.GetPrimaryKeys(conn, fullName).GetAwaiter().GetResult();
+            _primaryKeys[fullName] = primaryKeys;
 
             foreach (var pk in primaryKeys)
             {
@@ -161,6 +163,33 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
             }
 
             return options;
+        }
+
+        // The primary keys ModifyPlan read, per table
+        private readonly ConcurrentDictionary<string, List<string>> _primaryKeys = new ConcurrentDictionary<string, List<string>>(StringComparer.Ordinal);
+
+        public override IReadOnlyList<string>? GetRowStoreKeyColumns(ReadRelation readRelation)
+        {
+            var tableName = _options.TableNameTransform?.Invoke(readRelation) ?? readRelation.NamedTable.Names;
+            if (!_primaryKeys.TryGetValue(string.Join(".", tableName), out var keys))
+            {
+                // The plan was not modified by this factory
+                return null;
+            }
+            if (keys.Count == 0)
+            {
+                // A view or keyless table is keyed on every column
+                return readRelation.BaseSchema.Names;
+            }
+            foreach (var key in keys)
+            {
+                // The source keys on every column with the name, any case
+                if (readRelation.BaseSchema.Names.Count(x => x.Equals(key, StringComparison.OrdinalIgnoreCase)) != 1)
+                {
+                    return null;
+                }
+            }
+            return keys;
         }
 
         public override TableLineageMetadata GetLineageMetadata(ReadRelation readRelation, bool includeSchema)

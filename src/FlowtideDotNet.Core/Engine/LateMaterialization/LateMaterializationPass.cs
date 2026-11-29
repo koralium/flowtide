@@ -522,13 +522,49 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             return result;
         }
 
+
+        // A connector that cannot answer fails the build
+        internal static T AskConnector<T>(string table, Func<T> ask)
+        {
+            try
+            {
+                return ask();
+            }
+            catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
+            {
+                throw new Connectors.RowStoreKeyLookupException($"The connector of '{table}' could not say which columns are its keys for late materialization.", e);
+            }
+        }
+
+        // The exact name, else the only one differing by case
+        internal static int KeyColumn(List<string> names, string key)
+        {
+            int exact = names.IndexOf(key);
+            if (exact >= 0)
+            {
+                return exact;
+            }
+            int found = -1;
+            for (int i = 0; i < names.Count; i++)
+            {
+                if (names[i].Equals(key, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (found >= 0)
+                    {
+                        return -1;
+                    }
+                    found = i;
+                }
+            }
+            return found;
+        }
         public override Relation VisitReadRelation(ReadRelation readRelation, object state)
         {
             if (_loopDepth > 0 || _underNormalization || _connectorManager == null || readRelation.NamedTable.DotSeperated == "__gettimestamp")
             {
                 return readRelation;
             }
-            var keyNames = _connectorManager.GetSourceFactory(readRelation).GetRowStoreKeyColumns(readRelation);
+            var keyNames = AskConnector(readRelation.NamedTable.DotSeperated, () => _connectorManager.GetSourceFactory(readRelation).GetRowStoreKeyColumns(readRelation));
             if (keyNames == null)
             {
                 return readRelation;
@@ -537,7 +573,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             for (int i = 0; i < keyNames.Count; i++)
             {
                 var keyName = keyNames[i];
-                int column = readRelation.BaseSchema.Names.FindIndex(x => x.Equals(keyName, StringComparison.OrdinalIgnoreCase));
+                int column = KeyColumn(readRelation.BaseSchema.Names, keyName);
                 if (column < 0)
                 {
                     // A key outside the schema, its columns are not known
@@ -1058,7 +1094,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             IReadOnlyList<int>? keys = null;
             if (_connectorManager != null && !writeRelation.EmitSet)
             {
-                keys = _connectorManager.GetSinkFactory(writeRelation).GetRowStoreFetchKeyColumns(writeRelation);
+                keys = AskConnector(writeRelation.NamedObject.DotSeperated, () => _connectorManager.GetSinkFactory(writeRelation).GetRowStoreFetchKeyColumns(writeRelation));
                 if (keys != null && keys.Count == 0)
                 {
                     keys = null;

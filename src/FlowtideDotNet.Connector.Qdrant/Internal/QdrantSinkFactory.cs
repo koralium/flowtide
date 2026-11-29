@@ -65,6 +65,12 @@ namespace FlowtideDotNet.Connector.Qdrant.Internal
             return new QdrantSink(_options, writeRelation, dataflowBlockOptions, _embeddingsGenerator, _chunker);
         }
 
+        public override IReadOnlyList<int>? GetRowStoreFetchKeyColumns(WriteRelation writeRelation)
+        {
+            int index = writeRelation.TableSchema.Names.FindIndex(x => x.Equals(_options.IdColumnName, StringComparison.OrdinalIgnoreCase));
+            return index < 0 ? null : [index];
+        }
+
         public override TableLineageMetadata GetLineageMetadata(WriteRelation writeRelation, bool includeSchema)
         {
             return new TableLineageMetadata("qdrant", writeRelation.NamedObject.DotSeperated, default);

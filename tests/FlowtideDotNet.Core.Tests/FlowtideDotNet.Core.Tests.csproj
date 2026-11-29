@@ -37,6 +37,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\FlowtideDotNet.Core\FlowtideDotNet.Core.csproj" />
+    <ProjectReference Include="..\..\src\FlowtideDotNet.Connector.Sharepoint\FlowtideDotNet.Connector.Sharepoint.csproj" />
     <ProjectReference Include="..\FlowtideDotNet.AcceptanceTests\FlowtideDotNet.AcceptanceTests.csproj" />
   </ItemGroup>
 

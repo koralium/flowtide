@@ -78,7 +78,7 @@ namespace FlowtideDotNet.Core.Engine
                 copy = new SubstraitDeserializer().Deserialize(SubstraitSerializer.Serialize(_plan));
                 decided = LateMaterialization.LateMaterializationPass.Analyze(copy, _connectorManager, _functionsRegister, _parallelism);
             }
-            catch (Exception e)
+            catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
             {
                 return "the plan cannot be copied through its serialized form: " + e.Message;
             }
@@ -92,7 +92,7 @@ namespace FlowtideDotNet.Core.Engine
                 LateMaterialization.LateMaterializationPass.Run(copy, _connectorManager, _functionsRegister, _parallelism, decided.Selection());
                 SubstraitSerializer.SerializeToJson(copy, includeHints: false);
             }
-            catch (Exception e)
+            catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
             {
                 return "the plan with its stores cannot be serialized for its version: " + e.Message;
             }
@@ -458,9 +458,12 @@ namespace FlowtideDotNet.Core.Engine
                 LateMaterialization.LateMaterializationReport report;
                 try
                 {
-                    report = LateMaterialization.LateMaterializationPass.Analyze(_plan, _connectorManager, _functionsRegister, _parallelism);
+                    // Not analysed when no store can come of it
+                    report = _storageHoldsRowStores && _storageReadsSideBySide && _planSerializes
+                        ? LateMaterialization.LateMaterializationPass.Analyze(_plan, _connectorManager, _functionsRegister, _parallelism)
+                        : new LateMaterialization.LateMaterializationReport();
                 }
-                catch (Exception e)
+                catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
                 {
                     // A plan it cannot read runs without stores
                     report = new LateMaterialization.LateMaterializationReport();
