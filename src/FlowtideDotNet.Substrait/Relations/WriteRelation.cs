@@ -106,10 +106,13 @@ namespace FlowtideDotNet.Substrait.Relations
                 },
                 TableSchema = new NamedStruct()
                 {
-                    Names = new List<string>(TableSchema.Names)
+                    Names = new List<string>(TableSchema.Names),
+                    Nullable = TableSchema.Nullable
                 },
                 Overwrite = Overwrite,
-                PrimaryKeyNames = PrimaryKeyNames != null ? new List<string>(PrimaryKeyNames) : null
+                PrimaryKeyNames = PrimaryKeyNames != null ? new List<string>(PrimaryKeyNames) : null,
+                Emit = Emit != null ? new List<int>(Emit) : null,
+                Hint = Hint.Clone()
             };
             if (TableSchema.Struct != null)
             {

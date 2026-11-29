@@ -400,13 +400,13 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 List<int>? keys = null;
                 if (!_underNormalization && _connectorManager != null)
                 {
-                    var names = _connectorManager.GetSourceFactory(read).GetRowStoreKeyColumns(read);
+                    var names = AskConnector(read.NamedTable.DotSeperated, () => _connectorManager.GetSourceFactory(read).GetRowStoreKeyColumns(read));
                     if (names != null)
                     {
                         keys = new List<int>();
                         foreach (var name in names)
                         {
-                            int column = read.BaseSchema.Names.FindIndex(x => x.Equals(name, StringComparison.OrdinalIgnoreCase));
+                            int column = KeyColumn(read.BaseSchema.Names, name);
                             if (column < 0)
                             {
                                 keys = null;
@@ -745,7 +745,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 IReadOnlyList<int>? keys = null;
                 if (_connectorManager != null && !write.EmitSet)
                 {
-                    keys = _connectorManager.GetSinkFactory(write).GetRowStoreFetchKeyColumns(write);
+                    keys = AskConnector(write.NamedObject.DotSeperated, () => _connectorManager.GetSinkFactory(write).GetRowStoreFetchKeyColumns(write));
                 }
                 // A key outside the columns: the sink does not fetch
                 if (keys != null && keys.Count > 0 && keys.All(x => x >= 0 && x < origins.Length))

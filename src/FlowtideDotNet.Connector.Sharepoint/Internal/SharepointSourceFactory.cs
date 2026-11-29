@@ -60,6 +60,13 @@ namespace FlowtideDotNet.Connector.Sharepoint.Internal
             return new SharepointSource(sharepointSourceOptions, listId, readRelation, functionsRegister, dataflowBlockOptions);
         }
 
+        public override IReadOnlyList<string>? GetRowStoreKeyColumns(ReadRelation readRelation)
+        {
+            // The source keys on the first column named id, any case
+            var idIndex = readRelation.BaseSchema.Names.FindIndex(x => x.Equals("Id", StringComparison.OrdinalIgnoreCase));
+            return idIndex < 0 ? null : [readRelation.BaseSchema.Names[idIndex]];
+        }
+
         public override TableLineageMetadata GetLineageMetadata(ReadRelation readRelation, bool includeSchema)
         {
             return new TableLineageMetadata("sharepoint", readRelation.NamedTable.DotSeperated, default);

@@ -49,7 +49,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         {
             // Two writes to one name differ by their place
             int place = _writes++;
-            var keys = _connectorManager.GetSinkFactory(writeRelation).GetRowStoreFetchKeyColumns(writeRelation);
+            // Asked only with a fetch below, keys may cost a lookup
+            var keys = writeRelation.Input is FetchRequiredColumnsRelation && !writeRelation.EmitSet
+                ? LateMaterializationPass.AskConnector(writeRelation.NamedObject.DotSeperated, () => _connectorManager.GetSinkFactory(writeRelation).GetRowStoreFetchKeyColumns(writeRelation))
+                : null;
             if (FetchesAtSink(writeRelation, keys))
             {
                 _text.Append("write ").Append(place).Append(" to ").Append(writeRelation.NamedObject.DotSeperated).Append(" fetches with keys ").AppendJoin(',', keys!).Append(';');

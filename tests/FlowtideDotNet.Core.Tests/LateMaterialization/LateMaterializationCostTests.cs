@@ -506,25 +506,20 @@ public partial class LateMaterializationCostTests
     }
 
     [Fact]
-    public async Task APlanTheAnalysisCannotReadIsBuiltAsOffBuildsIt()
+    public void AConnectorThatCannotSayItsKeysFailsTheBuild()
     {
         using var storage = new ReservoirPersistentStorage(new ReservoirStorageOptions() { FileProvider = new MemoryFileProvider() });
-        var plan = Write(FourJoins(Wide("fact", 8)), 13);
-        var before = SubstraitSerializer.SerializeToJson(plan);
         var connectors = new ConnectorManager();
         connectors.AddSource(new SourcesThatCannotSay());
         connectors.AddSink(new RunnableSinks());
-        var builder = new FlowtideBuilder("cannot-read-" + Guid.NewGuid().ToString("N"))
-            .AddPlan(plan, false)
+        var builder = new FlowtideBuilder("cannot-say-" + Guid.NewGuid().ToString("N"))
+            .AddPlan(Write(FourJoins(Wide("fact", 8)), 13), false)
             .AddConnectorManager(connectors)
             .SetLateMaterialization(LateMaterializationMode.Auto)
             .WithStateOptions(new StateManagerOptions() { PersistentStorage = storage });
 
-        await using var stream = builder.Build();
-
-        Assert.Contains("could not be analysed: the keys are not known", builder.LateMaterializationReport!.Skipped);
-        Assert.Equal(0, builder.LateMaterializationReport!.Admitted);
-        Assert.Equal(before, SubstraitSerializer.SerializeToJson(plan));
+        var error = Assert.Throws<RowStoreKeyLookupException>(() => builder.Build());
+        Assert.Contains("the keys are not known", error.InnerException!.Message);
     }
 
     [Fact]

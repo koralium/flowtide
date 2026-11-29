@@ -37,6 +37,25 @@ namespace FlowtideDotNet.Connector.MongoDB.Internal
             return new MongoDBSink(options, options.ExecutionMode, writeRelation, dataflowBlockOptions);
         }
 
+        public override IReadOnlyList<int>? GetRowStoreFetchKeyColumns(WriteRelation writeRelation)
+        {
+            if (options.PrimaryKeys == null || options.PrimaryKeys.Count == 0)
+            {
+                return null;
+            }
+            var keys = new List<int>();
+            foreach (var primaryKey in options.PrimaryKeys)
+            {
+                int index = writeRelation.TableSchema.Names.FindIndex(x => x.Equals(primaryKey, StringComparison.OrdinalIgnoreCase));
+                if (index < 0)
+                {
+                    return null;
+                }
+                keys.Add(index);
+            }
+            return keys;
+        }
+
         public override TableLineageMetadata GetLineageMetadata(WriteRelation writeRelation, bool includeSchema)
         {
             return new TableLineageMetadata("mongodb", writeRelation.NamedObject.DotSeperated, default);

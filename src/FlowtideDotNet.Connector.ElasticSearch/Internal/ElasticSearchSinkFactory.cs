@@ -39,6 +39,12 @@ namespace FlowtideDotNet.Connector.ElasticSearch.Internal
             return sink;
         }
 
+        public override IReadOnlyList<int>? GetRowStoreFetchKeyColumns(WriteRelation writeRelation)
+        {
+            int index = writeRelation.TableSchema.Names.FindIndex(x => x.Equals("_id"));
+            return index < 0 ? null : [index];
+        }
+
         public override TableLineageMetadata GetLineageMetadata(WriteRelation writeRelation, bool includeSchema)
         {
             return new TableLineageMetadata("elasticsearch", writeRelation.NamedObject.DotSeperated, includeSchema ? writeRelation.TableSchema : null);

@@ -75,7 +75,7 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
                 for (int i = 0; i < readRelation.Emit.Count; i++)
                 {
                     var columnName = readRelation.BaseSchema.Names[readRelation.Emit[i]];
-                    if (!columnName.Equals("__key", StringComparison.OrdinalIgnoreCase))
+                    if (columnName != "__key")
                     {
                         columnNames.Add(columnName);
                     }

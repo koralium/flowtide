@@ -58,13 +58,13 @@ public class BPlusTreeReadOnlyWriteStructuralRegressionTests
     {
         using var storage = new FileCachePersistentStorage(new FileCacheOptions()
         {
-            DirectoryPath = "./data/temp/reviewer_a_bulk_churn"
+            DirectoryPath = "./data/temp/bulk_churn"
         });
         using var manager = new StateManagerSync<object>(new StateManagerOptions()
         {
             CachePageCount = 1000000,
             PersistentStorage = storage
-        }, NullLoggerFactory.Instance, new Meter("reviewer_a_bulk_churn"), "reviewer_a_bulk_churn", GlobalMemoryManager.Instance);
+        }, NullLoggerFactory.Instance, new Meter("bulk_churn"), "bulk_churn", GlobalMemoryManager.Instance);
         await manager.InitializeAsync();
         var tree = await manager.GetOrCreateClient("node").GetOrCreateTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>("tree",
             new BPlusTreeOptions<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>()
@@ -109,7 +109,7 @@ public class BPlusTreeReadOnlyWriteStructuralRegressionTests
     [InlineData(100, true)]
     public async Task SavePageWithResizeSplitsAGrownLeaf(int rows, bool backward)
     {
-        var name = $"reviewer_a_page_resize_{rows}_{backward}";
+        var name = $"page_resize_{rows}_{backward}";
         using var storage = new FileCachePersistentStorage(new FileCacheOptions() { DirectoryPath = $"./data/temp/{name}" });
         using var manager = new StateManagerSync<object>(new StateManagerOptions()
         {
