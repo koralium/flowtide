@@ -140,9 +140,6 @@ Class KafkaSinkFactory  <a class="header-action link-secondary" title="View sour
       <a class="xref" href="FlowtideDotNet.Core.Connectors.AbstractConnectorSinkFactory.html#FlowtideDotNet_Core_Connectors_AbstractConnectorSinkFactory_ModifyPlan_FlowtideDotNet_Substrait_Relations_WriteRelation_">AbstractConnectorSinkFactory.ModifyPlan(WriteRelation)</a>
     </div>
     <div>
-      <a class="xref" href="FlowtideDotNet.Core.Connectors.AbstractConnectorSinkFactory.html#FlowtideDotNet_Core_Connectors_AbstractConnectorSinkFactory_GetRowStoreFetchKeyColumns_FlowtideDotNet_Substrait_Relations_WriteRelation_">AbstractConnectorSinkFactory.GetRowStoreFetchKeyColumns(WriteRelation)</a>
-    </div>
-    <div>
       <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.object.equals#system-object-equals(system-object)">object.Equals(object)</a>
     </div>
     <div>
@@ -258,7 +255,7 @@ Class KafkaSinkFactory  <a class="header-action link-secondary" title="View sour
 
   <h3 id="FlowtideDotNet_Connector_Kafka_Internal_KafkaSinkFactory_GetLineageMetadata_FlowtideDotNet_Substrait_Relations_WriteRelation_System_Boolean_" data-uid="FlowtideDotNet.Connector.Kafka.Internal.KafkaSinkFactory.GetLineageMetadata(FlowtideDotNet.Substrait.Relations.WriteRelation,System.Boolean)">
   GetLineageMetadata(WriteRelation, bool)
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Connector.Kafka/Internal/KafkaSinkFactory.cs/#L43"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Connector.Kafka/Internal/KafkaSinkFactory.cs/#L49"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -279,6 +276,46 @@ Class KafkaSinkFactory  <a class="header-action link-secondary" title="View sour
   <h4 class="section">Returns</h4>
   <dl class="parameters">
     <dt><a class="xref" href="FlowtideDotNet.Core.Lineage.TableLineageMetadata.html">TableLineageMetadata</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
+  <a id="FlowtideDotNet_Connector_Kafka_Internal_KafkaSinkFactory_GetRowStoreFetchKeyColumns_" data-uid="FlowtideDotNet.Connector.Kafka.Internal.KafkaSinkFactory.GetRowStoreFetchKeyColumns*"></a>
+
+  <h3 id="FlowtideDotNet_Connector_Kafka_Internal_KafkaSinkFactory_GetRowStoreFetchKeyColumns_FlowtideDotNet_Substrait_Relations_WriteRelation_" data-uid="FlowtideDotNet.Connector.Kafka.Internal.KafkaSinkFactory.GetRowStoreFetchKeyColumns(FlowtideDotNet.Substrait.Relations.WriteRelation)">
+  GetRowStoreFetchKeyColumns(WriteRelation)
+  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Connector.Kafka/Internal/KafkaSinkFactory.cs/#L43"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>The sink's key columns as positions in the write's input.
+Declared by a sink that reads row store columns itself.
+Only a sink built on <a class="xref" href="FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.html">ColumnGroupedWriteOperator</a> can.
+Null, the default, gets every stored column as a value.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public override IReadOnlyList&lt;int&gt;? GetRowStoreFetchKeyColumns(WriteRelation writeRelation)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>writeRelation</code> <a class="xref" href="FlowtideDotNet.Substrait.Relations.WriteRelation.html">WriteRelation</a></dt>
+    <dd></dd>
+  </dl>
+
+  <h4 class="section">Returns</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.collections.generic.ireadonlylist-1">IReadOnlyList</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a>&gt;</dt>
     <dd></dd>
   </dl>
 

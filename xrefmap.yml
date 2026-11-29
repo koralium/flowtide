@@ -13343,6 +13343,19 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Connector.Kafka.Internal.KafkaSinkFactory.GetLineageMetadata
   nameWithType: KafkaSinkFactory.GetLineageMetadata
+- uid: FlowtideDotNet.Connector.Kafka.Internal.KafkaSinkFactory.GetRowStoreFetchKeyColumns(FlowtideDotNet.Substrait.Relations.WriteRelation)
+  name: GetRowStoreFetchKeyColumns(WriteRelation)
+  href: api/FlowtideDotNet.Connector.Kafka.Internal.KafkaSinkFactory.html#FlowtideDotNet_Connector_Kafka_Internal_KafkaSinkFactory_GetRowStoreFetchKeyColumns_FlowtideDotNet_Substrait_Relations_WriteRelation_
+  commentId: M:FlowtideDotNet.Connector.Kafka.Internal.KafkaSinkFactory.GetRowStoreFetchKeyColumns(FlowtideDotNet.Substrait.Relations.WriteRelation)
+  fullName: FlowtideDotNet.Connector.Kafka.Internal.KafkaSinkFactory.GetRowStoreFetchKeyColumns(FlowtideDotNet.Substrait.Relations.WriteRelation)
+  nameWithType: KafkaSinkFactory.GetRowStoreFetchKeyColumns(WriteRelation)
+- uid: FlowtideDotNet.Connector.Kafka.Internal.KafkaSinkFactory.GetRowStoreFetchKeyColumns*
+  name: GetRowStoreFetchKeyColumns
+  href: api/FlowtideDotNet.Connector.Kafka.Internal.KafkaSinkFactory.html#FlowtideDotNet_Connector_Kafka_Internal_KafkaSinkFactory_GetRowStoreFetchKeyColumns_
+  commentId: Overload:FlowtideDotNet.Connector.Kafka.Internal.KafkaSinkFactory.GetRowStoreFetchKeyColumns
+  isSpec: "True"
+  fullName: FlowtideDotNet.Connector.Kafka.Internal.KafkaSinkFactory.GetRowStoreFetchKeyColumns
+  nameWithType: KafkaSinkFactory.GetRowStoreFetchKeyColumns
 - uid: FlowtideDotNet.Connector.MongoDB
   name: FlowtideDotNet.Connector.MongoDB
   href: api/FlowtideDotNet.Connector.MongoDB.html
@@ -16014,6 +16027,19 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Connector.SqlServer.SqlServer.SqlServerSourceFactory.GetLineageMetadata
   nameWithType: SqlServerSourceFactory.GetLineageMetadata
+- uid: FlowtideDotNet.Connector.SqlServer.SqlServer.SqlServerSourceFactory.GetRowStoreKeyColumns(FlowtideDotNet.Substrait.Relations.ReadRelation)
+  name: GetRowStoreKeyColumns(ReadRelation)
+  href: api/FlowtideDotNet.Connector.SqlServer.SqlServer.SqlServerSourceFactory.html#FlowtideDotNet_Connector_SqlServer_SqlServer_SqlServerSourceFactory_GetRowStoreKeyColumns_FlowtideDotNet_Substrait_Relations_ReadRelation_
+  commentId: M:FlowtideDotNet.Connector.SqlServer.SqlServer.SqlServerSourceFactory.GetRowStoreKeyColumns(FlowtideDotNet.Substrait.Relations.ReadRelation)
+  fullName: FlowtideDotNet.Connector.SqlServer.SqlServer.SqlServerSourceFactory.GetRowStoreKeyColumns(FlowtideDotNet.Substrait.Relations.ReadRelation)
+  nameWithType: SqlServerSourceFactory.GetRowStoreKeyColumns(ReadRelation)
+- uid: FlowtideDotNet.Connector.SqlServer.SqlServer.SqlServerSourceFactory.GetRowStoreKeyColumns*
+  name: GetRowStoreKeyColumns
+  href: api/FlowtideDotNet.Connector.SqlServer.SqlServer.SqlServerSourceFactory.html#FlowtideDotNet_Connector_SqlServer_SqlServer_SqlServerSourceFactory_GetRowStoreKeyColumns_
+  commentId: Overload:FlowtideDotNet.Connector.SqlServer.SqlServer.SqlServerSourceFactory.GetRowStoreKeyColumns
+  isSpec: "True"
+  fullName: FlowtideDotNet.Connector.SqlServer.SqlServer.SqlServerSourceFactory.GetRowStoreKeyColumns
+  nameWithType: SqlServerSourceFactory.GetRowStoreKeyColumns
 - uid: FlowtideDotNet.Connector.SqlServer.SqlServer.SqlServerSourceFactory.ModifyPlan(FlowtideDotNet.Substrait.Relations.ReadRelation)
   name: ModifyPlan(ReadRelation)
   href: api/FlowtideDotNet.Connector.SqlServer.SqlServer.SqlServerSourceFactory.html#FlowtideDotNet_Connector_SqlServer_SqlServer_SqlServerSourceFactory_ModifyPlan_FlowtideDotNet_Substrait_Relations_ReadRelation_
@@ -31795,6 +31821,31 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Core.Connectors.RegexConnectorSourceFactory.RegexPattern
   nameWithType: RegexConnectorSourceFactory.RegexPattern
+- uid: FlowtideDotNet.Core.Connectors.RowStoreKeyLookupException
+  name: RowStoreKeyLookupException
+  href: api/FlowtideDotNet.Core.Connectors.RowStoreKeyLookupException.html
+  commentId: T:FlowtideDotNet.Core.Connectors.RowStoreKeyLookupException
+  fullName: FlowtideDotNet.Core.Connectors.RowStoreKeyLookupException
+  nameWithType: RowStoreKeyLookupException
+- uid: FlowtideDotNet.Core.Connectors.RowStoreKeyLookupException.#ctor(System.String,System.Exception)
+  name: RowStoreKeyLookupException(string, Exception)
+  href: api/FlowtideDotNet.Core.Connectors.RowStoreKeyLookupException.html#FlowtideDotNet_Core_Connectors_RowStoreKeyLookupException__ctor_System_String_System_Exception_
+  commentId: M:FlowtideDotNet.Core.Connectors.RowStoreKeyLookupException.#ctor(System.String,System.Exception)
+  name.vb: New(String, Exception)
+  fullName: FlowtideDotNet.Core.Connectors.RowStoreKeyLookupException.RowStoreKeyLookupException(string, System.Exception)
+  fullName.vb: FlowtideDotNet.Core.Connectors.RowStoreKeyLookupException.New(String, System.Exception)
+  nameWithType: RowStoreKeyLookupException.RowStoreKeyLookupException(string, Exception)
+  nameWithType.vb: RowStoreKeyLookupException.New(String, Exception)
+- uid: FlowtideDotNet.Core.Connectors.RowStoreKeyLookupException.#ctor*
+  name: RowStoreKeyLookupException
+  href: api/FlowtideDotNet.Core.Connectors.RowStoreKeyLookupException.html#FlowtideDotNet_Core_Connectors_RowStoreKeyLookupException__ctor_
+  commentId: Overload:FlowtideDotNet.Core.Connectors.RowStoreKeyLookupException.#ctor
+  isSpec: "True"
+  name.vb: New
+  fullName: FlowtideDotNet.Core.Connectors.RowStoreKeyLookupException.RowStoreKeyLookupException
+  fullName.vb: FlowtideDotNet.Core.Connectors.RowStoreKeyLookupException.New
+  nameWithType: RowStoreKeyLookupException.RowStoreKeyLookupException
+  nameWithType.vb: RowStoreKeyLookupException.New
 - uid: FlowtideDotNet.Core.DeltaLakeConnectorManagerExtensions
   name: DeltaLakeConnectorManagerExtensions
   href: api/FlowtideDotNet.Core.DeltaLakeConnectorManagerExtensions.html
@@ -38496,6 +38547,23 @@ references:
   fullName.vb: FlowtideDotNet.Core.Sources.Generic.Internal.CustomSourceFactory(Of T).GetLineageMetadata
   nameWithType: CustomSourceFactory<T>.GetLineageMetadata
   nameWithType.vb: CustomSourceFactory(Of T).GetLineageMetadata
+- uid: FlowtideDotNet.Core.Sources.Generic.Internal.CustomSourceFactory`1.GetRowStoreKeyColumns(FlowtideDotNet.Substrait.Relations.ReadRelation)
+  name: GetRowStoreKeyColumns(ReadRelation)
+  href: api/FlowtideDotNet.Core.Sources.Generic.Internal.CustomSourceFactory-1.html#FlowtideDotNet_Core_Sources_Generic_Internal_CustomSourceFactory_1_GetRowStoreKeyColumns_FlowtideDotNet_Substrait_Relations_ReadRelation_
+  commentId: M:FlowtideDotNet.Core.Sources.Generic.Internal.CustomSourceFactory`1.GetRowStoreKeyColumns(FlowtideDotNet.Substrait.Relations.ReadRelation)
+  fullName: FlowtideDotNet.Core.Sources.Generic.Internal.CustomSourceFactory<T>.GetRowStoreKeyColumns(FlowtideDotNet.Substrait.Relations.ReadRelation)
+  fullName.vb: FlowtideDotNet.Core.Sources.Generic.Internal.CustomSourceFactory(Of T).GetRowStoreKeyColumns(FlowtideDotNet.Substrait.Relations.ReadRelation)
+  nameWithType: CustomSourceFactory<T>.GetRowStoreKeyColumns(ReadRelation)
+  nameWithType.vb: CustomSourceFactory(Of T).GetRowStoreKeyColumns(ReadRelation)
+- uid: FlowtideDotNet.Core.Sources.Generic.Internal.CustomSourceFactory`1.GetRowStoreKeyColumns*
+  name: GetRowStoreKeyColumns
+  href: api/FlowtideDotNet.Core.Sources.Generic.Internal.CustomSourceFactory-1.html#FlowtideDotNet_Core_Sources_Generic_Internal_CustomSourceFactory_1_GetRowStoreKeyColumns_
+  commentId: Overload:FlowtideDotNet.Core.Sources.Generic.Internal.CustomSourceFactory`1.GetRowStoreKeyColumns
+  isSpec: "True"
+  fullName: FlowtideDotNet.Core.Sources.Generic.Internal.CustomSourceFactory<T>.GetRowStoreKeyColumns
+  fullName.vb: FlowtideDotNet.Core.Sources.Generic.Internal.CustomSourceFactory(Of T).GetRowStoreKeyColumns
+  nameWithType: CustomSourceFactory<T>.GetRowStoreKeyColumns
+  nameWithType.vb: CustomSourceFactory(Of T).GetRowStoreKeyColumns
 - uid: FlowtideDotNet.Core.Sources.Generic.Internal.CustomSourceFactory`1.ModifyPlan(FlowtideDotNet.Substrait.Relations.ReadRelation)
   name: ModifyPlan(ReadRelation)
   href: api/FlowtideDotNet.Core.Sources.Generic.Internal.CustomSourceFactory-1.html#FlowtideDotNet_Core_Sources_Generic_Internal_CustomSourceFactory_1_ModifyPlan_FlowtideDotNet_Substrait_Relations_ReadRelation_
