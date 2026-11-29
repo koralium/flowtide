@@ -63,17 +63,8 @@ namespace FlowtideDotNet.Connector.Files.Internal.CsvFiles
 
         public Relation ModifyPlan(ReadRelation readRelation)
         {
-            if (readRelation.Filter != null)
-            {
-                var filterRel = new FilterRelation()
-                {
-                    Condition = readRelation.Filter,
-                    Input = readRelation
-                };
-                readRelation.Filter = default;
-                return filterRel;
-            }
-            return readRelation;
+            // A filter needs every column, the selection moves above it
+            return readRelation.Filter != null ? SourcePlans.FilterAndEmitAbove(readRelation) : readRelation;
         }
 
         public bool TryGetTableInformation(IReadOnlyList<string> tableName, [NotNullWhen(true)] out TableMetadata? tableMetadata)

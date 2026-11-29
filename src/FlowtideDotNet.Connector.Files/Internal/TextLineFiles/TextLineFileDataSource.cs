@@ -57,6 +57,8 @@ namespace FlowtideDotNet.Connector.Files.Internal.TextLineFiles
 
             var extraColumns = _fileOptions.ExtraColumns;
             _extraColumnsIndices = new int[extraColumns.Count];
+            // An extra column the read does not have is left out
+            Array.Fill(_extraColumnsIndices, -1);
             for (int i = 0; i < readRelation.BaseSchema.Names.Count; i++)
             {
                 var columnName = readRelation.BaseSchema.Names[i];
@@ -130,6 +132,8 @@ namespace FlowtideDotNet.Connector.Files.Internal.TextLineFiles
 
             if (files.Count == 0)
             {
+                // Nothing new, the checkpoint lock is given back
+                output.ExitCheckpointLock();
                 return;
             }
 
