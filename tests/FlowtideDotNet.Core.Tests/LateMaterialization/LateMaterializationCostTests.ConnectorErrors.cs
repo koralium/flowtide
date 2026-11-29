@@ -107,7 +107,8 @@ public partial class LateMaterializationCostTests
             await stream.DisposeAsync();
         }
 
-        Assert.True(error != null || (builder.LateMaterializationReport!.Admitted > 0 && builder.LateMaterializationReport.Skipped.Length == 0), "built without stores: " + builder.LateMaterializationReport?.Skipped);
+        var report = builder.LateMaterializationReport;
+        Assert.True(error != null || (report != null && report.Admitted > 0 && report.Skipped.Length == 0), "built without stores: " + report?.Skipped);
     }
 }
 

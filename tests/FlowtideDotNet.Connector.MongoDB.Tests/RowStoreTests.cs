@@ -28,7 +28,8 @@ namespace FlowtideDotNet.Connector.MongoDB.Tests
         public RowStoreTests(MongoDBFixture mongoDBFixture)
         {
             this.mongoDBFixture = mongoDBFixture;
-            new MongoClient(mongoDBFixture.GetConnectionString()).GetDatabase("test").GetCollection<BsonDocument>("rowstore").DeleteMany(new BsonDocument());
+            using var client = new MongoClient(mongoDBFixture.GetConnectionString());
+            client.GetDatabase("test").GetCollection<BsonDocument>("rowstore").DeleteMany(new BsonDocument());
         }
 
         private static decimal Gauge(MongoDBTestStream stream, string displayName, string gauge)
@@ -69,7 +70,8 @@ namespace FlowtideDotNet.Connector.MongoDB.Tests
                 LateMaterialization = LateMaterializationMode.ForceOn
             };
             stream.Generate(100);
-            var collection = new MongoClient(mongoDBFixture.GetConnectionString()).GetDatabase("test").GetCollection<User>("rowstore");
+            using var client = new MongoClient(mongoDBFixture.GetConnectionString());
+            var collection = client.GetDatabase("test").GetCollection<User>("rowstore");
             await collection.InsertManyAsync(stream.Users);
 
             await stream.StartStream(@"
@@ -120,7 +122,8 @@ namespace FlowtideDotNet.Connector.MongoDB.Tests
             FROM users
             ");
 
-            var collection = new MongoClient(mongoDBFixture.GetConnectionString()).GetDatabase("test").GetCollection<BsonDocument>("rowstore");
+            using var client = new MongoClient(mongoDBFixture.GetConnectionString());
+            var collection = client.GetDatabase("test").GetCollection<BsonDocument>("rowstore");
             var until = DateTime.UtcNow.AddSeconds(60);
             while (await collection.CountDocumentsAsync(new BsonDocument()) != users && DateTime.UtcNow < until)
             {

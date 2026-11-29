@@ -83,7 +83,7 @@ namespace FlowtideDotNet.Connector.StarRocks.Tests
         public void TwoQuestionsAtOnceShareOneLookup()
         {
             var gate = new TaskCompletionSource<TableInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var asked = new SemaphoreSlim(0);
+            using var asked = new SemaphoreSlim(0);
             var client = Substitute.For<IStarrocksClient>();
             client.GetTableInfo(default!).ReturnsForAnyArgs(_ =>
             {
