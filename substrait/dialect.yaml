@@ -2910,6 +2910,7 @@ supported_relations:
       - type.googleapis.com/flowtide.CheckRelation
       - type.googleapis.com/flowtide.NormalizationRelation
       - type.googleapis.com/flowtide.FetchRequiredColumnsRelation
+      - type.googleapis.com/flowtide.StoreDataColumnsRelation
     metadata:
       messages:
         flowtide.SubStreamRootRelation:
@@ -2964,6 +2965,15 @@ supported_relations:
           notes: Reads stored columns back through reference columns. Each fetch names a reference column of the
             input, the store and positions in that store's list of stored columns. The output is the input columns
             followed by the read columns of each fetch in order, before common.emit. A null reference gives nulls.
+        flowtide.StoreDataColumnsRelation:
+          native_relation: StoreDataColumnsRelation
+          notes: Keeps the listed input columns in a row store of its own. The output is the other input columns
+            in their order followed by one reference column; a common.emit is refused. Rows are told apart by the
+            kept columns and the stored values, and equal rows share one stored copy. With keyed set, a row
+            found under its kept columns and the hash of its stored values is taken as the same row without
+            reading the stored copy; that is accepted only over a projection whose stored expressions read
+            nothing but columns fetched below it, also below filters, through a reference the store keeps. A
+            FetchRequiredColumnsRelation reads the stored columns back by the store's name.
       notes: The listed Any detail messages are imported and have runtime implementations. Their per-message restrictions
         below are part of the supported contract.
   - relation: EXTENSION_LEAF

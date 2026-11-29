@@ -1671,6 +1671,24 @@ namespace FlowtideDotNet.Substrait
                         Emit = GetEmit(extensionSingle.Common)
                     };
                 }
+                else if (typeName == CustomProtobuf.StoreDataColumnsRelation.Descriptor.FullName)
+                {
+                    var storeRel = extensionSingle.Detail.Unpack<CustomProtobuf.StoreDataColumnsRelation>();
+                    if (storeRel.RowStore == null)
+                    {
+                        throw new InvalidOperationException("A store data columns relation must name its row store");
+                    }
+                    if (GetEmit(extensionSingle.Common) != null)
+                    {
+                        throw new InvalidOperationException($"Row store '{storeRel.RowStore.Name}' has an emit, a store data columns relation sends its kept columns and the reference.");
+                    }
+                    return new StoreDataColumnsRelation()
+                    {
+                        Input = input,
+                        RowStore = ReadRowStore(storeRel.RowStore),
+                        Keyed = storeRel.Keyed
+                    };
+                }
                 else if (typeName == CustomProtobuf.CheckRelation.Descriptor.FullName)
                 {
                     var checkRel = extensionSingle.Detail.Unpack<CustomProtobuf.CheckRelation>();

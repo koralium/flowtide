@@ -47,7 +47,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             public required Relation Producer { get; init; }
             public required int Position { get; init; }
             public required bool Host { get; init; }
-            public required int Width { get; init; }
+            public required int Width { get; set; }
             // The host's own column behind this output position
             public int Column { get; init; } = -1;
             // Places keeping a copy before a reader, by row share
@@ -165,10 +165,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 {
                     return null;
                 }
-                if (origin.Host)
-                {
-                    origin.Readers[reader] = origin.Readers.TryGetValue(reader, out var before) ? before + share : share;
-                }
+                // Counted for every origin, a store of its own pays fetches too
+                origin.Readers[reader] = origin.Readers.TryGetValue(reader, out var before) ? before + share : share;
                 // A stand-in is no place in the plan, its input is
                 var producer = _standsFor.TryGetValue(reader, out var place) ? place : reader;
                 return _loopDepth == 0 ? Make(producer, position, false, origin.Width) : null;
@@ -250,6 +248,25 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             private Origin?[] Of(Relation relation)
             {
                 return (Origin?[])_origins[relation].Clone();
+            }
+
+            // A relation's output columns, empty when it was not reached
+            // A numbered relation whose readers need its plain values
+            public bool ExactRoot(Relation relation)
+            {
+                foreach (var index in _exactRoots)
+                {
+                    if (index >= 0 && index < _relations.Count && ReferenceEquals(_relations[index], relation))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            public Origin?[] OutputOf(Relation relation)
+            {
+                return _origins.TryGetValue(relation, out var origins) ? origins : Array.Empty<Origin?>();
             }
 
             public override Relation Visit(Relation relation, object state)
@@ -352,7 +369,31 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 {
                     _loopDepth--;
                 }
-                return Fresh(relation, relation.OutputLength);
+                var origins = Fresh(relation, relation.OutputLength);
+                if (relation is AggregateRelation aggregate && aggregate.Measures != null)
+                {
+                    TypedMeasures(aggregate, origins);
+                }
+                return origins;
+            }
+
+            // A measure with a declared type gets that type's width
+            private static void TypedMeasures(AggregateRelation aggregate, Origin?[] origins)
+            {
+                int groups = aggregate.Groupings?.Sum(x => x.GroupingExpressions.Count) ?? 0;
+                if (aggregate.Groupings != null && aggregate.Groupings.Count > 1)
+                {
+                    groups++;
+                }
+                for (int i = 0; i < origins.Length; i++)
+                {
+                    int measure = (aggregate.EmitSet ? aggregate.Emit[i] : i) - groups;
+                    var type = measure >= 0 && measure < aggregate.Measures!.Count ? aggregate.Measures[measure].Measure.OutputType : null;
+                    if (origins[i] != null && type != null)
+                    {
+                        origins[i]!.Width = Width(type);
+                    }
+                }
             }
 
             private static int Width(SubstraitBaseType? type)
@@ -775,7 +816,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         /// <summary>
         /// Decides which hosts get a store, the plan is not changed.
         /// </summary>
-        public static LateMaterializationReport Analyze(Plan plan, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism)
+        public static LateMaterializationReport Analyze(Plan plan, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, bool everyPlace = false)
         {
             var report = new LateMaterializationReport();
             if (RowStoreHostCollector.UsesRowStores(plan.Relations))
@@ -853,15 +894,91 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             {
                 report.Skip(analysis.Mismatch);
             }
-            foreach (var producer in analysis.All.Where(x => !x.Host && x.Copies > 0).GroupBy(x => x.Producer, (IEqualityComparer<Relation>)ReferenceEqualityComparer.Instance))
+            foreach (var producer in analysis.All.Where(x => (!x.Host || OwnStoresOnlyForTests) && x.Copies > 0 && CanStandAlone(x.Producer) && !analysis.ExactRoot(x.Producer)).GroupBy(x => x.Producer, (IEqualityComparer<Relation>)ReferenceEqualityComparer.Instance))
             {
-                long saving = (long)Math.Round(producer.Sum(x => x.Width * x.Copies));
-                if (saving >= Cost.Threshold)
+                var output = analysis.OutputOf(producer.Key);
+                // Only what the relation itself gives out can be stored after it
+                var columns = producer.Where(x => Array.IndexOf(output, x) >= 0).ToList();
+                if (columns.Count == 0)
                 {
-                    report.MidPlan.Add(new MidPlanCandidate() { Producer = producer.Key.GetType().Name, Columns = producer.Count(), Saving = saving });
+                    // Reported as before, there is nothing here to store
+                    columns = producer.ToList();
+                }
+                var (positions, saving, cost) = Place(output, columns);
+                // Columns read early cost a fetch each time: left out when that is better
+                bool dropped = true;
+                while (dropped)
+                {
+                    dropped = false;
+                    foreach (var reader in Readers(columns).Keys.ToList())
+                    {
+                        var without = columns.Where(x => !x.Readers.ContainsKey(reader)).ToList();
+                        if (without.Count == 0 || without.Count == columns.Count)
+                        {
+                            continue;
+                        }
+                        var (fewer, lessSaving, lessCost) = Place(output, without);
+                        if (fewer.Count > 0 && lessSaving - lessCost >= saving - cost)
+                        {
+                            columns = without;
+                            (positions, saving, cost) = (fewer, lessSaving, lessCost);
+                            dropped = true;
+                            break;
+                        }
+                    }
+                }
+                // ForceOn asks for every place, whatever it saves
+                if (saving >= Cost.Threshold || everyPlace)
+                {
+                    var candidate = new MidPlanCandidate()
+                    {
+                        Producer = producer.Key.GetType().Name,
+                        Columns = columns.Count,
+                        Saving = saving,
+                        Relation = producer.Key,
+                        Positions = positions,
+                        Cost = cost
+                    };
+                    // With every column stored the rewrite places nothing
+                    candidate.Admitted = positions.Count > 0 && positions.Count < output.Length && analysis.Mismatch == null && (candidate.Net >= Cost.Threshold || everyPlace);
+                    report.MidPlan.Add(candidate);
                 }
             }
             return report;
+        }
+
+        // Where the columns sit in the output, what storing them saves and costs
+        private static (List<int> Positions, long Saving, long Cost) Place(Origin?[] output, List<Origin> columns)
+        {
+            var positions = new List<int>();
+            double keptWidth = 0;
+            double heap = 0;
+            for (int i = 0; i < output.Length; i++)
+            {
+                if (output[i] != null && columns.Contains(output[i]!))
+                {
+                    // A column given out twice is stored twice
+                    positions.Add(i);
+                    heap += output[i]!.Width;
+                }
+                else
+                {
+                    // The index keeps a copy of every column that stays
+                    keptWidth += output[i]?.Width ?? Cost.UnknownWidth;
+                }
+            }
+            // The heap copy, the index entry, a reference per site, a fetch per reader
+            double index = keptWidth + Cost.Hash + Cost.Reference + sizeof(long) + Cost.Verification;
+            double fetches = Math.Max(1, Readers(columns).Values.Sum());
+            long saving = (long)Math.Round(columns.Sum(x => x.Width * x.Copies));
+            long cost = (long)Math.Round(heap + index + Cost.Reference * Sites(columns).Values.Sum() + Cost.Fetch * fetches);
+            return (positions, saving, cost);
+        }
+
+        // Readers point at these relations themselves, no store goes around one
+        internal static bool CanStandAlone(Relation relation)
+        {
+            return relation is not ExchangeRelation && relation is not SubStreamRootRelation && relation is not RootRelation;
         }
 
         // What storing the columns saves per row, less all it costs

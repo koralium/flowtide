@@ -33,12 +33,18 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         public string Reason { get; set; } = "";
     }
 
-    // Columns that would need a store of their own
+    // Columns a store of their own could keep, after the relation that gives them
     internal sealed class MidPlanCandidate
     {
         public required string Producer { get; init; }
         public required int Columns { get; init; }
         public required long Saving { get; init; }
+        // The relation the store goes after, and its output positions to store
+        public Relation? Relation { get; init; }
+        public List<int> Positions { get; init; } = new List<int>();
+        public long Cost { get; init; }
+        public long Net => Saving - Cost;
+        public bool Admitted { get; set; }
     }
 
     internal sealed class LateMaterializationReport
@@ -62,9 +68,13 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     host.Reason = reason;
                 }
             }
+            foreach (var place in MidPlan)
+            {
+                place.Admitted = false;
+            }
         }
 
-        public int Admitted => Hosts.Count(x => x.Admitted);
+        public int Admitted => Hosts.Count(x => x.Admitted) + MidPlan.Count(x => x.Admitted);
 
         // The stored positions of every admitted host
         public Dictionary<Relation, List<int>> Selection()
@@ -80,6 +90,20 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             return selection;
         }
 
+        // The relations that get a store of their own, with the positions to store
+        public Dictionary<Relation, List<int>> OwnStores()
+        {
+            var own = new Dictionary<Relation, List<int>>(ReferenceEqualityComparer.Instance);
+            foreach (var place in MidPlan)
+            {
+                if (place.Admitted && place.Relation != null)
+                {
+                    own[place.Relation] = place.Positions;
+                }
+            }
+            return own;
+        }
+
         public override string ToString()
         {
             var text = new StringBuilder();
@@ -89,7 +113,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             }
             else
             {
-                text.Append(Admitted).Append(" of ").Append(Hosts.Count).Append(" row stores admitted");
+                text.Append(Admitted).Append(" of ").Append(Hosts.Count + MidPlan.Count).Append(" row stores admitted");
             }
             foreach (var host in Hosts)
             {
@@ -98,7 +122,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             }
             if (MidPlan.Count > 0)
             {
-                text.Append("; ").Append(MidPlan.Count).Append(" places would need a store of their own");
+                text.Append("; ").Append(MidPlan.Count(x => x.Admitted)).Append(" of ").Append(MidPlan.Count).Append(" stores of their own admitted");
             }
             return text.ToString();
         }

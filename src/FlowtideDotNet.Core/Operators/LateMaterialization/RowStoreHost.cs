@@ -26,7 +26,7 @@ using FlowtideDotNet.Substrait.Relations;
 namespace FlowtideDotNet.Core.Operators.LateMaterialization
 {
     // A row store inside a source or normalization
-    internal sealed class RowStoreHost : IDisposable, IRowHeapVisitor
+    internal sealed class RowStoreHost : IDisposable, IRowHeapVisitor, IRowStoreOwner
     {
         private const byte Skip = 0;
         private const byte Insert = 1;
@@ -396,7 +396,7 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
         // Both modes read a batch without always-null columns
         private async ValueTask ApplyOwnedAsync(EventBatchData input, PrimitiveList<int> weights, Func<EventBatchData, int, bool>? filter, bool zeroWeightIsRow, int count, RowStoreHostResult result)
         {
-            var owned = WithoutAlwaysNullColumns(input, count, out var batch);
+            var owned = WithoutAlwaysNullColumns(input, count, _memoryAllocator, out var batch);
             try
             {
                 if (_tree == null)
@@ -435,7 +435,7 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
         }
 
         // An always-null column gets real rows for the batch
-        private List<Column>? WithoutAlwaysNullColumns(EventBatchData input, int count, out EventBatchData batch)
+        internal static List<Column>? WithoutAlwaysNullColumns(EventBatchData input, int count, IMemoryAllocator memoryAllocator, out EventBatchData batch)
         {
             List<Column>? owned = null;
             IColumn[]? columns = null;
@@ -454,7 +454,7 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                         }
                         owned = new List<Column>();
                     }
-                    var nulls = Column.Create(_memoryAllocator);
+                    var nulls = Column.Create(memoryAllocator);
                     nulls.InsertNullRange(0, count);
                     owned!.Add(nulls);
                     columns[i] = nulls;

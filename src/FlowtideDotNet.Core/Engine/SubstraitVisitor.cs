@@ -786,6 +786,20 @@ namespace FlowtideDotNet.Core.Engine
             return op;
         }
 
+        public override IStreamVertex VisitStoreDataColumnsRelation(StoreDataColumnsRelation storeDataColumnsRelation, ITargetBlock<IStreamEvent>? state)
+        {
+            var id = _operatorId++;
+            var op = new StoreDataColumnsOperator(storeDataColumnsRelation, DefaultBlockOptions);
+            if (state != null)
+            {
+                op.LinkTo(state);
+            }
+            AttachRowStore(op, storeDataColumnsRelation.RowStore, "A store data columns relation");
+            storeDataColumnsRelation.Input.Accept(this, op);
+            dataflowStreamBuilder.AddPropagatorBlock(id.ToString(), op);
+            return op;
+        }
+
         public override IStreamVertex VisitTopNRelation(TopNRelation topNRelation, ITargetBlock<IStreamEvent>? state)
         {
             var id = _operatorId++;

@@ -286,6 +286,12 @@ namespace FlowtideDotNet.Core.Lineage.Internal
 
                         return new LineageVisitorResult([new LineageInputField(inputTable.Namespace, inputTable.TableName, columnName, state.Transformations)]);
                     }
+                case StoreDataColumnsRelation storeRelation:
+                    // Its columns are its input's columns
+                    return Visit(storeRelation.Input, new LineageVisitorState(new DirectFieldReference()
+                    {
+                        ReferenceSegment = new StructReferenceSegment() { Field = position }
+                    }, state.Transformations));
                 case NormalizationRelation normalizationRelation:
                     {
                         var emitIndex = normalizationRelation.EmitSet ? normalizationRelation.Emit[position] : position;
@@ -307,6 +313,8 @@ namespace FlowtideDotNet.Core.Lineage.Internal
                     return readRelation.OutputLengthWithoutRowStore;
                 case NormalizationRelation normalizationRelation:
                     return normalizationRelation.OutputLengthWithoutRowStore;
+                case StoreDataColumnsRelation storeRelation:
+                    return storeRelation.Input.OutputLength;
                 default:
                     throw new InvalidOperationException($"{relation.GetType().Name} does not host a row store.");
             }
@@ -326,6 +334,15 @@ namespace FlowtideDotNet.Core.Lineage.Internal
                 fields = LineageMerge.MergeInputFields(fields, VisitWithoutRowStore(host, stored, state).InputFields);
             }
             return new LineageVisitorResult(fields);
+        }
+
+        public override LineageVisitorResult VisitStoreDataColumnsRelation(StoreDataColumnsRelation storeDataColumnsRelation, LineageVisitorState state)
+        {
+            if (state.DirectFieldReference.ReferenceSegment is StructReferenceSegment structReferenceSegment)
+            {
+                return VisitRowStoreHostOutput(storeDataColumnsRelation, storeDataColumnsRelation.RowStore, structReferenceSegment.Field, state);
+            }
+            return new LineageVisitorResult([]);
         }
 
         public override LineageVisitorResult VisitFetchRequiredColumnsRelation(FetchRequiredColumnsRelation fetchRequiredColumnsRelation, LineageVisitorState state)

@@ -237,12 +237,27 @@ public partial class LateMaterializationCostTests
     }
 
     [Fact]
-    public void ASourceThatCannotHostIsReportedForAStoreOfItsOwn()
+    public void ASourceThatCannotHostGetsAStoreOfItsOwn()
     {
         var (report, _, _) = Analyze(Write(FourJoins(Wide("plain", 8)), 13));
 
         Assert.DoesNotContain(report.Hosts, x => x.Table == "plain");
-        Assert.Contains(report.MidPlan, x => x.Producer == nameof(ReadRelation) && x.Saving == 8 * 16 * 4);
+        var place = Assert.Single(report.MidPlan, x => x.Producer == nameof(ReadRelation));
+        Assert.Equal(8 * 16 * 4, place.Saving);
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8], place.Positions);
+        Assert.True(place.Admitted);
+        Assert.True(place.Cost >= 8 * 16 + 4 * 8);
+        Assert.Equal(1, report.Admitted);
+        Assert.Empty(report.Selection());
+        Assert.Single(report.OwnStores());
+    }
+
+    [Fact]
+    public void AStoreOfItsOwnThatSavesTooLittleIsDeclined()
+    {
+        var (report, _, _) = Analyze(Write(JoinedTo(Wide("plain", 8), "d1"), 10));
+
+        Assert.All(report.MidPlan, x => Assert.False(x.Admitted));
         Assert.Equal(0, report.Admitted);
     }
 

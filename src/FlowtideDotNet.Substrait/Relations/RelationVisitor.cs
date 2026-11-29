@@ -99,6 +99,11 @@ namespace FlowtideDotNet.Substrait.Relations
             throw new NotImplementedException("Fetch required columns relation is not implemented");
         }
 
+        public virtual TReturn VisitStoreDataColumnsRelation(StoreDataColumnsRelation storeDataColumnsRelation, TState state)
+        {
+            throw new NotImplementedException("Store data columns relation is not implemented");
+        }
+
         public virtual TReturn VisitBufferRelation(BufferRelation bufferRelation, TState state)
         {
             throw new NotImplementedException("Buffer relation is not implemented");

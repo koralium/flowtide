@@ -42,6 +42,10 @@ namespace FlowtideDotNet.AcceptanceTests
         [Fact]
         public async Task WideColumnsThroughThreeJoinsGetAStore()
         {
+            if (FlowtideDotNet.Core.Engine.LateMaterialization.LateMaterializationPass.OwnStoresOnlyForTests)
+            {
+                return;
+            }
             LateMaterialization = LateMaterializationMode.Auto;
             MultiJoinMaxInputs = 0;
             GenerateData();

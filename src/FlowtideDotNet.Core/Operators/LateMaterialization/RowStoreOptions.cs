@@ -17,7 +17,11 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
         // Rows are only added
         Append = 1,
         // The host knows rows by key and retires old versions
-        Keyed = 2
+        Keyed = 2,
+        // A store of its own tells rows apart and counts them
+        Content = 3,
+        // A store of its own whose kept references decide its values
+        ContentKeyed = 4
     }
 
     internal class RowStoreOptions

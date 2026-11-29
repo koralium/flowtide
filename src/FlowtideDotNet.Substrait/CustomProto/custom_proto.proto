@@ -50,6 +50,15 @@ message FetchRequiredColumnsRelation {
     repeated Fetch fetches = 1;
 }
 
+// Keeps input columns in a row store of its own.
+// Packed into the detail of an extension single rel.
+message StoreDataColumnsRelation {
+    // The store, its columns are positions in the input.
+    RowStoreDefinition row_store = 1;
+    // References among the kept columns decide the stored values.
+    bool keyed = 2;
+}
+
 message BufferRelation {
 
 }

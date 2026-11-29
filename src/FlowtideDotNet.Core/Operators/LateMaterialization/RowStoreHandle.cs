@@ -16,7 +16,7 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
     internal sealed class RowStoreHandle
     {
         private readonly object _lock = new object();
-        private TaskCompletionSource<RowStoreHost> _opened = NewSource();
+        private TaskCompletionSource<IRowStoreOwner> _opened = NewSource();
         private TaskCompletionSource? _idle;
         private int _generation;
         private int _reads;
@@ -37,13 +37,13 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
         // Goes up each time the host opens its store
         public int Generation => Volatile.Read(ref _generation);
 
-        private static TaskCompletionSource<RowStoreHost> NewSource()
+        private static TaskCompletionSource<IRowStoreOwner> NewSource()
         {
-            return new TaskCompletionSource<RowStoreHost>(TaskCreationOptions.RunContinuationsAsynchronously);
+            return new TaskCompletionSource<IRowStoreOwner>(TaskCreationOptions.RunContinuationsAsynchronously);
         }
 
         // The host has opened its store, fetches may read it
-        public void Open(RowStoreHost host)
+        public void Open(IRowStoreOwner host)
         {
             lock (_lock)
             {
@@ -103,9 +103,9 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
         }
 
         // The open store, a fetch waits here for its host
-        public Task<RowStoreHost> GetHostAsync(CancellationToken cancellationToken)
+        public Task<IRowStoreOwner> GetHostAsync(CancellationToken cancellationToken)
         {
-            Task<RowStoreHost> task;
+            Task<IRowStoreOwner> task;
             lock (_lock)
             {
                 task = _opened.Task;
@@ -115,6 +115,14 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
     }
 
     // An operator that can keep columns in a row store
+    // What a fetch needs from whoever keeps a store
+    internal interface IRowStoreOwner
+    {
+        RowStore Store { get; }
+
+        RowStoreHostLayout Layout { get; }
+    }
+
     internal interface IRowStoreHostVertex
     {
         void AttachRowStoreHandle(RowStoreHandle handle);

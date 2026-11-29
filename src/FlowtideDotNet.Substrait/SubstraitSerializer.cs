@@ -1408,6 +1408,23 @@ namespace FlowtideDotNet.Substrait
                 };
             }
 
+            public override Rel VisitStoreDataColumnsRelation(StoreDataColumnsRelation storeDataColumnsRelation, SerializerVisitorState state)
+            {
+                var rel = new Protobuf.ExtensionSingleRel();
+                var storeRel = new CustomProtobuf.StoreDataColumnsRelation()
+                {
+                    RowStore = SerializeRowStore(storeDataColumnsRelation.RowStore),
+                    Keyed = storeDataColumnsRelation.Keyed
+                };
+                rel.Detail = Google.Protobuf.WellKnownTypes.Any.Pack(storeRel);
+                rel.Input = Visit(storeDataColumnsRelation.Input, state);
+
+                return new Protobuf.Rel()
+                {
+                    ExtensionSingle = rel
+                };
+            }
+
             public override Rel VisitBufferRelation(BufferRelation bufferRelation, SerializerVisitorState state)
             {
                 var rel = new Protobuf.ExtensionSingleRel();

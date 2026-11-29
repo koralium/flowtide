@@ -124,8 +124,7 @@ namespace FlowtideDotNet.Core.ColumnStore
                 // All keys first, then the values, same as DataValueComparer
                 for (int i = 0; i < length; i++)
                 {
-                    var otherKeyVal = mapColumn._keyColumn.GetValueAt(otherStart + i, default);
-                    var keyCompareVal = _keyColumn.CompareTo(startOffset + i, otherKeyVal, default);
+                    var keyCompareVal = _keyColumn.CompareTo(mapColumn._keyColumn, startOffset + i, otherStart + i);
                     if (keyCompareVal != 0)
                     {
                         return keyCompareVal;
@@ -133,8 +132,7 @@ namespace FlowtideDotNet.Core.ColumnStore
                 }
                 for (int i = 0; i < length; i++)
                 {
-                    var otherValueVal = mapColumn._valueColumn.GetValueAt(otherStart + i, default);
-                    var valueCompareVal = _valueColumn.CompareTo(startOffset + i, otherValueVal, default);
+                    var valueCompareVal = _valueColumn.CompareTo(mapColumn._valueColumn, startOffset + i, otherStart + i);
                     if (valueCompareVal != 0)
                     {
                         return valueCompareVal;

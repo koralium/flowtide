@@ -94,6 +94,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     return read.RowStore;
                 case NormalizationRelation normalization:
                     return normalization.RowStore;
+                case StoreDataColumnsRelation store:
+                    return store.RowStore;
                 default:
                     return null;
             }
@@ -129,6 +131,12 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         {
             Add(normalizationRelation, normalizationRelation.RowStore);
             return base.VisitNormalizationRelation(normalizationRelation, state);
+        }
+
+        public override Relation VisitStoreDataColumnsRelation(StoreDataColumnsRelation storeDataColumnsRelation, object state)
+        {
+            Add(storeDataColumnsRelation, storeDataColumnsRelation.RowStore);
+            return base.VisitStoreDataColumnsRelation(storeDataColumnsRelation, state);
         }
     }
 }

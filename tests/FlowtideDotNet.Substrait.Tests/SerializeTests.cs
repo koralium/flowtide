@@ -665,6 +665,45 @@ namespace FlowtideDotNet.Substrait.Tests
         }
 
         [Fact]
+        public void AStoreOfItsOwnAndItsFetchReadBack()
+        {
+            var store = new StoreDataColumnsRelation()
+            {
+                Input = new ReadRelation()
+                {
+                    BaseSchema = new Type.NamedStruct() { Names = ["a", "b", "c", "d"] },
+                    NamedTable = new Type.NamedTable() { Names = ["t"] }
+                },
+                RowStore = new RowStoreDefinition() { Name = "own", StoredColumns = [2, 3] }
+            };
+            Plan plan = new Plan()
+            {
+                Relations =
+                [
+                    new FetchRequiredColumnsRelation()
+                    {
+                        Input = store,
+                        Fetches = [new RowStoreFetch() { ReferenceColumn = 2, StoreName = "own", Columns = [1] }]
+                    }
+                ]
+            };
+
+            AssertPlanCanSerializeDeserialize(plan);
+            var read = (FetchRequiredColumnsRelation)SubstraitDeserializer.DeserializeFromJson(SubstraitSerializer.SerializeToJson(plan)).Relations[0];
+            var readStore = Assert.IsType<StoreDataColumnsRelation>(read.Input);
+            Assert.Equal(3, readStore.OutputLength);
+            Assert.Equal([2, 3], readStore.RowStore.StoredColumns);
+            Assert.NotEqual(store, new StoreDataColumnsRelation() { Input = store.Input, RowStore = new RowStoreDefinition() { Name = "own", StoredColumns = [3] } });
+            Assert.False(readStore.Keyed);
+
+            store.Keyed = true;
+            AssertPlanCanSerializeDeserialize(plan);
+            read = (FetchRequiredColumnsRelation)SubstraitDeserializer.DeserializeFromJson(SubstraitSerializer.SerializeToJson(plan)).Relations[0];
+            Assert.True(Assert.IsType<StoreDataColumnsRelation>(read.Input).Keyed);
+            Assert.NotEqual(store, new StoreDataColumnsRelation() { Input = store.Input, RowStore = store.RowStore });
+        }
+
+        [Fact]
         public void ARowStoreIsPartOfThePlanWithoutHints()
         {
             Plan Read(RowStoreDefinition? rowStore)

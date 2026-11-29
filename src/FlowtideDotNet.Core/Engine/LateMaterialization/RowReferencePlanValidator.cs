@@ -111,6 +111,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     return HostColumns(normalization, normalization.RowStore, normalization.OutputLengthWithoutRowStore);
                 case FetchRequiredColumnsRelation fetch:
                     return FetchColumns(fetch);
+                case StoreDataColumnsRelation store:
+                    return StoreColumns(store);
                 case ReferenceRelation reference:
                     return ReferenceColumns(reference);
                 case FilterRelation filter:
@@ -160,6 +162,41 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         }
 
         // A carrier passes references on and never reads them
+        // Kept columns pass on, also other stores' references, the own reference comes last
+        private string?[] StoreColumns(StoreDataColumnsRelation store)
+        {
+            var input = Input(store.Input);
+            if (store.EmitSet)
+            {
+                throw new InvalidOperationException($"Row store '{store.RowStore.Name}' has an emit, a store of its own sends its kept columns and the reference.");
+            }
+            // Name and positions are checked as for a host
+            HostColumns(store, store.RowStore, input.Length);
+            if (store.Keyed && !KeyedStoreRule.Holds(store.Input, store.RowStore.StoredColumns))
+            {
+                throw new InvalidOperationException($"Row store '{store.RowStore.Name}' is keyed, but its kept columns do not decide its stored columns. That needs a projection whose stored expressions read only columns fetched through a kept reference.");
+            }
+            var stored = store.RowStore.StoredColumns;
+            foreach (var position in stored)
+            {
+                if (input[position] != null)
+                {
+                    throw new InvalidOperationException($"Row store '{store.RowStore.Name}' stores input column {position}, which is a reference into row store '{input[position]}'. A store holds values, fetch the column first or keep it.");
+                }
+            }
+            var columns = new string?[store.OutputLength];
+            int at = 0;
+            for (int i = 0; i < input.Length; i++)
+            {
+                if (!stored.Contains(i))
+                {
+                    columns[at++] = input[i];
+                }
+            }
+            columns[at] = store.RowStore.Name;
+            return columns;
+        }
+
         private string?[] FilterColumns(FilterRelation filter)
         {
             var input = Input(filter.Input);
