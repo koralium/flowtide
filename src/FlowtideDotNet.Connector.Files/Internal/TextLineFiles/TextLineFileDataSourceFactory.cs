@@ -80,18 +80,7 @@ namespace FlowtideDotNet.Connector.Files.Internal.TextLineFiles
 
         public Relation ModifyPlan(ReadRelation readRelation)
         {
-            if (readRelation.Filter != null)
-            {
-                var filterRel = new FilterRelation()
-                {
-                    Condition = readRelation.Filter,
-                    Input = readRelation
-                };
-                readRelation.Filter = default;
-                readRelation.Emit = default;
-                return filterRel;
-            }
-            return readRelation;
+            return SourcePlans.FilterAndEmitAbove(readRelation);
         }
 
         public bool TryGetTableInformation(IReadOnlyList<string> tableName, [NotNullWhen(true)] out TableMetadata? tableMetadata)

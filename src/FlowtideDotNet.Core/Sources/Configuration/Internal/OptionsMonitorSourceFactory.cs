@@ -61,16 +61,8 @@ namespace FlowtideDotNet.Core.Sources.Configuration.Internal
 
         public Relation ModifyPlan(ReadRelation readRelation)
         {
-            if (readRelation.Filter != null)
-            {
-                return new FilterRelation()
-                {
-                    Emit = readRelation.Emit,
-                    Condition = readRelation.Filter,
-                    Input = readRelation,
-                };
-            }
-            return readRelation;
+            // The source applies neither a filter nor an emit
+            return SourcePlans.FilterAndEmitAbove(readRelation);
         }
 
         public bool TryGetTableInformation(IReadOnlyList<string> tableName, [NotNullWhen(true)] out TableMetadata? tableMetadata)

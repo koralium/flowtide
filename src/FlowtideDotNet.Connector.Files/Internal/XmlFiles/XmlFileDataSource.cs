@@ -38,6 +38,7 @@ namespace FlowtideDotNet.Connector.Files.Internal.XmlFiles
         private IFlowtideXmlParser _parser;
         private readonly string _watermarkName;
         private int[] _emitList;
+        private readonly IDataValue?[] _extraValues;
 
         private IObjectState<long>? _batchNumber;
         private IObjectState<Dictionary<string, string>>? _customState;
@@ -45,7 +46,6 @@ namespace FlowtideDotNet.Connector.Files.Internal.XmlFiles
         private Task? _deltaLoadTask;
         private object _deltaLock = new object();
 
-        private readonly int[] _extraColumnsIndices;
 
         public XmlFileDataSource(XmlFileInternalOptions fileOptions, ReadRelation readRelation, DataflowBlockOptions options) : base(options)
         {
@@ -57,82 +57,36 @@ namespace FlowtideDotNet.Connector.Files.Internal.XmlFiles
 
             var extraColumns = _fileOptions.ExtraColumns;
 
-            // Build up the emit list
+            // One entry per output column: an element field, or below zero an extra column
             var emitList = new List<int>();
-            _extraColumnsIndices = new int[_fileOptions.ExtraColumns.Count];
-            for (int i = 0; i < _extraColumnsIndices.Length; i++)
+            int elementFields = _fileOptions.FlowtideSchema.Names.Count - extraColumns.Count;
+            int outputs = readRelation.EmitSet ? readRelation.Emit.Count : readRelation.BaseSchema.Names.Count;
+            for (int i = 0; i < outputs; i++)
             {
-                _extraColumnsIndices[i] = -1;
-            }
-
-            if (readRelation.EmitSet)
-            {
-                for (int i = 0; i < readRelation.Emit.Count; i++)
+                var columnName = readRelation.BaseSchema.Names[readRelation.EmitSet ? readRelation.Emit[i] : i];
+                int found = -1;
+                // An element field wins over a same-named extra column
+                for (int j = 0; j < elementFields && found < 0; j++)
                 {
-                    var emitindex = readRelation.Emit[i];
-
-                    var columnName = readRelation.BaseSchema.Names[emitindex];
-
-                    bool found = false;
-                    for (int j = 0; j < _fileOptions.FlowtideSchema.Names.Count; j++)
+                    if (columnName.Equals(_fileOptions.FlowtideSchema.Names[j], StringComparison.OrdinalIgnoreCase))
                     {
-                        if (columnName.Equals(_fileOptions.FlowtideSchema.Names[j], StringComparison.OrdinalIgnoreCase))
-                        {
-                            found = true;
-                            emitList.Add(j);
-                        }
+                        found = j;
                     }
-
-                    if (!found)
+                }
+                if (found < 0)
+                {
+                    int extra = extraColumns.FindIndex(x => columnName.Equals(x.ColumnName, StringComparison.OrdinalIgnoreCase));
+                    if (extra < 0)
                     {
                         throw new InvalidOperationException($"Column {columnName} not found in schema");
                     }
-
-                    for (int j = 0; j < extraColumns.Count; j++)
-                    {
-                        if (columnName.Equals(extraColumns[j].ColumnName, StringComparison.OrdinalIgnoreCase))
-                        {
-                            _extraColumnsIndices[j] = emitindex;
-                            emitList.Remove(emitList.Count - 1);
-                        }
-                    }
-
-                    
+                    found = -(extra + 1);
                 }
-            }
-            else
-            {
-                for (int i = 0; i < readRelation.BaseSchema.Names.Count; i++)
-                {
-                    var columnName = readRelation.BaseSchema.Names[i];
-
-                    bool found = false;
-                    for (int j = 0; j < _fileOptions.FlowtideSchema.Names.Count; j++)
-                    {
-                        if (columnName.Equals(_fileOptions.FlowtideSchema.Names[j], StringComparison.OrdinalIgnoreCase))
-                        {
-                            found = true;
-                            emitList.Add(j);
-                        }
-                    }
-
-                    if (!found)
-                    {
-                        throw new InvalidOperationException($"Column {columnName} not found in schema");
-                    }
-
-                    for (int j = 0; j < extraColumns.Count; j++)
-                    {
-                        if (columnName.Equals(extraColumns[j].ColumnName, StringComparison.OrdinalIgnoreCase))
-                        {
-                            _extraColumnsIndices[j] = i;
-                            emitList.Remove(emitList.Count - 1);
-                        }
-                    }
-                }
+                emitList.Add(found);
             }
 
             _emitList = emitList.ToArray();
+            _extraValues = new IDataValue?[extraColumns.Count];
         }
 
         public override string DisplayName => $"XmlFile({_watermarkName})";
@@ -184,11 +138,13 @@ namespace FlowtideDotNet.Connector.Files.Internal.XmlFiles
             
             if(files.Count == 0)
             {
+                // Nothing new, the checkpoint lock is given back
+                output.ExitCheckpointLock();
                 return;
             }
             bool sentData = false;
-            Column[] columns = new Column[_readRelation.BaseSchema.Names.Count];
-            for (int i = 0; i < _readRelation.BaseSchema.Names.Count; i++)
+            Column[] columns = new Column[_emitList.Length];
+            for (int i = 0; i < _emitList.Length; i++)
             {
                 columns[i] = Column.Create(MemoryAllocator);
             }
@@ -215,27 +171,25 @@ namespace FlowtideDotNet.Connector.Files.Internal.XmlFiles
                     {
                         var val = await _parser.Parse(reader);
 
-                        if (val is StructValue structValue)
+                        var structValue = val as StructValue?;
+                        // An extra column's value is asked once per row
+                        Array.Clear(_extraValues);
+                        for (int i = 0; i < _emitList.Length; i++)
                         {
-                            for (int i = 0; i < _emitList.Length; i++)
+                            int source = _emitList[i];
+                            if (source < 0)
                             {
-                                columns[i].Add(structValue.GetAt(_emitList[i]));
+                                int extra = -(source + 1);
+                                _extraValues[extra] ??= _fileOptions.ExtraColumns[extra].GetValueFunction(file, nextBatchId, _customState.Value);
+                                columns[i].Add(_extraValues[extra]!);
                             }
-                        }
-                        else
-                        {
-                            for (int i = 0; i < _emitList.Length; i++)
+                            else if (structValue.HasValue)
+                            {
+                                columns[i].Add(structValue.Value.GetAt(source));
+                            }
+                            else
                             {
                                 columns[i].Add(NullValue.Instance);
-                            }
-                        }
-
-                        // Add any extra column values
-                        for (int i = 0; i < _extraColumnsIndices.Length; i++)
-                        {
-                            if (_extraColumnsIndices[i] >= 0)
-                            {
-                                columns[_extraColumnsIndices[i]].Add(_fileOptions.ExtraColumns[i].GetValueFunction(file, nextBatchId, _customState.Value));
                             }
                         }
 
@@ -330,8 +284,8 @@ namespace FlowtideDotNet.Connector.Files.Internal.XmlFiles
 
             var files = await _fileOptions.GetInitialFiles(_fileOptions.FileStorage, _customState.Value);
 
-            Column[] columns = new Column[_readRelation.BaseSchema.Names.Count];
-            for (int i = 0; i < _readRelation.BaseSchema.Names.Count; i++)
+            Column[] columns = new Column[_emitList.Length];
+            for (int i = 0; i < _emitList.Length; i++)
             {
                 columns[i] = Column.Create(MemoryAllocator);
             }
@@ -358,26 +312,25 @@ namespace FlowtideDotNet.Connector.Files.Internal.XmlFiles
                     {
                         var val = await _parser.Parse(reader);
 
-                        if (val is StructValue structValue)
+                        var structValue = val as StructValue?;
+                        // An extra column's value is asked once per row
+                        Array.Clear(_extraValues);
+                        for (int i = 0; i < _emitList.Length; i++)
                         {
-                            for (int i = 0; i < _emitList.Length; i++)
+                            int source = _emitList[i];
+                            if (source < 0)
                             {
-                                columns[i].Add(structValue.GetAt(_emitList[i]));
+                                int extra = -(source + 1);
+                                _extraValues[extra] ??= _fileOptions.ExtraColumns[extra].GetValueFunction(initialFile, _batchNumber.Value, _customState.Value);
+                                columns[i].Add(_extraValues[extra]!);
                             }
-                        }
-                        else
-                        {
-                            for (int i = 0; i < _emitList.Length; i++)
+                            else if (structValue.HasValue)
+                            {
+                                columns[i].Add(structValue.Value.GetAt(source));
+                            }
+                            else
                             {
                                 columns[i].Add(NullValue.Instance);
-                            }
-                        }
-                        // Add any extra column values
-                        for (int i = 0; i < _extraColumnsIndices.Length; i++)
-                        {
-                            if (_extraColumnsIndices[i] >= 0)
-                            {
-                                columns[_extraColumnsIndices[i]].Add(_fileOptions.ExtraColumns[i].GetValueFunction(initialFile, _batchNumber.Value, _customState.Value));
                             }
                         }
                         weights.Add(1);
@@ -388,8 +341,8 @@ namespace FlowtideDotNet.Connector.Files.Internal.XmlFiles
                             await output.SendAsync(new StreamEventBatch(new EventBatchWeighted(weights, iterations, new EventBatchData(columns))));
                             weights = new PrimitiveList<int>(MemoryAllocator);
                             iterations = new PrimitiveList<uint>(MemoryAllocator);
-                            columns = new Column[_readRelation.BaseSchema.Names.Count];
-                            for (int i = 0; i < _readRelation.BaseSchema.Names.Count; i++)
+                            columns = new Column[_emitList.Length];
+                            for (int i = 0; i < _emitList.Length; i++)
                             {
                                 columns[i] = Column.Create(MemoryAllocator);
                             }
