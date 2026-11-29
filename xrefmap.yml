@@ -31846,6 +31846,25 @@ references:
   fullName.vb: FlowtideDotNet.Core.Connectors.RowStoreKeyLookupException.New
   nameWithType: RowStoreKeyLookupException.RowStoreKeyLookupException
   nameWithType.vb: RowStoreKeyLookupException.New
+- uid: FlowtideDotNet.Core.Connectors.SourcePlans
+  name: SourcePlans
+  href: api/FlowtideDotNet.Core.Connectors.SourcePlans.html
+  commentId: T:FlowtideDotNet.Core.Connectors.SourcePlans
+  fullName: FlowtideDotNet.Core.Connectors.SourcePlans
+  nameWithType: SourcePlans
+- uid: FlowtideDotNet.Core.Connectors.SourcePlans.FilterAndEmitAbove(FlowtideDotNet.Substrait.Relations.ReadRelation)
+  name: FilterAndEmitAbove(ReadRelation)
+  href: api/FlowtideDotNet.Core.Connectors.SourcePlans.html#FlowtideDotNet_Core_Connectors_SourcePlans_FilterAndEmitAbove_FlowtideDotNet_Substrait_Relations_ReadRelation_
+  commentId: M:FlowtideDotNet.Core.Connectors.SourcePlans.FilterAndEmitAbove(FlowtideDotNet.Substrait.Relations.ReadRelation)
+  fullName: FlowtideDotNet.Core.Connectors.SourcePlans.FilterAndEmitAbove(FlowtideDotNet.Substrait.Relations.ReadRelation)
+  nameWithType: SourcePlans.FilterAndEmitAbove(ReadRelation)
+- uid: FlowtideDotNet.Core.Connectors.SourcePlans.FilterAndEmitAbove*
+  name: FilterAndEmitAbove
+  href: api/FlowtideDotNet.Core.Connectors.SourcePlans.html#FlowtideDotNet_Core_Connectors_SourcePlans_FilterAndEmitAbove_
+  commentId: Overload:FlowtideDotNet.Core.Connectors.SourcePlans.FilterAndEmitAbove
+  isSpec: "True"
+  fullName: FlowtideDotNet.Core.Connectors.SourcePlans.FilterAndEmitAbove
+  nameWithType: SourcePlans.FilterAndEmitAbove
 - uid: FlowtideDotNet.Core.DeltaLakeConnectorManagerExtensions
   name: DeltaLakeConnectorManagerExtensions
   href: api/FlowtideDotNet.Core.DeltaLakeConnectorManagerExtensions.html
