@@ -129,20 +129,9 @@ public partial class LateMaterializationCostTests
         return new FilterRelation() { Input = read, Condition = condition };
     }
 
-    [Fact]
-    public async Task AReadWithAStructColumnIsLeftAloneWhileItDoesNotReadBackFromItsSerializedForm()
-    {
-        using var storage = new ReservoirPersistentStorage(new ReservoirStorageOptions() { FileProvider = new MemoryFileProvider() });
-        var builder = RunnableBuilder(Write(FourJoins(FactWithAStruct()), 14), LateMaterializationMode.Auto)
-            .WithStateOptions(new StateManagerOptions() { PersistentStorage = storage });
-        await using var stream = builder.Build();
-
-        Assert.Contains("cannot be copied through its serialized form", builder.LateMaterializationReport!.Skipped);
-        Assert.Equal(0, builder.LateMaterializationReport!.Admitted);
-    }
-
     [Theory]
     [InlineData(false)]
+    [InlineData(true)]
     public async Task AutoPlacesTheStoreItsAnalysisAdmitsWhateverThePlanReadsBackFromText(bool structColumn)
     {
         Plan MakePlan() => structColumn ? Write(FourJoins(FactWithAStruct()), 14) : Write(FourJoins(FactFilteredByManyKeys()), 13);

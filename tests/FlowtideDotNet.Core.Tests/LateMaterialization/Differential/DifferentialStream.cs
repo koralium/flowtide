@@ -166,6 +166,9 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
                         case long number:
                             columns[c].Add(new Int64Value(number));
                             break;
+                        case StructValue structValue:
+                            columns[c].Add(structValue);
+                            break;
                         default:
                             columns[c].Add(new StringValue((string)row[c]!));
                             break;
@@ -295,9 +298,17 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
                     return value.AsLong.ToString();
                 case ArrowTypeId.Boolean:
                     return value.AsBool ? "true" : "false";
+                case ArrowTypeId.Struct:
+                    var fields = value.AsStruct;
+                    var texts = new string[fields.Header.Count];
+                    for (int f = 0; f < texts.Length; f++)
+                    {
+                        texts[f] = System.Text.Json.JsonSerializer.Serialize(fields.Header.GetColumnName(f)) + ":" + Text(fields.GetAt(f));
+                    }
+                    return "{" + string.Join(",", texts) + "}";
                 case ArrowTypeId.String:
                     var text = value.AsString.ToString();
-                    bool plain = text.Length > 0 && text != "null" && text != "true" && text != "false" && !long.TryParse(text, out _) && text.IndexOfAny(['|', '"']) < 0;
+                    bool plain = text.Length > 0 && text != "null" && text != "true" && text != "false" && !long.TryParse(text, out _) && text.IndexOfAny(['|', '"', '{', '}', ':', ',']) < 0;
                     return plain ? text : System.Text.Json.JsonSerializer.Serialize(text);
                 default:
                     throw new InvalidOperationException($"The sink got a value of type {value.Type}.");
@@ -426,6 +437,9 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
                             break;
                         case long number:
                             columns[c].Add(new Int64Value(number));
+                            break;
+                        case StructValue structValue:
+                            columns[c].Add(structValue);
                             break;
                         default:
                             columns[c].Add(new StringValue((string)row[c]!));

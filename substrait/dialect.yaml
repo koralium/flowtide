@@ -17,7 +17,8 @@ metadata:
       form can be imported.
     nullability: Native columns store nulls separately from value kinds. Required schema annotations are not a row-validation
       step. For supported scalar/LIST/MAP schema paths and Flowtide any, nullability annotations are retained;
-      standard nested STRUCT container nullability is not retained. Typed protobuf null literals import as an untyped
+      a nullable standard nested STRUCT keeps its
+      nullability, any other standard STRUCT reads back as not nullable. Typed protobuf null literals import as an untyped
       NullLiteral and lose their original type annotation.
     type_variations: Only default type behavior is advertised. Type-variation references are not preserved or enforced
       by the current model/reader/writer.
@@ -2746,7 +2747,10 @@ supported_relations:
       enhancement_types:
         - type.googleapis.com/flowtide.RowStoreDefinition
       notes: Named tables resolve through configured source connectors. Supply a base_schema with column names and
-        types. Virtual tables use ReadRel.virtual_table.expressions (Struct expressions); the legacy values field
+        types. A STRUCT column, or a LIST or MAP column whose element, key or value is a STRUCT, lists the struct's
+        field names after the column's name, depth first, map keys before values, as NamedStruct defines; they
+        name the struct's fields and are not columns of the read. A name count that does not match the types is
+        refused; names with no types at all are kept. Virtual tables use ReadRel.virtual_table.expressions (Struct expressions); the legacy values field
         is not read. ReadRel.filter imports as the native read filter, the field the SQL optimizer pushes predicates
         into. Projection masks are not imported, so express output selection with common.emit or PROJECT. Local-file,
         extension-table and Iceberg ReadRel forms are not implemented. A named-table read can carry the flowtide.RowStoreDefinition
@@ -3184,9 +3188,9 @@ supported_types:
       sql_example: SELECT named_struct('id', 1, 'label', 'item') FROM t
       notes: Named fields with per-field types and nullable values. Native CLR objects and named_struct produce
         struct values. Standard nested Struct schema fields require the flattened name list provided by NamedStruct.
-        The READ importer currently calls ParseStruct without that name list, so nested standard structs in ReadRel.base_schema
-        (also inside LIST/MAP) fail import. WRITE/table-function schemas use the name-aware parser. Standard Struct
-        container nullability is not retained. Standalone type annotations instead use Flowtide user_defined named_struct
+        READ, WRITE and table-function schemas read that name list depth first. A nullable standard Struct
+        is written with its nullability and reads back nullable; any other standard Struct reads back as
+        not nullable. Standalone type annotations instead use Flowtide user_defined named_struct
         with string field-name parameters followed by a Struct datatype parameter; that wrapper preserves nullability.
         General struct literals and NESTED STRUCT execution are not implemented; use named_struct for native construction.
   - type: USER_DEFINED

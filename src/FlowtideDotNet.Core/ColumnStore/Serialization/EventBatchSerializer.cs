@@ -345,16 +345,16 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
         /// <param name="serializationEstimation"></param>
         public void SerializeSchemaHeader(IBufferWriter<byte> bufferWriter, EventBatchData eventBatchData, SerializationEstimation serializationEstimation)
         {
-            var overhead = 200 + (serializationEstimation.fieldNodeCount * 100);
-            var span = bufferWriter.GetSpan(overhead);
+            // Struct field names are counted in the estimate's size
+            var span = bufferWriter.GetSpan(GetEstimatedBufferSize(serializationEstimation));
             var resultSpan = SerializeSchemaHeader(span, eventBatchData, serializationEstimation);
             bufferWriter.Advance(resultSpan.Length);
         }
 
         public void SerializeSchemaHeader(IBufferWriter<byte> bufferWriter, IDataColumn[] dataColumns, SerializationEstimation serializationEstimation)
         {
-            var overhead = 200 + (serializationEstimation.fieldNodeCount * 100);
-            var span = bufferWriter.GetSpan(overhead);
+            // Struct field names are counted in the estimate's size
+            var span = bufferWriter.GetSpan(GetEstimatedBufferSize(serializationEstimation));
             var resultSpan = SerializeSchemaHeader(span, dataColumns, serializationEstimation);
             bufferWriter.Advance(resultSpan.Length);
         }
