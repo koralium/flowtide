@@ -145,7 +145,7 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                 });
 
                 _context._logger.LogDebug("Failure handling waiting for block completion on stream {stream}", _context.streamName);
-                await Task.WhenAll(_context.GetCompletionTasks()).ContinueWith(t => { });
+                await _context.WaitForBlocksToComplete("Failure handling");
 
                 // Call failure for all blocks
                 // Read once, every block of this teardown rolls back to the same version.

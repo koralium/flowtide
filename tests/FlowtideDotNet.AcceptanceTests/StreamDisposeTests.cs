@@ -38,10 +38,15 @@ namespace FlowtideDotNet.AcceptanceTests
         private sealed class GatedSinkTestStream(string name) : FlowtideTestStream(name)
         {
             public readonly ManualResetEventSlim SinkGate = new(false);
+            public volatile bool SinkEntered;
 
             protected override void AddWriteResolvers(IConnectorManager connectorManger)
             {
-                connectorManger.AddSink(new MockSinkFactory("*", _ => { }, 0, _ => { }, onChangeRowsReceived: _ => SinkGate.Wait(TimeSpan.FromSeconds(60))));
+                connectorManger.AddSink(new MockSinkFactory("*", _ => { }, 0, _ => { }, onChangeRowsReceived: _ =>
+                {
+                    SinkEntered = true;
+                    SinkGate.Wait(TimeSpan.FromSeconds(60));
+                }));
             }
 
             public decimal Gauge(string displayName, string gauge) => GetDiagnosticsGraph().Nodes.Values
@@ -99,6 +104,35 @@ namespace FlowtideDotNet.AcceptanceTests
             Assert.True(disposed, "Disposing a paused stream with a message parked at the pause gate hung");
             // A dispose that completed by throwing must fail the test too
             await dispose;
+        }
+
+        [Fact]
+        public async Task DisposeThatWaitsOnABlockNamesItInTheLog()
+        {
+            var stream = new GatedSinkTestStream($"{nameof(StreamDisposeTests)}_{nameof(DisposeThatWaitsOnABlockNamesItInTheLog)}") { LateMaterialization = LateMaterializationMode.Off };
+            var logs = new RingBufferLoggerProvider();
+            stream.AddLoggerProvider(logs);
+            stream.Generate(10);
+            Task dispose;
+            try
+            {
+                await stream.StartStream("INSERT INTO output SELECT userkey FROM users");
+                // The sink holds its rows until the gate opens
+                Assert.True(SpinWait.SpinUntil(() => stream.SinkEntered, TimeSpan.FromSeconds(30)), "The sink never got rows");
+                dispose = stream.DisposeAsync().AsTask();
+                var named = SpinWait.SpinUntil(() => logs.LinesContaining("is still waiting for these blocks to complete").Count > 0, FastEngineTimings.StopDrainTimeout + TimeSpan.FromSeconds(20));
+                Assert.True(named, "A dispose that waits on a block did not say which one");
+                Assert.False(dispose.IsCompleted);
+            }
+            finally
+            {
+                stream.SinkGate.Set();
+            }
+            await dispose.WaitAsync(TimeSpan.FromSeconds(30));
+            var line = Assert.Single(logs.LinesContaining("is still waiting for these blocks to complete"));
+            Assert.Contains("Dispose of stream", line);
+            Assert.Contains("Sink", line);
+            Assert.DoesNotContain("Projection", line);
         }
 
         private async Task StartPermanentlyFailingStream()
