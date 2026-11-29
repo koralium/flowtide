@@ -58547,6 +58547,210 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Substrait.CustomProtobuf.StandardOutputTargetReferenceRelation.WriteTo
   nameWithType: StandardOutputTargetReferenceRelation.WriteTo
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation
+  name: StoreDataColumnsRelation
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html
+  commentId: T:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation
+  nameWithType: StoreDataColumnsRelation
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.#ctor
+  name: StoreDataColumnsRelation()
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation__ctor
+  commentId: M:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.#ctor
+  name.vb: New()
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.StoreDataColumnsRelation()
+  fullName.vb: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.New()
+  nameWithType: StoreDataColumnsRelation.StoreDataColumnsRelation()
+  nameWithType.vb: StoreDataColumnsRelation.New()
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.#ctor(FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation)
+  name: StoreDataColumnsRelation(StoreDataColumnsRelation)
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation__ctor_FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_
+  commentId: M:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.#ctor(FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation)
+  name.vb: New(StoreDataColumnsRelation)
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.StoreDataColumnsRelation(FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation)
+  fullName.vb: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.New(FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation)
+  nameWithType: StoreDataColumnsRelation.StoreDataColumnsRelation(StoreDataColumnsRelation)
+  nameWithType.vb: StoreDataColumnsRelation.New(StoreDataColumnsRelation)
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.#ctor*
+  name: StoreDataColumnsRelation
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation__ctor_
+  commentId: Overload:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.#ctor
+  isSpec: "True"
+  name.vb: New
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.StoreDataColumnsRelation
+  fullName.vb: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.New
+  nameWithType: StoreDataColumnsRelation.StoreDataColumnsRelation
+  nameWithType.vb: StoreDataColumnsRelation.New
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.CalculateSize
+  name: CalculateSize()
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_CalculateSize
+  commentId: M:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.CalculateSize
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.CalculateSize()
+  nameWithType: StoreDataColumnsRelation.CalculateSize()
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.CalculateSize*
+  name: CalculateSize
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_CalculateSize_
+  commentId: Overload:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.CalculateSize
+  isSpec: "True"
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.CalculateSize
+  nameWithType: StoreDataColumnsRelation.CalculateSize
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Clone
+  name: Clone()
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_Clone
+  commentId: M:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Clone
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Clone()
+  nameWithType: StoreDataColumnsRelation.Clone()
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Clone*
+  name: Clone
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_Clone_
+  commentId: Overload:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Clone
+  isSpec: "True"
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Clone
+  nameWithType: StoreDataColumnsRelation.Clone
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Descriptor
+  name: Descriptor
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_Descriptor
+  commentId: P:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Descriptor
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Descriptor
+  nameWithType: StoreDataColumnsRelation.Descriptor
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Descriptor*
+  name: Descriptor
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_Descriptor_
+  commentId: Overload:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Descriptor
+  isSpec: "True"
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Descriptor
+  nameWithType: StoreDataColumnsRelation.Descriptor
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Equals(FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation)
+  name: Equals(StoreDataColumnsRelation)
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_Equals_FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_
+  commentId: M:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Equals(FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation)
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Equals(FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation)
+  nameWithType: StoreDataColumnsRelation.Equals(StoreDataColumnsRelation)
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Equals(System.Object)
+  name: Equals(object)
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_Equals_System_Object_
+  commentId: M:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Equals(System.Object)
+  name.vb: Equals(Object)
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Equals(object)
+  fullName.vb: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Equals(Object)
+  nameWithType: StoreDataColumnsRelation.Equals(object)
+  nameWithType.vb: StoreDataColumnsRelation.Equals(Object)
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Equals*
+  name: Equals
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_Equals_
+  commentId: Overload:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Equals
+  isSpec: "True"
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Equals
+  nameWithType: StoreDataColumnsRelation.Equals
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.GetHashCode
+  name: GetHashCode()
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_GetHashCode
+  commentId: M:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.GetHashCode
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.GetHashCode()
+  nameWithType: StoreDataColumnsRelation.GetHashCode()
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.GetHashCode*
+  name: GetHashCode
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_GetHashCode_
+  commentId: Overload:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.GetHashCode
+  isSpec: "True"
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.GetHashCode
+  nameWithType: StoreDataColumnsRelation.GetHashCode
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Keyed
+  name: Keyed
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_Keyed
+  commentId: P:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Keyed
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Keyed
+  nameWithType: StoreDataColumnsRelation.Keyed
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Keyed*
+  name: Keyed
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_Keyed_
+  commentId: Overload:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Keyed
+  isSpec: "True"
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Keyed
+  nameWithType: StoreDataColumnsRelation.Keyed
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.KeyedFieldNumber
+  name: KeyedFieldNumber
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_KeyedFieldNumber
+  commentId: F:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.KeyedFieldNumber
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.KeyedFieldNumber
+  nameWithType: StoreDataColumnsRelation.KeyedFieldNumber
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.MergeFrom(FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation)
+  name: MergeFrom(StoreDataColumnsRelation)
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_MergeFrom_FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_
+  commentId: M:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.MergeFrom(FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation)
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.MergeFrom(FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation)
+  nameWithType: StoreDataColumnsRelation.MergeFrom(StoreDataColumnsRelation)
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.MergeFrom(Google.Protobuf.CodedInputStream)
+  name: MergeFrom(CodedInputStream)
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_MergeFrom_Google_Protobuf_CodedInputStream_
+  commentId: M:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.MergeFrom(Google.Protobuf.CodedInputStream)
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.MergeFrom(Google.Protobuf.CodedInputStream)
+  nameWithType: StoreDataColumnsRelation.MergeFrom(CodedInputStream)
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.MergeFrom*
+  name: MergeFrom
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_MergeFrom_
+  commentId: Overload:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.MergeFrom
+  isSpec: "True"
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.MergeFrom
+  nameWithType: StoreDataColumnsRelation.MergeFrom
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Parser
+  name: Parser
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_Parser
+  commentId: P:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Parser
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Parser
+  nameWithType: StoreDataColumnsRelation.Parser
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Parser*
+  name: Parser
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_Parser_
+  commentId: Overload:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Parser
+  isSpec: "True"
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Parser
+  nameWithType: StoreDataColumnsRelation.Parser
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.RowStore
+  name: RowStore
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_RowStore
+  commentId: P:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.RowStore
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.RowStore
+  nameWithType: StoreDataColumnsRelation.RowStore
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.RowStore*
+  name: RowStore
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_RowStore_
+  commentId: Overload:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.RowStore
+  isSpec: "True"
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.RowStore
+  nameWithType: StoreDataColumnsRelation.RowStore
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.RowStoreFieldNumber
+  name: RowStoreFieldNumber
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_RowStoreFieldNumber
+  commentId: F:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.RowStoreFieldNumber
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.RowStoreFieldNumber
+  nameWithType: StoreDataColumnsRelation.RowStoreFieldNumber
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.ToString
+  name: ToString()
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_ToString
+  commentId: M:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.ToString
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.ToString()
+  nameWithType: StoreDataColumnsRelation.ToString()
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.ToString*
+  name: ToString
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_ToString_
+  commentId: Overload:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.ToString
+  isSpec: "True"
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.ToString
+  nameWithType: StoreDataColumnsRelation.ToString
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.WriteTo(Google.Protobuf.CodedOutputStream)
+  name: WriteTo(CodedOutputStream)
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_WriteTo_Google_Protobuf_CodedOutputStream_
+  commentId: M:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.WriteTo(Google.Protobuf.CodedOutputStream)
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.WriteTo(Google.Protobuf.CodedOutputStream)
+  nameWithType: StoreDataColumnsRelation.WriteTo(CodedOutputStream)
+- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.WriteTo*
+  name: WriteTo
+  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_WriteTo_
+  commentId: Overload:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.WriteTo
+  isSpec: "True"
+  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.WriteTo
+  nameWithType: StoreDataColumnsRelation.WriteTo
 - uid: FlowtideDotNet.Substrait.CustomProtobuf.SubStreamRootRelation
   name: SubStreamRootRelation
   href: api/FlowtideDotNet.Substrait.CustomProtobuf.SubStreamRootRelation.html
@@ -70178,6 +70382,23 @@ references:
   fullName.vb: FlowtideDotNet.Substrait.Relations.RelationVisitor(Of TReturn, TState).VisitStandardOutputExchangeReferenceRelation
   nameWithType: RelationVisitor<TReturn, TState>.VisitStandardOutputExchangeReferenceRelation
   nameWithType.vb: RelationVisitor(Of TReturn, TState).VisitStandardOutputExchangeReferenceRelation
+- uid: FlowtideDotNet.Substrait.Relations.RelationVisitor`2.VisitStoreDataColumnsRelation(FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation,`1)
+  name: VisitStoreDataColumnsRelation(StoreDataColumnsRelation, TState)
+  href: api/FlowtideDotNet.Substrait.Relations.RelationVisitor-2.html#FlowtideDotNet_Substrait_Relations_RelationVisitor_2_VisitStoreDataColumnsRelation_FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation__1_
+  commentId: M:FlowtideDotNet.Substrait.Relations.RelationVisitor`2.VisitStoreDataColumnsRelation(FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation,`1)
+  fullName: FlowtideDotNet.Substrait.Relations.RelationVisitor<TReturn, TState>.VisitStoreDataColumnsRelation(FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation, TState)
+  fullName.vb: FlowtideDotNet.Substrait.Relations.RelationVisitor(Of TReturn, TState).VisitStoreDataColumnsRelation(FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation, TState)
+  nameWithType: RelationVisitor<TReturn, TState>.VisitStoreDataColumnsRelation(StoreDataColumnsRelation, TState)
+  nameWithType.vb: RelationVisitor(Of TReturn, TState).VisitStoreDataColumnsRelation(StoreDataColumnsRelation, TState)
+- uid: FlowtideDotNet.Substrait.Relations.RelationVisitor`2.VisitStoreDataColumnsRelation*
+  name: VisitStoreDataColumnsRelation
+  href: api/FlowtideDotNet.Substrait.Relations.RelationVisitor-2.html#FlowtideDotNet_Substrait_Relations_RelationVisitor_2_VisitStoreDataColumnsRelation_
+  commentId: Overload:FlowtideDotNet.Substrait.Relations.RelationVisitor`2.VisitStoreDataColumnsRelation
+  isSpec: "True"
+  fullName: FlowtideDotNet.Substrait.Relations.RelationVisitor<TReturn, TState>.VisitStoreDataColumnsRelation
+  fullName.vb: FlowtideDotNet.Substrait.Relations.RelationVisitor(Of TReturn, TState).VisitStoreDataColumnsRelation
+  nameWithType: RelationVisitor<TReturn, TState>.VisitStoreDataColumnsRelation
+  nameWithType.vb: RelationVisitor(Of TReturn, TState).VisitStoreDataColumnsRelation
 - uid: FlowtideDotNet.Substrait.Relations.RelationVisitor`2.VisitSubStreamRootRelation(FlowtideDotNet.Substrait.Relations.SubStreamRootRelation,`1)
   name: VisitSubStreamRootRelation(SubStreamRootRelation, TState)
   href: api/FlowtideDotNet.Substrait.Relations.RelationVisitor-2.html#FlowtideDotNet_Substrait_Relations_RelationVisitor_2_VisitSubStreamRootRelation_FlowtideDotNet_Substrait_Relations_SubStreamRootRelation__1_
@@ -71410,6 +71631,156 @@ references:
   fullName.vb: FlowtideDotNet.Substrait.Relations.StandardOutputExchangeTarget.<>
   nameWithType: StandardOutputExchangeTarget.operator !=
   nameWithType.vb: StandardOutputExchangeTarget.<>
+- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation
+  name: StoreDataColumnsRelation
+  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html
+  commentId: T:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation
+  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation
+  nameWithType: StoreDataColumnsRelation
+- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Accept*
+  name: Accept
+  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_Accept_
+  commentId: Overload:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Accept
+  isSpec: "True"
+  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Accept
+  nameWithType: StoreDataColumnsRelation.Accept
+- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Accept``2(FlowtideDotNet.Substrait.Relations.RelationVisitor{``0,``1},``1)
+  name: Accept<TReturn, TState>(RelationVisitor<TReturn, TState>, TState)
+  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_Accept__2_FlowtideDotNet_Substrait_Relations_RelationVisitor___0___1____1_
+  commentId: M:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Accept``2(FlowtideDotNet.Substrait.Relations.RelationVisitor{``0,``1},``1)
+  name.vb: Accept(Of TReturn, TState)(RelationVisitor(Of TReturn, TState), TState)
+  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Accept<TReturn, TState>(FlowtideDotNet.Substrait.Relations.RelationVisitor<TReturn, TState>, TState)
+  fullName.vb: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Accept(Of TReturn, TState)(FlowtideDotNet.Substrait.Relations.RelationVisitor(Of TReturn, TState), TState)
+  nameWithType: StoreDataColumnsRelation.Accept<TReturn, TState>(RelationVisitor<TReturn, TState>, TState)
+  nameWithType.vb: StoreDataColumnsRelation.Accept(Of TReturn, TState)(RelationVisitor(Of TReturn, TState), TState)
+- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Equals(FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation)
+  name: Equals(StoreDataColumnsRelation?)
+  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_Equals_FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_
+  commentId: M:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Equals(FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation)
+  name.vb: Equals(StoreDataColumnsRelation)
+  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Equals(FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation?)
+  fullName.vb: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Equals(FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation)
+  nameWithType: StoreDataColumnsRelation.Equals(StoreDataColumnsRelation?)
+  nameWithType.vb: StoreDataColumnsRelation.Equals(StoreDataColumnsRelation)
+- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Equals(System.Object)
+  name: Equals(object?)
+  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_Equals_System_Object_
+  commentId: M:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Equals(System.Object)
+  name.vb: Equals(Object)
+  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Equals(object?)
+  fullName.vb: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Equals(Object)
+  nameWithType: StoreDataColumnsRelation.Equals(object?)
+  nameWithType.vb: StoreDataColumnsRelation.Equals(Object)
+- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Equals*
+  name: Equals
+  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_Equals_
+  commentId: Overload:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Equals
+  isSpec: "True"
+  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Equals
+  nameWithType: StoreDataColumnsRelation.Equals
+- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.GetHashCode
+  name: GetHashCode()
+  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_GetHashCode
+  commentId: M:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.GetHashCode
+  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.GetHashCode()
+  nameWithType: StoreDataColumnsRelation.GetHashCode()
+- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.GetHashCode*
+  name: GetHashCode
+  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_GetHashCode_
+  commentId: Overload:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.GetHashCode
+  isSpec: "True"
+  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.GetHashCode
+  nameWithType: StoreDataColumnsRelation.GetHashCode
+- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Input
+  name: Input
+  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_Input
+  commentId: P:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Input
+  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Input
+  nameWithType: StoreDataColumnsRelation.Input
+- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Input*
+  name: Input
+  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_Input_
+  commentId: Overload:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Input
+  isSpec: "True"
+  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Input
+  nameWithType: StoreDataColumnsRelation.Input
+- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Keyed
+  name: Keyed
+  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_Keyed
+  commentId: P:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Keyed
+  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Keyed
+  nameWithType: StoreDataColumnsRelation.Keyed
+- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Keyed*
+  name: Keyed
+  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_Keyed_
+  commentId: Overload:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Keyed
+  isSpec: "True"
+  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Keyed
+  nameWithType: StoreDataColumnsRelation.Keyed
+- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.OutputLength
+  name: OutputLength
+  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_OutputLength
+  commentId: P:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.OutputLength
+  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.OutputLength
+  nameWithType: StoreDataColumnsRelation.OutputLength
+- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.OutputLength*
+  name: OutputLength
+  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_OutputLength_
+  commentId: Overload:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.OutputLength
+  isSpec: "True"
+  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.OutputLength
+  nameWithType: StoreDataColumnsRelation.OutputLength
+- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.RowStore
+  name: RowStore
+  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_RowStore
+  commentId: P:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.RowStore
+  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.RowStore
+  nameWithType: StoreDataColumnsRelation.RowStore
+- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.RowStore*
+  name: RowStore
+  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_RowStore_
+  commentId: Overload:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.RowStore
+  isSpec: "True"
+  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.RowStore
+  nameWithType: StoreDataColumnsRelation.RowStore
+- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.op_Equality(FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation,FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation)
+  name: operator ==(StoreDataColumnsRelation?, StoreDataColumnsRelation?)
+  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_op_Equality_FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_
+  commentId: M:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.op_Equality(FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation,FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation)
+  name.vb: =(StoreDataColumnsRelation, StoreDataColumnsRelation)
+  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.operator ==(FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation?, FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation?)
+  fullName.vb: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.=(FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation, FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation)
+  nameWithType: StoreDataColumnsRelation.operator ==(StoreDataColumnsRelation?, StoreDataColumnsRelation?)
+  nameWithType.vb: StoreDataColumnsRelation.=(StoreDataColumnsRelation, StoreDataColumnsRelation)
+- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.op_Equality*
+  name: operator ==
+  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_op_Equality_
+  commentId: Overload:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.op_Equality
+  isSpec: "True"
+  name.vb: =
+  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.operator ==
+  fullName.vb: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.=
+  nameWithType: StoreDataColumnsRelation.operator ==
+  nameWithType.vb: StoreDataColumnsRelation.=
+- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.op_Inequality(FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation,FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation)
+  name: operator !=(StoreDataColumnsRelation?, StoreDataColumnsRelation?)
+  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_op_Inequality_FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_
+  commentId: M:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.op_Inequality(FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation,FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation)
+  name.vb: <>(StoreDataColumnsRelation, StoreDataColumnsRelation)
+  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.operator !=(FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation?, FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation?)
+  fullName.vb: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.<>(FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation, FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation)
+  nameWithType: StoreDataColumnsRelation.operator !=(StoreDataColumnsRelation?, StoreDataColumnsRelation?)
+  nameWithType.vb: StoreDataColumnsRelation.<>(StoreDataColumnsRelation, StoreDataColumnsRelation)
+- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.op_Inequality*
+  name: operator !=
+  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_op_Inequality_
+  commentId: Overload:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.op_Inequality
+  isSpec: "True"
+  name.vb: <>
+  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.operator !=
+  fullName.vb: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.<>
+  nameWithType: StoreDataColumnsRelation.operator !=
+  nameWithType.vb: StoreDataColumnsRelation.<>
 - uid: FlowtideDotNet.Substrait.Relations.SubStreamRootRelation
   name: SubStreamRootRelation
   href: api/FlowtideDotNet.Substrait.Relations.SubStreamRootRelation.html
