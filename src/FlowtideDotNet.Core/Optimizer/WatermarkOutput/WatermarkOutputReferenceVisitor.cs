@@ -264,6 +264,12 @@ namespace FlowtideDotNet.Core.Optimizer.WatermarkOutput
             return fetchRequiredColumnsRelation;
         }
 
+        public override Relation VisitStoreDataColumnsRelation(StoreDataColumnsRelation storeDataColumnsRelation, bool state)
+        {
+            storeDataColumnsRelation.Input = Visit(storeDataColumnsRelation.Input, state);
+            return storeDataColumnsRelation;
+        }
+
         public override Relation VisitBufferRelation(BufferRelation bufferRelation, bool state)
         {
             bufferRelation.Input = Visit(bufferRelation.Input, state);

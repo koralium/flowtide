@@ -696,6 +696,36 @@ namespace FlowtideDotNet.Core.ColumnStore
             }
         }
 
+        // Finds the typed column and row behind a row, null for a null value
+        private static bool TryResolve(IColumn column, int index, out IDataColumn? data, out int row)
+        {
+            data = null;
+            row = index;
+            if (column is ColumnWithOffset view)
+            {
+                row = view.Offsets.Get(index);
+                if (row == ColumnWithOffset.NullValueIndex)
+                {
+                    return true;
+                }
+                column = view.InnerColumn;
+            }
+            if (column is not Column typed)
+            {
+                return false;
+            }
+            if (typed._type == ArrowTypeId.Null || (typed._nullCounter > 0 && !typed._validityList.Get(row)))
+            {
+                return true;
+            }
+            data = typed._dataColumn;
+            if (data is UnionColumn union)
+            {
+                data = union.Resolve(row, out row);
+            }
+            return true;
+        }
+
         public int CompareTo(in IColumn otherColumn, in int thisIndex, in int otherIndex)
         {
             if (otherColumn.Type == _type)
@@ -767,6 +797,19 @@ namespace FlowtideDotNet.Core.ColumnStore
             // Check if any of the columns are unions, if so fetch the value and compare it
             else if (_type == ArrowTypeId.Union || otherColumn.Type == ArrowTypeId.Union)
             {
+                // Typed column against typed column, no value is taken out
+                if (TryResolve(this, thisIndex, out var left, out int leftIndex) && TryResolve(otherColumn, otherIndex, out var right, out int rightIndex))
+                {
+                    if (left == null || right == null)
+                    {
+                        return left == null && right == null ? 0 : (left == null ? -1 : 1);
+                    }
+                    if (left.Type != right.Type)
+                    {
+                        return left.Type - right.Type;
+                    }
+                    return left.CompareTo(right, leftIndex, rightIndex);
+                }
                 var otherValue = otherColumn.GetValueAt(otherIndex, default);
                 return CompareTo(thisIndex, otherValue, default);
             }

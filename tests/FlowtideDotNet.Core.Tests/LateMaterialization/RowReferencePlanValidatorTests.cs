@@ -60,6 +60,44 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
             return Assert.Throws<InvalidOperationException>(() => RowReferencePlanValidator.Validate(relations)).Message;
         }
 
+        private static StoreDataColumnsRelation Own(Relation input, string name, int[] stored)
+        {
+            return new StoreDataColumnsRelation()
+            {
+                Input = input,
+                RowStore = new RowStoreDefinition() { Name = name, StoredColumns = stored.ToList() }
+            };
+        }
+
+        [Fact]
+        public void AStoreOfItsOwnThatIsFetchedBeforeTheSinkPasses()
+        {
+            RowReferencePlanValidator.Validate([Write(Fetch(Own(Read("t", null), "own", [1, 2]), 1, "own", [0, 1], [0, 2, 3]))]);
+        }
+
+        [Fact]
+        public void AStoreOfItsOwnPassesAnotherStoresReferenceOnAndBothAreFetched()
+        {
+            var hosted = Read("t", "rows", 2);
+            var own = Own(hosted, "own", [1]);
+            var first = Fetch(own, 1, "rows", [0]);
+            RowReferencePlanValidator.Validate([Write(Fetch(first, 2, "own", [0], [0, 3, 4]))]);
+        }
+
+        [Fact]
+        public void AStoreOfItsOwnMayNotStoreAnotherStoresReference()
+        {
+            var message = Refused(Write(Own(Read("t", "rows", 1, 2), "own", [1])));
+
+            Assert.Contains("is a reference into row store 'rows'", message);
+        }
+
+        [Fact]
+        public void AReferenceOfAStoreOfItsOwnMustBeFetchedBeforeTheSink()
+        {
+            Assert.Contains("own", Refused(Write(Own(Read("t", null), "own", [1, 2]))));
+        }
+
         [Fact]
         public void APlanWithoutRowStoresPasses()
         {

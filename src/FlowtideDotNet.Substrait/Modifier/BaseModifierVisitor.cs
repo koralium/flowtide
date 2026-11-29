@@ -118,6 +118,12 @@ namespace FlowtideDotNet.Substrait.Modifier
             return fetchRequiredColumnsRelation;
         }
 
+        public override Relation VisitStoreDataColumnsRelation(StoreDataColumnsRelation storeDataColumnsRelation, object? state)
+        {
+            storeDataColumnsRelation.Input = Visit(storeDataColumnsRelation.Input, state);
+            return storeDataColumnsRelation;
+        }
+
         public override Relation VisitBufferRelation(BufferRelation bufferRelation, object? state)
         {
             bufferRelation.Input = Visit(bufferRelation.Input, state);

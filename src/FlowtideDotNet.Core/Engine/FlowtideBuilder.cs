@@ -65,6 +65,21 @@ namespace FlowtideDotNet.Core.Engine
             return RowStoreWriteQueuePages(_cachePageCount, stores, readers);
         }
 
+        // Auto places stores of their own only once they are measured
+        internal bool LateMaterializationOwnStoresInAuto { get; set; }
+
+        private void OwnStoresAsQualified(LateMaterialization.LateMaterializationReport report)
+        {
+            if (!LateMaterializationOwnStoresInAuto)
+            {
+                foreach (var place in report.MidPlan)
+                {
+                    // Reported with its saving, placed by ForceOn only
+                    place.Admitted = false;
+                }
+            }
+        }
+
         // The rewrite cannot be undone, so it is tried on a copy of the plan.
         // Null when the copy's stores can be hashed and fit the cache.
         private string? WhyNotPlaced(LateMaterialization.LateMaterializationReport report)
@@ -77,19 +92,21 @@ namespace FlowtideDotNet.Core.Engine
                 // Connectors may have changed the plan since its first hash
                 copy = new SubstraitDeserializer().Deserialize(SubstraitSerializer.Serialize(_plan));
                 decided = LateMaterialization.LateMaterializationPass.Analyze(copy, _connectorManager, _functionsRegister, _parallelism);
+                OwnStoresAsQualified(decided);
             }
             catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
             {
                 return "the plan cannot be copied through its serialized form: " + e.Message;
             }
             // The copy stands for the plan only when it is decided the same
-            if (!decided.Hosts.Select(x => (x.Table, x.Admitted, string.Join(',', x.Columns))).SequenceEqual(report.Hosts.Select(x => (x.Table, x.Admitted, string.Join(',', x.Columns)))))
+            if (!decided.Hosts.Select(x => (x.Table, x.Admitted, string.Join(',', x.Columns))).SequenceEqual(report.Hosts.Select(x => (x.Table, x.Admitted, string.Join(',', x.Columns))))
+                || !decided.MidPlan.Select(x => (x.Producer, x.Admitted, string.Join(',', x.Positions))).SequenceEqual(report.MidPlan.Select(x => (x.Producer, x.Admitted, string.Join(',', x.Positions)))))
             {
                 return "the plan reads back differently from its serialized form";
             }
             try
             {
-                LateMaterialization.LateMaterializationPass.Run(copy, _connectorManager, _functionsRegister, _parallelism, decided.Selection());
+                LateMaterialization.LateMaterializationPass.Run(copy, _connectorManager, _functionsRegister, _parallelism, decided.Selection(), decided.OwnStores());
                 SubstraitSerializer.SerializeToJson(copy, includeHints: false);
             }
             catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
@@ -450,7 +467,9 @@ namespace FlowtideDotNet.Core.Engine
 
             if (_lateMaterialization == LateMaterializationMode.ForceOn && _useColumnStore)
             {
-                LateMaterialization.LateMaterializationPass.Run(_plan, _connectorManager, _functionsRegister, _parallelism);
+                // Every place a store of its own can go, whatever it saves
+                var own = LateMaterialization.LateMaterializationPass.Analyze(_plan, _connectorManager, _functionsRegister, _parallelism, everyPlace: true).OwnStores();
+                LateMaterialization.LateMaterializationPass.Run(_plan, _connectorManager, _functionsRegister, _parallelism, null, own);
             }
             else if (_lateMaterialization != LateMaterializationMode.Off && _useColumnStore)
             {
@@ -462,6 +481,7 @@ namespace FlowtideDotNet.Core.Engine
                     report = _storageHoldsRowStores && _storageReadsSideBySide && _planSerializes
                         ? LateMaterialization.LateMaterializationPass.Analyze(_plan, _connectorManager, _functionsRegister, _parallelism)
                         : new LateMaterialization.LateMaterializationReport();
+                    OwnStoresAsQualified(report);
                 }
                 catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
                 {
@@ -494,7 +514,7 @@ namespace FlowtideDotNet.Core.Engine
                 }
                 if (_lateMaterialization == LateMaterializationMode.Auto && report.Admitted > 0 && report.Skipped.Length == 0)
                 {
-                    LateMaterialization.LateMaterializationPass.Run(_plan, _connectorManager, _functionsRegister, _parallelism, report.Selection());
+                    LateMaterialization.LateMaterializationPass.Run(_plan, _connectorManager, _functionsRegister, _parallelism, report.Selection(), report.OwnStores());
                 }
             }
             if (LateMaterialization.RowStoreHostCollector.UsesRowStores(_plan.Relations))

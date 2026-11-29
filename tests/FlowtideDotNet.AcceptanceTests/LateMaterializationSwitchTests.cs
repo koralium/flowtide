@@ -22,6 +22,10 @@ namespace FlowtideDotNet.AcceptanceTests
         [InlineData(LateMaterializationMode.Off, false)]
         public async Task TheModeDecidesWhetherAStreamGetsAStore(LateMaterializationMode mode, bool stores)
         {
+            if (FlowtideDotNet.Core.Engine.LateMaterialization.LateMaterializationPass.OwnStoresOnlyForTests)
+            {
+                return;
+            }
             await using var stream = new FlowtideTestStream("LateMaterializationSwitch/" + mode) { LateMaterialization = mode };
             stream.Generate(100);
             await stream.StartStream("INSERT INTO output SELECT userkey, firstName FROM users");

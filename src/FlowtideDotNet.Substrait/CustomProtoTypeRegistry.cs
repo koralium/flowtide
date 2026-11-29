@@ -27,6 +27,7 @@ namespace FlowtideDotNet.Substrait
             CustomProtobuf.BufferRelation.Descriptor,
             CustomProtobuf.RowStoreDefinition.Descriptor,
             CustomProtobuf.FetchRequiredColumnsRelation.Descriptor,
+            CustomProtobuf.StoreDataColumnsRelation.Descriptor,
             CustomProtobuf.TopNRelation.Descriptor,
             CustomProtobuf.TableFunction.Descriptor,
             CustomProtobuf.TableFunctionRelation.Descriptor,

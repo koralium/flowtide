@@ -18,6 +18,19 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
     {
         public const string Variable = "FLOWTIDE_TEST_LATE_MATERIALIZATION";
 
+        public const string OwnStores = "ForceOwn";
+
+        // Before any test runs, so no test sees the switch change
+        [System.Runtime.CompilerServices.ModuleInitializer]
+        internal static void ApplyOwnStores()
+        {
+            // Only ever switched on: another test project may have set it
+            if (string.Equals(Environment.GetEnvironmentVariable(Variable), OwnStores, StringComparison.OrdinalIgnoreCase))
+            {
+                Core.Engine.LateMaterialization.LateMaterializationPass.SetOwnStoresOnlyDefaultForTests(true);
+            }
+        }
+
         // The environment sets the mode for the whole suite
         public static FlowtideBuilder WithSuiteLateMaterialization(this FlowtideBuilder builder)
         {
@@ -25,6 +38,11 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
             if (string.IsNullOrEmpty(fromSuite))
             {
                 return builder;
+            }
+            if (string.Equals(fromSuite, OwnStores, StringComparison.OrdinalIgnoreCase))
+            {
+                // ForceOn with no hosted store, the switch is set at load
+                return builder.SetLateMaterialization(LateMaterializationMode.ForceOn);
             }
             // A misspelled mode would leave the suite on the default
             // Only a mode's own name, no number or list

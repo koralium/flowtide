@@ -394,6 +394,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         private readonly int _parallelism;
         // What each host may store, null for everything
         private readonly Dictionary<Relation, List<int>>? _selection;
+        // Relations that get a store of their own, with the positions to store
+        private readonly Dictionary<Relation, List<int>>? _own;
         private readonly Dictionary<Relation, Layout> _layouts = new Dictionary<Relation, Layout>(ReferenceEqualityComparer.Instance);
         // 0 not visited, 1 being visited, 2 done
         private readonly int[] _rootState;
@@ -403,9 +405,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         private bool _underNormalization;
         private int _stores;
 
-        private LateMaterializationPass(List<Relation> relations, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, ReferenceScan scan, Dictionary<Relation, List<int>>? selection)
+        private LateMaterializationPass(List<Relation> relations, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, ReferenceScan scan, Dictionary<Relation, List<int>>? selection, Dictionary<Relation, List<int>>? own)
         {
             _selection = selection;
+            _own = own;
             _relations = relations;
             _connectorManager = connectorManager;
             _functions = functions;
@@ -416,7 +419,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         }
 
         // Rewrites the plan in place, returns the number of stores placed
-        public static int Run(Plan plan, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, Dictionary<Relation, List<int>>? selection = null)
+        public static int Run(Plan plan, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, Dictionary<Relation, List<int>>? selection = null, Dictionary<Relation, List<int>>? own = null)
         {
             if (RowStoreHostCollector.UsesRowStores(plan.Relations))
             {
@@ -433,7 +436,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 // Rewritten in place, a shared relation would be rewritten twice
                 return 0;
             }
-            var pass = new LateMaterializationPass(plan.Relations, connectorManager, functions, parallelism, scan, selection);
+            var pass = new LateMaterializationPass(plan.Relations, connectorManager, functions, parallelism, scan, selection, own);
             for (int i = 0; i < plan.Relations.Count; i++)
             {
                 pass.Root(i);
@@ -503,6 +506,12 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             {
                 return Fetch(result, null);
             }
+            // An exchange stays the relation its readers point at
+            if (_own != null && CanStandAlone(relation) && result is not ReadRelation { RowStore: not null } && result is not NormalizationRelation { RowStore: not null } && _own.TryGetValue(relation, out var positions))
+            {
+                // Admitted for a store of its own, placed right after it
+                result = Standalone(result, positions);
+            }
             if (state is GroupDemand demand)
             {
                 return Fetch(result, demand.Need);
@@ -522,6 +531,65 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             return result;
         }
 
+
+        // Stores the given output positions of a relation behind one reference
+        private Relation Standalone(Relation relation, List<int> positions)
+        {
+            var layout = Of(relation);
+            int length = layout?.Length ?? relation.OutputLength;
+            int count = layout?.Slots.Length ?? relation.OutputLength;
+            var stored = new List<int>();
+            foreach (var position in positions)
+            {
+                if (position < 0 || position >= count)
+                {
+                    continue;
+                }
+                var slot = layout != null ? layout.Slots[position] : new Slot(position);
+                // A column behind another store's reference stays there
+                if (slot.Store == null && !stored.Contains(slot.Position))
+                {
+                    stored.Add(slot.Position);
+                }
+            }
+            if (stored.Count == 0 || stored.Count == length)
+            {
+                return relation;
+            }
+            stored.Sort();
+            var name = $"lm{_stores}_own";
+            _stores++;
+            var store = new StoreDataColumnsRelation()
+            {
+                Input = relation,
+                RowStore = new RowStoreDefinition() { Name = name, StoredColumns = stored },
+                // Then a row found again is not read back to compare
+                Keyed = KeyedStoreRule.Holds(relation, stored)
+            };
+            int newLength = length - stored.Count + 1;
+            var slots = new Slot[count];
+            for (int i = 0; i < count; i++)
+            {
+                var old = layout != null ? layout.Slots[i] : new Slot(i);
+                int index = old.Store == null ? stored.IndexOf(old.Position) : -1;
+                if (index >= 0)
+                {
+                    slots[i] = new Slot(newLength - 1, name, index);
+                    continue;
+                }
+                int before = 0;
+                foreach (var column in stored)
+                {
+                    if (column < old.Position)
+                    {
+                        before++;
+                    }
+                }
+                slots[i] = old.Store == null ? new Slot(old.Position - before) : new Slot(old.Position - before, old.Store, old.Stored);
+            }
+            Register(store, slots, newLength);
+            return store;
+        }
 
         // A connector that cannot answer fails the build
         internal static T AskConnector<T>(string table, Func<T> ask)
@@ -600,8 +668,29 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         }
 
         // Stores every output column that is not a key
+        private static bool _ownStoresOnlyDefault;
+        private static readonly AsyncLocal<bool?> _ownStoresOnlyHere = new AsyncLocal<bool?>();
+
+        // Test switch: no hosted stores, so stores of their own take every place
+        internal static bool OwnStoresOnlyForTests
+        {
+            get => _ownStoresOnlyHere.Value ?? _ownStoresOnlyDefault;
+            // Set by one test, seen by that test only
+            set => _ownStoresOnlyHere.Value = value;
+        }
+
+        // For a whole test run
+        internal static void SetOwnStoresOnlyDefaultForTests(bool value)
+        {
+            _ownStoresOnlyDefault = value;
+        }
+
         private RowStoreDefinition? Host(Relation relation, int columnCount, List<int> keys, string table)
         {
+            if (OwnStoresOnlyForTests)
+            {
+                return null;
+            }
             int length = relation.EmitSet ? relation.Emit.Count : columnCount;
             List<int>? admitted = null;
             if (_selection != null && !_selection.TryGetValue(relation, out admitted))

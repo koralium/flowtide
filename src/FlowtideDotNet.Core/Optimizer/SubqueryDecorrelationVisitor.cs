@@ -389,6 +389,12 @@ namespace FlowtideDotNet.Core.Optimizer
                 return null;
             }
 
+            public override object? VisitStoreDataColumnsRelation(StoreDataColumnsRelation storeDataColumnsRelation, object? state)
+            {
+                Visit(storeDataColumnsRelation.Input, state);
+                return null;
+            }
+
             public override object? VisitBufferRelation(BufferRelation bufferRelation, object? state)
             {
                 Visit(bufferRelation.Input, state);

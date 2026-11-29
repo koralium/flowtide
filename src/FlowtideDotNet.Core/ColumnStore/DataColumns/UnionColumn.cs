@@ -190,6 +190,19 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             return _valueColumns[i];
         }
 
+        // The typed column and row a union row sits in, null for a null
+        internal IDataColumn? Resolve(int index, out int row)
+        {
+            var valueColumnIndex = _typeList[index];
+            if (valueColumnIndex == 0)
+            {
+                row = 0;
+                return null;
+            }
+            row = _offsets.Get(index);
+            return _valueColumns[valueColumnIndex];
+        }
+
 
         private sbyte CheckArrayExist<T>(in T value, sbyte[] typeIds, List<IDataColumn> valueColumns, IMemoryAllocator memoryAllocator)
             where T : IDataValue
