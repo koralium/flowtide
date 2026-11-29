@@ -39476,6 +39476,19 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.Services
   nameWithType: IFlowtideDIBuilder.Services
+- uid: FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.SetLateMaterialization(FlowtideDotNet.Core.Engine.LateMaterializationMode)
+  name: SetLateMaterialization(LateMaterializationMode)
+  href: api/FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.html#FlowtideDotNet_DependencyInjection_IFlowtideDIBuilder_SetLateMaterialization_FlowtideDotNet_Core_Engine_LateMaterializationMode_
+  commentId: M:FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.SetLateMaterialization(FlowtideDotNet.Core.Engine.LateMaterializationMode)
+  fullName: FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.SetLateMaterialization(FlowtideDotNet.Core.Engine.LateMaterializationMode)
+  nameWithType: IFlowtideDIBuilder.SetLateMaterialization(LateMaterializationMode)
+- uid: FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.SetLateMaterialization*
+  name: SetLateMaterialization
+  href: api/FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.html#FlowtideDotNet_DependencyInjection_IFlowtideDIBuilder_SetLateMaterialization_
+  commentId: Overload:FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.SetLateMaterialization
+  isSpec: "True"
+  fullName: FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.SetLateMaterialization
+  nameWithType: IFlowtideDIBuilder.SetLateMaterialization
 - uid: FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.SetOptimizerSettings(FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings)
   name: SetOptimizerSettings(PlanOptimizerSettings)
   href: api/FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.html#FlowtideDotNet_DependencyInjection_IFlowtideDIBuilder_SetOptimizerSettings_FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_

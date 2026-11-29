@@ -428,6 +428,44 @@ will combine the version sources, creating a new version if any of them change.<
 
 
 
+  <a id="FlowtideDotNet_DependencyInjection_IFlowtideDIBuilder_SetLateMaterialization_" data-uid="FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.SetLateMaterialization*"></a>
+
+  <h3 id="FlowtideDotNet_DependencyInjection_IFlowtideDIBuilder_SetLateMaterialization_FlowtideDotNet_Core_Engine_LateMaterializationMode_" data-uid="FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.SetLateMaterialization(FlowtideDotNet.Core.Engine.LateMaterializationMode)">
+  SetLateMaterialization(LateMaterializationMode)
+  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.DependencyInjection/IFlowtideDIBuilder.cs/#L63"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>Sets how the stream places row stores for wide columns, the default is Auto.
+Changing it changes the plan, so the stream starts from new state.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">IFlowtideDIBuilder SetLateMaterialization(LateMaterializationMode mode)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>mode</code> <a class="xref" href="FlowtideDotNet.Core.Engine.LateMaterializationMode.html">LateMaterializationMode</a></dt>
+    <dd></dd>
+  </dl>
+
+  <h4 class="section">Returns</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.html">IFlowtideDIBuilder</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
   <a id="FlowtideDotNet_DependencyInjection_IFlowtideDIBuilder_SetOptimizerSettings_" data-uid="FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.SetOptimizerSettings*"></a>
 
   <h3 id="FlowtideDotNet_DependencyInjection_IFlowtideDIBuilder_SetOptimizerSettings_FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_" data-uid="FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.SetOptimizerSettings(FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings)">
