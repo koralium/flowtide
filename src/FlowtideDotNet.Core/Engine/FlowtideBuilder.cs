@@ -53,8 +53,6 @@ namespace FlowtideDotNet.Core.Engine
         private int _cachePageCount => _stateManagerOptions?.CachePageCount ?? new StateManagerOptions().CachePageCount;
         // Without options the stream's storage is the file cache
         private bool _storageHoldsRowStores => _stateManagerOptions?.PersistentStorage is global::FlowtideDotNet.Storage.Persistence.Reservoir.Internal.ReservoirPersistentStorage;
-        // False where page reads share one lock, not qualified yet
-        private bool _storageReadsSideBySide => _stateManagerOptions?.PersistentStorage is global::FlowtideDotNet.Storage.Persistence.Reservoir.Internal.ReservoirPersistentStorage reservoir && reservoir.ReadsPagesWithoutFileLock;
         // False when the plan could not be serialized
         private bool _planSerializes = true;
 
@@ -63,21 +61,6 @@ namespace FlowtideDotNet.Core.Engine
         private int WriteQueuePages(int stores, int readers)
         {
             return RowStoreWriteQueuePages(_cachePageCount, stores, readers);
-        }
-
-        // Auto places stores of their own only once they are measured
-        internal bool LateMaterializationOwnStoresInAuto { get; set; }
-
-        private void OwnStoresAsQualified(LateMaterialization.LateMaterializationReport report)
-        {
-            if (!LateMaterializationOwnStoresInAuto)
-            {
-                foreach (var place in report.MidPlan)
-                {
-                    // Reported with its saving, placed by ForceOn only
-                    place.Admitted = false;
-                }
-            }
         }
 
         // The rewrite cannot be undone, so it is tried on a copy of the plan.
@@ -92,7 +75,6 @@ namespace FlowtideDotNet.Core.Engine
                 // Connectors may have changed the plan since its first hash
                 copy = new SubstraitDeserializer().Deserialize(SubstraitSerializer.Serialize(_plan));
                 decided = LateMaterialization.LateMaterializationPass.Analyze(copy, _connectorManager, _functionsRegister, _parallelism);
-                OwnStoresAsQualified(decided);
             }
             catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
             {
@@ -330,6 +312,8 @@ namespace FlowtideDotNet.Core.Engine
             return this;
         }
 
+        internal LateMaterializationMode LateMaterializationModeForTests => _lateMaterialization;
+
         /// <summary>
         /// Sets how the stream places row stores for wide columns.
         /// Read at <see cref="Build"/>, so it covers plans added without optimization.
@@ -478,10 +462,9 @@ namespace FlowtideDotNet.Core.Engine
                 try
                 {
                     // Not analysed when no store can come of it
-                    report = _storageHoldsRowStores && _storageReadsSideBySide && _planSerializes
+                    report = _storageHoldsRowStores && _planSerializes
                         ? LateMaterialization.LateMaterializationPass.Analyze(_plan, _connectorManager, _functionsRegister, _parallelism)
                         : new LateMaterialization.LateMaterializationReport();
-                    OwnStoresAsQualified(report);
                 }
                 catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
                 {
@@ -495,10 +478,6 @@ namespace FlowtideDotNet.Core.Engine
                 {
                     report.Skip("the state storage cannot hold row stores, they need Reservoir storage");
                 }
-                else if (!_storageReadsSideBySide)
-                {
-                    report.Skip("the state storage reads one page at a time, row stores are not qualified on it yet");
-                }
                 else if (!_planSerializes)
                 {
                     // A plan with stores must have a hash of its text
@@ -508,7 +487,8 @@ namespace FlowtideDotNet.Core.Engine
                 {
                     report.Skip(reason);
                 }
-                if (report.Hosts.Count > 0)
+                // Also when the plan only has places for stores of their own
+                if (report.Hosts.Count > 0 || report.MidPlan.Count > 0)
                 {
                     dataflowStreamBuilder.LoggerFactory?.CreateLogger("FlowtideDotNet.Core.LateMaterialization").LogInformation("Late materialization ({Mode}) for stream {Stream}: {Report}", _lateMaterialization, _streamName, report.ToString());
                 }

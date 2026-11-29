@@ -260,11 +260,18 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk
             return Task.FromResult<IEnumerable<ulong>>(result);
         }
 
+        /// <summary>
+        /// Test hook, reads go through the reader other systems than Unix get.
+        /// </summary>
+        internal bool ManagedReaderForTests { get; set; }
+
+        internal int ManagedReadersForTests => localDiskReadManager?.ManagedReadersForTests ?? 0;
+
         public Task InitializeAsync(StorageProviderContext context, CancellationToken cancellationToken = default)
         {
             // A recovery initializes again, the manager before it still holds every file it read open.
             localDiskReadManager?.Dispose();
-            localDiskReadManager = new LocalDiskReadManager(context.MemoryAllocator) { ReadHookForTests = _readHookForTests };
+            localDiskReadManager = new LocalDiskReadManager(context.MemoryAllocator) { ReadHookForTests = _readHookForTests, ManagedReaderForTests = ManagedReaderForTests };
             _streamVersion = context.StreamVersion;
             SetDirectories(context.StreamName, context.StreamVersion);
             return Task.CompletedTask;

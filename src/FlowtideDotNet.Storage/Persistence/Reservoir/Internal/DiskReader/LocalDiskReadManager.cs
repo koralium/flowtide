@@ -38,9 +38,12 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal.DiskReader
         internal AlignedBufferPool ReadBuffers => _readBuffers;
 
         /// <summary>
-        /// True when page reads of one file run side by side.
+        /// Test hook, the reader other systems than Unix get.
         /// </summary>
-        public static bool ReadsWithoutFileLock => Environment.OSVersion.Platform == PlatformID.Unix;
+        internal bool ManagedReaderForTests { get; set; }
+
+        // How many files were opened with the managed reader
+        internal int ManagedReadersForTests { get; private set; }
 
         private ILocalDiskFile GetOrCreateReader(string fileName)
         {
@@ -49,7 +52,7 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal.DiskReader
                 ObjectDisposedException.ThrowIf(_disposed, this);
                 if (!_fileReaders.TryGetValue(fileName, out var reader))
                 {
-                    if (Environment.OSVersion.Platform == PlatformID.Unix)
+                    if (Environment.OSVersion.Platform == PlatformID.Unix && !ManagedReaderForTests)
                     {
                         reader = new LocalDiskReaderUnix(fileName, 4096, memoryAllocator, this);
                         _fileReaders.Add(fileName, reader);
@@ -57,7 +60,8 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal.DiskReader
                     }
                     else
                     {
-                        reader = new LocalDiskReaderManaged(fileName);
+                        reader = new LocalDiskReaderManaged(fileName, this);
+                        ManagedReadersForTests++;
                         _fileReaders.Add(fileName, reader);
                     }
                     return reader;

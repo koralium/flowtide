@@ -24,9 +24,9 @@ namespace FlowtideDotNet.Benchmarks.LateMaterialization
     {
         public const string ArmVariable = "FLOWTIDE_LM_ARM";
 
-        private const string Usage = "Usage: --late-materialization selfcheck|describe|run|census|paired [--workload LM-J5] [--scale 0.001] [--rounds 3] [--narrow] [--hosted] [--shuffled] [--cache-pages 10000] [--state-dir path] [--memory-state] [--seed 123] [--pairs 15] [--timeout 3600]";
+        private const string Usage = "Usage: --late-materialization selfcheck|describe|run|census|paired [--workload LM-J5] [--scale 0.001] [--rounds 3] [--narrow] [--hosted] [--stores hosted|own|both] [--payload-bytes 50] [--shuffled] [--cache-pages 10000] [--state-dir path] [--memory-state] [--seed 123] [--pairs 15] [--timeout 3600]";
 
-        private static readonly string[] OptionNames = ["workload", "scale", "rounds", "narrow", "hosted", "shuffled", "cache-pages", "state-dir", "memory-state", "seed", "pairs", "timeout"];
+        private static readonly string[] OptionNames = ["workload", "scale", "rounds", "narrow", "hosted", "stores", "payload-bytes", "shuffled", "cache-pages", "state-dir", "memory-state", "seed", "pairs", "timeout"];
 
         // Options that may come without a value
         private static readonly string[] FlagNames = ["narrow", "hosted", "shuffled", "memory-state"];
@@ -399,6 +399,9 @@ namespace FlowtideDotNet.Benchmarks.LateMaterialization
 
         public bool Hosted { get; private set; }
 
+        // hosted: at the sources, own: stores of their own, both
+        public string Stores { get; private set; } = string.Empty;
+
         public bool Shuffled { get; private set; }
 
         public bool MemoryState { get; private set; }
@@ -455,7 +458,23 @@ namespace FlowtideDotNet.Benchmarks.LateMaterialization
             options.TimeoutSeconds = options.Number("timeout", options.TimeoutSeconds, 1, 1e7);
             options.Seed = options.Whole("seed", options.Seed, long.MinValue, long.MaxValue);
             options.Narrow = options.Flag("narrow");
+            if (options._values.ContainsKey("payload-bytes"))
+            {
+                // Before any workload is made
+                LmWorkload.PayloadBytes = (int)options.Whole("payload-bytes", 50, 1, 100000);
+            }
             options.Hosted = options.Flag("hosted");
+            options.Stores = options._values.TryGetValue("stores", out var stores) ? stores : (options.Hosted ? "hosted" : string.Empty);
+            if (options.Stores.Length > 0 && Array.IndexOf(["hosted", "own", "both"], options.Stores) < 0)
+            {
+                throw new ArgumentException("--stores takes hosted, own or both");
+            }
+            options.Hosted = options.Stores.Length > 0;
+            if (options._values.ContainsKey("stores") && options.Command != "run")
+            {
+                // The other commands choose their own arms
+                throw new ArgumentException("--stores is only for run");
+            }
             options.Shuffled = options.Flag("shuffled");
             options.MemoryState = options.Flag("memory-state");
             if (options._values.TryGetValue("workload", out var workload))
@@ -525,6 +544,7 @@ namespace FlowtideDotNet.Benchmarks.LateMaterialization
                 Workload = workload,
                 Wide = wide,
                 Hosted = Hosted && wide,
+                StoreKind = wide ? Stores : string.Empty,
                 Census = census,
                 Shuffled = Shuffled,
                 Scale = Scale,

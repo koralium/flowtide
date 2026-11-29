@@ -76,31 +76,11 @@ public partial class LateMaterializationCostTests
     }
 
     [Fact]
-    public async Task AutoReportsAStoreOfItsOwnAndPlacesNoneUntilItIsSwitchedOn()
-    {
-        FlowtideBuilder? planned = null;
-        Plan MakePlan() => Write(FourJoins(ComputedFact()), 13);
-        await using var pair = DifferentialPair.Planned(MakePlan, WideTables, builder => planned ??= builder, null, LateMaterializationMode.Auto);
-        await pair.StartAsync();
-        await pair.SettleBoth();
-
-        Assert.Equal(pair.Plain.Result(), pair.Hosted.Result());
-        var place = Assert.Single(planned!.LateMaterializationReport!.MidPlan, x => x.Producer == nameof(ProjectRelation));
-        Assert.False(place.Admitted);
-        Assert.True(place.Net >= 128);
-        Assert.Equal(0, Count(pair.Hosted, "Store data columns"));
-    }
-
-    [Fact]
     public async Task AutoPlacesAStoreAfterAProjectAndGivesThePlainRows()
     {
         FlowtideBuilder? planned = null;
         Plan MakePlan() => Write(FourJoins(ComputedFact()), 13);
-        await using var pair = DifferentialPair.Planned(MakePlan, WideTables, builder =>
-        {
-            builder.LateMaterializationOwnStoresInAuto = true;
-            planned ??= builder;
-        }, null, LateMaterializationMode.Auto);
+        await using var pair = DifferentialPair.Planned(MakePlan, WideTables, builder => planned ??= builder, null, LateMaterializationMode.Auto);
         await pair.StartAsync();
         await pair.SettleBoth();
 
@@ -182,5 +162,32 @@ public partial class LateMaterializationCostTests
 
         var place = Assert.Single(report.MidPlan, x => ReferenceEquals(x.Relation, computed));
         Assert.Equal([2, 3, 4, 5, 6, 7, 8], place.Positions);
+    }
+
+    [Fact]
+    public void ATableOfOnlyNumbersThroughFourJoinsGetsAStore()
+    {
+        var (report, _, _) = Analyze(Write(FourJoins(Wide("fact", 8, new FlowtideDotNet.Substrait.Type.Int64Type())), 13));
+
+        var fact = Of(report, "fact");
+        Assert.True(fact.Admitted, fact.Reason);
+        Assert.Equal([1, 2, 3, 4, 5, 6, 7, 8], fact.Columns);
+    }
+
+    [Fact]
+    public void AJoinOfTwoSourcesWithoutKeysAndFewTextsGetsNoStore()
+    {
+        var filtered = new FilterRelation()
+        {
+            Input = Wide("plain", 3),
+            Condition = Compare(FunctionsComparison.GreaterThan, Field(1), new StringLiteral() { Value = "a" })
+        };
+        var plan = Write(JoinedTo(filtered, "plain_d1"), 5);
+        var (report, connectors, functions) = Analyze(plan);
+
+        Assert.All(report.MidPlan, x => Assert.False(x.Admitted));
+        Assert.Equal(0, report.Admitted);
+        Assert.Empty(report.OwnStores());
+        Assert.NotEmpty(LateMaterializationPass.Analyze(plan, connectors, functions, 1, everyPlace: true).OwnStores());
     }
 }

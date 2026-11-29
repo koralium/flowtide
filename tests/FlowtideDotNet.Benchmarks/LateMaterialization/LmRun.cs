@@ -45,6 +45,11 @@ namespace FlowtideDotNet.Benchmarks.LateMaterialization
         /// </summary>
         public bool Hosted { get; init; }
 
+        /// <summary>
+        /// hosted, own (the sources cannot host) or both.
+        /// </summary>
+        public string StoreKind { get; init; } = string.Empty;
+
         public bool Shuffled { get; init; }
 
         public long Seed { get; init; } = 123;
@@ -224,7 +229,7 @@ namespace FlowtideDotNet.Benchmarks.LateMaterialization
 
             var plan = BuildPlan(workload, options.Wide);
             var connectors = new ConnectorManager();
-            connectors.AddSource(new LmSourceFactory(workload, control));
+            connectors.AddSource(new LmSourceFactory(workload, control, options.StoreKind != "own"));
             connectors.AddSink(new LmSinkFactory(control, options.Wide ? workload.WideKeyColumns : workload.NarrowKeyColumns));
 
             string runDirectory = Path.Join(options.StateDirectory ?? Path.GetTempPath(), $"lm-{Guid.NewGuid():N}");
@@ -269,7 +274,14 @@ namespace FlowtideDotNet.Benchmarks.LateMaterialization
                 {
                     var report = builder.LateMaterializationReport;
                     // The fact table is what the hosted form is measured for
-                    if (options.Hosted && (report == null || report.Skipped.Length > 0 || !report.Hosts.Any(x => x.Admitted && x.Table == workload.Tables[0].Name)))
+                    if (options.StoreKind == "own" || options.StoreKind == "both")
+                    {
+                        if (report == null || report.Skipped.Length > 0 || !report.MidPlan.Any(x => x.Admitted))
+                        {
+                            throw new InvalidOperationException($"{workload.Name} got no row store of its own: {report}");
+                        }
+                    }
+                    else if (options.Hosted && (report == null || report.Skipped.Length > 0 || !report.Hosts.Any(x => x.Admitted && x.Table == workload.Tables[0].Name)))
                     {
                         throw new InvalidOperationException($"The hosted form of {workload.Name} got no row store for {workload.Tables[0].Name}: {report}");
                     }
