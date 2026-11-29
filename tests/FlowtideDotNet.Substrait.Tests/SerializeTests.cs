@@ -2201,6 +2201,70 @@ namespace FlowtideDotNet.Substrait.Tests
             Assert.Equal(before, TextOfAPlanWithANullType());
         }
 
+        private static Plan ReadWithColumns(Type.NamedStruct schema)
+        {
+            return new Plan()
+            {
+                Relations =
+                [
+                    new ReadRelation()
+                    {
+                        BaseSchema = schema,
+                        NamedTable = new Type.NamedTable() { Names = ["t"] }
+                    }
+                ]
+            };
+        }
+
+        [Fact]
+        public void AReadWithAStructColumnReadsBackWithItsFieldNames()
+        {
+            var plan = ReadWithColumns(new Type.NamedStruct()
+            {
+                Names = ["id", "address", "name"],
+                Struct = new Type.Struct()
+                {
+                    Types =
+                    [
+                        new Int64Type(),
+                        new Type.NamedStruct() { Names = ["street", "zip"], Struct = new Type.Struct() { Types = [new StringType(), new Int64Type()] } },
+                        new StringType()
+                    ]
+                }
+            });
+
+            AssertPlanCanSerializeDeserialize(plan);
+            var read = (ReadRelation)SubstraitDeserializer.DeserializeFromJson(SubstraitSerializer.SerializeToJson(plan)).Relations[0];
+            Assert.Equal(["id", "address", "name"], read.BaseSchema.Names);
+            Assert.Equal(["street", "zip"], ((Type.NamedStruct)read.BaseSchema.Struct!.Types[1]).Names);
+        }
+
+        [Fact]
+        public void AReadWithAStructInsideAStructReadsBack()
+        {
+            var inner = new Type.NamedStruct() { Names = ["lat", "lon"], Struct = new Type.Struct() { Types = [new Fp64Type(), new Fp64Type()] } };
+            var plan = ReadWithColumns(new Type.NamedStruct()
+            {
+                Names = ["place", "id"],
+                Struct = new Type.Struct()
+                {
+                    Types =
+                    [
+                        new Type.NamedStruct() { Names = ["name", "position"], Struct = new Type.Struct() { Types = [new StringType(), inner] } },
+                        new Int64Type()
+                    ]
+                }
+            });
+
+            AssertPlanCanSerializeDeserialize(plan);
+        }
+
+        [Fact]
+        public void AReadWithNamesAndNoTypesReadsBackAsItWas()
+        {
+            AssertPlanCanSerializeDeserialize(ReadWithColumns(new Type.NamedStruct() { Names = ["a", "b"] }));
+        }
+
         private void AssertPlanCanSerializeDeserialize(Plan plan)
         {
             var json = SubstraitSerializer.SerializeToJson(plan);

@@ -187,7 +187,8 @@ namespace FlowtideDotNet.Substrait
                             Struct = new Struct()
                             {
                                 Types = structTypes
-                            }
+                            },
+                            Nullable = type.Struct.Nullability == Protobuf.Type.Types.Nullability.Nullable
                         };
                     case Protobuf.Type.KindOneofCase.List:
                         var elementType = GetType(type.List.Type, ref names);
@@ -285,11 +286,28 @@ namespace FlowtideDotNet.Substrait
                     var namesSpan = namedStruct.Names.ToArray().AsSpan();
                     for (int i = 0; i < namedStruct.Struct.Types_.Count; i++)
                     {
+                        if (namesSpan.Length == 0)
+                        {
+                            throw new InvalidOperationException($"The schema has {namedStruct.Names.Count} names, too few for its {namedStruct.Struct.Types_.Count} types and their struct fields");
+                        }
                         var name = namesSpan[0];
                         namesSpan = namesSpan.Slice(1);
                         var type = GetType(namedStruct.Struct.Types_[i], ref namesSpan);
                         names.Add(name);
                         types.Add(type);
+                    }
+                    if (types.Count == 0 && namedStruct.Names.Count > 0)
+                    {
+                        // Names without types are kept, and written again without types
+                        return new NamedStruct()
+                        {
+                            Names = namedStruct.Names.ToList(),
+                            Struct = null
+                        };
+                    }
+                    else if (namesSpan.Length > 0)
+                    {
+                        throw new InvalidOperationException($"The schema has {namedStruct.Names.Count} names, {namesSpan.Length} more than its {namedStruct.Struct.Types_.Count} types and their struct fields take");
                     }
                     structType = new Struct()
                     {
@@ -1871,20 +1889,8 @@ namespace FlowtideDotNet.Substrait
 
             private Relation VisitRead(Protobuf.ReadRel readRel)
             {
-                List<string> names = new List<string>();
-                names.AddRange(readRel.BaseSchema.Names);
-
-                Struct? schema = default;
-                if (readRel.BaseSchema.Struct != null)
-                {
-                    schema = expressionDeserializer.ParseStruct(readRel.BaseSchema.Struct);
-                }
-
-                var namedStruct = new Type.NamedStruct()
-                {
-                    Names = names,
-                    Struct = schema
-                };
+                // A struct column's field names follow its own name
+                var namedStruct = expressionDeserializer.ParseNamedStruct(readRel.BaseSchema);
 
                 
                 if (readRel.ReadTypeCase == Protobuf.ReadRel.ReadTypeOneofCase.NamedTable)

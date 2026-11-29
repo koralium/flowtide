@@ -279,9 +279,13 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
         public SerializationEstimation GetSerializationEstimate()
         {
             var estimate = new SerializationEstimation();
+            // The struct has a field node of its own
+            estimate.fieldNodeCount = 1;
             for (int i = 0; i < _columns.Length; i++)
             {
                 var columnEstimate = _columns[i].GetSerializationEstimate();
+                // Field names are written into the schema, with length and padding
+                estimate.bodyLength += _header.GetColumnNameUtf8(i).Length + 16;
                 estimate.bodyLength += columnEstimate.bodyLength;
                 estimate.bufferCount += columnEstimate.bufferCount;
                 estimate.fieldNodeCount += columnEstimate.fieldNodeCount;

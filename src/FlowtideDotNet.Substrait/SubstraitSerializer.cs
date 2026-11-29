@@ -277,6 +277,11 @@ namespace FlowtideDotNet.Substrait
                             names.Add(namedStruct.Names[i]);
                             structType.Types_.Add(GetType(namedStruct.Struct.Types[i], names));
                         }
+                        if (namedStruct.Nullable)
+                        {
+                            // Written only when set, other plans keep their text
+                            structType.Nullability = Protobuf.Type.Types.Nullability.Nullable;
+                        }
                         return new Protobuf.Type()
                         {
                             Struct = structType
