@@ -93,6 +93,11 @@ namespace FlowtideDotNet.Base.Vertices
 
         private bool ShouldWait()
         {
+            // After a fault nothing takes the output
+            if (_cancelToken.IsCancellationRequested)
+            {
+                return false;
+            }
             return _transformBlock?.OutputCount >= executionDataflowBlockOptions.BoundedCapacity;
         }
 

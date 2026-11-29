@@ -695,7 +695,7 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                 {
                     block.Fault(new BlockStopException("The start was abandoned, the stream was disposed."));
                 });
-                await Task.WhenAll(_context.GetCompletionTasks()).ContinueWith(t => { });
+                await _context.WaitForBlocksToComplete("Start");
                 await _context.WaitForVertexCancellation();
                 await _context.ForEachBlockAsync(async (key, block) =>
                 {

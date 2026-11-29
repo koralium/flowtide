@@ -696,6 +696,37 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             }
         }
 
+        // Waits for every block, logs the ones still open
+        internal async Task WaitForBlocksToComplete(string phase)
+        {
+            var blocks = new List<(string Name, Task Completion)>();
+            foreach (var block in propagatorBlocks)
+            {
+                blocks.Add(($"{block.Key} ({block.Value.DisplayName})", block.Value.Completion));
+            }
+            foreach (var block in ingressBlocks)
+            {
+                blocks.Add(($"{block.Key} ({block.Value.DisplayName})", block.Value.Completion));
+            }
+            foreach (var block in egressBlocks)
+            {
+                blocks.Add(($"{block.Key} ({block.Value.DisplayName})", block.Value.Completion));
+            }
+            // A faulted block is a completed block here
+            var all = Task.WhenAll(blocks.Select(x => x.Completion)).ContinueWith(t => { });
+            using (var timeout = new CancellationTokenSource())
+            {
+                var delay = Task.Delay(_dataflowStreamOptions.StopDrainTimeout, timeout.Token);
+                if (await Task.WhenAny(all, delay) != all)
+                {
+                    var open = string.Join(", ", blocks.Where(x => !x.Completion.IsCompleted).Select(x => x.Name));
+                    _logger.LogWarning("{phase} of stream {stream} is still waiting for these blocks to complete after {timeout}: {blocks}", phase, streamName, _dataflowStreamOptions.StopDrainTimeout, open);
+                }
+                timeout.Cancel();
+            }
+            await all;
+        }
+
         internal List<Task> GetCompletionTasks()
         {
             List<Task> completionTasks = new List<Task>();
@@ -1174,7 +1205,7 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                         block.Fault(new BlockStopException("The stream was disposed."));
                     });
 
-                    await Task.WhenAll(GetCompletionTasks()).ContinueWith(t => { });
+                    await WaitForBlocksToComplete("Dispose");
                     await ForEachBlockAsync(async (key, block) =>
                     {
                         await block.DisposeAsync();

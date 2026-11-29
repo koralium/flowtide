@@ -475,7 +475,7 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                 {
                     _context.ForEachBlock((key, block) => block.Complete());
                 }
-                await Task.WhenAll(_context.GetCompletionTasks()).ContinueWith(t => { });
+                await _context.WaitForBlocksToComplete("Stop");
 
                 if (faultBlocks)
                 {

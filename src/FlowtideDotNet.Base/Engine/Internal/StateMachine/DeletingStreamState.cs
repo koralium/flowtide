@@ -141,7 +141,7 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                 block.Fault(new BlockStopException("Faulting block due to stream deletion."));
             });
 
-            await Task.WhenAll(_context.GetCompletionTasks()).ContinueWith(t => { });
+            await _context.WaitForBlocksToComplete("Delete");
 
             await _context.ForEachBlockAsync(async (key, block) =>
             {
