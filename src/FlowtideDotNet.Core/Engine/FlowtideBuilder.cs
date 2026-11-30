@@ -88,7 +88,7 @@ namespace FlowtideDotNet.Core.Engine
             }
             try
             {
-                LateMaterialization.LateMaterializationPass.Run(copy, _connectorManager, _functionsRegister, _parallelism, decided.Selection(), decided.OwnStores());
+                LateMaterialization.LateMaterializationPass.Run(copy, _connectorManager, _functionsRegister, _parallelism, decided.Selection(), decided.OwnStores(), decided.Unions);
                 SubstraitSerializer.SerializeToJson(copy, includeHints: false);
             }
             catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
@@ -494,7 +494,7 @@ namespace FlowtideDotNet.Core.Engine
                 }
                 if (_lateMaterialization == LateMaterializationMode.Auto && report.Admitted > 0 && report.Skipped.Length == 0)
                 {
-                    LateMaterialization.LateMaterializationPass.Run(_plan, _connectorManager, _functionsRegister, _parallelism, report.Selection(), report.OwnStores());
+                    LateMaterialization.LateMaterializationPass.Run(_plan, _connectorManager, _functionsRegister, _parallelism, report.Selection(), report.OwnStores(), report.Unions);
                 }
             }
             if (LateMaterialization.RowStoreHostCollector.UsesRowStores(_plan.Relations))

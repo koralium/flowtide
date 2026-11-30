@@ -30,6 +30,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         }
 
         private readonly IReadOnlyList<Relation> _relations;
+        private readonly NullColumns _nulls;
         private readonly Dictionary<string, Relation> _hosts;
         private readonly IFunctionsRegister _functions;
         private readonly int _parallelism;
@@ -41,6 +42,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         private RowReferencePlanValidator(IReadOnlyList<Relation> relations, Dictionary<string, Relation> hosts, IFunctionsRegister functions, int parallelism)
         {
             _relations = relations;
+            _nulls = new NullColumns(relations);
             _hosts = hosts;
             _functions = functions;
             _parallelism = parallelism;
@@ -345,21 +347,53 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             {
                 return new string?[set.OutputLength];
             }
+            // A null column stands for a null reference
+            var columns = (string?[])first.Clone();
+            var from = new int[columns.Length];
             for (int i = 1; i < set.Inputs.Count; i++)
             {
                 var other = Input(set.Inputs[i]);
-                for (int c = 0; c < first.Length || c < other.Length; c++)
+                for (int c = 0; c < columns.Length || c < other.Length; c++)
                 {
-                    var here = c < first.Length ? first[c] : null;
+                    var here = c < columns.Length ? columns[c] : null;
                     var there = c < other.Length ? other[c] : null;
-                    if (here != there)
+                    if (here == there)
                     {
-                        throw new InvalidOperationException(
-                            $"A union gets {Describe(here)} in column {c} of input 0 and {Describe(there)} in column {c} of input {i}, one fetch must be able to read the column. Fetch the stored columns before the union.");
+                        continue;
                     }
+                    int values = here == null && c < columns.Length && there != null ? ValuesBefore(set, c, i) : -1;
+                    if (here == null && c < columns.Length && there != null && values < 0)
+                    {
+                        columns[c] = there;
+                        from[c] = i;
+                        continue;
+                    }
+                    if (values >= 0)
+                    {
+                        from[c] = values;
+                    }
+                    if (there == null && c < other.Length && _nulls.IsNull(set.Inputs[i], c))
+                    {
+                        continue;
+                    }
+                    throw new InvalidOperationException(
+                        $"A union gets {Describe(here)} in column {c} of input {(c < from.Length ? from[c] : 0)} and {Describe(there)} in column {c} of input {i}, one fetch must be able to read the column. Fetch the stored columns before the union.");
                 }
             }
-            return Emitted(set, first);
+            return Emitted(set, columns);
+        }
+
+        // The first earlier input with values in the column, or -1
+        private int ValuesBefore(SetRelation set, int column, int input)
+        {
+            for (int i = 0; i < input; i++)
+            {
+                if (!_nulls.IsNull(set.Inputs[i], column))
+                {
+                    return i;
+                }
+            }
+            return -1;
         }
 
         private static string Describe(string? store)

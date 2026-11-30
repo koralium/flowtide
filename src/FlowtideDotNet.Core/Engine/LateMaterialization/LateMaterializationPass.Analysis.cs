@@ -50,6 +50,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             public required int Width { get; set; }
             // The host's own column behind this output position
             public int Column { get; init; } = -1;
+            // Places holding its reference, by their share of rows
+            public Dictionary<Relation, double> Held { get; } = new Dictionary<Relation, double>(ReferenceEqualityComparer.Instance);
             // Places keeping a copy before a reader, by row share
             public Dictionary<Relation, double> Sites { get; } = new Dictionary<Relation, double>(ReferenceEqualityComparer.Instance);
             public double Copies => Sites.Values.Sum();
@@ -70,6 +72,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             // A relation's part of the rows, less under a scatter
             private readonly Dictionary<Relation, double> _shares = new Dictionary<Relation, double>(ReferenceEqualityComparer.Instance);
             private readonly int[] _rootState;
+            private readonly NullColumns _nulls;
+            // A padded union's row share, for what it saves
+            private readonly Dictionary<Relation, double> _unionShares = new Dictionary<Relation, double>(ReferenceEqualityComparer.Instance);
+            private readonly Dictionary<Relation, double> _readShares = new Dictionary<Relation, double>(ReferenceEqualityComparer.Instance);
             // Stands for a sink's key fetch, one per write
             private readonly Dictionary<Relation, Relation> _keyFetches = new Dictionary<Relation, Relation>(ReferenceEqualityComparer.Instance);
             // The relation a stand-in fetch sits on
@@ -102,10 +108,14 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 _referenced = scan.Referenced;
                 _exactRoots = scan.Exact;
                 _rootState = new int[relations.Count];
+                _nulls = new NullColumns(relations);
             }
 
             // Every origin made, in plan order
             public List<Origin> All { get; } = new List<Origin>();
+
+            // Columns each union with null inputs passes on as references
+            public Dictionary<Relation, List<int>> Unions { get; } = new Dictionary<Relation, List<int>>(ReferenceEqualityComparer.Instance);
 
             // Why the plan cannot be rewritten safely, if so
             public string? Mismatch { get; private set; }
@@ -158,6 +168,12 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 return _shares.TryGetValue(relation, out var share) ? share : 1;
             }
 
+            // The share readers pay for, never below the share that saves
+            private double ReadShare(Relation relation)
+            {
+                return _readShares.TryGetValue(relation, out var share) ? share : Share(relation);
+            }
+
             // Read here: a deferred column is fetched in front
             private Origin? Read(Origin? origin, Relation reader, int position, double share)
             {
@@ -175,7 +191,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             // Every column of the input is read by the reader
             private void Read(Origin?[] origins, Relation reader, Relation input)
             {
-                double share = Share(input);
+                double share = ReadShare(input);
                 var seen = new HashSet<Origin>(ReferenceEqualityComparer.Instance);
                 for (int i = 0; i < origins.Length; i++)
                 {
@@ -218,7 +234,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             }
 
             // The input keeps one copy of every column carried past it
-            private static void Stored(Origin?[] origins, double share, Relation input, Origin?[] before)
+            private void Stored(Origin?[] origins, double share, Relation input, Origin?[] before)
             {
                 for (int i = 0; i < origins.Length; i++)
                 {
@@ -227,6 +243,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     if (ReferenceEquals(origins[i], before[i]))
                     {
                         origins[i]?.Sites.TryAdd(input, share);
+                        // A null reference takes its 8 bytes too
+                        origins[i]?.Held.TryAdd(input, ReadShare(input is WriteRelation write ? write.Input : input));
                     }
                 }
             }
@@ -316,12 +334,17 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 var inputs = _inputs[_inputs.Count - 1];
                 _inputs.RemoveAt(_inputs.Count - 1);
                 _origins[relation] = origins;
-                _shares[relation] = ShareOf(relation, inputs);
+                _shares[relation] = ShareOf(relation, inputs, Share);
+                double readShare = ShareOf(relation, inputs, ReadShare);
+                if (readShare != _shares[relation])
+                {
+                    _readShares[relation] = readShare;
+                }
                 return relation;
             }
 
             // A scatter sends each row to one of its targets
-            private double ShareOf(Relation relation, List<Relation> inputs)
+            private double ShareOf(Relation relation, List<Relation> inputs, Func<Relation, double> share)
             {
                 if (relation is StandardOutputExchangeReferenceRelation output && output.RelationId >= 0 && output.RelationId < _relations.Count)
                 {
@@ -331,13 +354,13 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         // A target without partitions of its own gets every row
                         int partitions = exchange.PartitionCount ?? exchange.Targets.Count;
                         int mine = output.TargetId >= 0 && output.TargetId < exchange.Targets.Count ? exchange.Targets[output.TargetId].PartitionIds.Count : 0;
-                        return Share(target) * (mine == 0 || partitions <= 0 ? 1 : Math.Min(1, (double)mine / partitions));
+                        return share(target) * (mine == 0 || partitions <= 0 ? 1 : Math.Min(1, (double)mine / partitions));
                     }
-                    return Share(target);
+                    return share(target);
                 }
                 if (relation is ReferenceRelation reference && reference.RelationId >= 0 && reference.RelationId < _relations.Count)
                 {
-                    return Share(_relations[reference.RelationId]);
+                    return share(_relations[reference.RelationId]);
                 }
                 if (inputs.Count == 0)
                 {
@@ -346,10 +369,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 if (relation is SetRelation set && set.Operation == SetOperation.UnionAll)
                 {
                     // The partitions come together again
-                    return Math.Min(1, inputs.Sum(Share));
+                    return share == Share && _unionShares.TryGetValue(set, out var padded) ? padded : Math.Min(1, inputs.Sum(share));
                 }
                 // A join's rows follow its smallest input's part
-                return inputs.Min(Share);
+                return inputs.Min(share);
             }
 
             // Any other relation reads whole rows from every input
@@ -526,7 +549,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 }
                 else
                 {
-                    Read(origins, need, reader, Share(input));
+                    Read(origins, need, reader, ReadShare(input));
                 }
             }
 
@@ -635,13 +658,14 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         if (group.Rows || group.Read.Contains(origin))
                         {
                             // Read by a condition of the group, fetched under this input
-                            var read = Read(origin, SideFetch(relation), i, share);
+                            var read = Read(origin, SideFetch(relation), i, ReadShare(relation));
                             after.TryAdd(origin, read);
                         }
                         else
                         {
                             // A group keeps each input once, whatever its joins
                             origin.Sites.TryAdd(relation, share);
+                            origin.Held.TryAdd(relation, ReadShare(relation));
                             after.TryAdd(origin, origin);
                         }
                     }
@@ -742,13 +766,37 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 }
                 if (!same)
                 {
+                    var carried = Carried(set);
+                    if (carried == null)
+                    {
+                        foreach (var input in set.Inputs)
+                        {
+                            Read(_origins[input], set, input);
+                        }
+                        return Emitted(set, Fresh(set, set.Inputs[0].OutputLength));
+                    }
+                    // Every other column is read in the input that has it
+                    var need = new bool[carried.Length];
+                    for (int i = 0; i < need.Length; i++)
+                    {
+                        need[i] = carried[i] == null;
+                    }
                     foreach (var input in set.Inputs)
                     {
-                        Read(_origins[input], set, input);
+                        Read(_origins[input], need, set, ReadShare(input));
                     }
-                    return Emitted(set, Fresh(set, set.Inputs[0].OutputLength));
+                    for (int i = 0; i < carried.Length; i++)
+                    {
+                        if (carried[i] == null && _loopDepth == 0)
+                        {
+                            carried[i] = Make(set, i, false, Cost.UnknownWidth);
+                        }
+                    }
+                    return Emitted(set, carried);
                 }
                 var origins = Of(set.Inputs[0]);
+                // Every input has the same host columns, all of them pass
+                Unions[set] = Enumerable.Range(0, origins.Length).Where(x => origins[x] != null && origins[x]!.Host).ToList();
                 for (int i = 0; i < origins.Length; i++)
                 {
                     // Values of several inputs are new values here
@@ -758,6 +806,96 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     }
                 }
                 return Emitted(set, origins);
+            }
+
+            // Host columns that pass a union whose inputs differ, see Pad
+            private Origin?[]? Carried(SetRelation set)
+            {
+                int length = _origins[set.Inputs[0]].Length;
+                var nulls = new bool[set.Inputs.Count][];
+                for (int i = 0; i < set.Inputs.Count; i++)
+                {
+                    nulls[i] = _nulls.Of(set.Inputs[i]);
+                    if (_origins[set.Inputs[i]].Length != length || nulls[i].Length != length)
+                    {
+                        return null;
+                    }
+                }
+                var carried = new Origin?[length];
+                for (int c = 0; c < length && !OwnStoresOnlyForTests; c++)
+                {
+                    bool kept = true;
+                    foreach (var input in set.Inputs)
+                    {
+                        var origin = _origins[input][c];
+                        if (origin != null && origin.Host)
+                        {
+                            // Two stored columns meeting here both give values
+                            kept &= carried[c] == null || ReferenceEquals(carried[c], origin);
+                            carried[c] = origin;
+                        }
+                    }
+                    for (int i = 0; i < set.Inputs.Count && kept && carried[c] != null; i++)
+                    {
+                        kept = ReferenceEquals(_origins[set.Inputs[i]][c], carried[c]) || nulls[i][c];
+                    }
+                    if (!kept)
+                    {
+                        carried[c] = null;
+                    }
+                }
+                // An input with a host's reference has all its columns here:
+                // its reference would read a stored value for a null
+                bool changed = true;
+                while (changed)
+                {
+                    changed = false;
+                    foreach (var input in set.Inputs)
+                    {
+                        var origins = _origins[input];
+                        var has = new HashSet<Relation>(ReferenceEqualityComparer.Instance);
+                        for (int c = 0; c < length; c++)
+                        {
+                            if (carried[c] != null && ReferenceEquals(origins[c], carried[c]))
+                            {
+                                has.Add(carried[c]!.Producer);
+                            }
+                        }
+                        for (int c = 0; c < length; c++)
+                        {
+                            if (carried[c] != null && !ReferenceEquals(origins[c], carried[c]) && has.Contains(carried[c]!.Producer))
+                            {
+                                carried[c] = null;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                double share = 1;
+                bool any = false;
+                for (int c = 0; c < length; c++)
+                {
+                    if (carried[c] == null)
+                    {
+                        continue;
+                    }
+                    any = true;
+                    // Rows of an input without the column are not its rows
+                    double rows = 0;
+                    foreach (var input in set.Inputs)
+                    {
+                        rows += ReferenceEquals(_origins[input][c], carried[c]) ? Share(input) : 0;
+                    }
+                    share = Math.Min(share, rows);
+                }
+                if (!any)
+                {
+                    return null;
+                }
+                _unionShares[set] = share;
+                // The rewrite passes on these columns and no others
+                Unions[set] = Enumerable.Range(0, length).Where(x => carried[x] != null).ToList();
+                return carried;
             }
 
             // The inputs carry the same host columns at the same places
@@ -804,7 +942,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         _keyFetches.Add(write, keyFetch);
                         _standsFor.Add(keyFetch, write.Input);
                     }
-                    Read(origins, need, keyFetch, Share(write.Input));
+                    Read(origins, need, keyFetch, ReadShare(write.Input));
                     // The sink keeps its rows and reads the rest at upload
                     Stored(origins, Share(write.Input), write, before);
                 }
@@ -944,6 +1082,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     report.MidPlan.Add(candidate);
                 }
             }
+            foreach (var (union, columns) in analysis.Unions)
+            {
+                report.Unions.Add(union, columns);
+            }
             return report;
         }
 
@@ -991,18 +1133,24 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             // Without keys the heap is an added copy.
             // A keyed host keeps a reference and hash, and verifies.
             double identity = addsCopy ? Heap(columns) : Cost.Reference + Cost.Hash + Cost.Verification + KeptToo(own, columns);
-            return columns.Sum(x => x.Width * x.Copies) - Cost.Reference * Sites(columns).Values.Sum() - identity - Cost.Fetch * Readers(columns).Values.Sum();
+            return columns.Sum(x => x.Width * x.Copies) - Cost.Reference * Places(columns.SelectMany(x => x.Held)).Values.Sum() - identity - Cost.Fetch * Readers(columns).Values.Sum();
         }
 
         // Every place that keeps a copy of one of the columns
         private static Dictionary<Relation, double> Sites(List<Origin> columns)
         {
-            var sites = new Dictionary<Relation, double>(ReferenceEqualityComparer.Instance);
-            foreach (var (site, share) in columns.SelectMany(x => x.Sites))
+            return Places(columns.SelectMany(x => x.Sites));
+        }
+
+        // Each place once, by its largest share
+        private static Dictionary<Relation, double> Places(IEnumerable<KeyValuePair<Relation, double>> shares)
+        {
+            var places = new Dictionary<Relation, double>(ReferenceEqualityComparer.Instance);
+            foreach (var (place, share) in shares)
             {
-                sites[site] = sites.TryGetValue(site, out var before) ? Math.Max(before, share) : share;
+                places[place] = places.TryGetValue(place, out var before) ? Math.Max(before, share) : share;
             }
-            return sites;
+            return places;
         }
 
         // Heap bytes per row, a column sent twice counts once
@@ -1022,15 +1170,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         // Each place that reads a column back, by row share
         private static Dictionary<Relation, double> Readers(List<Origin> columns)
         {
-            var readers = new Dictionary<Relation, double>(ReferenceEqualityComparer.Instance);
-            foreach (var column in columns)
-            {
-                foreach (var (reader, share) in column.Readers)
-                {
-                    readers[reader] = readers.TryGetValue(reader, out var before) ? Math.Max(before, share) : share;
-                }
-            }
-            return readers;
+            return Places(columns.SelectMany(x => x.Readers));
         }
     }
 }

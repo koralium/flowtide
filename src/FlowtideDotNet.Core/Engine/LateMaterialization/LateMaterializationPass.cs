@@ -396,6 +396,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         private readonly Dictionary<Relation, List<int>>? _selection;
         // Relations that get a store of their own, with the positions to store
         private readonly Dictionary<Relation, List<int>>? _own;
+        // What each union may pass on, null for all it can
+        private readonly Dictionary<Relation, List<int>>? _unions;
         private readonly Dictionary<Relation, Layout> _layouts = new Dictionary<Relation, Layout>(ReferenceEqualityComparer.Instance);
         // 0 not visited, 1 being visited, 2 done
         private readonly int[] _rootState;
@@ -404,10 +406,61 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         private int _loopDepth;
         private bool _underNormalization;
         private int _stores;
+        // Stores a source or a normalization holds
+        private readonly HashSet<string> _hosted = new HashSet<string>(StringComparer.Ordinal);
+        // Null columns of every union's inputs, read before the plan changes
+        private readonly Dictionary<Relation, bool[][]> _unionNulls = new Dictionary<Relation, bool[][]>(ReferenceEqualityComparer.Instance);
 
-        private LateMaterializationPass(List<Relation> relations, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, ReferenceScan scan, Dictionary<Relation, List<int>>? selection, Dictionary<Relation, List<int>>? own)
+        private sealed class UnionNullScan : OptimizerBaseVisitor
+        {
+            private readonly NullColumns _nulls;
+            private readonly List<Relation> _relations;
+            private readonly Dictionary<Relation, bool[][]> _found;
+            private readonly HashSet<int> _visited = new HashSet<int>();
+
+            public UnionNullScan(List<Relation> relations, Dictionary<Relation, bool[][]> found)
+            {
+                _nulls = new NullColumns(relations);
+                _relations = relations;
+                _found = found;
+            }
+
+            // A numbered relation is scanned before the relations that read it
+            public void Root(int index)
+            {
+                if (index >= 0 && index < _relations.Count && _visited.Add(index))
+                {
+                    Visit(_relations[index], null!);
+                }
+            }
+
+            public override Relation VisitReferenceRelation(ReferenceRelation referenceRelation, object state)
+            {
+                Root(referenceRelation.RelationId);
+                return base.VisitReferenceRelation(referenceRelation, state);
+            }
+
+            public override Relation VisitSetRelation(SetRelation setRelation, object state)
+            {
+                // Inputs first: their answers are found before the depth limit
+                var result = base.VisitSetRelation(setRelation, state);
+                if (setRelation.Operation == SetOperation.UnionAll && !_found.ContainsKey(setRelation))
+                {
+                    var nulls = new bool[setRelation.Inputs.Count][];
+                    for (int i = 0; i < nulls.Length; i++)
+                    {
+                        nulls[i] = _nulls.Of(setRelation.Inputs[i]);
+                    }
+                    _found.Add(setRelation, nulls);
+                }
+                return result;
+            }
+        }
+
+        private LateMaterializationPass(List<Relation> relations, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, ReferenceScan scan, Dictionary<Relation, List<int>>? selection, Dictionary<Relation, List<int>>? own, Dictionary<Relation, List<int>>? unions)
         {
             _selection = selection;
+            _unions = unions;
             _own = own;
             _relations = relations;
             _connectorManager = connectorManager;
@@ -419,7 +472,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         }
 
         // Rewrites the plan in place, returns the number of stores placed
-        public static int Run(Plan plan, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, Dictionary<Relation, List<int>>? selection = null, Dictionary<Relation, List<int>>? own = null)
+        public static int Run(Plan plan, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, Dictionary<Relation, List<int>>? selection = null, Dictionary<Relation, List<int>>? own = null, Dictionary<Relation, List<int>>? unions = null)
         {
             if (RowStoreHostCollector.UsesRowStores(plan.Relations))
             {
@@ -436,7 +489,12 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 // Rewritten in place, a shared relation would be rewritten twice
                 return 0;
             }
-            var pass = new LateMaterializationPass(plan.Relations, connectorManager, functions, parallelism, scan, selection, own);
+            var pass = new LateMaterializationPass(plan.Relations, connectorManager, functions, parallelism, scan, selection, own, unions);
+            var nullScan = new UnionNullScan(plan.Relations, pass._unionNulls);
+            for (int i = 0; i < plan.Relations.Count; i++)
+            {
+                nullScan.Root(i);
+            }
             for (int i = 0; i < plan.Relations.Count; i++)
             {
                 pass.Root(i);
@@ -711,6 +769,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             }
             var name = $"lm{_stores}_{table}";
             _stores++;
+            _hosted.Add(name);
             var slots = new Slot[length];
             int kept = 0;
             for (int i = 0; i < length; i++)
@@ -1093,7 +1152,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             }
             if (!same && state != null)
             {
-                same = Align(setRelation);
+                same = Align(setRelation) || Pad(setRelation);
             }
             // Values wanted above: each input fetches, partitions stay parallel
             if (!same || state == null)
@@ -1166,6 +1225,178 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 }
             }
             return true;
+        }
+
+        // An input without a hosted store's columns gives a null reference
+        private bool Pad(SetRelation setRelation)
+        {
+            if (!_unionNulls.TryGetValue(setRelation, out var nulls))
+            {
+                return false;
+            }
+            // The analysis decided what passes, the cost was counted for that
+            List<int>? decided = null;
+            if (_unions != null && !_unions.TryGetValue(setRelation, out decided))
+            {
+                return false;
+            }
+            int count = setRelation.Inputs.Count;
+            var slots = new Slot[count][];
+            for (int i = 0; i < count; i++)
+            {
+                slots[i] = SlotsOf(setRelation.Inputs[i]);
+                if (slots[i].Length != nulls[i].Length || slots[i].Length != slots[0].Length)
+                {
+                    return false;
+                }
+            }
+            int columns = slots[0].Length;
+            // A store of its own is read before the union
+            var hosted = new bool[count][];
+            for (int i = 0; i < count; i++)
+            {
+                hosted[i] = new bool[columns];
+                for (int c = 0; c < columns; c++)
+                {
+                    hosted[i][c] = slots[i][c].Store != null && _hosted.Contains(slots[i][c].Store!);
+                }
+            }
+            // The stored column each position keeps, null for a value
+            var wanted = new Slot?[columns];
+            for (int c = 0; c < columns; c++)
+            {
+                bool kept = true;
+                for (int i = 0; i < count; i++)
+                {
+                    var slot = slots[i][c];
+                    if (hosted[i][c])
+                    {
+                        // Two stored columns meeting here both give values
+                        kept &= wanted[c] == null || (wanted[c]!.Value.Store == slot.Store && wanted[c]!.Value.Stored == slot.Stored);
+                        wanted[c] ??= slot;
+                    }
+                }
+                for (int i = 0; i < count && kept && wanted[c] != null; i++)
+                {
+                    kept = hosted[i][c] || nulls[i][c];
+                }
+                if (!kept || (decided != null && !decided.Contains(c)))
+                {
+                    wanted[c] = null;
+                }
+            }
+            // An input with a store's reference has all its columns here:
+            // its reference would read a stored value for a null
+            bool changed = true;
+            while (changed)
+            {
+                changed = false;
+                for (int i = 0; i < count; i++)
+                {
+                    var has = new HashSet<string>(StringComparer.Ordinal);
+                    for (int c = 0; c < columns; c++)
+                    {
+                        if (wanted[c] != null && hosted[i][c])
+                        {
+                            has.Add(wanted[c]!.Value.Store!);
+                        }
+                    }
+                    for (int c = 0; c < columns; c++)
+                    {
+                        if (wanted[c] != null && !hosted[i][c] && has.Contains(wanted[c]!.Value.Store!))
+                        {
+                            wanted[c] = null;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if (!wanted.Any(x => x != null))
+            {
+                return false;
+            }
+            // Columns share a reference column when every input agrees
+            var target = new Slot[columns];
+            var placed = new Dictionary<string, int>(StringComparer.Ordinal);
+            int length = 0;
+            for (int c = 0; c < columns; c++)
+            {
+                if (wanted[c] == null)
+                {
+                    target[c] = new Slot(length++);
+                    continue;
+                }
+                var key = new System.Text.StringBuilder(wanted[c]!.Value.Store);
+                for (int i = 0; i < count; i++)
+                {
+                    key.Append('|').Append(hosted[i][c] ? slots[i][c].Position : -1);
+                }
+                if (!placed.TryGetValue(key.ToString(), out var position))
+                {
+                    position = length++;
+                    placed.Add(key.ToString(), position);
+                }
+                target[c] = new Slot(position, wanted[c]!.Value.Store!, wanted[c]!.Value.Stored);
+            }
+            for (int i = 0; i < count; i++)
+            {
+                var need = new bool[columns];
+                bool fetch = false;
+                for (int c = 0; c < columns; c++)
+                {
+                    // A null column under a reference is not read
+                    need[c] = slots[i][c].Store != null && target[c].Store == null;
+                    fetch |= need[c];
+                }
+                var input = fetch ? Fetch(setRelation.Inputs[i], need) : setRelation.Inputs[i];
+                var here = SlotsOf(input);
+                int inputLength = input.OutputLength;
+                var emit = new int[length];
+                Array.Fill(emit, -1);
+                var expressions = new List<Expression>();
+                for (int c = 0; c < columns; c++)
+                {
+                    int position = target[c].Position;
+                    if (target[c].Store == null || hosted[i][c])
+                    {
+                        emit[position] = here[c].Position;
+                    }
+                    else if (emit[position] < 0)
+                    {
+                        // No row of the store here, its columns are null
+                        emit[position] = inputLength + expressions.Count;
+                        expressions.Add(new NullLiteral());
+                    }
+                }
+                bool asIs = expressions.Count == 0 && inputLength == length;
+                for (int p = 0; p < length && asIs; p++)
+                {
+                    asIs = emit[p] == p;
+                }
+                if (!asIs)
+                {
+                    input = new ProjectRelation() { Input = input, Expressions = expressions, Emit = emit.ToList() };
+                }
+                Register(input, target, length);
+                setRelation.Inputs[i] = input;
+            }
+            return true;
+        }
+
+        // A relation's slots, plain values when it has no layout
+        private Slot[] SlotsOf(Relation relation)
+        {
+            var layout = Of(relation);
+            if (layout != null)
+            {
+                return layout.Slots;
+            }
+            var slots = new Slot[relation.OutputLength];
+            for (int i = 0; i < slots.Length; i++)
+            {
+                slots[i] = new Slot(i);
+            }
+            return slots;
         }
 
         private static bool Same(Layout? first, Layout? other)

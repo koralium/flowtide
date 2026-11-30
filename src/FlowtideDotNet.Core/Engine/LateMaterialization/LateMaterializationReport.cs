@@ -56,6 +56,9 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         // Why the whole plan was left alone, if it was
         public string Skipped { get; private set; } = "";
 
+        // Columns each union with null inputs passes on as references
+        public Dictionary<Relation, List<int>> Unions { get; } = new Dictionary<Relation, List<int>>(ReferenceEqualityComparer.Instance);
+
         // Leaves the whole plan alone, no host is admitted
         public void Skip(string reason)
         {
