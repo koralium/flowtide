@@ -101,6 +101,8 @@ A row store is a file of pages that rows are added to. A row gets a reference, a
 
 Operators that only pass columns on, such as joins, the exchanges that split and spread rows, and filters on other columns, pass the references on untouched. An operator that reads a stored column gets it read back in front of it.
 
+A `UNION ALL` passes a reference on when every input carries the same stored columns. An input that has null in those columns, such as helper rows added to a wide table, also passes: it gives a null reference, which reads back as null in every stored column. A column that has other values in another input is read back before the union.
+
 ## What to watch
 
 When a stream in `Auto` or `Placebo` on Reservoir storage has a place for a row store, it writes one line to the log when it starts, under `FlowtideDotNet.Core.LateMaterialization`, with what it decided: how many row stores it placed, and per source table the number of columns, the estimated saving and, when a store was declined, the reason. For row stores of their own the line only says how many of the possible places got one.
