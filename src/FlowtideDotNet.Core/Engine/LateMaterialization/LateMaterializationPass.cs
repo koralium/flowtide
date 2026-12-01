@@ -1595,7 +1595,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             public Read? Parent;
             public int ParentStored;
             public required string Store;
-            public List<int> Columns = new List<int>();
+            public readonly List<int> Columns = new List<int>();
         }
 
         // Reads stored columns back, all when need is null
