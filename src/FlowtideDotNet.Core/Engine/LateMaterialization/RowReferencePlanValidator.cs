@@ -168,6 +168,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         private string?[] StoreColumns(StoreDataColumnsRelation store)
         {
             var input = Input(store.Input);
+            if (store.RowStore == null)
+            {
+                throw new InvalidOperationException("A store data columns relation has no row store. The stream builder places one or takes the relation out; a plan built by hand names the store and its columns.");
+            }
             if (store.EmitSet)
             {
                 throw new InvalidOperationException($"Row store '{store.RowStore.Name}' has an emit, a store of its own sends its kept columns and the reference.");

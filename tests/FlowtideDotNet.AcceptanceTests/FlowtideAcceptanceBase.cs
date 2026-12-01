@@ -319,6 +319,11 @@ namespace FlowtideDotNet.AcceptanceTests
             flowtideTestStream.DeleteOrder(order);
         }
 
+        public void DeleteProject(Project project)
+        {
+            flowtideTestStream.DeleteProject(project);
+        }
+
         public void AddOrUpdateGraphNode(Entities.GraphNode graphNode)
         {
             flowtideTestStream.AddOrUpdateGraphNode(graphNode);

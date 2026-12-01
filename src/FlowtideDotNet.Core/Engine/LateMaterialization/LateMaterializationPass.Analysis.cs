@@ -309,6 +309,9 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     case ProjectRelation project:
                         origins = ProjectOrigins(project);
                         break;
+                    case StoreDataColumnsRelation place when place.RowStore == null:
+                        origins = PlaceOrigins(place);
+                        break;
                     case MergeJoinRelation join:
                         origins = JoinOrigins(join);
                         break;
@@ -567,6 +570,30 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 origins = Of(filter.Input);
                 Read(origins, Needed(origins.Length, [filter.Condition]), filter, false, filter.Input);
                 return Emitted(filter, origins);
+            }
+
+            // A place by hand: a store of its own goes here.
+            // It takes values, so its columns start anew at this point.
+            private Origin?[] PlaceOrigins(StoreDataColumnsRelation place)
+            {
+                Visit(place.Input, null!);
+                var widths = _origins[place.Input].Select(x => x?.Width ?? Cost.UnknownWidth).ToArray();
+                Read(_origins[place.Input], place, place.Input);
+                var origins = new Origin?[widths.Length];
+                for (int i = 0; i < origins.Length && _loopDepth == 0; i++)
+                {
+                    origins[i] = Make(place, i, false, widths[i]);
+                }
+                origins = Emitted(place, origins);
+                for (int i = 0; i < origins.Length; i++)
+                {
+                    // An origin's position is its place in the output
+                    if (origins[i] != null && origins[i]!.Position != i)
+                    {
+                        origins[i] = Make(place, i, false, origins[i]!.Width);
+                    }
+                }
+                return origins;
             }
 
             private Origin?[] ProjectOrigins(ProjectRelation project)
@@ -1065,8 +1092,9 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         }
                     }
                 }
-                // ForceOn asks for every place, whatever it saves
-                if (saving >= Cost.Threshold || everyPlace)
+                // ForceOn asks for every place, a place by hand for itself
+                bool asked = everyPlace || producer.Key is StoreDataColumnsRelation;
+                if (saving >= Cost.Threshold || asked)
                 {
                     var candidate = new MidPlanCandidate()
                     {
@@ -1078,7 +1106,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         Cost = cost
                     };
                     // With every column stored the rewrite places nothing
-                    candidate.Admitted = positions.Count > 0 && positions.Count < output.Length && analysis.Mismatch == null && (candidate.Net >= Cost.Threshold || everyPlace);
+                    candidate.Admitted = positions.Count > 0 && positions.Count < output.Length && analysis.Mismatch == null && (candidate.Net >= Cost.Threshold || asked);
                     report.MidPlan.Add(candidate);
                 }
             }

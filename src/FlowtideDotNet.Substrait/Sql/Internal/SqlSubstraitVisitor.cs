@@ -200,6 +200,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
             Debug.Assert(relationData != null);
 
             bool isBuffered = false;
+            bool isRowStore = false;
             bool isDistributed = false;
             Expressions.FieldReference? scatterField = default;
             int? partitionCount = default;
@@ -217,6 +218,14 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                             if (string.Equals(val, bool.TrueString, StringComparison.OrdinalIgnoreCase))
                             {
                                 isBuffered = true;
+                            }
+                        }
+                        else if (upperName == SqlTextResources.RowStore)
+                        {
+                            var val = kvOption.Value.ToSql();
+                            if (string.Equals(val, bool.TrueString, StringComparison.OrdinalIgnoreCase))
+                            {
+                                isRowStore = true;
                             }
                         }
                         else if (upperName == SqlTextResources.Distributed)
@@ -272,9 +281,22 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
             
             var viewName = createView.Name.ToSql();
 
+            if (isRowStore && isDistributed)
+            {
+                // An exchange gives its readers values, not references
+                throw new SubstraitParseException("ROW_STORE cannot be combined with DISTRIBUTED. Put ROW_STORE on a view that reads one partition of the distributed view.");
+            }
             if (isBuffered)
             {
                 relation = new BufferRelation()
+                {
+                    Input = relation
+                };
+            }
+            if (isRowStore)
+            {
+                // The planner places a row store here, behind the buffer
+                relation = new StoreDataColumnsRelation()
                 {
                     Input = relation
                 };

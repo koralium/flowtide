@@ -38,3 +38,26 @@ SELECT
     CASE WHEN orderdate < gettimestamp() THEN true ELSE false END as active
 FROM orders;
 ```
+
+## Row store view
+
+A view can be marked as a place for a [row store](../internal/latematerialization.md):
+
+```sql
+CREATE VIEW account_lookup WITH (ROW_STORE = true) AS
+SELECT a.AccountKey, a.AccountName, g.GroupName
+FROM accounts a
+LEFT JOIN account_groups g ON g.GroupKey = a.GroupKey;
+```
+
+The rows of the view are then stored once, right behind the view, and the operators after it hold a reference of 8 bytes in their place. This is useful for a lookup that is joined to a large table: every joined row carries one reference in place of the lookup's columns.
+
+The store takes the view's columns as values and the stream chooses which of them go into it. A column that is read right after the view, such as the key of the next join or a column in a filter, stays as it is. The values are read back where they are needed.
+
+A stream places the store on its own when its estimate says it saves enough. The option places it whatever the estimate says, which helps where the estimate cannot know that the lookup is repeated many times. It has no effect when late materialization is `Off` or `Placebo`, or, in `Auto`, when the stream's storage or cache cannot hold row stores. `ForceOn`, which is for testing, places the store anyway and fails the build when the cache is too small.
+
+Use it for a view whose wide columns are computed or come from several tables. A view that only passes one wide table on is better left without the option: the table's source can hold the store itself, which saves more.
+
+`ROW_STORE` can be combined with `BUFFERED`; the store then sits behind the buffer. It cannot be combined with `DISTRIBUTED`: put it on a view that reads one partition of the distributed view.
+
+The option places nothing when the view's reader takes whole rows right away, since there is then nothing to save between the view and its reader. That is so for a `UNION ALL`, an aggregate, a subquery or a recursive query that reads the view directly. Put the option on the view that is joined instead.

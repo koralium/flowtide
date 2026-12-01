@@ -338,6 +338,11 @@ namespace FlowtideDotNet.Core.Lineage.Internal
 
         public override LineageVisitorResult VisitStoreDataColumnsRelation(StoreDataColumnsRelation storeDataColumnsRelation, LineageVisitorState state)
         {
+            if (storeDataColumnsRelation.RowStore == null)
+            {
+                // A place without a store gives its input's columns
+                return Visit(RowStorePlaces.Without(storeDataColumnsRelation, storeDataColumnsRelation.Input), state);
+            }
             if (state.DirectFieldReference.ReferenceSegment is StructReferenceSegment structReferenceSegment)
             {
                 return VisitRowStoreHostOutput(storeDataColumnsRelation, storeDataColumnsRelation.RowStore, structReferenceSegment.Field, state);

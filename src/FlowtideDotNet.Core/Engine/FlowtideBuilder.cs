@@ -374,6 +374,34 @@ namespace FlowtideDotNet.Core.Engine
         }
 
         // Roles are state layouts the plan's text does not show
+        // The plan's hash when no place gets a store
+        private string? HashWithoutPlaces()
+        {
+            Debug.Assert(_plan != null);
+            // Most plans have no place and are not copied
+            if (!_planSerializes || !LateMaterialization.RowStorePlaces.Any(_plan.Relations))
+            {
+                return null;
+            }
+            var plan = _plan;
+            try
+            {
+                var copy = new SubstraitDeserializer().Deserialize(SubstraitSerializer.Serialize(plan));
+                LateMaterialization.RowStorePlaces.Remove(copy.Relations);
+                _plan = copy;
+                return ComputePlanHash();
+            }
+            catch (Exception)
+            {
+                // A plan that does not read back keeps its hash
+                return null;
+            }
+            finally
+            {
+                _plan = plan;
+            }
+        }
+
         private string ComputePlanHash(string roles = "")
         {
             Debug.Assert(_plan != null, "Plan should not be null.");
@@ -441,6 +469,8 @@ namespace FlowtideDotNet.Core.Engine
 
             _planSerializes = true;
             var hash = ComputePlanHash();
+            // A place that gets no store must not change the version
+            hash = HashWithoutPlaces() ?? hash;
 
             // Modify plan
             if (_connectorManager != null)
@@ -497,6 +527,8 @@ namespace FlowtideDotNet.Core.Engine
                     LateMaterialization.LateMaterializationPass.Run(_plan, _connectorManager, _functionsRegister, _parallelism, report.Selection(), report.OwnStores(), report.Unions);
                 }
             }
+            // A place for a store that got none is taken out
+            LateMaterialization.RowStorePlaces.Remove(_plan.Relations);
             if (LateMaterialization.RowStoreHostCollector.UsesRowStores(_plan.Relations))
             {
                 // The version follows the final plan and its sinks' roles

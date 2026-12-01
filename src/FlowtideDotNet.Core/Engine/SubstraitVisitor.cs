@@ -788,6 +788,10 @@ namespace FlowtideDotNet.Core.Engine
 
         public override IStreamVertex VisitStoreDataColumnsRelation(StoreDataColumnsRelation storeDataColumnsRelation, ITargetBlock<IStreamEvent>? state)
         {
+            if (storeDataColumnsRelation.RowStore == null)
+            {
+                throw new InvalidOperationException("A store data columns relation has no row store, the stream builder should have placed one or taken the relation out.");
+            }
             var id = _operatorId++;
             var op = new StoreDataColumnsOperator(storeDataColumnsRelation, DefaultBlockOptions);
             if (state != null)
