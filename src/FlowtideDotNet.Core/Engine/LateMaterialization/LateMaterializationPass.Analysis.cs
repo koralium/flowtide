@@ -39,6 +39,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             public const int Verification = 8;
             // A store must save this much to be placed
             public const int Threshold = 128;
+            // Copies counted for a row joined to a growing table
+            public const int Repeat = 1024;
         }
 
         // Where a column's values come from, counted along every path
@@ -73,6 +75,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             private readonly Dictionary<Relation, double> _shares = new Dictionary<Relation, double>(ReferenceEqualityComparer.Instance);
             private readonly int[] _rootState;
             private readonly NullColumns _nulls;
+            // Per relation: its growth with the tables marked as fast growing
+            private readonly Dictionary<Relation, Growth> _growth = new Dictionary<Relation, Growth>(ReferenceEqualityComparer.Instance);
+            // Per union: the columns its inputs repeat where they give them
+            private readonly Dictionary<Relation, HashSet<Origin>> _unionRepeated = new Dictionary<Relation, HashSet<Origin>>(ReferenceEqualityComparer.Instance);
             // A padded union's row share, for what it saves
             private readonly Dictionary<Relation, double> _unionShares = new Dictionary<Relation, double>(ReferenceEqualityComparer.Instance);
             private readonly Dictionary<Relation, double> _readShares = new Dictionary<Relation, double>(ReferenceEqualityComparer.Instance);
@@ -113,6 +119,9 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
 
             // Every origin made, in plan order
             public List<Origin> All { get; } = new List<Origin>();
+
+            // Tables the plan marks as fast growing
+            public SortedSet<string> Growing { get; } = new SortedSet<string>(StringComparer.Ordinal);
 
             // Places by hand, and how many hosts' references pass
             public Dictionary<Relation, int> Places { get; } = new Dictionary<Relation, int>(ReferenceEqualityComparer.Instance);
@@ -180,13 +189,20 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 return _readShares.TryGetValue(relation, out var share) ? share : Share(relation);
             }
 
+            // A row that stays is repeated in rows that grow
+            private double Repeat(Origin origin, Relation rows)
+            {
+                return GrowthOf(rows).Repeated.Contains(origin) ? Cost.Repeat : 1;
+            }
+
             // Read here: a deferred column is fetched in front
-            private Origin? Read(Origin? origin, Relation reader, int position, double share)
+            private Origin? Read(Origin? origin, Relation reader, int position, Relation input)
             {
                 if (origin == null)
                 {
                     return null;
                 }
+                double share = ReadShare(input) * Repeat(origin, input);
                 // Counted for every origin, a store of its own pays fetches too
                 origin.Readers[reader] = origin.Readers.TryGetValue(reader, out var before) ? before + share : share;
                 // A stand-in is no place in the plan, its input is
@@ -197,7 +213,6 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             // Every column of the input is read by the reader
             private void Read(Origin?[] origins, Relation reader, Relation input)
             {
-                double share = ReadShare(input);
                 var seen = new HashSet<Origin>(ReferenceEqualityComparer.Instance);
                 for (int i = 0; i < origins.Length; i++)
                 {
@@ -208,11 +223,11 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         origins[i] = Make(_standsFor.TryGetValue(reader, out var place) ? place : reader, i, false, origin.Width);
                         continue;
                     }
-                    origins[i] = Read(origin, reader, i, share);
+                    origins[i] = Read(origin, reader, i, input);
                 }
             }
 
-            private void Read(Origin?[] origins, bool[] need, Relation reader, double share)
+            private void Read(Origin?[] origins, bool[] need, Relation reader, Relation input)
             {
                 var read = new Dictionary<Origin, Origin?>(ReferenceEqualityComparer.Instance);
                 for (int i = 0; i < origins.Length; i++)
@@ -224,7 +239,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     }
                     if (!read.TryGetValue(origin, out var after))
                     {
-                        after = Read(origin, reader, i, share);
+                        after = Read(origin, reader, i, input);
                         read.Add(origin, after);
                     }
                     origins[i] = after;
@@ -248,9 +263,16 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     // A second name of a column is the same copy.
                     if (ReferenceEquals(origins[i], before[i]))
                     {
-                        origins[i]?.Sites.TryAdd(input, share);
+                        if (origins[i] == null)
+                        {
+                            continue;
+                        }
+                        // The rows a sink keeps are its input's
+                        var rows = input is WriteRelation write ? write.Input : input;
+                        double repeat = Repeat(origins[i]!, rows);
+                        origins[i]!.Sites.TryAdd(input, share * repeat);
                         // A null reference takes its 8 bytes too
-                        origins[i]?.Held.TryAdd(input, ReadShare(input is WriteRelation write ? write.Input : input));
+                        origins[i]!.Held.TryAdd(input, ReadShare(rows) * repeat);
                     }
                 }
             }
@@ -343,6 +365,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 var inputs = _inputs[_inputs.Count - 1];
                 _inputs.RemoveAt(_inputs.Count - 1);
                 _origins[relation] = origins;
+                if (relation is ReadRelation table && Marked(table))
+                {
+                    Growing.Add(table.NamedTable.DotSeperated);
+                }
                 _shares[relation] = ShareOf(relation, inputs, Share);
                 double readShare = ShareOf(relation, inputs, ReadShare);
                 if (readShare != _shares[relation])
@@ -350,6 +376,203 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     _readShares[relation] = readShare;
                 }
                 return relation;
+            }
+
+            private static bool Marked(ReadRelation read)
+            {
+                return read.Hint.Optimizations.Properties.TryGetValue(LateMaterializationHints.FastGrowing, out var value) && string.Equals(value, bool.TrueString, StringComparison.OrdinalIgnoreCase);
+            }
+
+            // Whether rows grow with a marked table, what repeats
+            private Growth GrowthOf(Relation relation)
+            {
+                if (_growth.TryGetValue(relation, out var known))
+                {
+                    return known;
+                }
+                // A loop back to this relation adds nothing
+                _growth[relation] = Growth.None;
+                var growth = Growth.None;
+                switch (relation)
+                {
+                    case ReadRelation read:
+                        growth = Marked(read) ? Growth.Growing : Growth.None;
+                        break;
+                    case ReferenceRelation reference:
+                        growth = Numbered(reference.RelationId);
+                        break;
+                    case StandardOutputExchangeReferenceRelation output:
+                        growth = Numbered(output.RelationId);
+                        break;
+                    case SubstreamExchangeReferenceRelation:
+                    case PullExchangeReferenceRelation:
+                        growth = Growth.Unknown;
+                        break;
+                    case MergeJoinRelation join:
+                        growth = Joined(join.Left, join.Right, join.Type);
+                        break;
+                    case JoinRelation join:
+                        growth = Joined(join.Left, join.Right, join.Type);
+                        break;
+                    case SetRelation set when set.Operation == SetOperation.UnionAll:
+                        // Each input's rows are in the union once
+                        bool grows = set.Inputs.Any(x => GrowthOf(x).Grows);
+                        bool unseen = set.Inputs.Any(x => GrowthOf(x).Unseen);
+                        _unionRepeated.TryGetValue(set, out var repeats);
+                        if (grows || unseen)
+                        {
+                            growth = new Growth(grows, grows && repeats != null ? repeats : Growth.None.Repeated, unseen);
+                        }
+                        break;
+                    case TableFunctionRelation function:
+                        growth = function.Input != null ? GrowthOf(function.Input) : Growth.None;
+                        break;
+                    case NormalizationRelation normalization:
+                        growth = GrowthOf(normalization.Input);
+                        break;
+                    case FilterRelation filter:
+                        growth = GrowthOf(filter.Input);
+                        break;
+                    case ProjectRelation project:
+                        growth = GrowthOf(project.Input);
+                        break;
+                    case ExchangeRelation exchange:
+                        growth = GrowthOf(exchange.Input);
+                        break;
+                    case StoreDataColumnsRelation store:
+                        growth = GrowthOf(store.Input);
+                        break;
+                    case FetchRequiredColumnsRelation fetch:
+                        growth = GrowthOf(fetch.Input);
+                        break;
+                    case BufferRelation buffer:
+                        growth = GrowthOf(buffer.Input);
+                        break;
+                    case ConsistentPartitionWindowRelation window:
+                        growth = GrowthOf(window.Input);
+                        break;
+                    case SortRelation sort:
+                        growth = GrowthOf(sort.Input);
+                        break;
+                    case CheckRelation check:
+                        growth = GrowthOf(check.Input);
+                        break;
+                    case SubStreamRootRelation root:
+                        growth = GrowthOf(root.Input);
+                        break;
+                    default:
+                        // An aggregate, a top N and the like bound their rows
+                        break;
+                }
+                growth = Carried(growth, relation);
+                _growth[relation] = growth;
+                return growth;
+            }
+
+            private Growth Numbered(int relationId)
+            {
+                return relationId >= 0 && relationId < _relations.Count ? GrowthOf(_relations[relationId]) : Growth.None;
+            }
+
+            // Only what the relation still carries repeats in its rows
+            private Growth Carried(Growth growth, Relation relation)
+            {
+                if (growth.Repeated.Count == 0 || !_origins.TryGetValue(relation, out var origins))
+                {
+                    return growth;
+                }
+                var carried = new HashSet<Origin>(ReferenceEqualityComparer.Instance);
+                foreach (var origin in origins)
+                {
+                    if (origin != null && growth.Repeated.Contains(origin))
+                    {
+                        carried.Add(origin);
+                    }
+                }
+                return carried.Count == growth.Repeated.Count ? growth : new Growth(growth.Grows, carried, growth.Unseen);
+            }
+
+            private Growth Joined(Relation left, Relation right, JoinType type)
+            {
+                var first = GrowthOf(left);
+                if (type == JoinType.LeftMark)
+                {
+                    // One row per left row, whatever the right has
+                    return first;
+                }
+                var second = GrowthOf(right);
+                var both = first.With(second);
+                if (!both.Grows)
+                {
+                    return both;
+                }
+                var repeated = new HashSet<Origin>(both.Repeated, ReferenceEqualityComparer.Instance);
+                if (second.Grows)
+                {
+                    Stays(left, repeated);
+                }
+                if (first.Grows)
+                {
+                    Stays(right, repeated);
+                }
+                return new Growth(true, repeated, both.Unseen);
+            }
+
+            // Columns of tables that stay, in many rows now
+            private void Stays(Relation side, HashSet<Origin> repeated)
+            {
+                if (!_origins.TryGetValue(side, out var origins))
+                {
+                    return;
+                }
+                foreach (var origin in origins)
+                {
+                    if (origin == null)
+                    {
+                        continue;
+                    }
+                    // Rows of another substream cannot be told to stay
+                    var producer = GrowthOf(origin.Producer);
+                    if (!producer.Grows && !producer.Unseen)
+                    {
+                        repeated.Add(origin);
+                    }
+                }
+            }
+
+            private sealed class Growth
+            {
+                private static readonly HashSet<Origin> s_nothing = new HashSet<Origin>(ReferenceEqualityComparer.Instance);
+                public static readonly Growth None = new Growth(false, s_nothing, false);
+                public static readonly Growth Growing = new Growth(true, s_nothing, false);
+                public static readonly Growth Unknown = new Growth(false, s_nothing, true);
+
+                public Growth(bool grows, HashSet<Origin> repeated, bool unseen)
+                {
+                    Grows = grows;
+                    Repeated = repeated;
+                    Unseen = unseen;
+                }
+
+                // Some rows come from another substream, unknown here
+                public bool Unseen { get; }
+
+                // The rows are as many as a marked table's
+                public bool Grows { get; }
+
+                // Columns whose rows are in many of these rows
+                public HashSet<Origin> Repeated { get; }
+
+                public Growth With(Growth other)
+                {
+                    if (other.Repeated.Count == 0 && (Grows || !other.Grows) && (Unseen || !other.Unseen))
+                    {
+                        return this;
+                    }
+                    var repeated = new HashSet<Origin>(Repeated, ReferenceEqualityComparer.Instance);
+                    repeated.UnionWith(other.Repeated);
+                    return new Growth(Grows || other.Grows, repeated, Unseen || other.Unseen);
+                }
             }
 
             // A scatter sends each row to one of its targets
@@ -558,7 +781,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 }
                 else
                 {
-                    Read(origins, need, reader, ReadShare(input));
+                    Read(origins, need, reader, input);
                 }
             }
 
@@ -590,7 +813,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 {
                     values[i] = origins[i] != null && !origins[i]!.Host;
                 }
-                Read(origins, values, place, ReadShare(place.Input));
+                Read(origins, values, place, place.Input);
                 for (int i = 0; i < origins.Length && _loopDepth == 0; i++)
                 {
                     // A column no host holds is a value here
@@ -709,14 +932,14 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         if (group.Rows || group.Read.Contains(origin))
                         {
                             // Read by a condition of the group, fetched under this input
-                            var read = Read(origin, SideFetch(relation), i, ReadShare(relation));
+                            var read = Read(origin, SideFetch(relation), i, relation);
                             after.TryAdd(origin, read);
                         }
                         else
                         {
                             // A group keeps each input once, whatever its joins
-                            origin.Sites.TryAdd(relation, share);
-                            origin.Held.TryAdd(relation, ReadShare(relation));
+                            origin.Sites.TryAdd(relation, share * Repeat(origin, relation));
+                            origin.Held.TryAdd(relation, ReadShare(relation) * Repeat(origin, relation));
                             after.TryAdd(origin, origin);
                         }
                     }
@@ -815,6 +1038,9 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     Visit(input, null!);
                     same &= SameStored(_origins[input], _origins[set.Inputs[0]]);
                 }
+                // What each input gives, before the union reads any of it
+                // In a loop a numbered input may not be reached yet
+                var given = _loopDepth > 0 ? [] : set.Inputs.Select(x => (Of(x), GrowthOf(x))).ToList();
                 if (!same)
                 {
                     var carried = Carried(set);
@@ -824,6 +1050,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         {
                             Read(_origins[input], set, input);
                         }
+                        _unionRepeated[set] = new HashSet<Origin>(ReferenceEqualityComparer.Instance);
                         return Emitted(set, Fresh(set, set.Inputs[0].OutputLength));
                     }
                     // Every other column is read in the input that has it
@@ -834,7 +1061,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     }
                     foreach (var input in set.Inputs)
                     {
-                        Read(_origins[input], need, set, ReadShare(input));
+                        Read(_origins[input], need, set, input);
                     }
                     for (int i = 0; i < carried.Length; i++)
                     {
@@ -843,6 +1070,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                             carried[i] = Make(set, i, false, Cost.UnknownWidth);
                         }
                     }
+                    _unionRepeated[set] = RepeatedIn(carried, given);
                     return Emitted(set, carried);
                 }
                 var origins = Of(set.Inputs[0]);
@@ -856,7 +1084,25 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         origins[i] = Make(set, i, false, origins[i]!.Width);
                     }
                 }
+                _unionRepeated[set] = RepeatedIn(origins, given);
                 return Emitted(set, origins);
+            }
+
+            // A column repeats when the input that gives it repeats it
+            private static HashSet<Origin> RepeatedIn(Origin?[] union, List<(Origin?[] Origins, Growth Growth)> given)
+            {
+                var repeated = new HashSet<Origin>(ReferenceEqualityComparer.Instance);
+                for (int c = 0; c < union.Length; c++)
+                {
+                    foreach (var (origins, growth) in given)
+                    {
+                        if (union[c] != null && c < origins.Length && ReferenceEquals(origins[c], union[c]) && growth.Repeated.Contains(union[c]!))
+                        {
+                            repeated.Add(union[c]!);
+                        }
+                    }
+                }
+                return repeated;
             }
 
             // Host columns that pass a union whose inputs differ, see Pad
@@ -993,7 +1239,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         _keyFetches.Add(write, keyFetch);
                         _standsFor.Add(keyFetch, write.Input);
                     }
-                    Read(origins, need, keyFetch, ReadShare(write.Input));
+                    Read(origins, need, keyFetch, write.Input);
                     // The sink keeps its rows and reads the rest at upload
                     Stored(origins, Share(write.Input), write, before);
                 }
@@ -1134,6 +1380,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     report.MidPlan.Add(candidate);
                 }
             }
+            report.Growing.AddRange(analysis.Growing);
             foreach (var (place, hosts) in analysis.Places)
             {
                 // The rewrite keeps the references when two or more pass
