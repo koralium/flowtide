@@ -32785,6 +32785,24 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Core.Engine.IReadWriteFactory.GetWriteOperator
   nameWithType: IReadWriteFactory.GetWriteOperator
+- uid: FlowtideDotNet.Core.Engine.LateMaterialization
+  name: FlowtideDotNet.Core.Engine.LateMaterialization
+  href: api/FlowtideDotNet.Core.Engine.LateMaterialization.html
+  commentId: N:FlowtideDotNet.Core.Engine.LateMaterialization
+  fullName: FlowtideDotNet.Core.Engine.LateMaterialization
+  nameWithType: FlowtideDotNet.Core.Engine.LateMaterialization
+- uid: FlowtideDotNet.Core.Engine.LateMaterialization.LateMaterializationHints
+  name: LateMaterializationHints
+  href: api/FlowtideDotNet.Core.Engine.LateMaterialization.LateMaterializationHints.html
+  commentId: T:FlowtideDotNet.Core.Engine.LateMaterialization.LateMaterializationHints
+  fullName: FlowtideDotNet.Core.Engine.LateMaterialization.LateMaterializationHints
+  nameWithType: LateMaterializationHints
+- uid: FlowtideDotNet.Core.Engine.LateMaterialization.LateMaterializationHints.FastGrowing
+  name: FastGrowing
+  href: api/FlowtideDotNet.Core.Engine.LateMaterialization.LateMaterializationHints.html#FlowtideDotNet_Core_Engine_LateMaterialization_LateMaterializationHints_FastGrowing
+  commentId: F:FlowtideDotNet.Core.Engine.LateMaterialization.LateMaterializationHints.FastGrowing
+  fullName: FlowtideDotNet.Core.Engine.LateMaterialization.LateMaterializationHints.FastGrowing
+  nameWithType: LateMaterializationHints.FastGrowing
 - uid: FlowtideDotNet.Core.Engine.LateMaterializationMode
   name: LateMaterializationMode
   href: api/FlowtideDotNet.Core.Engine.LateMaterializationMode.html

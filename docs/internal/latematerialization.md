@@ -57,6 +57,25 @@ When a source cannot hold the store, or the wide values are computed in the quer
 
 You can also ask for a row store behind a view with `CREATE VIEW ... WITH (ROW_STORE = true)`, see [create view](../sql/createview.md#row-store-view). The stream then places one there whatever its estimate says.
 
+### Tables that grow
+
+The estimate counts bytes per row of the table that would hold the store. It cannot know that one table of a join gets millions of rows while the tables joined to it stay small, and that each row of a small table is therefore kept many times in the join's result and in the sink. You can tell it:
+
+```sql
+SELECT t.Id, a.AccountName
+FROM transactions t WITH (FAST_GROWING = true)
+LEFT JOIN accounts a ON a.AccountId = t.AccountId
+```
+
+A column of a table that is not marked, kept in rows that come from a marked table, is then counted as kept many times, so a small lookup gets its row store without an option on a view. The marked table's own columns are counted as before, and a query without the option is estimated as before. Several tables can be marked. The stream's log names the marked tables in its late materialization line.
+
+What to know about the option:
+
+- Mark every table that grows. A table with about one row per row of a marked table, such as refunds joined on the transaction's key, grows with it and should be marked too; left unmarked it is counted as repeated and gets a store that saves nothing. A grouped subquery keyed by the marked table's key is counted as repeated in the same way and cannot be marked: it gets a store that saves little, because the estimate cannot see that it has one row per marked row.
+- The effect follows the marked table's rows through filters, projections, joins, window functions, table functions, sorts, checks, buffered views, exchanges and `UNION ALL`. It ends where the number of rows no longer follows the table: an aggregate, a top N, a limit, another set operation or an iteration. It also ends where rows come from another substream, since the estimate is made per substream. Such rows count neither as growing nor as repeated. A join that only checks for a match (`EXISTS`, `IN`) follows its left side.
+- Only columns that are still in the rows count as repeated. A column joined to a marked table and then dropped is not, and in a `UNION ALL` a branch that was never joined to a marked table counts once.
+- With the option a store is placed as soon as it saves anything per joined row. The bar of 128 bytes is for a single copy and is passed many times over here.
+
 ## How to turn it off
 
 It is on by default. Turn it off on the stream:

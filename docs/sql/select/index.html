@@ -138,6 +138,27 @@ WHERE u.userkey NOT IN (
 </code></pre>
 <h3 id="implementation-details">Implementation Details</h3>
 <p>Flowtide compiles these subqueries into a logical <code>LeftMark</code> join relation. During plan optimization, correlated filters inside the subquery are pulled up and mapped into the join conditions. This decorrelation avoids row duplication and optimizes stream performance by suppressing redundant updates.</p>
+<h2 id="table-options">Table options</h2>
+<p>A table in <code>FROM</code> or <code>JOIN</code> can be given options after its alias:</p>
+<pre><code class="lang-sql">SELECT t.Id, a.AccountName
+FROM transactions t WITH (FAST_GROWING = true)
+LEFT JOIN accounts a ON a.AccountId = t.AccountId
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>Option</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>FAST_GROWING</code></td>
+<td>The table gets many more rows than the tables it is joined to. <a href="../../internal/latematerialization.html#tables-that-grow">Late materialization</a> then stores the joined tables' wide columns once.</td>
+</tr>
+</tbody>
+</table>
+<p>Connectors can have options of their own, they are described with each connector.</p>
 
 </article>
 
