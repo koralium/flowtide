@@ -55,6 +55,8 @@ The best place to read the values back is the sink. A sink does that itself when
 
 When a source cannot hold the store, or the wide values are computed in the query, for example by a projection or by `list_agg`, the stream places a row store of its own at that point in the plan. It saves less than a store at the source, since it has to keep track of which rows it has seen.
 
+You can also ask for a row store behind a view with `CREATE VIEW ... WITH (ROW_STORE = true)`, see [create view](../sql/createview.md#row-store-view). The stream then places one there whatever its estimate says.
+
 ## How to turn it off
 
 It is on by default. Turn it off on the stream:

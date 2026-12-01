@@ -160,6 +160,7 @@
 <p>The best place for a row store is the source, because the source already stores the rows it has read. A source can hold the store when its connector tells the stream which columns are its key. These do: SQL Server, MongoDB, SharePoint and the generic source. Sources whose rows pass a normalization step first, such as Kafka (unless it is read as immutable), SpiceDB, OpenFGA and Permify, hold the store in that step.</p>
 <p>The best place to read the values back is the sink. A sink does that itself when its connector tells the stream its key columns. These do: SQL Server, MongoDB, Elasticsearch, Kafka, Qdrant and StarRocks. In front of any other sink an operator reads the values back before the rows reach it.</p>
 <p>When a source cannot hold the store, or the wide values are computed in the query, for example by a projection or by <code>list_agg</code>, the stream places a row store of its own at that point in the plan. It saves less than a store at the source, since it has to keep track of which rows it has seen.</p>
+<p>You can also ask for a row store behind a view with <code>CREATE VIEW ... WITH (ROW_STORE = true)</code>, see <a href="../sql/createview.html#row-store-view">create view</a>. The stream then places one there whatever its estimate says.</p>
 <h2 id="how-to-turn-it-off">How to turn it off</h2>
 <p>It is on by default. Turn it off on the stream:</p>
 <pre><code class="lang-csharp">builder.Services.AddFlowtideStream(&quot;stream&quot;)
