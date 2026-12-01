@@ -56,6 +56,9 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         // Why the whole plan was left alone, if it was
         public string Skipped { get; private set; } = "";
 
+        // Tables the plan marks as fast growing
+        public List<string> Growing { get; } = new List<string>();
+
         // Columns each union with null inputs passes on as references
         public Dictionary<Relation, List<int>> Unions { get; } = new Dictionary<Relation, List<int>>(ReferenceEqualityComparer.Instance);
 
@@ -123,6 +126,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             {
                 text.Append("; ").Append(host.Table).Append(": ").Append(host.Columns.Count).Append(" columns through ").Append(host.Copies)
                     .Append(" copies, net ").Append(host.Net).Append(" bytes per row, ").Append(host.Admitted ? "admitted" : "declined: " + host.Reason);
+            }
+            if (Growing.Count > 0)
+            {
+                text.Append("; fast growing: ").AppendJoin(", ", Growing);
             }
             if (MidPlan.Count > 0)
             {

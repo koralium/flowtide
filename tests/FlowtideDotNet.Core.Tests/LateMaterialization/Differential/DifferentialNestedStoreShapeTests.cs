@@ -37,7 +37,10 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
         // A project above the place carries references to the fetch
         private static FilterRelation KeyFilter(Relation input)
         {
-            return new FilterRelation() { Input = input, Condition = Compare(FunctionsComparison.GreaterThan, Field(0), new NumericLiteral() { Value = -1 }) };
+            // Reads the key, keeps every row
+            var isNull = new ScalarFunction() { ExtensionUrn = FunctionsComparison.Urn, ExtensionName = FunctionsComparison.IsNull, Arguments = [Field(0)] };
+            var above = Compare(FunctionsComparison.GreaterThan, Field(0), new NumericLiteral() { Value = -1 });
+            return new FilterRelation() { Input = input, Condition = new ScalarFunction() { ExtensionUrn = FunctionsBoolean.Urn, ExtensionName = FunctionsBoolean.Or, Arguments = [isNull, above] } };
         }
 
         private static Plan PlaceThenProject(Relation input)

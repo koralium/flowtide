@@ -77,3 +77,19 @@ WHERE u.userkey NOT IN (
 
 ### Implementation Details
 Flowtide compiles these subqueries into a logical `LeftMark` join relation. During plan optimization, correlated filters inside the subquery are pulled up and mapped into the join conditions. This decorrelation avoids row duplication and optimizes stream performance by suppressing redundant updates.
+
+## Table options
+
+A table in `FROM` or `JOIN` can be given options after its alias:
+
+```sql
+SELECT t.Id, a.AccountName
+FROM transactions t WITH (FAST_GROWING = true)
+LEFT JOIN accounts a ON a.AccountId = t.AccountId
+```
+
+| Option         | Meaning                                                                                                                                                                              |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `FAST_GROWING` | The table gets many more rows than the tables it is joined to. [Late materialization](../../internal/latematerialization.md#tables-that-grow) then stores the joined tables' wide columns once. |
+
+Connectors can have options of their own, they are described with each connector.

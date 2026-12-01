@@ -352,6 +352,11 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
 
         public Func<Task>? SendGate { get; set; }
 
+        // Test hooks: an upload began, held before it reads a row
+        public Action? ReadEntered { get; set; }
+
+        public Func<Task>? ReadGate { get; set; }
+
         public Action? WatermarkProcessed { get; set; }
 
         public Action<EventBatchData>? ObserveBatch { get; set; }
@@ -456,6 +461,12 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
         protected override async Task UploadChanges(IAsyncEnumerable<ColumnWriteOperation> rows, Watermark watermark, bool isInitialData, CancellationToken cancellationToken)
         {
             var changes = new List<(string key, string? row)>();
+            var readGate = _destination.ReadGate;
+            if (readGate != null)
+            {
+                _destination.ReadEntered?.Invoke();
+                await readGate();
+            }
             await foreach (var row in rows)
             {
                 _destination.ObserveBatch?.Invoke(row.EventBatchData);
