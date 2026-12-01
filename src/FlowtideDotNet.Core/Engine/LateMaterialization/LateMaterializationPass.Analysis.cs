@@ -114,6 +114,12 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             // Every origin made, in plan order
             public List<Origin> All { get; } = new List<Origin>();
 
+            // Places by hand, and how many hosts' references pass
+            public Dictionary<Relation, int> Places { get; } = new Dictionary<Relation, int>(ReferenceEqualityComparer.Instance);
+
+            // Hosts under a place by hand store whatever it saves
+            public HashSet<Relation> AskedHosts { get; } = new HashSet<Relation>(ReferenceEqualityComparer.Instance);
+
             // Columns each union with null inputs passes on as references
             public Dictionary<Relation, List<int>> Unions { get; } = new Dictionary<Relation, List<int>>(ReferenceEqualityComparer.Instance);
 
@@ -573,26 +579,44 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             }
 
             // A place by hand: a store of its own goes here.
-            // It takes values, so its columns start anew at this point.
+            // Values start anew at this point, references of hosts pass it.
             private Origin?[] PlaceOrigins(StoreDataColumnsRelation place)
             {
                 Visit(place.Input, null!);
-                var widths = _origins[place.Input].Select(x => x?.Width ?? Cost.UnknownWidth).ToArray();
-                Read(_origins[place.Input], place, place.Input);
-                var origins = new Origin?[widths.Length];
-                for (int i = 0; i < origins.Length && _loopDepth == 0; i++)
-                {
-                    origins[i] = Make(place, i, false, widths[i]);
-                }
-                origins = Emitted(place, origins);
+                var origins = Of(place.Input);
+                var widths = origins.Select(x => x?.Width ?? Cost.UnknownWidth).ToArray();
+                var values = new bool[origins.Length];
                 for (int i = 0; i < origins.Length; i++)
                 {
-                    // An origin's position is its place in the output
-                    if (origins[i] != null && origins[i]!.Position != i)
+                    values[i] = origins[i] != null && !origins[i]!.Host;
+                }
+                Read(origins, values, place, ReadShare(place.Input));
+                for (int i = 0; i < origins.Length && _loopDepth == 0; i++)
+                {
+                    // A column no host holds is a value here
+                    origins[i] ??= Make(place, i, false, widths[i]);
+                }
+                origins = Emitted(place, origins);
+                var hosts = new HashSet<Relation>(ReferenceEqualityComparer.Instance);
+                for (int i = 0; i < origins.Length; i++)
+                {
+                    if (origins[i] == null)
                     {
+                        continue;
+                    }
+                    if (origins[i]!.Host)
+                    {
+                        hosts.Add(origins[i]!.Producer);
+                    }
+                    else if (origins[i]!.Position != i)
+                    {
+                        // An origin's position is its place in the output
                         origins[i] = Make(place, i, false, origins[i]!.Width);
                     }
                 }
+                Places[place] = hosts.Count;
+                // The source is the better place for what it can hold
+                AskedHosts.UnionWith(hosts);
                 return origins;
             }
 
@@ -1045,7 +1069,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 {
                     candidate.Reason = "no column passes a stored copy before it is read";
                 }
-                else if (candidate.Net < Cost.Threshold)
+                else if (candidate.Net < Cost.Threshold && !analysis.AskedHosts.Contains(host))
                 {
                     candidate.Reason = $"saves {candidate.Net} bytes per row, under {Cost.Threshold}";
                 }
@@ -1108,6 +1132,14 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     // With every column stored the rewrite places nothing
                     candidate.Admitted = positions.Count > 0 && positions.Count < output.Length && analysis.Mismatch == null && (candidate.Net >= Cost.Threshold || asked);
                     report.MidPlan.Add(candidate);
+                }
+            }
+            foreach (var (place, hosts) in analysis.Places)
+            {
+                // The rewrite keeps the references when two or more pass
+                if (hosts >= 1 && analysis.Mismatch == null && !report.MidPlan.Any(x => ReferenceEquals(x.Relation, place)))
+                {
+                    report.MidPlan.Add(new MidPlanCandidate() { Producer = place.GetType().Name, Columns = 0, Saving = 0, Relation = place, Admitted = true });
                 }
             }
             foreach (var (union, columns) in analysis.Unions)

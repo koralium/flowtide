@@ -18,7 +18,7 @@ namespace FlowtideDotNet.Substrait.Relations
     public sealed class RowStoreFetch : IEquatable<RowStoreFetch>
     {
         /// <summary>
-        /// Position of the reference column in the input.
+        /// The reference column, of the input or an earlier fetch.
         /// </summary>
         public required int ReferenceColumn { get; set; }
 
@@ -84,6 +84,32 @@ namespace FlowtideDotNet.Substrait.Relations
                 }
                 return length;
             }
+        }
+
+        /// <summary>
+        /// True when a fetch's references come from an earlier fetch.
+        /// </summary>
+        public bool ReferenceIsFetched(int fetch, out int earlier, out int column)
+        {
+            int position = Fetches[fetch].ReferenceColumn - Input.OutputLength;
+            earlier = -1;
+            column = -1;
+            if (position < 0)
+            {
+                return false;
+            }
+            for (int i = 0; i < fetch; i++)
+            {
+                if (position < Fetches[i].Columns.Count)
+                {
+                    earlier = i;
+                    column = position;
+                    return true;
+                }
+                position -= Fetches[i].Columns.Count;
+            }
+            // Neither an input column nor one an earlier fetch read
+            throw new InvalidOperationException($"A fetch from row store '{Fetches[fetch].StoreName}' reads its references from column {Fetches[fetch].ReferenceColumn}, the input has {Input.OutputLength}.");
         }
 
         public override TReturn Accept<TReturn, TState>(RelationVisitor<TReturn, TState> visitor, TState state)

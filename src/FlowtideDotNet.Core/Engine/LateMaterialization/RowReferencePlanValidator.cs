@@ -36,6 +36,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         private readonly int _parallelism;
         // The store behind each output column, null for a value
         private readonly Dictionary<Relation, string?[]> _columns = new Dictionary<Relation, string?[]>(ReferenceEqualityComparer.Instance);
+        // Per store: the store each stored column refers into
+        private readonly Dictionary<string, string?[]> _storedReferences = new Dictionary<string, string?[]>(StringComparer.Ordinal);
         private readonly HashSet<Relation> _visiting = new HashSet<Relation>(ReferenceEqualityComparer.Instance);
         private readonly List<Frame> _stack = new List<Frame>();
 
@@ -183,13 +185,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 throw new InvalidOperationException($"Row store '{store.RowStore.Name}' is keyed, but its kept columns do not decide its stored columns. That needs a projection whose stored expressions read only columns fetched through a kept reference.");
             }
             var stored = store.RowStore.StoredColumns;
-            foreach (var position in stored)
-            {
-                if (input[position] != null)
-                {
-                    throw new InvalidOperationException($"Row store '{store.RowStore.Name}' stores input column {position}, which is a reference into row store '{input[position]}'. A store holds values, fetch the column first or keep it.");
-                }
-            }
+            // A stored reference is read back as a reference
+            _storedReferences[store.RowStore.Name] = stored.Select(x => input[x]).ToArray();
             var columns = new string?[store.OutputLength];
             int at = 0;
             for (int i = 0; i < input.Length; i++)
@@ -489,23 +486,30 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     }
                 }
             }
-            foreach (var store in fetch.Fetches)
+            // Fetched columns hold values, or the references a store kept
+            var read = new List<string?>();
+            for (int f = 0; f < fetch.Fetches.Count; f++)
             {
+                var store = fetch.Fetches[f];
                 if (!_hosts.TryGetValue(store.StoreName, out var host))
                 {
                     throw new InvalidOperationException($"A fetch reads from row store '{store.StoreName}', no relation of the plan hosts it.");
                 }
-                if (store.ReferenceColumn < 0 || store.ReferenceColumn >= input.Length)
+                if (store.ReferenceColumn < 0)
                 {
                     throw new InvalidOperationException($"A fetch from row store '{store.StoreName}' reads its references from column {store.ReferenceColumn}, the input has {input.Length}.");
                 }
-                if (input[store.ReferenceColumn] == null)
+                // The reference comes from the input or from an earlier fetch
+                string? references = fetch.ReferenceIsFetched(f, out int earlier, out int earlierColumn)
+                    ? StoredReference(fetch.Fetches[earlier].StoreName, fetch.Fetches[earlier].Columns[earlierColumn])
+                    : input[store.ReferenceColumn];
+                if (references == null)
                 {
                     throw new InvalidOperationException($"A fetch from row store '{store.StoreName}' reads its references from column {store.ReferenceColumn}, that column holds no row references.");
                 }
-                if (input[store.ReferenceColumn] != store.StoreName)
+                if (references != store.StoreName)
                 {
-                    throw new InvalidOperationException($"A fetch from row store '{store.StoreName}' reads its references from column {store.ReferenceColumn}, that column holds references of row store '{input[store.ReferenceColumn]}'.");
+                    throw new InvalidOperationException($"A fetch from row store '{store.StoreName}' reads its references from column {store.ReferenceColumn}, that column holds references of row store '{references}'.");
                 }
                 if (store.Columns.Count == 0)
                 {
@@ -518,13 +522,18 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     {
                         throw new InvalidOperationException($"A fetch asks for stored column {column} of row store '{store.StoreName}', it stores {stored}.");
                     }
+                    read.Add(StoredReference(store.StoreName, column));
                 }
-                length += store.Columns.Count;
             }
-            // Fetched columns hold values
-            var columns = new string?[length];
+            var columns = new string?[length + read.Count];
             Array.Copy(input, columns, input.Length);
+            read.CopyTo(columns, length);
             return Emitted(fetch, columns);
+        }
+
+        private string? StoredReference(string store, int column)
+        {
+            return _storedReferences.TryGetValue(store, out var references) && column < references.Length ? references[column] : null;
         }
 
         private string?[] ReferenceColumns(ReferenceRelation reference)

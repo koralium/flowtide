@@ -98,6 +98,7 @@ A row store is a file of pages that rows are added to. A row gets a reference, a
 
 - A source that holds a store knows its rows by their key. When a row changes, the new values get a new reference and the old row is freed. An update that changes none of the stored columns keeps its reference.
 - A row store of its own knows rows by the columns it keeps and a hash of the values it stores. Equal rows share one stored copy and are counted, and the copy is freed when the last of them is removed.
+- A row store of its own can keep the references of other row stores among its values. A value behind such a reference is read back in steps: the reference from the outer store, then the value from the store it points into, and so on when stores are nested deeper.
 - A freed row is kept until the next checkpoint is done, sinks included, so nothing that is still on its way through the plan reads a row that is gone.
 - A page with few rows left is rewritten together with others, so the file does not keep growing when rows change.
 

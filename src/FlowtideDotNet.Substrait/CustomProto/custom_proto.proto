@@ -40,7 +40,7 @@ message RowStoreDefinition {
 // Packed into the detail of an extension single rel.
 message FetchRequiredColumnsRelation {
     message Fetch {
-        // Position of the reference column in the input.
+        // The reference column, of the input or an earlier fetch.
         int32 reference_column = 1;
         // Name of the store the references point into.
         string store_name = 2;

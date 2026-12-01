@@ -85,11 +85,29 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
         }
 
         [Fact]
-        public void AStoreOfItsOwnMayNotStoreAnotherStoresReference()
+        public void AStoreOfItsOwnMayStoreAnotherStoresReferenceAndAFetchFollowsIt()
         {
-            var message = Refused(Write(Own(Read("t", "rows", 1, 2), "own", [1])));
+            // t gives key and reference, the store keeps the reference
+            var own = Own(Read("t", "rows", 1, 2), "own", [1]);
+            var chained = new FetchRequiredColumnsRelation()
+            {
+                Input = own,
+                Fetches =
+                [
+                    new RowStoreFetch() { ReferenceColumn = 1, StoreName = "own", Columns = [0] },
+                    new RowStoreFetch() { ReferenceColumn = 2, StoreName = "rows", Columns = [0, 1] }
+                ],
+                Emit = [0, 3, 4]
+            };
+            RowReferencePlanValidator.Validate([Write(chained)]);
 
-            Assert.Contains("is a reference into row store 'rows'", message);
+            // Read back alone, the stored column is a reference again
+            var message = Refused(Write(Fetch(Own(Read("t", "rows", 1, 2), "own", [1]), 1, "own", [0], [0, 2])));
+            Assert.Contains("gets row references of row store 'rows'", message);
+
+            // A fetch may only follow a reference of its own store
+            chained.Fetches[1] = new RowStoreFetch() { ReferenceColumn = 2, StoreName = "own", Columns = [0] };
+            Assert.Contains("that column holds references of row store 'rows'", Refused(Write(chained)));
         }
 
         [Fact]

@@ -96,7 +96,12 @@ namespace FlowtideDotNet.Core.Engine
                 return "the plan with its stores cannot be serialized for its version: " + e.Message;
             }
             LateMaterialization.RowStoreHostCollector.Count(copy.Relations, out int stores, out int readers);
-            if (stores == 0 || WriteQueuePages(stores, readers) < 1)
+            if (stores == 0)
+            {
+                // A place whose one reference is left as it is
+                return "no place that was asked for got a row store";
+            }
+            if (WriteQueuePages(stores, readers) < 1)
             {
                 return $"the cache of {_cachePageCount} pages cannot hold the pages of {stores} row stores and their {readers} readers";
             }

@@ -40,6 +40,8 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
         // The key columns in the tree's layout
         private List<int>? _treeKeyColumns;
         private int[]? _neededTreeColumns;
+        // Per fetch the earlier fetch it follows, null when none does
+        private (int Fetch, int Column)[]? _fetchReferenceFrom;
         private readonly RowOrderScratch _fetchRowOrder = new RowOrderScratch();
         private int _fetchChunkRows = FetchChunkStartRows;
         private long _fetchedRows;
@@ -68,17 +70,27 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             int width = m_writeRelation.OutputLength;
             int fetchedLength = 0;
             var needed = new SortedSet<int>();
+            (int Fetch, int Column)[]? referenceFrom = null;
             if (handles.Count != fetch.Fetches.Count)
             {
                 throw new ArgumentException($"Got {handles.Count} row stores for {fetch.Fetches.Count} fetches.", nameof(handles));
             }
             for (int f = 0; f < fetch.Fetches.Count; f++)
             {
-                if (fetch.Fetches[f].ReferenceColumn < 0 || fetch.Fetches[f].ReferenceColumn >= inputLength)
+                if (fetch.Fetches[f].ReferenceColumn < 0)
                 {
                     throw new InvalidOperationException($"A fetch from row store '{fetch.Fetches[f].StoreName}' reads its references from column {fetch.Fetches[f].ReferenceColumn}, the input has {inputLength}.");
                 }
-                needed.Add(fetch.Fetches[f].ReferenceColumn);
+                // A reference an earlier fetch read is not a tree column
+                if (fetch.ReferenceIsFetched(f, out int earlier, out int earlierColumn))
+                {
+                    referenceFrom ??= Enumerable.Repeat((-1, -1), fetch.Fetches.Count).ToArray();
+                    referenceFrom[f] = (earlier, earlierColumn);
+                }
+                else
+                {
+                    needed.Add(fetch.Fetches[f].ReferenceColumn);
+                }
                 fetchedLength += fetch.Fetches[f].Columns.Count;
             }
             if (fetch.OutputLength != width)
@@ -119,6 +131,7 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             _writeFetch = writeFetch;
             _writeFetchColumn = writeFetchColumn;
             _neededTreeColumns = needed.ToArray();
+            _fetchReferenceFrom = referenceFrom;
             _treeColumnCount = inputLength;
             return true;
         }
@@ -322,26 +335,50 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
                 return _deletedKeys[0].Count - 1;
             }
 
+            // The chunk owns what a fetch read, and counts it
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+            private void Took(RowStoreFetcher fetcher, IColumn[] columns, PrimitiveList<int>? offsets, long coldBefore)
+            {
+                _fetched.AddRange(columns);
+                if (offsets != null)
+                {
+                    _offsets.Add(offsets);
+                }
+                Interlocked.Add(ref _owner._fetchedRows, _rows);
+                Interlocked.Add(ref _owner._fetchColdLoads, fetcher.ColdLoads - coldBefore);
+                for (int c = 0; c < columns.Length; c++)
+                {
+                    Bytes += columns[c].GetByteSize();
+                }
+            }
+
             public async ValueTask FetchAsync(CancellationToken cancellationToken)
             {
                 var fetchers = _owner._fetchers!;
                 var write = new IColumn[_owner._writeTreeColumn!.Length];
                 var fetched = new IColumn[fetchers.Length][];
-                for (int f = 0; f < fetchers.Length && _rows > 0; f++)
+                // Null unless a fetch follows a reference another fetch read
+                var from = _owner._fetchReferenceFrom;
+                if (from == null)
                 {
-                    long coldBefore = fetchers[f].ColdLoads;
-                    var (columns, offsets) = await fetchers[f].FetchAsync(_tree[fetchers[f].Definition.ReferenceColumn]!, _rows, cancellationToken).ConfigureAwait(false);
-                    _fetched.AddRange(columns);
-                    if (offsets != null)
+                    for (int f = 0; f < fetchers.Length && _rows > 0; f++)
                     {
-                        _offsets.Add(offsets);
+                        long coldBefore = fetchers[f].ColdLoads;
+                        var (columns, offsets) = await fetchers[f].FetchAsync(_tree[fetchers[f].Definition.ReferenceColumn]!, _rows, cancellationToken).ConfigureAwait(false);
+                        Took(fetchers[f], columns, offsets, coldBefore);
+                        fetched[f] = columns;
                     }
-                    Interlocked.Add(ref _owner._fetchedRows, _rows);
-                    Interlocked.Add(ref _owner._fetchColdLoads, fetchers[f].ColdLoads - coldBefore);
-                    fetched[f] = columns;
-                    for (int c = 0; c < columns.Length; c++)
+                }
+                else
+                {
+                    for (int f = 0; f < fetchers.Length && _rows > 0; f++)
                     {
-                        Bytes += columns[c].GetByteSize();
+                        long coldBefore = fetchers[f].ColdLoads;
+                        // One fetch reads a stored reference, the next follows it
+                        var references = from[f].Fetch < 0 ? _tree[fetchers[f].Definition.ReferenceColumn]! : fetched[from[f].Fetch][from[f].Column];
+                        var (columns, offsets) = await fetchers[f].FetchAsync(references, _rows, cancellationToken).ConfigureAwait(false);
+                        Took(fetchers[f], columns, offsets, coldBefore);
+                        fetched[f] = columns;
                     }
                 }
                 var needed = _owner._neededTreeColumns!;

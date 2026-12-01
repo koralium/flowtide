@@ -108,8 +108,9 @@ namespace FlowtideDotNet.AcceptanceTests
             await WaitForUpdate();
             AssertCurrentDataEqual(Projects.Select(x => new { x.ProjectKey, ProjectName = x.Name, x.ProjectNumber }));
             var graph = GetDiagnosticsGraph();
-            // One store behind the view serves both readers
-            Assert.Equal(1, graph.Nodes.Values.Count(x => x.DisplayName == "Store data columns"));
+            // One table behind the view: its source holds the store
+            Assert.DoesNotContain(graph.Nodes.Values, x => x.DisplayName == "Store data columns");
+            Assert.Contains(graph.Nodes.Values, x => x.DisplayName == "Fetch required columns");
 
             GenerateProjects(10);
             await WaitForUpdate();
