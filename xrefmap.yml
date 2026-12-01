@@ -67863,6 +67863,22 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Substrait.Relations.FetchRequiredColumnsRelation.OutputLength
   nameWithType: FetchRequiredColumnsRelation.OutputLength
+- uid: FlowtideDotNet.Substrait.Relations.FetchRequiredColumnsRelation.ReferenceIsFetched(System.Int32,System.Int32@,System.Int32@)
+  name: ReferenceIsFetched(int, out int, out int)
+  href: api/FlowtideDotNet.Substrait.Relations.FetchRequiredColumnsRelation.html#FlowtideDotNet_Substrait_Relations_FetchRequiredColumnsRelation_ReferenceIsFetched_System_Int32_System_Int32__System_Int32__
+  commentId: M:FlowtideDotNet.Substrait.Relations.FetchRequiredColumnsRelation.ReferenceIsFetched(System.Int32,System.Int32@,System.Int32@)
+  name.vb: ReferenceIsFetched(Integer, Integer, Integer)
+  fullName: FlowtideDotNet.Substrait.Relations.FetchRequiredColumnsRelation.ReferenceIsFetched(int, out int, out int)
+  fullName.vb: FlowtideDotNet.Substrait.Relations.FetchRequiredColumnsRelation.ReferenceIsFetched(Integer, Integer, Integer)
+  nameWithType: FetchRequiredColumnsRelation.ReferenceIsFetched(int, out int, out int)
+  nameWithType.vb: FetchRequiredColumnsRelation.ReferenceIsFetched(Integer, Integer, Integer)
+- uid: FlowtideDotNet.Substrait.Relations.FetchRequiredColumnsRelation.ReferenceIsFetched*
+  name: ReferenceIsFetched
+  href: api/FlowtideDotNet.Substrait.Relations.FetchRequiredColumnsRelation.html#FlowtideDotNet_Substrait_Relations_FetchRequiredColumnsRelation_ReferenceIsFetched_
+  commentId: Overload:FlowtideDotNet.Substrait.Relations.FetchRequiredColumnsRelation.ReferenceIsFetched
+  isSpec: "True"
+  fullName: FlowtideDotNet.Substrait.Relations.FetchRequiredColumnsRelation.ReferenceIsFetched
+  nameWithType: FetchRequiredColumnsRelation.ReferenceIsFetched
 - uid: FlowtideDotNet.Substrait.Relations.FetchRequiredColumnsRelation.op_Equality(FlowtideDotNet.Substrait.Relations.FetchRequiredColumnsRelation,FlowtideDotNet.Substrait.Relations.FetchRequiredColumnsRelation)
   name: operator ==(FetchRequiredColumnsRelation?, FetchRequiredColumnsRelation?)
   href: api/FlowtideDotNet.Substrait.Relations.FetchRequiredColumnsRelation.html#FlowtideDotNet_Substrait_Relations_FetchRequiredColumnsRelation_op_Equality_FlowtideDotNet_Substrait_Relations_FetchRequiredColumnsRelation_FlowtideDotNet_Substrait_Relations_FetchRequiredColumnsRelation_
