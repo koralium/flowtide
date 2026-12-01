@@ -155,6 +155,16 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
             mockTable.AddOrUpdate(new List<Project>() { project });
         }
 
+        public void DeleteProject(Project project)
+        {
+            var index = Projects.FindIndex(x => x.ProjectKey == project.ProjectKey);
+
+            Projects.RemoveAt(index);
+
+            var mockTable = mockDatabase.GetOrCreateTable<Project>("projects");
+            mockTable.Delete(new List<Project>() { project });
+        }
+
         public void AddOrUpdateProjectMember(ProjectMember projectMember)
         {
             var index = ProjectMembers.FindIndex(x => x.ProjectMemberKey == projectMember.ProjectMemberKey);

@@ -15,15 +15,16 @@ namespace FlowtideDotNet.Substrait.Relations
     /// <summary>
     /// Keeps input columns in a row store of its own.
     /// The output is the other columns, then one reference column.
+    /// Without a store it marks where the planner places one.
     /// </summary>
     public sealed class StoreDataColumnsRelation : Relation, IEquatable<StoreDataColumnsRelation>
     {
         public required Relation Input { get; set; }
 
         /// <summary>
-        /// The store and the input columns it keeps.
+        /// The store and its columns, null until the planner chose them.
         /// </summary>
-        public required RowStoreDefinition RowStore { get; set; }
+        public RowStoreDefinition? RowStore { get; set; }
 
         /// <summary>
         /// True when references among the kept columns decide the stored values.
@@ -31,7 +32,7 @@ namespace FlowtideDotNet.Substrait.Relations
         /// </summary>
         public bool Keyed { get; set; }
 
-        public override int OutputLength => RowStore.OutputLength(Input.OutputLength);
+        public override int OutputLength => RowStore != null ? RowStore.OutputLength(Input.OutputLength) : EmitSet ? Emit.Count : Input.OutputLength;
 
         public override TReturn Accept<TReturn, TState>(RelationVisitor<TReturn, TState> visitor, TState state)
         {

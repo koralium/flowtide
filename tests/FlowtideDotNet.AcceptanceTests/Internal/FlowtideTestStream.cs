@@ -298,6 +298,11 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
             generator.DeleteOrder(order);
         }
 
+        public void DeleteProject(Project project)
+        {
+            generator.DeleteProject(project);
+        }
+
         public void AddOrUpdateCompany(Company company)
         {
             generator.AddOrUpdateCompany(company);

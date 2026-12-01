@@ -336,6 +336,10 @@ namespace FlowtideDotNet.Core.Optimizer.WindowJoin
                     case CheckRelation check:
                         relation = check.Input;
                         continue;
+                    case StoreDataColumnsRelation place when place.RowStore == null:
+                        // A place for a row store gives its input's columns
+                        relation = place.Input;
+                        continue;
                     case ProjectRelation project:
                         if (index < project.Input.OutputLength)
                         {

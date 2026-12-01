@@ -581,6 +581,16 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             return result;
         }
 
+        // A place gives way to its input, Visit adds the store
+        public override Relation VisitStoreDataColumnsRelation(StoreDataColumnsRelation storeDataColumnsRelation, object state)
+        {
+            if (storeDataColumnsRelation.RowStore != null)
+            {
+                return base.VisitStoreDataColumnsRelation(storeDataColumnsRelation, null!);
+            }
+            return RowStorePlaces.Without(storeDataColumnsRelation, Visit(storeDataColumnsRelation.Input, null!));
+        }
+
         public override Relation VisitIterationRelation(IterationRelation iterationRelation, object state)
         {
             _loopDepth++;

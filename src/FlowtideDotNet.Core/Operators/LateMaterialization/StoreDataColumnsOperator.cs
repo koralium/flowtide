@@ -36,6 +36,10 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
 
         public StoreDataColumnsOperator(StoreDataColumnsRelation relation, ExecutionDataflowBlockOptions executionDataflowBlockOptions) : base(executionDataflowBlockOptions)
         {
+            if (relation.RowStore == null)
+            {
+                throw new InvalidOperationException("A store data columns relation has no row store, the stream builder places one or takes the relation out.");
+            }
             if (relation.EmitSet)
             {
                 throw new InvalidOperationException($"Row store '{relation.RowStore.Name}' has an emit, a store of its own sends its kept columns and the reference.");

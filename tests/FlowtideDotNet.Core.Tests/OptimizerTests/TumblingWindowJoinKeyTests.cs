@@ -135,6 +135,35 @@ namespace FlowtideDotNet.Core.Tests.OptimizerTests
         }
 
         [Fact]
+        public void ABandAgainstAViewMarkedForARowStoreIsRewrittenToo()
+        {
+            var plan = BuildPlan(@"
+                CREATE TABLE bid (auction any, bidder any, price any, channel any, url any, date_time any, extra any);
+
+                CREATE VIEW windows WITH (ROW_STORE = true) AS
+                SELECT MAX(B1.price) AS maxprice, window_start, window_end
+                FROM bid B1
+                INNER JOIN tumbling_window(B1.date_time, 10, 'SECOND') wind
+                GROUP BY window_start, window_end;
+
+                INSERT INTO output
+                SELECT B.auction, B.price, B.date_time
+                FROM bid B
+                JOIN windows B1
+                ON B.price = B1.maxprice AND
+                    B.date_time >= B1.window_start AND
+                    B.date_time < B1.window_end;");
+            plan = PlanOptimizer.Optimize(plan, new PlanOptimizerSettings());
+
+            var mergeJoin = CollectRelations(plan).OfType<MergeJoinRelation>().First();
+            Assert.Equal(2, mergeJoin.LeftKeys.Count);
+            for (int i = 0; i < mergeJoin.LeftKeys.Count; i++)
+            {
+                Assert.Equal(JoinComparisonType.Equal, mergeJoin.GetComparisonType(i));
+            }
+        }
+
+        [Fact]
         public void HoppingBandIsNotRewritten()
         {
             var plan = BuildPlan(HoppingBandJoinSql);

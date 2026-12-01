@@ -1676,7 +1676,16 @@ namespace FlowtideDotNet.Substrait
                     var storeRel = extensionSingle.Detail.Unpack<CustomProtobuf.StoreDataColumnsRelation>();
                     if (storeRel.RowStore == null)
                     {
-                        throw new InvalidOperationException("A store data columns relation must name its row store");
+                        // A place for a store, the planner chooses its columns
+                        if (storeRel.Keyed)
+                        {
+                            throw new InvalidOperationException("A store data columns relation without a row store cannot be keyed");
+                        }
+                        return new StoreDataColumnsRelation()
+                        {
+                            Input = input,
+                            Emit = GetEmit(extensionSingle.Common)
+                        };
                     }
                     if (GetEmit(extensionSingle.Common) != null)
                     {

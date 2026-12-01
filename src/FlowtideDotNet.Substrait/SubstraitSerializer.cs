@@ -1411,11 +1411,25 @@ namespace FlowtideDotNet.Substrait
             public override Rel VisitStoreDataColumnsRelation(StoreDataColumnsRelation storeDataColumnsRelation, SerializerVisitorState state)
             {
                 var rel = new Protobuf.ExtensionSingleRel();
+                if (storeDataColumnsRelation.RowStore == null && storeDataColumnsRelation.Keyed)
+                {
+                    throw new InvalidOperationException("A store data columns relation without a row store cannot be keyed");
+                }
                 var storeRel = new CustomProtobuf.StoreDataColumnsRelation()
                 {
-                    RowStore = SerializeRowStore(storeDataColumnsRelation.RowStore),
                     Keyed = storeDataColumnsRelation.Keyed
                 };
+                if (storeDataColumnsRelation.RowStore != null)
+                {
+                    storeRel.RowStore = SerializeRowStore(storeDataColumnsRelation.RowStore);
+                }
+                else if (storeDataColumnsRelation.EmitSet)
+                {
+                    // Only a place for a store has an emit
+                    rel.Common = new Protobuf.RelCommon();
+                    rel.Common.Emit = new Protobuf.RelCommon.Types.Emit();
+                    rel.Common.Emit.OutputMapping.AddRange(storeDataColumnsRelation.Emit);
+                }
                 rel.Detail = Google.Protobuf.WellKnownTypes.Any.Pack(storeRel);
                 rel.Input = Visit(storeDataColumnsRelation.Input, state);
 
