@@ -28,6 +28,9 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
     /// </summary>
     internal sealed partial class LateMaterializationPass : OptimizerBaseVisitor
     {
+        // A store keeping another store's reference, and where
+        private sealed record Hop(string Store, int Stored, Hop? Next);
+
         // Where a column of the old plan is now
         private readonly struct Slot : IEquatable<Slot>
         {
@@ -35,24 +38,35 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             public readonly int Position;
             public readonly string? Store;
             public readonly int Stored;
+            // Stores the reference itself sits in, outermost first.
+            // The column at Position then holds the outermost store's references.
+            public readonly Hop? Via;
 
             public Slot(int position)
             {
                 Position = position;
                 Store = null;
                 Stored = -1;
+                Via = null;
             }
 
-            public Slot(int position, string store, int stored)
+            public Slot(int position, string store, int stored, Hop? via = null)
             {
                 Position = position;
                 Store = store;
                 Stored = stored;
+                Via = via;
+            }
+
+            // The same column behind the same stores, at another position
+            public Slot At(int position)
+            {
+                return Store == null ? new Slot(position) : new Slot(position, Store, Stored, Via);
             }
 
             public bool Equals(Slot other)
             {
-                return Position == other.Position && Store == other.Store && Stored == other.Stored;
+                return Position == other.Position && Store == other.Store && Stored == other.Stored && Equals(Via, other.Via);
             }
         }
 
@@ -385,6 +399,16 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             {
                 return need != null ? new ColumnDemand() { Need = need } : null!;
             }
+            if (input is StoreDataColumnsRelation { RowStore: null })
+            {
+                // A place leaves in the row what its reader needs
+                var needed = need ?? new bool[input.OutputLength];
+                if (need == null)
+                {
+                    Array.Fill(needed, true);
+                }
+                return new ColumnDemand() { Need = needed };
+            }
             return Carry;
         }
 
@@ -567,8 +591,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             // An exchange stays the relation its readers point at
             if (_own != null && CanStandAlone(relation) && result is not ReadRelation { RowStore: not null } && result is not NormalizationRelation { RowStore: not null } && _own.TryGetValue(relation, out var positions))
             {
-                // Admitted for a store of its own, placed right after it
-                result = Standalone(result, positions);
+                // Admitted for a store of its own, placed right after it.
+                // A place by hand also takes in the references passing it.
+                bool[]? wanted = state is GroupDemand group ? group.Need : state is ColumnDemand asked ? asked.Need : null;
+                result = Standalone(result, positions, relation is StoreDataColumnsRelation { RowStore: null }, wanted);
             }
             if (state is GroupDemand demand)
             {
@@ -588,7 +614,15 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             {
                 return base.VisitStoreDataColumnsRelation(storeDataColumnsRelation, null!);
             }
-            return RowStorePlaces.Without(storeDataColumnsRelation, Visit(storeDataColumnsRelation.Input, null!));
+            // References pass a place, the store in Visit may keep them
+            var input = Visit(storeDataColumnsRelation.Input, _loopDepth > 0 ? null! : Carry);
+            var result = RowStorePlaces.Without(storeDataColumnsRelation, input);
+            var layout = Of(input);
+            if (layout != null && !ReferenceEquals(result, input))
+            {
+                ApplyEmit(result, layout.Slots, layout.Length);
+            }
+            return result;
         }
 
         public override Relation VisitIterationRelation(IterationRelation iterationRelation, object state)
@@ -600,8 +634,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         }
 
 
-        // Stores the given output positions of a relation behind one reference
-        private Relation Standalone(Relation relation, List<int> positions)
+        // Stores the given output positions of a relation behind one reference.
+        // With references asked for, it also keeps the reference columns
+        // that pass it, unless the reader needs a column behind one.
+        private Relation Standalone(Relation relation, List<int> positions, bool references = false, bool[]? need = null)
         {
             var layout = Of(relation);
             int length = layout?.Length ?? relation.OutputLength;
@@ -620,7 +656,34 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     stored.Add(slot.Position);
                 }
             }
-            if (stored.Count == 0 || stored.Count == length)
+            // Reference columns that go into the store with the values
+            var nested = new List<int>();
+            for (int i = 0; i < count && references && layout != null; i++)
+            {
+                var slot = layout.Slots[i];
+                if (slot.Store == null || nested.Contains(slot.Position))
+                {
+                    continue;
+                }
+                bool free = true;
+                for (int k = 0; k < count && free; k++)
+                {
+                    // Read right away, its reference is better left in the row
+                    free = layout.Slots[k].Store == null || layout.Slots[k].Position != slot.Position || need == null || k >= need.Length || !need[k];
+                }
+                if (free)
+                {
+                    nested.Add(slot.Position);
+                }
+            }
+            // One reference alone would only be swapped for another
+            if (stored.Count == 0 && nested.Count < 2)
+            {
+                nested.Clear();
+            }
+            stored.AddRange(nested);
+            // Only a store of references may keep no column
+            if (stored.Count == 0 || (stored.Count == length && nested.Count == 0))
             {
                 return relation;
             }
@@ -639,10 +702,16 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             for (int i = 0; i < count; i++)
             {
                 var old = layout != null ? layout.Slots[i] : new Slot(i);
-                int index = old.Store == null ? stored.IndexOf(old.Position) : -1;
-                if (index >= 0)
+                int index = stored.IndexOf(old.Position);
+                if (index >= 0 && old.Store == null)
                 {
                     slots[i] = new Slot(newLength - 1, name, index);
+                    continue;
+                }
+                if (index >= 0)
+                {
+                    // Its reference is one of the stored columns now
+                    slots[i] = new Slot(newLength - 1, old.Store!, old.Stored, new Hop(name, index, old.Via));
                     continue;
                 }
                 int before = 0;
@@ -653,7 +722,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         before++;
                     }
                 }
-                slots[i] = old.Store == null ? new Slot(old.Position - before) : new Slot(old.Position - before, old.Store, old.Stored);
+                slots[i] = old.At(old.Position - before);
             }
             Register(store, slots, newLength);
             return store;
@@ -941,7 +1010,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             }
             // A project drops no row: its reader's need is fetched
             // under it, where a union below does so in each partition
-            bool passesDown = projectRelation.Input is ProjectRelation || (projectRelation.Input is SetRelation below && below.Operation == SetOperation.UnionAll);
+            bool passesDown = projectRelation.Input is ProjectRelation || projectRelation.Input is StoreDataColumnsRelation { RowStore: null } || (projectRelation.Input is SetRelation below && below.Operation == SetOperation.UnionAll);
             var down = need;
             if (passesDown && (state == null || state is ColumnDemand))
             {
@@ -1048,7 +1117,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             for (int i = 0; i < rightLength; i++)
             {
                 var slot = right != null ? right.Slots[i] : new Slot(i);
-                both[leftLength + i] = slot.Store == null ? new Slot(leftNow + slot.Position) : new Slot(leftNow + slot.Position, slot.Store, slot.Stored);
+                both[leftLength + i] = slot.At(leftNow + slot.Position);
             }
             if (left == null && right == null)
             {
@@ -1209,7 +1278,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 {
                     var wanted = first.Slots[c];
                     var here = layout.Slots[c];
-                    if (wanted.Store != here.Store || wanted.Stored != here.Stored)
+                    if (wanted.Store != here.Store || wanted.Stored != here.Stored || !Equals(wanted.Via, here.Via))
                     {
                         return false;
                     }
@@ -1268,7 +1337,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 hosted[i] = new bool[columns];
                 for (int c = 0; c < columns; c++)
                 {
-                    hosted[i][c] = slots[i][c].Store != null && _hosted.Contains(slots[i][c].Store!);
+                    hosted[i][c] = slots[i][c].Store != null && slots[i][c].Via == null && _hosted.Contains(slots[i][c].Store!);
                 }
             }
             // The stored column each position keeps, null for a value
@@ -1511,10 +1580,22 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     references.Add(slot.Position, reference);
                     emit.Add(slot.Position);
                 }
-                emitted[i] = new Slot(reference, slot.Store, slot.Stored);
+                emitted[i] = slot.At(reference);
             }
             relation.Emit = emit;
             Register(relation, emitted, emit.Count);
+        }
+
+        // One read of a store through a reference column
+        private sealed class Read
+        {
+            // The column when it is one of the input's, else -1
+            public int Column = -1;
+            // The read whose column holds the references, with that stored index
+            public Read? Parent;
+            public int ParentStored;
+            public required string Store;
+            public List<int> Columns = new List<int>();
         }
 
         // Reads stored columns back, all when need is null
@@ -1526,7 +1607,23 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 return relation;
             }
             var slots = (Slot[])layout.Slots.Clone();
-            var fetches = new List<RowStoreFetch>();
+            // Parents come before the reads that follow their references
+            var reads = new List<Read>();
+            Read Reader(int column, Read? parent, int parentStored, string store, int stored)
+            {
+                var read = reads.Find(x => x.Column == column && ReferenceEquals(x.Parent, parent) && (parent == null || x.ParentStored == parentStored) && x.Store == store);
+                if (read == null)
+                {
+                    read = new Read() { Column = column, Parent = parent, ParentStored = parentStored, Store = store };
+                    reads.Add(read);
+                }
+                if (!read.Columns.Contains(stored))
+                {
+                    read.Columns.Add(stored);
+                }
+                return read;
+            }
+            var readOf = new Read?[slots.Length];
             bool storedLeft = false;
             for (int i = 0; i < slots.Length; i++)
             {
@@ -1539,18 +1636,17 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     storedLeft = true;
                     continue;
                 }
-                var fetch = fetches.Find(x => x.ReferenceColumn == slots[i].Position);
-                if (fetch == null)
+                // Through every store that keeps the reference, outermost first
+                Read? parent = null;
+                int parentStored = -1;
+                for (var hop = slots[i].Via; hop != null; hop = hop.Next)
                 {
-                    fetch = new RowStoreFetch() { ReferenceColumn = slots[i].Position, StoreName = slots[i].Store!, Columns = new List<int>() };
-                    fetches.Add(fetch);
+                    parent = Reader(parent == null ? slots[i].Position : -1, parent, parentStored, hop.Store, hop.Stored);
+                    parentStored = hop.Stored;
                 }
-                if (!fetch.Columns.Contains(slots[i].Stored))
-                {
-                    fetch.Columns.Add(slots[i].Stored);
-                }
+                readOf[i] = Reader(parent == null ? slots[i].Position : -1, parent, parentStored, slots[i].Store!, slots[i].Stored);
             }
-            if (fetches.Count == 0)
+            if (reads.Count == 0)
             {
                 if (need == null)
                 {
@@ -1559,19 +1655,25 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 return relation;
             }
             int length = layout.Length;
-            var fetchStart = new int[fetches.Count];
-            for (int i = 0; i < fetches.Count; i++)
+            var start = new Dictionary<Read, int>(ReferenceEqualityComparer.Instance);
+            var fetches = new List<RowStoreFetch>();
+            foreach (var read in reads)
             {
-                fetchStart[i] = length;
-                length += fetches[i].Columns.Count;
+                start.Add(read, length);
+                length += read.Columns.Count;
+                int reference = read.Parent == null ? read.Column : start[read.Parent] + read.Parent.Columns.IndexOf(read.ParentStored);
+                fetches.Add(new RowStoreFetch() { ReferenceColumn = reference, StoreName = read.Store, Columns = read.Columns });
             }
             var result = new FetchRequiredColumnsRelation() { Input = relation, Fetches = fetches };
             // A reference column nothing reads through is dropped
             var keep = new bool[layout.Length];
             Array.Fill(keep, true);
-            for (int i = 0; i < fetches.Count; i++)
+            foreach (var read in reads)
             {
-                keep[fetches[i].ReferenceColumn] = false;
+                if (read.Parent == null)
+                {
+                    keep[read.Column] = false;
+                }
             }
             for (int i = 0; i < slots.Length; i++)
             {
@@ -1592,12 +1694,11 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             }
             for (int i = 0; i < slots.Length; i++)
             {
-                bool fetched = slots[i].Store != null && (need == null || need[i]);
+                var read = readOf[i];
                 int position = slots[i].Position;
-                if (fetched)
+                if (read != null)
                 {
-                    int index = fetches.FindIndex(x => x.ReferenceColumn == slots[i].Position);
-                    position = fetchStart[index] + fetches[index].Columns.IndexOf(slots[i].Stored);
+                    position = start[read] + read.Columns.IndexOf(slots[i].Stored);
                 }
                 if (!storedLeft)
                 {
@@ -1605,7 +1706,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     emit.Add(position);
                     continue;
                 }
-                if (fetched)
+                if (read != null)
                 {
                     // Two names of one stored column each get a column
                     slots[i] = new Slot(emit.Count);
@@ -1613,7 +1714,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 }
                 else
                 {
-                    slots[i] = slots[i].Store == null ? new Slot(moved[position]) : new Slot(moved[position], slots[i].Store!, slots[i].Stored);
+                    slots[i] = slots[i].At(moved[position]);
                 }
             }
             bool asIs = emit.Count == length;

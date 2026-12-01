@@ -24,9 +24,9 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization;
 public partial class LateMaterializationCostTests
 {
     // A lookup of two texts, joined to a dimension
-    private static (Plan Plan, Relation Lookup) JoinedLookup(bool place, List<int>? emit = null)
+    private static (Plan Plan, Relation Lookup) JoinedLookup(bool place, List<int>? emit = null, string table = "lookup")
     {
-        Relation lookup = Wide("lookup", 2, new StringType());
+        Relation lookup = Wide(table, 2, new StringType());
         if (place)
         {
             lookup = new StoreDataColumnsRelation() { Input = lookup, Emit = emit! };
@@ -35,9 +35,9 @@ public partial class LateMaterializationCostTests
     }
 
     [Fact]
-    public void APlaceByHandGetsAStoreWhateverItSaves()
+    public void APlaceOverASourceWithoutAKeyGetsAStoreWhateverItSaves()
     {
-        var (plan, place) = JoinedLookup(true);
+        var (plan, place) = JoinedLookup(true, table: "plain_lookup");
         var (report, connectors, functions) = Analyze(plan);
 
         // Two texts through one join are far under the bar
@@ -47,8 +47,6 @@ public partial class LateMaterializationCostTests
         Assert.True(candidate.Admitted);
         // The join's key stays a value
         Assert.Equal([1, 2], candidate.Positions);
-        // The place takes values, so the source stores nothing
-        Assert.False(Of(report, "lookup").Admitted);
 
         Assert.Equal(1, LateMaterializationPass.Run(plan, connectors, functions, 1, report.Selection(), report.OwnStores(), report.Unions));
         RowReferencePlanValidator.Validate(plan.Relations, functions, 1);
@@ -56,6 +54,28 @@ public partial class LateMaterializationCostTests
         var store = Assert.IsType<StoreDataColumnsRelation>(join.Left);
         Assert.Equal([1, 2], store.RowStore!.StoredColumns);
         Assert.IsType<ReadRelation>(store.Input);
+    }
+
+    [Fact]
+    public void APlaceOverASourceWithAKeyPutsTheStoreInTheSource()
+    {
+        var (plan, _) = JoinedLookup(true);
+        var (report, connectors, functions) = Analyze(plan);
+
+        // The source holds its rows already, it is the better place
+        var lookup = Of(report, "lookup");
+        Assert.True(lookup.Net < LateMaterializationPass.Cost.Threshold);
+        Assert.True(lookup.Admitted, lookup.Reason);
+        Assert.Equal([1, 2], lookup.Columns);
+        // The place has no column of its own to store
+        Assert.Empty(Assert.Single(report.MidPlan).Positions);
+
+        // One reference alone is not stored again
+        Assert.Equal(1, LateMaterializationPass.Run(plan, connectors, functions, 1, report.Selection(), report.OwnStores(), report.Unions));
+        RowStorePlaces.Remove(plan.Relations);
+        RowReferencePlanValidator.Validate(plan.Relations, functions, 1);
+        var join = Assert.IsType<MergeJoinRelation>(Assert.IsType<FetchRequiredColumnsRelation>(((WriteRelation)plan.Relations[0]).Input).Input);
+        Assert.NotNull(Assert.IsType<ReadRelation>(join.Left).RowStore);
     }
 
     [Fact]
@@ -69,7 +89,7 @@ public partial class LateMaterializationCostTests
     [Fact]
     public void APlaceWithAnEmitStoresWhatItGivesOut()
     {
-        var (plan, _) = JoinedLookup(true, [0, 2]);
+        var (plan, _) = JoinedLookup(true, [0, 2], "plain_lookup");
         var (report, connectors, functions) = Analyze(plan);
 
         var candidate = Assert.Single(report.MidPlan);
@@ -109,7 +129,7 @@ public partial class LateMaterializationCostTests
     [Fact]
     public void ForceOnPlacesTheStoreAtThePlaceToo()
     {
-        var (plan, place) = JoinedLookup(true);
+        var (plan, place) = JoinedLookup(true, table: "plain_lookup");
         var connectors = new ConnectorManager();
         connectors.AddSource(new Sources());
         connectors.AddSink(new Sinks(null));
@@ -134,5 +154,47 @@ public partial class LateMaterializationCostTests
         Assert.Same(place, join.Left);
         var (plain, _) = JoinedLookup(false);
         Assert.False(RowStorePlaces.Any(plain.Relations));
+    }
+
+    // Two wide tables joined, a place behind the join
+    private static (Plan Plan, StoreDataColumnsRelation Place) JoinedBehindAPlace()
+    {
+        var join = new MergeJoinRelation()
+        {
+            Left = Wide("a", 2, new StringType()),
+            Right = Wide("b", 2, new StringType()),
+            Type = JoinType.Inner,
+            LeftKeys = [Field(0)],
+            RightKeys = [Field(3)]
+        };
+        var place = new StoreDataColumnsRelation() { Input = join };
+        return (Write(place, 6), place);
+    }
+
+    [Fact]
+    public void APlaceKeepsTheReferencesThatPassIt()
+    {
+        var (plan, place) = JoinedBehindAPlace();
+        var (report, connectors, functions) = Analyze(plan, sinkKeys: [0]);
+        Assert.Contains(report.MidPlan, x => ReferenceEquals(x.Relation, place) && x.Admitted);
+
+        // Every host stores, as when both tables are wide enough
+        LateMaterializationPass.Run(plan, connectors, functions, 1, null, report.OwnStores(), report.Unions);
+        RowReferencePlanValidator.Validate(plan.Relations, functions, 1);
+        var top = Assert.IsType<FetchRequiredColumnsRelation>(((WriteRelation)plan.Relations[0]).Input);
+        var store = Assert.IsType<StoreDataColumnsRelation>(top.Input);
+        var join = Assert.IsType<MergeJoinRelation>(store.Input);
+        // The join gives keys and references, the store keeps the references
+        Assert.Equal(4, join.OutputLength);
+        Assert.Contains(1, store.RowStore!.StoredColumns);
+        Assert.Contains(3, store.RowStore.StoredColumns);
+        // One read of the store, then one per table
+        Assert.Equal(3, top.Fetches.Count);
+        Assert.Equal(store.RowStore.Name, top.Fetches[0].StoreName);
+        Assert.True(top.ReferenceIsFetched(1, out int first, out _));
+        Assert.True(top.ReferenceIsFetched(2, out int second, out _));
+        Assert.Equal(0, first);
+        Assert.Equal(0, second);
+        Assert.Equal(6, top.OutputLength);
     }
 }

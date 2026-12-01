@@ -2962,13 +2962,16 @@ supported_relations:
           doc_url: https://koralium.github.io/flowtide/docs/operators/normalization.html
         flowtide.FetchRequiredColumnsRelation:
           native_relation: FetchRequiredColumnsRelation
-          notes: Reads stored columns back through reference columns. Each fetch names a reference column of the
-            input, the store and positions in that store's list of stored columns. The output is the input columns
-            followed by the read columns of each fetch in order, before common.emit. A null reference gives nulls.
+          notes: Reads stored columns back through reference columns. Each fetch names a reference column, the
+            store and positions in that store's list of stored columns. The output is the input columns followed
+            by the read columns of each fetch in order, before common.emit. A fetch's reference column is an input
+            column, or a column an earlier fetch of the same relation read, counted in that output; so one
+            relation follows a reference that a store kept. A null reference gives nulls.
         flowtide.StoreDataColumnsRelation:
           native_relation: StoreDataColumnsRelation
           notes: Keeps the listed input columns in a row store of its own. The output is the other input columns
-            in their order followed by one reference column; a common.emit is refused. Rows are told apart by the
+            in their order followed by one reference column; a common.emit is refused. A stored column may hold
+            the references of another row store; read back, it is a reference column of that store again. Rows are told apart by the
             kept columns and the stored values, and equal rows share one stored copy. With keyed set, a row
             found under its kept columns and the hash of its stored values is taken as the same row without
             reading the stored copy; that is accepted only over a projection whose stored expressions read

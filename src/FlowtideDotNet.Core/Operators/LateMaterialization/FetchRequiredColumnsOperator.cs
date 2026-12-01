@@ -33,6 +33,10 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
         private readonly IColumn[][] _fetched;
         private readonly PrimitiveList<int>?[] _offsets;
         private readonly bool[][] _used;
+        // The earlier fetch a fetch reads references from, or -1
+        private readonly (int Fetch, int Column)[] _referenceFrom;
+        // No fetch follows another: every reference is an input column
+        private readonly bool _plain;
         private ICounter<long>? _eventsCounter;
         private ICounter<long>? _eventsProcessed;
 
@@ -49,13 +53,15 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             _fetched = new IColumn[_fetches.Length][];
             _offsets = new PrimitiveList<int>?[_fetches.Length];
             _used = new bool[_fetches.Length][];
+            _referenceFrom = new (int, int)[_fetches.Length];
             for (int i = 0; i < _fetches.Length; i++)
             {
                 var fetch = relation.Fetches[i];
-                if (fetch.ReferenceColumn < 0 || fetch.ReferenceColumn >= _inputLength)
+                if (fetch.ReferenceColumn < 0)
                 {
                     throw new InvalidOperationException($"A fetch from row store '{fetch.StoreName}' reads its references from column {fetch.ReferenceColumn}, the input has {_inputLength}.");
                 }
+                _referenceFrom[i] = relation.ReferenceIsFetched(i, out int earlier, out int column) ? (earlier, column) : (-1, -1);
                 if (fetch.Columns.Count == 0)
                 {
                     throw new InvalidOperationException($"A fetch from row store '{fetch.StoreName}' reads no column.");
@@ -70,6 +76,7 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                 }
                 _used[i] = new bool[fetch.Columns.Count];
             }
+            _plain = Array.TrueForAll(_referenceFrom, x => x.Fetch < 0);
         }
 
         public override string DisplayName => "Fetch required columns";
@@ -123,6 +130,17 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             }
         }
 
+        // One fetch reads a stored reference, the next follows it
+        private async ValueTask FetchChainedAsync(EventBatchData data, int count, IColumn[][] fetched, PrimitiveList<int>?[] offsets)
+        {
+            for (int i = 0; i < _fetches.Length; i++)
+            {
+                var from = _referenceFrom[i];
+                var references = from.Fetch < 0 ? data.Columns[_relation.Fetches[i].ReferenceColumn] : fetched[from.Fetch][from.Column];
+                (fetched[i], offsets[i]) = await _fetches[i]!.FetchAsync(references, count, CancellationToken).ConfigureAwait(false);
+            }
+        }
+
         public override async IAsyncEnumerable<StreamEventBatch> OnRecieve(StreamEventBatch msg, long time)
         {
             Debug.Assert(_eventsProcessed != null);
@@ -143,9 +161,16 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             }
             try
             {
-                for (int i = 0; i < _fetches.Length; i++)
+                if (_plain)
                 {
-                    (fetched[i], offsets[i]) = await _fetches[i]!.FetchAsync(data.EventBatchData.Columns[_relation.Fetches[i].ReferenceColumn], count, CancellationToken).ConfigureAwait(false);
+                    for (int i = 0; i < _fetches.Length; i++)
+                    {
+                        (fetched[i], offsets[i]) = await _fetches[i]!.FetchAsync(data.EventBatchData.Columns[_relation.Fetches[i].ReferenceColumn], count, CancellationToken).ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    await FetchChainedAsync(data.EventBatchData, count, fetched, offsets).ConfigureAwait(false);
                 }
             }
             catch

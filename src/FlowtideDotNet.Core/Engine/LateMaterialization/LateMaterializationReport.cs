@@ -77,7 +77,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             }
         }
 
-        public int Admitted => Hosts.Count(x => x.Admitted) + MidPlan.Count(x => x.Admitted);
+        // A place without own columns may get no store
+        public int Admitted => Hosts.Count(x => x.Admitted) + MidPlan.Count(x => x.Admitted && x.Positions.Count > 0);
 
         // The stored positions of every admitted host
         public Dictionary<Relation, List<int>> Selection()

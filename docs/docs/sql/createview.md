@@ -50,13 +50,17 @@ FROM accounts a
 LEFT JOIN account_groups g ON g.GroupKey = a.GroupKey;
 ```
 
-The rows of the view are then stored once, right behind the view, and the operators after it hold a reference of 8 bytes in their place. This is useful for a lookup that is joined to a large table: every joined row carries one reference in place of the lookup's columns.
+The rows of the view are then stored once, and the operators after it hold a reference of 8 bytes in their place. This is useful for a lookup that is joined to a large table: every joined row carries one reference in place of the lookup's columns.
 
-The store takes the view's columns as values and the stream chooses which of them go into it. A column that is read right after the view, such as the key of the next join or a column in a filter, stays as it is. The values are read back where they are needed.
+Where the rows are stored depends on where the columns come from:
 
-A stream places the store on its own when its estimate says it saves enough. The option places it whatever the estimate says, which helps where the estimate cannot know that the lookup is repeated many times. It has no effect when late materialization is `Off` or `Placebo`, or, in `Auto`, when the stream's storage or cache cannot hold row stores. `ForceOn`, which is for testing, places the store anyway and fails the build when the cache is too small.
+- A column that comes straight from a table whose source can hold a row store is stored at that source.
+- A column the view computes, or one from a source that cannot hold a store, is stored in a row store right behind the view.
+- When references of two or more sources pass the view, the store behind the view keeps those references too. The row after the view then holds one reference in place of several, and a value is read back in steps, one per store.
 
-Use it for a view whose wide columns are computed or come from several tables. A view that only passes one wide table on is better left without the option: the table's source can hold the store itself, which saves more.
+A column that is read right after the view, such as the key of the next join or a column in a filter, stays as it is. The values are read back where they are needed.
+
+A stream places these stores on its own when its estimate says they save enough. The option places them whatever the estimate says, which helps where the estimate cannot know that the lookup is repeated many times. It has no effect when late materialization is `Off` or `Placebo`, or, in `Auto`, when the stream's storage or cache cannot hold row stores. `ForceOn`, which is for testing, places the store anyway and fails the build when the cache is too small.
 
 `ROW_STORE` can be combined with `BUFFERED`; the store then sits behind the buffer. It cannot be combined with `DISTRIBUTED`: put it on a view that reads one partition of the distributed view.
 
