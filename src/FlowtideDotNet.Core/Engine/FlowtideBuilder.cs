@@ -74,13 +74,17 @@ namespace FlowtideDotNet.Core.Engine
             {
                 // Connectors may have changed the plan since its first hash
                 copy = new SubstraitDeserializer().Deserialize(SubstraitSerializer.Serialize(_plan));
-                decided = LateMaterialization.LateMaterializationPass.Analyze(copy, _connectorManager, _functionsRegister, _parallelism);
+                decided = LateMaterialization.LateMaterializationPass.Decide(copy, _connectorManager, _functionsRegister, _parallelism, report);
             }
             catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
             {
                 return "the plan cannot be copied through its serialized form: " + e.Message;
             }
             // The copy stands for the plan only when it is decided the same
+            if (decided.Proposed.Count != report.Proposed.Count || !decided.Without.SequenceEqual(report.Without))
+            {
+                return "the plan reads back differently from its serialized form";
+            }
             if (!decided.Hosts.Select(x => (x.Table, x.Admitted, string.Join(',', x.Columns))).SequenceEqual(report.Hosts.Select(x => (x.Table, x.Admitted, string.Join(',', x.Columns))))
                 || !decided.MidPlan.Select(x => (x.Producer, x.Admitted, string.Join(',', x.Positions))).SequenceEqual(report.MidPlan.Select(x => (x.Producer, x.Admitted, string.Join(',', x.Positions)))))
             {
@@ -88,12 +92,23 @@ namespace FlowtideDotNet.Core.Engine
             }
             try
             {
+                LateMaterialization.LateMaterializationPass.Place(copy, decided);
                 LateMaterialization.LateMaterializationPass.Run(copy, _connectorManager, _functionsRegister, _parallelism, decided.Selection(), decided.OwnStores(), decided.Unions);
                 SubstraitSerializer.SerializeToJson(copy, includeHints: false);
             }
             catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
             {
                 return "the plan with its stores cannot be serialized for its version: " + e.Message;
+            }
+            try
+            {
+                // A store at a new point is checked on the copy
+                LateMaterialization.RowStorePlaces.Remove(copy.Relations);
+                LateMaterialization.RowReferencePlanValidator.Validate(copy.Relations, _functionsRegister, _parallelism);
+            }
+            catch (Exception e)
+            {
+                return "the plan with its stores is not a valid plan: " + e.Message;
             }
             LateMaterialization.RowStoreHostCollector.Count(copy.Relations, out int stores, out int readers);
             if (stores == 0)
@@ -498,7 +513,7 @@ namespace FlowtideDotNet.Core.Engine
                 {
                     // Not analysed when no store can come of it
                     report = _storageHoldsRowStores && _planSerializes
-                        ? LateMaterialization.LateMaterializationPass.Analyze(_plan, _connectorManager, _functionsRegister, _parallelism)
+                        ? LateMaterialization.LateMaterializationPass.Decide(_plan, _connectorManager, _functionsRegister, _parallelism)
                         : new LateMaterialization.LateMaterializationReport();
                 }
                 catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
@@ -520,7 +535,17 @@ namespace FlowtideDotNet.Core.Engine
                 }
                 else if (report.Admitted > 0 && WhyNotPlaced(report) is string reason)
                 {
-                    report.Skip(reason);
+                    // Without the stores the estimate added, the plan may still do
+                    var plain = report.Proposed.Count > 0 ? LateMaterialization.LateMaterializationPass.Analyze(_plan, _connectorManager, _functionsRegister, _parallelism) : null;
+                    if (plain != null && plain.Admitted > 0 && plain.Skipped.Length == 0 && WhyNotPlaced(plain) == null)
+                    {
+                        report = plain;
+                        LateMaterializationReport = report;
+                    }
+                    else
+                    {
+                        report.Skip(reason);
+                    }
                 }
                 // Also when the plan only has places for stores of their own
                 if (report.Hosts.Count > 0 || report.MidPlan.Count > 0)
@@ -529,6 +554,7 @@ namespace FlowtideDotNet.Core.Engine
                 }
                 if (_lateMaterialization == LateMaterializationMode.Auto && report.Admitted > 0 && report.Skipped.Length == 0)
                 {
+                    LateMaterialization.LateMaterializationPass.Place(_plan, report);
                     LateMaterialization.LateMaterializationPass.Run(_plan, _connectorManager, _functionsRegister, _parallelism, report.Selection(), report.OwnStores(), report.Unions);
                 }
             }

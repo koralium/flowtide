@@ -55,6 +55,8 @@ The best place to read the values back is the sink. A sink does that itself when
 
 When a source cannot hold the store, or the wide values are computed in the query, for example by a projection or by `list_agg`, the stream places a row store of its own at that point in the plan. It saves less than a store at the source, since it has to keep track of which rows it has seen.
 
+The stream also tries a row store of its own behind every point where rows are kept: the inputs of joins and the rows a sink holds. For each such point it compares three plans by what they save in total: no store there, a store that keeps the references of the row stores under it, so a row carries one reference in place of several, or a store that keeps the joined values while the sources under it get no store. It takes the best and tries again, up to eight stores for one stream. A store that keeps references costs one more read for each level when a value is read back, and the estimate counts that. This is how several small tables that are joined first, each too small for a store of its own, can get one store behind their join. The log line says where a store was placed this way, and which sources were left without one for it.
+
 You can also ask for a row store behind a view with `CREATE VIEW ... WITH (ROW_STORE = true)`, see [create view](../sql/createview.md#row-store-view). The stream then places one there whatever its estimate says.
 
 ### Tables that grow

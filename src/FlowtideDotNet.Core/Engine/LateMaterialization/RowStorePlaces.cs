@@ -51,6 +51,67 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             return visitor._found;
         }
 
+        // Puts each place behind its relation, the place's input
+        public static void Insert(List<Relation> relations, List<(Relation Target, StoreDataColumnsRelation Place)> places)
+        {
+            if (places.Count == 0)
+            {
+                return;
+            }
+            var visitor = new RowStorePlaces(keep: true);
+            foreach (var (target, place) in places)
+            {
+                visitor._insert.Add(target, place);
+            }
+            for (int i = 0; i < relations.Count; i++)
+            {
+                relations[i] = visitor.Visit(relations[i], null!);
+            }
+        }
+
+        // Every relation of the plan, parents first, in a fixed order
+        public static List<Relation> Walk(List<Relation> relations)
+        {
+            var visitor = new RowStorePlaces(keep: true) { _walk = new List<Relation>() };
+            for (int i = 0; i < relations.Count; i++)
+            {
+                visitor.Visit(relations[i], null!);
+            }
+            return visitor._walk;
+        }
+
+        private List<Relation>? _walk;
+
+        // Takes these places out again, their inputs stand where they stood
+        public static void Take(List<Relation> relations, List<StoreDataColumnsRelation> places)
+        {
+            var visitor = new RowStorePlaces(keep: true);
+            visitor._take.UnionWith(places);
+            for (int i = 0; i < relations.Count; i++)
+            {
+                relations[i] = visitor.Visit(relations[i], null!);
+            }
+        }
+
+        private readonly Dictionary<Relation, StoreDataColumnsRelation> _insert = new Dictionary<Relation, StoreDataColumnsRelation>(ReferenceEqualityComparer.Instance);
+        private readonly HashSet<Relation> _take = new HashSet<Relation>(ReferenceEqualityComparer.Instance);
+
+        public override Relation Visit(Relation relation, object state)
+        {
+            if (_take.Contains(relation))
+            {
+                return base.Visit(((StoreDataColumnsRelation)relation).Input, state);
+            }
+            _walk?.Add(relation);
+            var visited = base.Visit(relation, state);
+            if (_insert.TryGetValue(relation, out var place))
+            {
+                place.Input = visited;
+                return place;
+            }
+            return visited;
+        }
+
         // The place's input in its stead, with the place's emit
         public static Relation Without(StoreDataColumnsRelation place, Relation input)
         {

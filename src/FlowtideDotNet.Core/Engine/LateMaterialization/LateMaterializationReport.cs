@@ -38,6 +38,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
     {
         public required string Producer { get; init; }
         public required int Columns { get; init; }
+        // Other stores whose references this one keeps
+        public int References { get; init; }
         public required long Saving { get; init; }
         // The relation the store goes after, and its output positions to store
         public Relation? Relation { get; init; }
@@ -55,6 +57,16 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
 
         // Why the whole plan was left alone, if it was
         public string Skipped { get; private set; } = "";
+
+        // Places the estimate adds, and the relation each goes behind
+        public List<(Relation Target, StoreDataColumnsRelation Place)> Proposed { get; } = new List<(Relation, StoreDataColumnsRelation)>();
+
+        // The same by walk order, to decide a copy alike
+        public List<int> ProposedAt { get; } = new List<int>();
+        public List<int> WithoutAt { get; } = new List<int>();
+
+        // Sources without a store, a place keeps their values
+        public List<string> Without { get; } = new List<string>();
 
         // Tables the plan marks as fast growing
         public List<string> Growing { get; } = new List<string>();
@@ -126,6 +138,14 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             {
                 text.Append("; ").Append(host.Table).Append(": ").Append(host.Columns.Count).Append(" columns through ").Append(host.Copies)
                     .Append(" copies, net ").Append(host.Net).Append(" bytes per row, ").Append(host.Admitted ? "admitted" : "declined: " + host.Reason);
+            }
+            if (Proposed.Count > 0 && Skipped.Length == 0)
+            {
+                text.Append("; ").Append(Proposed.Count).Append(Proposed.Count == 1 ? " store placed behind " : " stores placed behind ").AppendJoin(", ", Proposed.Select(x => x.Target.GetType().Name));
+            }
+            if (Without.Count > 0 && Skipped.Length == 0)
+            {
+                text.Append("; kept as values for a store behind them: ").AppendJoin(", ", Without);
             }
             if (Growing.Count > 0)
             {
