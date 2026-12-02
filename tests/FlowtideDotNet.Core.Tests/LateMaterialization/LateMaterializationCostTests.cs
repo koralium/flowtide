@@ -441,8 +441,13 @@ public partial class LateMaterializationCostTests
         var report = planned!.LateMaterializationReport!;
         Assert.True(Of(report, "a").Admitted, report.ToString());
         Assert.Equal(5 * 3 * 16, Of(report, "a").Saving);
+        // b and c are too small alone, one store keeps both
+        Assert.Single(report.Proposed);
+        Assert.Equal(["b", "c"], report.Without);
+        // a's reference is in that store, credited there
         Assert.Equal(5 * 8 + (8 + 8 + 8) + 16, Of(report, "a").Cost);
-        Assert.False(Of(report, "b").Admitted);
+        Assert.Equal(1, Assert.Single(report.MidPlan, x => x.Admitted).References);
+        Assert.DoesNotContain(report.Hosts, x => x.Table == "b");
         Assert.False(Of(report, "f").Admitted);
         Assert.Equal(1, Count(pair.Hosted, "Fetch required columns"));
         Assert.Equal(0, Count(pair.Plain, "Fetch required columns"));
@@ -486,8 +491,8 @@ public partial class LateMaterializationCostTests
         Assert.NotEqual(off.plan, auto.plan);
         Assert.Equal(off.hash, placebo.hash);
         Assert.Equal(0, placebo.fetches);
-        Assert.Equal(1, placebo.report!.Admitted);
-        Assert.Equal(1, auto.report!.Admitted);
+        Assert.Equal(2, placebo.report!.Admitted);
+        Assert.Equal(2, auto.report!.Admitted);
         Assert.NotEqual(off.hash, auto.hash);
         Assert.Equal(1, auto.fetches);
     }
@@ -565,7 +570,7 @@ public partial class LateMaterializationCostTests
         var off = await Built(LateMaterializationMode.Off);
         var small = await Built(LateMaterializationMode.Auto, storage => new FlowtideDotNet.Storage.StateManager.StateManagerOptions() { PersistentStorage = storage, CachePageCount = 60, MinCachePageCount = 60 });
 
-        Assert.Contains("cannot hold the pages of 1 row stores", small.report!.Skipped);
+        Assert.Contains("cannot hold the pages of 2 row stores", small.report!.Skipped);
         Assert.Equal(off.plan, small.plan);
         Assert.Equal(off.hash, small.hash);
         Assert.Equal(0, small.fetches);
