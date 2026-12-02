@@ -125,7 +125,7 @@ public partial class LateMaterializationCostTests
         RowStorePlaces.Remove(plan.Relations);
         RowReferencePlanValidator.Validate(plan.Relations, functions, 1);
         // Every admitted source still reaches the union's fetch.
-        var details = report.ToString() + "; hosts: " + string.Join("; ", report.Hosts.Select(x => $"{x.Table} saving={x.Saving} cost={x.Cost} fetches={x.Fetches}"))
+        var details = report + "; hosts: " + string.Join("; ", report.Hosts.Select(x => $"{x.Table} saving={x.Saving} cost={x.Cost} fetches={x.Fetches}"))
             + "; places: " + string.Join("; ", report.MidPlan.Select(x => $"{x.Producer} columns={x.Columns} references={x.References} saving={x.Saving} cost={x.Cost} admitted={x.Admitted}"));
         Assert.True(report.Hosts.All(x => !x.Admitted || x.Fetches > 0), details);
     }

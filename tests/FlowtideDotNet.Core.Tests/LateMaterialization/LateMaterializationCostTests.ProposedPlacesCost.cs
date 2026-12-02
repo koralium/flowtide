@@ -43,7 +43,7 @@ public partial class LateMaterializationCostTests
     {
         // Its index entry per fact row costs more than three references
         var (report, _, _) = Decide(FactWithFourLookupTexts(), sinkKeys: [0]);
-        Assert.True(report.Proposed.Count == 0, report.ToString() + " | " + string.Join(" | ", report.MidPlan.Select(x => $"{x.Producer} refs {x.References} saving {x.Saving} cost {x.Cost} admitted {x.Admitted}")));
+        Assert.True(report.Proposed.Count == 0, report + " | " + string.Join(" | ", report.MidPlan.Select(x => $"{x.Producer} refs {x.References} saving {x.Saving} cost {x.Cost} admitted {x.Admitted}")));
     }
 
     [Fact]

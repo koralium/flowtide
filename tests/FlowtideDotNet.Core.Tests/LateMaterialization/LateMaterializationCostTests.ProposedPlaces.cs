@@ -148,4 +148,25 @@ public partial class LateMaterializationCostTests
         var estimated = report.MidPlan.Where(x => x.Admitted && report.Proposed.Any(y => ReferenceEquals(y.Place, x.Relation))).Select(x => x.Positions.Count + x.References).Order();
         Assert.Equal(estimated, built.Select(x => x.RowStore!.StoredColumns.Count).Order());
     }
+
+    [Fact]
+    public void AViewThatIsAnInputOfAMultiJoinGetsAStoreBehindIt()
+    {
+        // Two lookups joined first, then one multi join with the fact
+        Relation view = new MergeJoinRelation() { Left = Wide("lookup0", 2, new StringType()), Right = Wide("lookup1", 2, new StringType()), Type = JoinType.Left, LeftKeys = [Field(0)], RightKeys = [Field(3)] };
+        var fact = Marked(Wide("fact", 1, new Int64Type()));
+        var first = new MergeJoinRelation() { Left = fact, Right = view, Type = JoinType.Left, LeftKeys = [Field(1)], RightKeys = [Field(2)], MultiJoinGroup = 1 };
+        var second = new MergeJoinRelation() { Left = first, Right = Wide("other", 1, new Int64Type()), Type = JoinType.Left, LeftKeys = [Field(0)], RightKeys = [Field(first.OutputLength + 1)], MultiJoinGroup = 1 };
+        var plan = Write(second, second.OutputLength);
+        var (report, connectors, functions) = Decide(plan, sinkKeys: [0]);
+        var (target, place) = Assert.Single(report.Proposed);
+        Assert.Same(view, target);
+        Assert.Contains(report.MidPlan, x => ReferenceEquals(x.Relation, place) && x.Admitted);
+
+        LateMaterializationPass.Place(plan, report);
+        LateMaterializationPass.Run(plan, connectors, functions, 1, report.Selection(), report.OwnStores(), report.Unions);
+        RowStorePlaces.Remove(plan.Relations);
+        RowReferencePlanValidator.Validate(plan.Relations, functions, 1);
+        Assert.Contains(RowStorePlaces.Walk(plan.Relations), x => x is StoreDataColumnsRelation { RowStore: not null } store && store.RowStore.Name.EndsWith("_own"));
+    }
 }

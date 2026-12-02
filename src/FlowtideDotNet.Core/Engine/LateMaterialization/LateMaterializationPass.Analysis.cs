@@ -556,12 +556,9 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     return growth;
                 }
                 var repeated = new HashSet<Origin>(growth.Repeated, ReferenceEqualityComparer.Instance);
-                foreach (var origin in origins)
+                foreach (var origin in origins.Where(x => x?.Inner != null && growth.Repeated.Contains(x.Inner)))
                 {
-                    if (origin?.Inner != null && growth.Repeated.Contains(origin.Inner))
-                    {
-                        repeated.Add(origin);
-                    }
+                    repeated.Add(origin!);
                 }
                 return new Growth(growth.Grows, repeated, growth.Unseen);
             }
@@ -1074,8 +1071,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         else
                         {
                             // A group keeps each input once, whatever its joins
-                            origin.Sites.TryAdd(relation, share * Repeat(origin, relation));
-                            origin.Held.TryAdd(relation, ReadShare(relation) * Repeat(origin, relation));
+                            Stored([origin], share, relation, [origin]);
                             after.TryAdd(origin, origin);
                         }
                     }

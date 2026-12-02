@@ -106,7 +106,7 @@ namespace FlowtideDotNet.Core.Engine
                 LateMaterialization.RowStorePlaces.Remove(copy.Relations);
                 LateMaterialization.RowReferencePlanValidator.Validate(copy.Relations, _functionsRegister, _parallelism);
             }
-            catch (Exception e)
+            catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
             {
                 return "the plan with its stores is not a valid plan: " + e.Message;
             }
