@@ -700,6 +700,19 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         break;
                     case ProjectRelation project:
                         keys = UniqueOf(project.Input);
+                        if (keys.Count > 0)
+                        {
+                            // A column given out again holds the key too
+                            var again = new Dictionary<int, List<int>>();
+                            for (int i = 0; i < project.Expressions.Count; i++)
+                            {
+                                if (project.Expressions[i] is DirectFieldReference { Root: RootReference, ReferenceSegment: StructReferenceSegment { Child: null } segment })
+                                {
+                                    (again.TryGetValue(segment.Field, out var at) ? at : again[segment.Field] = new List<int>()).Add(project.Input.OutputLength + i);
+                                }
+                            }
+                            keys = Named(keys, x => again.TryGetValue(x, out var at) ? at.Prepend(x) : [x]);
+                        }
                         break;
                     case ExchangeRelation exchange:
                         keys = UniqueOf(exchange.Input);
@@ -726,13 +739,32 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 if (relation.EmitSet && keys.Count > 0)
                 {
                     // A key with a column not given out is none
-                    keys = keys.Select(x => x.Select(y => relation.Emit.IndexOf(y)).ToArray()).Where(x => x.All(y => y >= 0)).ToList();
+                    keys = Named(keys, x => Enumerable.Range(0, relation.Emit.Count).Where(y => relation.Emit[y] == x));
                 }
                 _unique[relation] = keys;
                 return keys;
             }
 
             private static readonly IReadOnlyList<int[]> s_noKeys = Array.Empty<int[]>();
+
+            // Each key under every name of its columns
+            private static IReadOnlyList<int[]> Named(IReadOnlyList<int[]> keys, Func<int, IEnumerable<int>> names)
+            {
+                var named = new List<int[]>();
+                foreach (var key in keys)
+                {
+                    var spellings = new List<int[]>() { Array.Empty<int>() };
+                    foreach (var column in key)
+                    {
+                        var places = names(column).ToList();
+                        spellings = spellings.SelectMany(x => places.Select(y => x.Append(y).ToArray())).Take(MaxKeySpellings).ToList();
+                    }
+                    named.AddRange(spellings);
+                }
+                return named.Count > MaxKeySpellings ? named.Take(MaxKeySpellings).ToList() : named;
+            }
+
+            private const int MaxKeySpellings = 16;
 
             // Columns of tables that stay, in many rows now
             private void Stays(Relation side, HashSet<Origin> repeated)

@@ -143,4 +143,49 @@ public partial class LateMaterializationCostTests
         var (report, _, _) = Analyze(Write(join, join.OutputLength), sinkKeys: [0]);
         Assert.Equal(onKey ? 2 : 1 + LateMaterializationPass.Cost.Repeat, Of(report, "lookup").Copies);
     }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void AKeyGivenOutTwiceIsAKeyUnderBothNames(int name)
+    {
+        var fact = Marked(Wide("fact", 1, new Int64Type()));
+        // The key twice, then the wide column
+        fact.Emit = [0, 0, 1];
+        var join = new MergeJoinRelation()
+        {
+            Left = fact,
+            Right = Wide("lookup", 2, new StringType()),
+            Type = JoinType.Left,
+            LeftKeys = [Field(name)],
+            RightKeys = [Field(3)]
+        };
+        var (report, _, _) = Analyze(Write(join, join.OutputLength), sinkKeys: [0]);
+        Assert.Equal(2, Of(report, "lookup").Copies);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AKeyAProjectGivesOutAgainIsStillAKey(bool onKey)
+    {
+        var fact = Marked(Wide("fact", 1, new Int64Type()));
+        // Only the projected copy of the key is given out
+        var project = new ProjectRelation()
+        {
+            Input = fact,
+            Expressions = [Field(onKey ? 0 : 1)],
+            Emit = [2, 1]
+        };
+        var join = new MergeJoinRelation()
+        {
+            Left = project,
+            Right = Wide("lookup", 2, new StringType()),
+            Type = JoinType.Left,
+            LeftKeys = [Field(0)],
+            RightKeys = [Field(2)]
+        };
+        var (report, _, _) = Analyze(Write(join, join.OutputLength), sinkKeys: [0]);
+        Assert.Equal(onKey ? 2 : 1 + LateMaterializationPass.Cost.Repeat, Of(report, "lookup").Copies);
+    }
 }
