@@ -39,7 +39,24 @@ namespace FlowtideDotNet.Storage.Tree
 
         public void DeleteBatch(ReadOnlySpan<int> positions)
         {
-            throw new NotImplementedException();
+            if (positions.Length == 0)
+            {
+                return;
+            }
+            // One pass: what stays moves down over what goes
+            var values = CollectionsMarshal.AsSpan(_values);
+            int write = positions[0];
+            int next = 0;
+            for (int read = positions[0]; read < values.Length; read++)
+            {
+                if (next < positions.Length && positions[next] == read)
+                {
+                    next++;
+                    continue;
+                }
+                values[write++] = values[read];
+            }
+            _values.RemoveRange(write, _values.Count - write);
         }
 
         public void Dispose()

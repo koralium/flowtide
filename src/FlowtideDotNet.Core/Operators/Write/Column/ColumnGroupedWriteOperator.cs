@@ -14,7 +14,10 @@ using FlowtideDotNet.Base;
 using FlowtideDotNet.Base.Utils;
 using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.ColumnStore;
+using FlowtideDotNet.Core.ColumnStore.Sort;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
+using FlowtideDotNet.Core.Operators.Join.MergeJoin;
+using FlowtideDotNet.Core.Operators.LateMaterialization;
 using FlowtideDotNet.Storage.Serializers;
 using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Storage.Tree;
@@ -31,7 +34,20 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
         private readonly ExecutionMode m_executionMode;
         private readonly WriteRelation m_writeRelation;
         private IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>? m_tree;
-        private IBPlusTree<ColumnRowReference, int, ModifiedKeyStorage, ListValueContainer<int>>? m_modified;
+        // Keys changed since the last send, key columns only
+        private IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>? m_modified;
+        private IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>? _modifiedInserter;
+        private ColumnRowReference[] _modifiedKeys = [];
+        private int[] _modifiedMarks = [];
+        private int[] _modifiedTags = [];
+        // A view of a batch's key columns, filled per write
+        private IColumn[] _keyColumns = [];
+        private EventBatchData? _keyBatch;
+        // One page's changed keys, looked up together
+        private ColumnRowReference[] _lookupKeys = [];
+        private int[] _lookupSorted = [];
+        // Keys searched at a time, each may hold a leaf
+        private const int LookupSlice = 256;
 
         /// <summary>
         /// Tree used to store the existing data in the destination, it will be used to compare the existing data with the new data and create delete operations
@@ -39,6 +55,15 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
         /// </summary>
         private IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>? m_existingData;
         private bool m_hasModified;
+        // The output tree is written a batch at a time
+        private IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>? _treeInserter;
+        private MergeJoinInsertComparer? _treeInsertComparer;
+        private BatchSorter? _treeSorter;
+        private IColumn[] _treeSortColumns = [];
+        private ColumnRowReference[] _batchKeys = [];
+        private int[] _batchWeights = [];
+        private int[] _batchSorted = [];
+        private int[] _batchTags = [];
         private Watermark? m_latestWatermark;
         private WriteTreeSearchComparer? m_writeTreeSearchComparer;
         private IObjectState<bool>? m_hasSentInitialData;
@@ -108,22 +133,32 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             m_tree = await stateManagerClient.GetOrCreateTree("output",
                 new BPlusTreeOptions<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>()
                 {
-                    Comparer = new WriteTreeInsertComparer(treeKeyColumns.Select(x => new KeyValuePair<int, ReferenceSegment?>(x, default)).ToList(), _treeColumnCount),
+                    Comparer = _treeInsertComparer = new MergeJoinInsertComparer(treeKeyColumns, _treeColumnCount),
                     ValueSerializer = new ValueListSerializer<int>(new IntSerializer()),
                     KeySerializer = new ColumnStoreSerializer(_treeColumnCount, MemoryAllocator),
                     MemoryAllocator = MemoryAllocator,
                     UseByteBasedPageSizes = true
                 });
 
+            _treeInserter = m_tree.CreateBulkInserter();
+            _treeSorter = new BatchSorter(_treeInsertComparer.ColumnOrder.Count);
+            _treeSortColumns = new IColumn[_treeInsertComparer.ColumnOrder.Count];
+
             m_modified = await stateManagerClient.GetOrCreateTree("temporary",
-                new BPlusTreeOptions<ColumnRowReference, int, ModifiedKeyStorage, ListValueContainer<int>>()
+                new BPlusTreeOptions<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>()
                 {
-                    Comparer = new ModifiedTreeComparer(treeKeyColumns),
+                    Comparer = new ColumnComparer(treeKeyColumns.Count),
                     ValueSerializer = new ValueListSerializer<int>(new IntSerializer()),
-                    KeySerializer = new ModifiedKeyStorageSerializer(treeKeyColumns, MemoryAllocator),
+                    KeySerializer = new ColumnStoreSerializer(treeKeyColumns.Count, MemoryAllocator),
                     MemoryAllocator = MemoryAllocator,
                     UseByteBasedPageSizes = true
                 });
+            _modifiedInserter = m_modified.CreateBulkInserter();
+            _keyColumns = new IColumn[treeKeyColumns.Count];
+            Array.Fill<IColumn>(_keyColumns, AlwaysNullColumn.Instance);
+            _keyBatch = new EventBatchData(_keyColumns);
+            // The changed keys are gone, nothing waits to be sent
+            m_hasModified = false;
             await m_modified.Clear();
 
             List<KeyValuePair<int, ReferenceSegment?>> referenceColumns = new List<KeyValuePair<int, ReferenceSegment?>>();
@@ -336,53 +371,73 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             {
                 using var modifiedIterator = m_modified.CreateIterator();
                 await modifiedIterator.SeekFirst();
-                using var treeIterator = m_tree.CreateIterator();
-
-                await foreach (var page in modifiedIterator)
+                // A page's changed keys are looked up leaf by leaf
+                // One row a key is sent, its first
+                using var searcher = m_tree.CreateFirstMatchBulkSearcher(new WriteTreeBulkSearchComparer(_treeKeyColumns!));
+                try
                 {
-                    int pageCount = page.Keys._data.Count;
-
-                    for (int i = 0; i < pageCount; i++)
+                    await foreach (var page in modifiedIterator)
                     {
-                        // Search up the existing row for the changed primary key
-                        await treeIterator.Seek(new ColumnRowReference() { referenceBatch = page.Keys._data, RowIndex = i }, m_writeTreeSearchComparer);
-
-                        // Check that a match was made
-                        if (!m_writeTreeSearchComparer.noMatch)
+                        var keys = page.Keys._data;
+                        int pageCount = keys.Count;
+                        if (pageCount == 0)
                         {
-                            yield return new ColumnWriteOperation()
-                            {
-                                // This is never null if there is a match
-                                EventBatchData = m_writeTreeSearchComparer.CurrentContainer!._data,
-                                Index = m_writeTreeSearchComparer.start,
-                                IsDeleted = false
-                            };
+                            // An empty tree still has its one empty page
+                            continue;
                         }
-                        else
+                        if (_lookupKeys.Length < pageCount)
                         {
-                            for (int k = 0; k < m_primaryKeyColumns.Count; k++)
+                            _lookupKeys = new ColumnRowReference[pageCount];
+                            _lookupSorted = new int[pageCount];
+                        }
+                        for (int i = 0; i < pageCount; i++)
+                        {
+                            _lookupKeys[i] = new ColumnRowReference() { referenceBatch = keys, RowIndex = i };
+                        }
+                        for (int k = 0; k < m_primaryKeyColumns.Count; k++)
+                        {
+                            _deleteBatchColumns[m_primaryKeyColumns[k]] = keys.Columns[k];
+                        }
+                        // A slice at a time: the searcher holds its keys' leaves
+                        for (int from = 0; from < pageCount; from += LookupSlice)
+                        {
+                            int slice = Math.Min(LookupSlice, pageCount - from);
+                            for (int i = 0; i < slice; i++)
                             {
-                                _deleteBatchColumns[m_primaryKeyColumns[k]] = page.Keys._data.Columns[k];
+                                // The page holds its keys in order already
+                                _lookupSorted[i] = from + i;
                             }
-                            yield return new ColumnWriteOperation()
+                            await searcher.Start(_lookupKeys, slice, _lookupSorted);
+                            while (await searcher.MoveNextLeaf())
                             {
-                                EventBatchData = _deleteEventBatch,
-                                Index = i,
-                                IsDeleted = true
-                            };
+                                var leaf = searcher.CurrentLeaf;
+                                var leafData = leaf.keys._data;
+                                var results = searcher.CurrentResults;
+                                for (int r = 0; r < results.Count; r++)
+                                {
+                                    var result = results[r];
+                                    if (result.Found)
+                                    {
+                                        yield return new ColumnWriteOperation() { EventBatchData = leafData, Index = result.LowerBound, IsDeleted = false };
+                                        continue;
+                                    }
+                                    if (result.ContinuesToNextLeaf)
+                                    {
+                                        // Past the leaf's end: answered in the next leaf
+                                        continue;
+                                    }
+                                    // No row is left for the key
+                                    yield return new ColumnWriteOperation() { EventBatchData = _deleteEventBatch, Index = result.KeyIndex, IsDeleted = true };
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
-
-        private static async IAsyncEnumerable<ColumnRowReference> IteratePerRow(IBPlusTreeIterator<ColumnRowReference, int, ModifiedKeyStorage, ListValueContainer<int>> iterator)
-        {
-            await foreach (var page in iterator)
-            {
-                foreach (var kv in page)
+                finally
                 {
-                    yield return kv.Key;
+                    // No page of the changed keys is held after the send
+                    Array.Clear(_lookupKeys);
+                    Array.Fill<IColumn>(_deleteBatchColumns, AlwaysNullColumn.Instance);
                 }
             }
         }
@@ -557,42 +612,119 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
 
         protected abstract Task UploadChanges(IAsyncEnumerable<ColumnWriteOperation> rows, Watermark watermark, bool isInitialData, CancellationToken cancellationToken);
 
+        // Spans cannot live in an async method on every target
+        private static void Sort(BatchSorter sorter, IColumn[] columns, int[] indices, int[] tags, int count)
+        {
+            var sorted = indices.AsSpan(0, count);
+            var equal = tags.AsSpan(0, count);
+            sorter.SortDataWithTags(columns, ref sorted, ref equal);
+        }
+
         protected override async Task OnRecieve(StreamEventBatch msg, long time)
         {
             Debug.Assert(m_tree != null);
             Debug.Assert(m_modified != null);
 
-            var batch = msg.Data.EventBatchData;
+            var received = msg.Data.EventBatchData;
             if (_fetchRelation == null)
             {
-                RowRefGuard.ThrowIfPresent(batch, this);
+                RowRefGuard.ThrowIfPresent(received, this);
             }
             var weights = msg.Data.Weights;
             m_hasRowsSinceWatermark = true;
-            for (int i = 0; i < msg.Data.Weights.Count; i++)
+            int count = weights.Count;
+            if (count == 0)
             {
-                if (weights[i] == 0)
+                return;
+            }
+            if (_batchKeys.Length < count)
+            {
+                _batchKeys = new ColumnRowReference[count];
+                _batchWeights = new int[count];
+                _batchSorted = new int[count];
+                _batchTags = new int[count];
+                _modifiedKeys = new ColumnRowReference[count];
+                _modifiedMarks = new int[count];
+                _modifiedTags = new int[count];
+            }
+            // Rows without weight change nothing and are left out
+            int active = 0;
+            for (int i = 0; i < count; i++)
+            {
+                if (weights[i] != 0)
                 {
-                    // A row without weight changes nothing
-                    continue;
+                    _batchSorted[active++] = i;
                 }
-                m_hasModified = true;
-                var rowReference = new ColumnRowReference() { referenceBatch = batch, RowIndex = i };
-                await m_tree.RMWNoResult(in rowReference, weights[i], (input, current, found) =>
+            }
+            if (active == 0)
+            {
+                return;
+            }
+            m_hasModified = true;
+            // A column of only nulls gets real rows to insert
+            var owned = RowStoreHost.WithoutAlwaysNullColumns(received, count, MemoryAllocator, out var batch);
+            try
+            {
+                for (int i = 0; i < count; i++)
                 {
-                    if (found)
-                    {
-                        current += input;
-                        if (current == 0)
-                        {
-                            return (0, GenericWriteOperation.Delete);
-                        }
-                        return (current, GenericWriteOperation.Upsert);
-                    }
-                    return (input, GenericWriteOperation.Upsert);
-                });
+                    // The inserter wants every row, its index is its key
+                    _batchKeys[i] = new ColumnRowReference() { referenceBatch = batch, RowIndex = i };
+                    _batchWeights[i] = weights[i];
+                }
+                for (int i = 0; i < _treeSortColumns.Length; i++)
+                {
+                    _treeSortColumns[i] = batch.Columns[_treeInsertComparer!.ColumnOrder[i]];
+                }
+                Sort(_treeSorter!, _treeSortColumns, _batchSorted, _batchTags, active);
+                await _treeInserter!.ApplyBatch(_batchKeys, _batchWeights, active, _batchSorted, _batchTags, new WriteWeightMutator(_treeColumnCount), batch.GetByteSize() + active * sizeof(int));
 
-                await m_modified.Upsert(in rowReference, 1);
+                // The changed keys, as a view of the key columns alone
+                for (int i = 0; i < _keyColumns.Length; i++)
+                {
+                    _keyColumns[i] = batch.Columns[_treeKeyColumns![i]];
+                }
+                for (int i = 0; i < count; i++)
+                {
+                    _modifiedKeys[i] = new ColumnRowReference() { referenceBatch = _keyBatch!, RowIndex = i };
+                    _modifiedMarks[i] = 1;
+                }
+                // The rows are in key order already, equal keys lie together
+                KeyTags(_keyColumns, _batchSorted, _modifiedTags, active);
+                await _modifiedInserter!.ApplyBatch(_modifiedKeys, _modifiedMarks, active, _batchSorted, _modifiedTags, new ChangedKeyMutator(_keyColumns.Length), _keyBatch!.GetByteSize() + active * sizeof(int));
+            }
+            finally
+            {
+                // Nothing of the batch is held once it is returned
+                Array.Clear(_batchKeys, 0, count);
+                Array.Clear(_modifiedKeys, 0, count);
+                Array.Fill<IColumn>(_treeSortColumns, AlwaysNullColumn.Instance);
+                Array.Fill<IColumn>(_keyColumns, AlwaysNullColumn.Instance);
+                if (owned != null)
+                {
+                    for (int i = 0; i < owned.Count; i++)
+                    {
+                        owned[i].Dispose();
+                    }
+                }
+            }
+        }
+
+        // One tag for each run of rows with the same key
+        private static void KeyTags(IColumn[] keyColumns, int[] sorted, int[] tags, int count)
+        {
+            int tag = 0;
+            tags[0] = 0;
+            for (int i = 1; i < count; i++)
+            {
+                for (int c = 0; c < keyColumns.Length; c++)
+                {
+                    if (keyColumns[c].CompareTo(keyColumns[c], sorted[i - 1], sorted[i]) != 0)
+                    {
+                        tag++;
+                        break;
+                    }
+                }
+                tags[i] = tag;
             }
         }
     }

@@ -245,10 +245,17 @@ namespace FlowtideDotNet.Base.Vertices
 
         private async Task HandleRecieve(T msg, long time)
         {
-            await OnRecieve(msg, time).ConfigureAwait(false);
-            if (msg is IRentable rentable)
+            try
             {
-                rentable.Return();
+                await OnRecieve(msg, time).ConfigureAwait(false);
+            }
+            finally
+            {
+                // Returned also when the sink fails, the batch is done here
+                if (msg is IRentable rentable)
+                {
+                    rentable.Return();
+                }
             }
         }
 

@@ -149,6 +149,10 @@ namespace FlowtideDotNet.Storage.Tree
         IBplusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer> CreateBulkSearcher<TComparer>(TComparer comparer)
             where TComparer : IBplusTreeComparer<K, TKeyContainer>;
 
+        /// <summary>A bulk searcher that answers each key by its first row.</summary>
+        IBplusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer> CreateFirstMatchBulkSearcher<TComparer>(TComparer comparer)
+            where TComparer : IBplusTreeComparer<K, TKeyContainer>;
+
         /// <summary>
         /// Creates an inserter that applies a batch of rows in one pass, more efficiently than inserting each row on its own.
         /// </summary>
