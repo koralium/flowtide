@@ -440,6 +440,122 @@ namespace FlowtideDotNet.Storage.Tests
             }
         }
 
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        [InlineData(3)]
+        public async Task FirstMatchOnly_EachKeyIsAnsweredOnceByItsFirstRow(int seed)
+        {
+            var random = new Random(seed);
+            var present = new SortedSet<long>();
+            for (long i = 0; i < 1000; i++)
+            {
+                await _tree.Upsert(i, i * 10);
+                present.Add(i);
+            }
+            // Holes, so a group's first row can start the next leaf
+            for (long i = 0; i < 1000; i++)
+            {
+                if (random.Next(3) != 0)
+                {
+                    await _tree.Delete(i);
+                    present.Remove(i);
+                }
+            }
+            const long divisor = 7;
+            var searcher = _tree.CreateFirstMatchBulkSearcher(new GroupComparer(divisor));
+            var keys = Enumerable.Range(0, 150).Select(i => i * divisor).ToArray();
+            await searcher.Start(keys, keys.Length);
+
+            var answers = new Dictionary<int, long?>();
+            int leaves = 0;
+            int carried = 0;
+            while (await searcher.MoveNextLeaf())
+            {
+                leaves++;
+                foreach (var result in searcher.CurrentResults)
+                {
+                    if (result.Found)
+                    {
+                        // A found key is done, it is never carried on
+                        Assert.False(result.ContinuesToNextLeaf);
+                        answers.Add(result.KeyIndex, searcher.CurrentLeaf.keys.Get(result.LowerBound));
+                    }
+                    else if (!result.ContinuesToNextLeaf)
+                    {
+                        answers.Add(result.KeyIndex, null);
+                    }
+                    else
+                    {
+                        carried++;
+                    }
+                }
+            }
+            searcher.Dispose();
+
+            Assert.True(leaves > 3);
+            // Some key was looked for past its leaf's end
+            Assert.True(carried > 0);
+            for (int i = 0; i < keys.Length; i++)
+            {
+                long group = keys[i] / divisor;
+                var rows = present.GetViewBetween(group * divisor, group * divisor + divisor - 1);
+                Assert.True(answers.TryGetValue(i, out var answer), $"group {group} got no answer");
+                Assert.Equal(rows.Count == 0 ? null : rows.Min, answer);
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task FirstMatch_StartedAgainWithAKeyCarried_AnswersOnlyTheNewKeys(bool sorted)
+        {
+            await InsertRange(0, 200);
+            const long divisor = 7;
+            // The first leaf's last group loses its rows there
+            long last;
+            using (var plain = _tree.CreateBulkSearcher(new PrimitiveListComparer<long>()))
+            {
+                await plain.Start([0], 1);
+                Assert.True(await plain.MoveNextLeaf());
+                last = plain.CurrentLeaf.keys.Get(plain.CurrentLeaf.keys.Count - 1);
+            }
+            long group = last / divisor;
+            for (long key = group * divisor; key <= last; key++)
+            {
+                await _tree.Delete(key);
+            }
+            using var searcher = _tree.CreateFirstMatchBulkSearcher(new GroupComparer(divisor));
+            var first = new long[] { group * divisor };
+            await searcher.Start(first, 1);
+            Assert.True(await searcher.MoveNextLeaf());
+            var pending = Assert.Single(searcher.CurrentResults);
+            Assert.False(pending.Found);
+            Assert.True(pending.ContinuesToNextLeaf);
+
+            // Started again while that key is still carried
+            var second = new long[] { 150, 100 };
+            if (sorted)
+            {
+                await searcher.Start(second, 2, [1, 0]);
+            }
+            else
+            {
+                await searcher.Start(second, 2);
+            }
+            var answers = new List<(int Key, long Row)>();
+            while (await searcher.MoveNextLeaf())
+            {
+                foreach (var result in searcher.CurrentResults)
+                {
+                    Assert.True(result.Found);
+                    Assert.False(result.ContinuesToNextLeaf);
+                    answers.Add((result.KeyIndex, searcher.CurrentLeaf.keys.Get(result.LowerBound)));
+                }
+            }
+            Assert.Equal([(1, 98L), (0, 147L)], answers);
+        }
+
         [Fact]
         public async Task CarryOver_KeyAtLastIndex_ContinuesToNextLeaf()
         {
@@ -581,6 +697,46 @@ namespace FlowtideDotNet.Storage.Tests
                 Assert.True(groupMatchCounts.ContainsKey(g), $"Group {g} not found in results");
                 Assert.Equal(10, groupMatchCounts[g]);
             }
+        }
+
+        private sealed class SeekFlagsComparer : IBplusTreeComparer<long, PrimitiveListKeyContainer<long>>
+        {
+            private readonly PrimitiveListComparer<long> _inner = new();
+            public SeekFlagsComparer(bool next, bool previous) { SeekNextPageForValue = next; SeekPreviousPageForValue = previous; }
+            public bool SeekNextPageForValue { get; }
+            public bool SeekPreviousPageForValue { get; }
+            public int CompareTo(in long x, in long y) => _inner.CompareTo(in x, in y);
+            public int CompareTo(in long key, in PrimitiveListKeyContainer<long> keyContainer, in int index) => _inner.CompareTo(in key, in keyContainer, in index);
+            public int FindIndex(in long key, in PrimitiveListKeyContainer<long> keyContainer) => _inner.FindIndex(in key, in keyContainer);
+            public FindBoundriesResult FindBoundries(in long key, in PrimitiveListKeyContainer<long> keyContainer, int startIndex, int endIndex) => _inner.FindBoundries(in key, in keyContainer, startIndex, endIndex);
+        }
+
+        [Theory]
+        [InlineData(false, true)]
+        [InlineData(false, false)]
+        [InlineData(true, true)]
+        public async Task FirstMatch_IsRefusedForAComparerThatCannotGiveOneAnswer(bool seekNext, bool seekPrevious)
+        {
+            var nodeClient = _stateManager.GetOrCreateClient("node_prev");
+            var tree = (BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>)await nodeClient.GetOrCreateTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>("tree_prev",
+                new BPlusTreeOptions<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>()
+                {
+                    PageSizeBytes = 100,
+                    UseByteBasedPageSizes = true,
+                    UsePreviousPointers = true,
+                    Comparer = new PrimitiveListComparer<long>(),
+                    KeySerializer = new PrimitiveListKeyContainerSerializer<long>(GlobalMemoryManager.Instance),
+                    ValueSerializer = new PrimitiveListValueContainerSerializer<long>(GlobalMemoryManager.Instance),
+                    MemoryAllocator = GlobalMemoryManager.Instance
+                });
+
+            for (long i = 0; i < 100; i++)
+            {
+                await tree.Upsert(i, i * 10);
+            }
+
+            // It must seek the next page and not the previous
+            Assert.Throws<ArgumentException>(() => tree.CreateFirstMatchBulkSearcher(new SeekFlagsComparer(seekNext, seekPrevious)));
         }
     }
 }

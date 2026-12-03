@@ -41,7 +41,7 @@ namespace FlowtideDotNet.Storage.Tree
         public int UpperBound;
 
         /// <summary>
-        /// True if this key may continue into the next leaf (upper bound is the last index of the leaf).
+        /// True if this key is also searched in the next leaf.
         /// </summary>
         public bool ContinuesToNextLeaf;
 
@@ -61,6 +61,7 @@ namespace FlowtideDotNet.Storage.Tree
     /// so each leaf is loaded once and the results are produced one leaf at a time. After <see cref="Start(K[], int)"/>,
     /// call <see cref="MoveNextLeaf"/> in a loop and read <see cref="CurrentLeaf"/> and <see cref="CurrentResults"/> for
     /// each leaf until it returns false. A key whose match runs to the end of a leaf is carried over into the next leaf.
+    /// A first-match searcher carries only a key past its leaf's end.
     /// Dispose the searcher to release the leaf page it holds.
     /// </summary>
     /// <typeparam name="K">The key type.</typeparam>

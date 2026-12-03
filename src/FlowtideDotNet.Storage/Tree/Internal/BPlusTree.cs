@@ -217,7 +217,19 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         public IBplusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer> CreateBulkSearcher<TComparer>(TComparer comparer)
             where TComparer : IBplusTreeComparer<K, TKeyContainer>
         {
-            return new BPlusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer>(this, comparer);
+            return new BPlusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer, AllMatches>(this, comparer);
+        }
+
+        public IBplusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer> CreateFirstMatchBulkSearcher<TComparer>(TComparer comparer)
+            where TComparer : IBplusTreeComparer<K, TKeyContainer>
+        {
+            ArgumentNullException.ThrowIfNull(comparer);
+            if (!comparer.SeekNextPageForValue || comparer.SeekPreviousPageForValue)
+            {
+                // A first row may start the next leaf, never the previous
+                throw new ArgumentException("A first-match search needs a comparer that seeks the next page and not the previous.", nameof(comparer));
+            }
+            return new BPlusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer, FirstMatch>(this, comparer);
         }
 
         public IBPlusTreeBulkInserter<K, V, TKeyContainer, TValueContainer> CreateBulkInserter()

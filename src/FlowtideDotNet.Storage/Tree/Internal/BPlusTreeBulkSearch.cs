@@ -20,10 +20,11 @@ using System.Threading.Tasks;
 namespace FlowtideDotNet.Storage.Tree.Internal
 {
 
-    internal class BPlusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer> : IBplusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer>
+    internal class BPlusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer, TMatches> : IBplusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer>
         where TKeyContainer : IKeyContainer<K>
         where TValueContainer : IValueContainer<V>
         where TComparer : IBplusTreeComparer<K ,TKeyContainer>
+        where TMatches : struct, IBulkSearchMatches
     {
         private int[] _sortedIndices = Array.Empty<int>();
         private int[] _lowerBounds = Array.Empty<int>();
@@ -360,7 +361,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 };
 
                 if (comparer.SeekNextPageForValue && leaf.next != 0 &&
-                    ((boundries.lowerBounds >= 0 && boundries.upperBounds == lastIndex) ||
+                    ((!TMatches.FirstOnly && boundries.lowerBounds >= 0 && boundries.upperBounds == lastIndex) ||
                      (boundries.lowerBounds < 0 && (~boundries.lowerBounds) > lastIndex)))
                 {
                     result.ContinuesToNextLeaf = true;
@@ -374,7 +375,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                     _carryOverWrite.Add(keyIndex);
                 }
 
-                if (!(boundries.lowerBounds == -1 && boundries.upperBounds == -1))
+                if (TMatches.FirstOnly || !(boundries.lowerBounds == -1 && boundries.upperBounds == -1))
                 {
                     _currentResults.Add(result);
                 }
@@ -402,7 +403,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 };
                 
                 if (comparer.SeekNextPageForValue && leaf.next != 0 &&
-                    ((foundLowerBound >= 0 && foundUpperBound == lastIndex) ||
+                    ((!TMatches.FirstOnly && foundLowerBound >= 0 && foundUpperBound == lastIndex) ||
                      (foundLowerBound < 0 && (~foundLowerBound) > lastIndex)))
                 {
                     result.ContinuesToNextLeaf = true;
@@ -448,7 +449,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 };
 
                 if (comparer.SeekNextPageForValue && leaf.next != 0 &&
-                    ((boundries.lowerBounds >= 0 && boundries.upperBounds == lastIndex) ||
+                    ((!TMatches.FirstOnly && boundries.lowerBounds >= 0 && boundries.upperBounds == lastIndex) ||
                      (boundries.lowerBounds < 0 && (~boundries.lowerBounds) > lastIndex)))
                 {
                     result.ContinuesToNextLeaf = true;
@@ -462,7 +463,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                     _carryOverWrite.Add(keyIndex);
                 }
 
-                if (!(boundries.lowerBounds == -1 && boundries.upperBounds == -1))
+                if (TMatches.FirstOnly || !(boundries.lowerBounds == -1 && boundries.upperBounds == -1))
                 {
                     _currentResults.Add(result);
                 }
