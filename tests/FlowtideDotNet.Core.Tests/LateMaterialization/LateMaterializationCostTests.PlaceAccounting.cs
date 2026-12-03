@@ -106,10 +106,11 @@ public partial class LateMaterializationCostTests
         var fact = new MergeJoinRelation()
         {
             Left = view,
-            Right = Marked(Wide("fact", 0)),
+            // Joined on a fact column that is not its key
+            Right = Marked(Wide("fact", 1, new Int64Type())),
             Type = JoinType.Inner,
             LeftKeys = [Field(0)],
-            RightKeys = [Field(10)]
+            RightKeys = [Field(11)]
         };
         var branch = JoinedTo(fact, "c");
         var union = new SetRelation()
