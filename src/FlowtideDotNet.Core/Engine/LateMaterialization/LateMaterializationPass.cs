@@ -430,8 +430,6 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         private int _loopDepth;
         private bool _underNormalization;
         private int _stores;
-        // Stores a source or a normalization holds
-        private readonly HashSet<string> _hosted = new HashSet<string>(StringComparer.Ordinal);
         // Null columns of every union's inputs, read before the plan changes
         private readonly Dictionary<Relation, bool[][]> _unionNulls = new Dictionary<Relation, bool[][]>(ReferenceEqualityComparer.Instance);
 
@@ -848,7 +846,6 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             }
             var name = $"lm{_stores}_{table}";
             _stores++;
-            _hosted.Add(name);
             var slots = new Slot[length];
             int kept = 0;
             for (int i = 0; i < length; i++)
@@ -1306,7 +1303,13 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             return true;
         }
 
-        // An input without a hosted store's columns gives a null reference
+        // The store whose reference column a slot's row carries
+        private static string? Carrier(Slot slot)
+        {
+            return slot.Via != null ? slot.Via.Store : slot.Store;
+        }
+
+        // An input without a store's columns gives a null reference
         private bool Pad(SetRelation setRelation)
         {
             if (!_unionNulls.TryGetValue(setRelation, out var nulls))
@@ -1330,14 +1333,15 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 }
             }
             int columns = slots[0].Length;
-            // A store of its own is read before the union
-            var hosted = new bool[count][];
+            // Behind any store: a source's, one of its own, or nested
+            var stored = new bool[count][];
             for (int i = 0; i < count; i++)
             {
-                hosted[i] = new bool[columns];
+                stored[i] = new bool[columns];
                 for (int c = 0; c < columns; c++)
                 {
-                    hosted[i][c] = slots[i][c].Store != null && slots[i][c].Via == null && _hosted.Contains(slots[i][c].Store!);
+                    // A null column gives a null reference, stored or not
+                    stored[i][c] = slots[i][c].Store != null && !nulls[i][c];
                 }
             }
             // The stored column each position keeps, null for a value
@@ -1348,16 +1352,16 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 for (int i = 0; i < count; i++)
                 {
                     var slot = slots[i][c];
-                    if (hosted[i][c])
+                    if (stored[i][c])
                     {
                         // Two stored columns meeting here both give values
-                        kept &= wanted[c] == null || (wanted[c]!.Value.Store == slot.Store && wanted[c]!.Value.Stored == slot.Stored);
+                        kept &= wanted[c] == null || (wanted[c]!.Value.Store == slot.Store && wanted[c]!.Value.Stored == slot.Stored && Equals(wanted[c]!.Value.Via, slot.Via));
                         wanted[c] ??= slot;
                     }
                 }
                 for (int i = 0; i < count && kept && wanted[c] != null; i++)
                 {
-                    kept = hosted[i][c] || nulls[i][c];
+                    kept = stored[i][c] || nulls[i][c];
                 }
                 if (!kept || (decided != null && !decided.Contains(c)))
                 {
@@ -1375,14 +1379,14 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     var has = new HashSet<string>(StringComparer.Ordinal);
                     for (int c = 0; c < columns; c++)
                     {
-                        if (wanted[c] != null && hosted[i][c])
+                        if (wanted[c] != null && stored[i][c])
                         {
-                            has.Add(wanted[c]!.Value.Store!);
+                            has.Add(Carrier(wanted[c]!.Value)!);
                         }
                     }
                     for (int c = 0; c < columns; c++)
                     {
-                        if (wanted[c] != null && !hosted[i][c] && has.Contains(wanted[c]!.Value.Store!))
+                        if (wanted[c] != null && !stored[i][c] && has.Contains(Carrier(wanted[c]!.Value)!))
                         {
                             wanted[c] = null;
                             changed = true;
@@ -1405,17 +1409,17 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     target[c] = new Slot(length++);
                     continue;
                 }
-                var key = new System.Text.StringBuilder(wanted[c]!.Value.Store);
+                var key = new System.Text.StringBuilder(Carrier(wanted[c]!.Value));
                 for (int i = 0; i < count; i++)
                 {
-                    key.Append('|').Append(hosted[i][c] ? slots[i][c].Position : -1);
+                    key.Append('|').Append(stored[i][c] ? slots[i][c].Position : -1);
                 }
                 if (!placed.TryGetValue(key.ToString(), out var position))
                 {
                     position = length++;
                     placed.Add(key.ToString(), position);
                 }
-                target[c] = new Slot(position, wanted[c]!.Value.Store!, wanted[c]!.Value.Stored);
+                target[c] = new Slot(position, wanted[c]!.Value.Store!, wanted[c]!.Value.Stored, wanted[c]!.Value.Via);
             }
             for (int i = 0; i < count; i++)
             {
@@ -1423,7 +1427,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 bool fetch = false;
                 for (int c = 0; c < columns; c++)
                 {
-                    // A null column under a reference is not read
+                    // A stored column is read where the union gets a value
                     need[c] = slots[i][c].Store != null && target[c].Store == null;
                     fetch |= need[c];
                 }
@@ -1436,7 +1440,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 for (int c = 0; c < columns; c++)
                 {
                     int position = target[c].Position;
-                    if (target[c].Store == null || hosted[i][c])
+                    if (target[c].Store == null || stored[i][c])
                     {
                         emit[position] = here[c].Position;
                     }

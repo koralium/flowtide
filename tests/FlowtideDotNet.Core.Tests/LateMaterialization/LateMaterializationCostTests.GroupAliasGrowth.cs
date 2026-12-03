@@ -70,7 +70,7 @@ public partial class LateMaterializationCostTests
         }
         var (original, _, _) = Analyze(Make(false), sinkKeys: [0]);
         var (alias, _, _) = Analyze(Make(true), sinkKeys: [0]);
-        // Kept by its join, by the group's input and by the sink
+        // Kept by its join, the group's input and the sink
         Assert.Equal(64L * (marked ? 2049 : 3), Of(original, "lookup").Saving);
         Assert.Equal(original.Hosts.Select(x => (x.Copies, x.Saving, x.Cost)), alias.Hosts.Select(x => (x.Copies, x.Saving, x.Cost)));
         Assert.Equal(original.MidPlan.Select(x => (x.Saving, x.Cost)), alias.MidPlan.Select(x => (x.Saving, x.Cost)));

@@ -139,6 +139,9 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     return IsNull(project.Expressions[column - inputLength], project.Input, depth + 1);
                 case FilterRelation filter:
                     return Emitted(filter, ref column) && IsNull(filter.Input, column, depth + 1);
+                case StoreDataColumnsRelation { RowStore: null } place:
+                    // A place for a store gives its input's columns
+                    return Emitted(place, ref column) && IsNull(place.Input, column, depth + 1);
                 case ReferenceRelation reference:
                     // The stream does not apply a reference's emit
                     if (reference.EmitSet)
@@ -181,6 +184,9 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     break;
                 case FilterRelation filter:
                     stale = Stale(filter.Input);
+                    break;
+                case StoreDataColumnsRelation { RowStore: null } place:
+                    stale = Stale(place.Input);
                     break;
                 case SetRelation set:
                     stale = set.Inputs.Any(Stale);
