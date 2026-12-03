@@ -158,5 +158,64 @@ namespace FlowtideDotNet.AcceptanceTests
             await WaitForUpdate();
             AssertRows();
         }
+
+        [Fact]
+        public async Task AMarkedViewBesideNullRowsInAUnionKeepsItsStore()
+        {
+            LateMaterialization = LateMaterializationMode.Auto;
+            MultiJoinMaxInputs = 0;
+            GenerateData();
+            // The users' rows have null where the view has its texts
+            await StartStream(@"
+                CREATE VIEW company_projects WITH (ROW_STORE = true) AS
+                SELECT p.ProjectKey AS Id, c.Name AS CompanyName, p.Name AS ProjectName
+                FROM projects p
+                LEFT JOIN companies c ON c.CompanyId = p.CompanyId;
+
+                CREATE VIEW mixed AS
+                SELECT Id, CompanyName, ProjectName FROM company_projects
+                UNION ALL
+                SELECT u.UserKey AS Id, NULL AS CompanyName, NULL AS ProjectName FROM users u;
+
+                INSERT INTO output
+                SELECT m.Id, m.CompanyName, m.ProjectName, o.OrderKey
+                FROM mixed m
+                LEFT JOIN orders o ON o.UserKey = m.Id;");
+            await WaitForUpdate();
+
+            void AssertRows()
+            {
+                var view =
+                    from project in Projects
+                    join company in Companies on project.CompanyId equals company.CompanyId into companies
+                    from company in companies.DefaultIfEmpty()
+                    select new { Id = project.ProjectKey, CompanyName = company?.Name, ProjectName = (string?)project.Name };
+                var mixed = view.Concat(Users.Select(x => new { Id = x.UserKey, CompanyName = (string?)null, ProjectName = (string?)null }));
+                AssertCurrentDataEqual(
+                    from row in mixed
+                    join order in Orders on row.Id equals order.UserKey into orders
+                    from order in orders.DefaultIfEmpty()
+                    select new { row.Id, row.CompanyName, row.ProjectName, OrderKey = order?.OrderKey });
+            }
+            AssertRows();
+            if (!FlowtideDotNet.Core.Engine.LateMaterialization.LateMaterializationPass.OwnStoresOnlyForTests)
+            {
+                // The view's reference passes the union to the join behind it
+                var graph = GetDiagnosticsGraph();
+                Assert.Contains(graph.Nodes.Values, x => x.DisplayName == "Store data columns");
+                Assert.DoesNotContain(graph.Edges, x => graph.Nodes[x.Source].DisplayName == "Fetch required columns" && graph.Nodes[x.Target].DisplayName == "Set(UnionAll)");
+            }
+
+            GenerateUsers(10);
+            AddOrUpdateCompany(new Entities.Company() { CompanyId = Companies.First().CompanyId, Name = "renamed" });
+            await WaitForUpdate();
+            AssertRows();
+
+            await Crash();
+            DeleteUser(Users.First());
+            DeleteProject(Projects.First());
+            await WaitForUpdate();
+            AssertRows();
+        }
     }
 }
