@@ -66,6 +66,9 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             // The place does not keep this reference after all
             public bool Left { get; set; }
 
+            // Fetched behind a place: the column it was read from
+            public Origin? From { get; init; }
+
             // The store whose reference this column sits behind
             public Relation Store
             {
@@ -98,6 +101,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             private readonly NullColumns _nulls;
             // Per relation: its growth with the tables marked as fast growing
             private readonly Dictionary<Relation, Growth> _growth = new Dictionary<Relation, Growth>(ReferenceEqualityComparer.Instance);
+            // Per relation: column sets that are unique in its rows
+            private readonly Dictionary<Relation, IReadOnlyList<int[]>> _unique = new Dictionary<Relation, IReadOnlyList<int[]>>(ReferenceEqualityComparer.Instance);
             // Per union: the columns its inputs repeat where they give them
             private readonly Dictionary<Relation, HashSet<Origin>> _unionRepeated = new Dictionary<Relation, HashSet<Origin>>(ReferenceEqualityComparer.Instance);
             // A padded union's row share, for what it saves
@@ -215,9 +220,9 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 _rootState[index] = 2;
             }
 
-            private Origin Make(Relation producer, int position, bool host, int width, int column = -1, Origin? inner = null)
+            private Origin Make(Relation producer, int position, bool host, int width, int column = -1, Origin? inner = null, Origin? from = null)
             {
-                var origin = new Origin() { Producer = producer, Position = position, Host = host, Width = width, Column = column, Inner = inner };
+                var origin = new Origin() { Producer = producer, Position = position, Host = host, Width = width, Column = column, Inner = inner, From = from };
                 All.Add(origin);
                 return origin;
             }
@@ -271,23 +276,29 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 }
                 // A stand-in is no place in the plan, its input is
                 var producer = _standsFor.TryGetValue(reader, out var place) ? place : reader;
-                return _loopDepth == 0 ? Make(producer, position, false, origin.Width) : null;
+                // Read for a join behind its place, the column stays stored
+                var from = FromPlace(origin) && ReferenceEquals(producer, origin.Producer) ? origin : null;
+                return _loopDepth == 0 ? Make(producer, position, false, origin.Width, -1, null, from) : null;
             }
 
             // Every column of the input is read by the reader
             private void Read(Origin?[] origins, Relation reader, Relation input)
             {
-                var seen = new HashSet<Origin>(ReferenceEqualityComparer.Instance);
+                var seen = new Dictionary<Origin, Origin?>(ReferenceEqualityComparer.Instance);
                 for (int i = 0; i < origins.Length; i++)
                 {
                     var origin = origins[i];
-                    if (origin != null && !seen.Add(origin))
+                    if (origin != null && seen.TryGetValue(origin, out var first))
                     {
-                        // A second name of one column is one read
-                        origins[i] = Make(_standsFor.TryGetValue(reader, out var place) ? place : reader, i, false, origin.Width);
+                        // A second name of one column is one read, fetched alike
+                        origins[i] = Make(_standsFor.TryGetValue(reader, out var place) ? place : reader, i, false, origin.Width, -1, null, first?.From);
                         continue;
                     }
                     origins[i] = Read(origin, reader, i, input);
+                    if (origin != null)
+                    {
+                        seen.Add(origin, origins[i]);
+                    }
                 }
             }
 
@@ -313,6 +324,11 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 {
                     if (origins[i] != null && read.TryGetValue(origins[i]!, out var after))
                     {
+                        if (!need[i] && FromPlace(origins[i]!))
+                        {
+                            // A name not read stays behind its reference
+                            continue;
+                        }
                         origins[i] = after;
                     }
                 }
@@ -483,10 +499,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         growth = Growth.Unknown;
                         break;
                     case MergeJoinRelation join:
-                        growth = Joined(join.Left, join.Right, join.Type);
+                        growth = Joined(join.Left, join.Right, join.Type, join);
                         break;
                     case JoinRelation join:
-                        growth = Joined(join.Left, join.Right, join.Type);
+                        growth = Joined(join.Left, join.Right, join.Type, null);
                         break;
                     case SetRelation set when set.Operation == SetOperation.UnionAll:
                         // Each input's rows are in the union once
@@ -581,7 +597,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 return carried.Count == growth.Repeated.Count ? growth : new Growth(growth.Grows, carried, growth.Unseen);
             }
 
-            private Growth Joined(Relation left, Relation right, JoinType type)
+            private Growth Joined(Relation left, Relation right, JoinType type, MergeJoinRelation? keys)
             {
                 var first = GrowthOf(left);
                 if (type == JoinType.LeftMark)
@@ -596,16 +612,127 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     return both;
                 }
                 var repeated = new HashSet<Origin>(both.Repeated, ReferenceEqualityComparer.Instance);
-                if (second.Grows)
+                // Joined on the growing side's key: one row each
+                if (second.Grows && !(keys != null && Covers(right, Fields(keys, keys.RightKeys, left.OutputLength))))
                 {
                     Stays(left, repeated);
                 }
-                if (first.Grows)
+                if (first.Grows && !(keys != null && Covers(left, Fields(keys, keys.LeftKeys, 0))))
                 {
                     Stays(right, repeated);
                 }
                 return new Growth(true, repeated, both.Unseen);
             }
+
+            // The columns of one side that the join's keys name
+            private static HashSet<int> Fields(MergeJoinRelation join, List<FieldReference> keys, int offset)
+            {
+                var fields = new HashSet<int>();
+                for (int i = 0; i < keys.Count; i++)
+                {
+                    // A range on a key lets many rows match
+                    if (join.GetComparisonType(i) == JoinComparisonType.Equal && keys[i] is DirectFieldReference { Root: RootReference, ReferenceSegment: StructReferenceSegment { Child: null } segment })
+                    {
+                        fields.Add(segment.Field - offset);
+                    }
+                }
+                return fields;
+            }
+
+            // The columns hold a key of the relation's rows
+            private bool Covers(Relation relation, HashSet<int> columns)
+            {
+                return UniqueOf(relation).Any(x => x.All(columns.Contains));
+            }
+
+            // Column sets unique in the relation's rows, by position
+            private IReadOnlyList<int[]> UniqueOf(Relation relation)
+            {
+                if (_unique.TryGetValue(relation, out var known))
+                {
+                    return known;
+                }
+                // A loop back to this relation says nothing
+                _unique[relation] = s_noKeys;
+                var keys = s_noKeys;
+                switch (relation)
+                {
+                    case ReadRelation read:
+                        if (_sourceKeys.TryGetValue(read, out var names) && names != null && names.Count > 0)
+                        {
+                            var columns = names.Select(x => KeyColumn(read.BaseSchema.Names, x)).ToArray();
+                            keys = columns.All(x => x >= 0) ? [columns] : s_noKeys;
+                        }
+                        break;
+                    case NormalizationRelation normalization:
+                        keys = normalization.KeyIndex.Count > 0 ? [normalization.KeyIndex.ToArray()] : s_noKeys;
+                        break;
+                    case ReferenceRelation reference when reference.RelationId >= 0 && reference.RelationId < _relations.Count:
+                        keys = UniqueOf(_relations[reference.RelationId]);
+                        break;
+                    case StandardOutputExchangeReferenceRelation output when output.RelationId >= 0 && output.RelationId < _relations.Count:
+                        keys = UniqueOf(_relations[output.RelationId]);
+                        break;
+                    case AggregateRelation aggregate:
+                        if (aggregate.Groupings != null && aggregate.Groupings.Count == 1 && aggregate.Groupings[0].GroupingExpressions.Count > 0)
+                        {
+                            // One row a group: the grouping columns come first
+                            keys = [Enumerable.Range(0, aggregate.Groupings[0].GroupingExpressions.Count).ToArray()];
+                        }
+                        break;
+                    case MergeJoinRelation join:
+                        var merged = new List<int[]>();
+                        bool oneRight = Covers(join.Right, Fields(join, join.RightKeys, join.Left.OutputLength));
+                        bool oneLeft = Covers(join.Left, Fields(join, join.LeftKeys, 0));
+                        if (join.Type == JoinType.LeftMark || (oneRight && join.Type is JoinType.Inner or JoinType.Left))
+                        {
+                            // Each left row is in the result once
+                            merged.AddRange(UniqueOf(join.Left));
+                        }
+                        if (oneLeft && join.Type is JoinType.Inner or JoinType.Right)
+                        {
+                            merged.AddRange(UniqueOf(join.Right).Select(x => x.Select(y => y + join.Left.OutputLength).ToArray()));
+                        }
+                        keys = merged;
+                        break;
+                    case FilterRelation filter:
+                        keys = UniqueOf(filter.Input);
+                        break;
+                    case ProjectRelation project:
+                        keys = UniqueOf(project.Input);
+                        break;
+                    case ExchangeRelation exchange:
+                        keys = UniqueOf(exchange.Input);
+                        break;
+                    case StoreDataColumnsRelation { RowStore: null } place:
+                        keys = UniqueOf(place.Input);
+                        break;
+                    case BufferRelation buffer:
+                        keys = UniqueOf(buffer.Input);
+                        break;
+                    case ConsistentPartitionWindowRelation window:
+                        keys = UniqueOf(window.Input);
+                        break;
+                    case SortRelation sort:
+                        keys = UniqueOf(sort.Input);
+                        break;
+                    case CheckRelation check:
+                        keys = UniqueOf(check.Input);
+                        break;
+                    case SubStreamRootRelation root:
+                        keys = UniqueOf(root.Input);
+                        break;
+                }
+                if (relation.EmitSet && keys.Count > 0)
+                {
+                    // A key with a column not given out is none
+                    keys = keys.Select(x => x.Select(y => relation.Emit.IndexOf(y)).ToArray()).Where(x => x.All(y => y >= 0)).ToList();
+                }
+                _unique[relation] = keys;
+                return keys;
+            }
+
+            private static readonly IReadOnlyList<int[]> s_noKeys = Array.Empty<int[]>();
 
             // Columns of tables that stay, in many rows now
             private void Stays(Relation side, HashSet<Origin> repeated)
@@ -934,7 +1061,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     }
                     if (origins[i]!.Host || (FromPlace(origins[i]!) && !ReferenceEquals(origins[i]!.Producer, place)))
                     {
-                        var root = origins[i]!;
+                        var stored = origins[i]!;
+                        var root = stored;
                         while (root.Inner != null)
                         {
                             root = root.Inner;
@@ -943,11 +1071,11 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         {
                             hosts.Add(root.Producer);
                         }
-                        if (!behind.TryGetValue(origins[i]!, out var here))
+                        if (!behind.TryGetValue(stored, out var here))
                         {
                             // Its reference may go into this place's store
-                            here = Make(place, i, false, origins[i]!.Width, -1, origins[i]);
-                            behind.Add(origins[i]!, here);
+                            here = Make(place, i, false, stored.Width, -1, stored);
+                            behind.Add(stored, here);
                         }
                         origins[i] = here;
                     }
@@ -1008,6 +1136,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 public bool Rows { get; set; }
                 public HashSet<Origin> Read { get; } = new HashSet<Origin>(ReferenceEqualityComparer.Instance);
                 public List<(Origin?[] Origins, Relation Relation)> Inputs { get; } = new List<(Origin?[], Relation)>();
+                // Stand-ins for second names of a place's columns, and the column
+                public Dictionary<Origin, Origin> Names { get; } = new Dictionary<Origin, Origin>(ReferenceEqualityComparer.Instance);
 
                 public void Add(Origin?[] origins, bool[]? need)
                 {
@@ -1055,24 +1185,31 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 {
                     double share = Share(relation);
                     var here = new HashSet<Origin>(ReferenceEqualityComparer.Instance);
+                    var copies = new Dictionary<Origin, Origin?>(ReferenceEqualityComparer.Instance);
                     for (int i = 0; i < input.Length; i++)
                     {
-                        var origin = input[i];
-                        if (origin == null || !here.Add(origin))
+                        var name = input[i];
+                        if (name == null || !here.Add(name))
                         {
                             continue;
                         }
-                        if (group.Rows || group.Read.Contains(origin))
+                        // The column behind a second name
+                        var origin = group.Names.TryGetValue(name, out var column) ? column : name;
+                        if (group.Rows || group.Read.Contains(name))
                         {
-                            // Read by a condition of the group, fetched under this input
-                            var read = Read(origin, SideFetch(relation), i, relation);
-                            after.TryAdd(origin, read);
+                            if (!copies.TryGetValue(origin, out var read))
+                            {
+                                // Read by a condition of the group, fetched under this input
+                                read = Read(origin, SideFetch(relation), i, relation);
+                                copies.Add(origin, read);
+                            }
+                            after.TryAdd(name, read);
                         }
                         else
                         {
                             // A group keeps each input once, whatever its joins
                             Stored([origin], share, relation, [origin]);
-                            after.TryAdd(origin, origin);
+                            after.TryAdd(name, origin);
                         }
                     }
                 }
@@ -1107,22 +1244,39 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 return JoinOutput(join, both, left.Length);
             }
 
+            // Kept for a relation inside a group: columns, no stand-ins
+            private static Origin?[] Columns(Origin?[] names, GroupReads group)
+            {
+                return Array.ConvertAll(names, x => x != null && group.Names.TryGetValue(x, out var column) ? column : x);
+            }
+
             private Origin?[] GroupSide(Relation input, GroupReads group)
             {
                 if (input is MergeJoinRelation join && join.MultiJoinGroup == group.Group)
                 {
                     var origins = GroupJoin(join, group);
-                    _origins[input] = origins;
+                    _origins[input] = Columns(origins, group);
                     return (Origin?[])origins.Clone();
                 }
                 if (input is FilterRelation filter && filter.Input is MergeJoinRelation below && below.MultiJoinGroup == group.Group)
                 {
                     var origins = FilterOrigins(filter, group);
-                    _origins[input] = origins;
+                    _origins[input] = Columns(origins, group);
                     return (Origin?[])origins.Clone();
                 }
                 Visit(input, null!);
                 var leaf = Of(input);
+                var first = new HashSet<Origin>(ReferenceEqualityComparer.Instance);
+                for (int i = 0; i < leaf.Length; i++)
+                {
+                    // A second name of a place's column is read by itself
+                    if (leaf[i] != null && !first.Add(leaf[i]!) && FromPlace(leaf[i]!))
+                    {
+                        var name = new Origin() { Producer = leaf[i]!.Producer, Position = i, Host = false, Width = leaf[i]!.Width };
+                        group.Names.Add(name, leaf[i]!);
+                        leaf[i] = name;
+                    }
+                }
                 group.Inputs.Add((leaf, input));
                 return leaf;
             }
@@ -1343,7 +1497,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             // A column a place may have stored
             private static bool FromPlace(Origin origin)
             {
-                return !origin.Host && (origin.Inner != null || origin.Producer is StoreDataColumnsRelation { RowStore: null });
+                // A copy a join fetched is a plain value
+                return !origin.Host && origin.From == null && (origin.Inner != null || origin.Producer is StoreDataColumnsRelation { RowStore: null });
             }
 
             // The inputs carry the same host columns at the same places
@@ -1676,7 +1831,12 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 if (columns.Count == 0)
                 {
                     // Reported as before, there is nothing here to store
-                    columns = producer.Where(x => x.Inner == null).ToList();
+                    columns = producer.Where(x => x.Inner == null && x.From == null).ToList();
+                }
+                if (columns.Count == 0 && nested.Count == 0)
+                {
+                    // Only fetched copies of stored columns, nothing to store
+                    continue;
                 }
                 // Counted per row of the tables that stay, see Cost.Repeat
                 double scale = analysis.Repeats(producer.Key, columns.Concat(nested)) ? Cost.Repeat : 1;
@@ -1749,7 +1909,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             {
                 var behind = analysis.All.Where(x => ReferenceEquals(x.Producer, place) && x.Inner != null).ToList();
                 var free = behind.GroupBy(x => x.Store, (IEqualityComparer<Relation>)ReferenceEqualityComparer.Instance).Where(x => !x.Any(y => y.Immediate)).ToList();
-                bool values = analysis.All.Any(x => ReferenceEquals(x.Producer, place) && x.Inner == null && !x.Host && x.Copies > 0);
+                bool values = analysis.All.Any(x => ReferenceEquals(x.Producer, place) && x.Inner == null && x.From == null && !x.Host && x.Copies > 0);
                 // One reference alone would only be swapped for another
                 var kept = values || free.Count >= 2 ? free.SelectMany(x => x).ToHashSet() : new HashSet<Origin>();
                 foreach (var column in behind.Where(x => !kept.Contains(x)))

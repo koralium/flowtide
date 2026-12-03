@@ -51,12 +51,15 @@ namespace FlowtideDotNet.AcceptanceTests
         }
 
         [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public async Task AViewOfLookupsJoinedToAFastGrowingTableKeepsItsRows(bool marked)
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        [InlineData(true, true)]
+        [InlineData(false, true)]
+        public async Task AViewOfLookupsJoinedToAFastGrowingTableKeepsItsRows(bool marked, bool multiJoin)
         {
             LateMaterialization = LateMaterializationMode.Auto;
-            MultiJoinMaxInputs = 0;
+            // Set both ways, the suite's environment must not choose
+            MultiJoinMaxInputs = multiJoin ? 5 : 0;
             GenerateData();
             await StartStream(Query(marked ? "WITH (FAST_GROWING = true)" : ""));
             await WaitForUpdate();
@@ -64,9 +67,11 @@ namespace FlowtideDotNet.AcceptanceTests
             int stores = GetDiagnosticsGraph().Nodes.Values.Count(x => x.DisplayName == "Store data columns");
             if (!FlowtideDotNet.Core.Engine.LateMaterialization.LateMaterializationPass.OwnStoresOnlyForTests)
             {
-                // One store behind the view when the users are marked
-                Assert.Equal(marked ? 1 : 0, stores);
+                // One store behind the view when the users are marked.
+                // One multi join keeps each input once: nothing is repeated.
+                Assert.Equal(marked && !multiJoin ? 1 : 0, stores);
             }
+            Assert.Equal(multiJoin, GetDiagnosticsGraph().Nodes.Values.Any(x => x.DisplayName.Contains("Multi", StringComparison.OrdinalIgnoreCase)));
 
             GenerateUsers(20);
             AddOrUpdateCompany(new Entities.Company() { CompanyId = Companies.First().CompanyId, Name = "renamed" });
