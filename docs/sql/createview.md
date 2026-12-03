@@ -64,4 +64,4 @@ A stream places these stores on its own when its estimate says they save enough.
 
 `ROW_STORE` can be combined with `BUFFERED`; the store then sits behind the buffer. It cannot be combined with `DISTRIBUTED`: put it on a view that reads one partition of the distributed view.
 
-The option places nothing when the view's reader takes whole rows right away, since there is then nothing to save between the view and its reader. That is so for a `UNION ALL`, an aggregate, a subquery or a recursive query that reads the view directly. Put the option on the view that is joined instead.
+The option places nothing when the view's reader takes whole rows right away, since there is then nothing to save between the view and its reader. That is so for an aggregate, a subquery or a recursive query that reads the view directly, and for a `UNION ALL` whose other inputs have values in the view's columns. Put the option on the view that is joined instead. A `UNION ALL` whose other inputs have null in those columns passes the view's reference on, see [late materialization](../internal/latematerialization.md).

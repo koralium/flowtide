@@ -125,7 +125,7 @@ A row store is a file of pages that rows are added to. A row gets a reference, a
 
 Operators that only pass columns on, such as joins, the exchanges that split and spread rows, and filters on other columns, pass the references on untouched. An operator that reads a stored column gets it read back in front of it.
 
-A `UNION ALL` passes a reference on when every input carries the same stored columns. An input that has null in those columns, such as helper rows added to a wide table, also passes: it gives a null reference, which reads back as null in every stored column. A column that has other values in another input is read back before the union.
+A `UNION ALL` passes a reference on when every input carries the same stored columns. An input that has null in those columns, such as helper rows added to a wide table, also passes: it gives a null reference, which reads back as null in every stored column. A column that has other values in another input is read back before the union. This holds for every row store: one at a source, one of the stream's own, such as a view with `ROW_STORE`, and one that keeps other stores' references.
 
 ## What to watch
 
