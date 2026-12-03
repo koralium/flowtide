@@ -245,8 +245,10 @@ namespace FlowtideDotNet.Core.Operators.Exchange
                             // pair in that recovery yet, so the peer need not restart again for this stream. Entered
                             // through another point already, the handshake stands in that wave.
                             _logger.LogInformation("Substream {substreamName} starts in wave {peerWave}, this stream restarts into it.", substreamName, response.Wave);
-                            await DoFailAndRecover(null);
-                            return;
+                            if (await DoFailAndRecover(null))
+                            {
+                                return;
+                            }
                         }
                         // An accepted clean handoff already told the peer this object continues.
                         else if (response.Wave > _waves.Current || (!cleanlyResumed && (wave == RecoveryWave.None || _waves.RestartUnseen) && !response.PeerInInit))
