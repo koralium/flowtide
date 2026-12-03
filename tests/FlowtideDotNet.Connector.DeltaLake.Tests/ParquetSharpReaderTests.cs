@@ -21,6 +21,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 
 namespace FlowtideDotNet.Connector.DeltaLake.Tests
 {
@@ -247,6 +248,31 @@ namespace FlowtideDotNet.Connector.DeltaLake.Tests
             Assert.Equal(1000, rows);
             Assert.True(stream.Reads > 0);
             Assert.Equal(0, stream.ForeignReads);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void FailedOpenDoesNotCloseTheStreamOnFinalization(bool forDeletes)
+        {
+            // A failed FileReader(Stream) leaves its ManagedRandomAccessFile to finalize; it must not close the caller's stream later
+            var stream = new DisposeTrackingStream(new byte[64]);
+            OpenCorruptAndIgnore(stream, forDeletes);
+
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+
+            Assert.Equal(0, stream.DisposeCount);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void OpenCorruptAndIgnore(Stream stream, bool forDeletes)
+        {
+            Assert.Throws<ParquetSharp.ParquetException>(() =>
+            {
+                using var reader = forDeletes ? ParquetFileReaders.OpenForDeletes(stream) : ParquetFileReaders.Open(stream);
+            });
         }
 
         [Theory]
@@ -611,15 +637,20 @@ namespace FlowtideDotNet.Connector.DeltaLake.Tests
 
         private sealed class DisposeTrackingStream : MemoryStream
         {
+            private int _disposeCount;
+
             public DisposeTrackingStream(byte[] bytes) : base(bytes, false)
             {
             }
 
             public volatile bool Disposed;
 
+            public int DisposeCount => Volatile.Read(ref _disposeCount);
+
             protected override void Dispose(bool disposing)
             {
                 Disposed = true;
+                Interlocked.Increment(ref _disposeCount);
                 base.Dispose(disposing);
             }
         }
