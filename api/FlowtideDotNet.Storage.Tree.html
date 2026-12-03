@@ -195,6 +195,7 @@ Reads and writes are asynchronous because a lookup may need to load pages from s
 so each leaf is loaded once and the results are produced one leaf at a time. After <a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html#FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_Start__0___System_Int32_">Start(K[], int)</a>,
 call <a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html#FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_MoveNextLeaf">MoveNextLeaf()</a> in a loop and read <a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html#FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_CurrentLeaf">CurrentLeaf</a> and <a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html#FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_CurrentResults">CurrentResults</a> for
 each leaf until it returns false. A key whose match runs to the end of a leaf is carried over into the next leaf.
+A first-match searcher carries only a key past its leaf's end.
 Dispose the searcher to release the leaf page it holds.</p>
 </dd>
     </dl>

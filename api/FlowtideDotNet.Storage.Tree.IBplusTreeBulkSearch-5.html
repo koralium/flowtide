@@ -6,7 +6,7 @@
       <meta name="viewport" content="width=device-width, initial-scale=1.0">
       <meta name="title" content="Interface IBplusTreeBulkSearch&lt;K, V, TKeyContainer, TValueContainer, TComparer&gt; | Flowtide.NET ">
       
-      <meta name="description" content="Searches many keys against a B+ tree in a single pass. The keys are sorted and grouped by the leaf they fall in, so each leaf is loaded once and the results are produced one leaf at a time. After , call  in a loop and read  and  for each leaf until it returns false. A key whose match runs to the end of a leaf is carried over into the next leaf. Dispose the searcher to release the leaf page it holds.">
+      <meta name="description" content="Searches many keys against a B+ tree in a single pass. The keys are sorted and grouped by the leaf they fall in, so each leaf is loaded once and the results are produced one leaf at a time. After , call  in a loop and read  and  for each leaf until it returns false. A key whose match runs to the end of a leaf is carried over into the next leaf. A first-match searcher carries only a key past its leaf&#39;s end. Dispose the searcher to release the leaf page it holds.">
       <link rel="icon" href="../images/favicon.ico">
       <link rel="describedby" href="../llms.txt">
       
@@ -91,7 +91,7 @@
 
 
   <h1 id="FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5" data-uid="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch`5" class="text-break">
-Interface IBplusTreeBulkSearch&lt;K, V, TKeyContainer, TValueContainer, TComparer&gt;  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBplusTreeBulkSearch.cs/#L71"><i class="bi bi-code-slash"></i></a>
+Interface IBplusTreeBulkSearch&lt;K, V, TKeyContainer, TValueContainer, TComparer&gt;  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBplusTreeBulkSearch.cs/#L72"><i class="bi bi-code-slash"></i></a>
   </h1>
 
   <div class="facts text-secondary">
@@ -103,6 +103,7 @@ Interface IBplusTreeBulkSearch&lt;K, V, TKeyContainer, TValueContainer, TCompare
 so each leaf is loaded once and the results are produced one leaf at a time. After <a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html#FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_Start__0___System_Int32_">Start(K[], int)</a>,
 call <a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html#FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_MoveNextLeaf">MoveNextLeaf()</a> in a loop and read <a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html#FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_CurrentLeaf">CurrentLeaf</a> and <a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html#FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_CurrentResults">CurrentResults</a> for
 each leaf until it returns false. A key whose match runs to the end of a leaf is carried over into the next leaf.
+A first-match searcher carries only a key past its leaf's end.
 Dispose the searcher to release the leaf page it holds.</p>
 </div>
   <div class="markdown conceptual"></div>
@@ -156,7 +157,7 @@ Dispose the searcher to release the leaf page it holds.</p>
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_CurrentLeaf" data-uid="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch`5.CurrentLeaf">
   CurrentLeaf
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBplusTreeBulkSearch.cs/#L101"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBplusTreeBulkSearch.cs/#L102"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>The current leaf node. Only valid after <a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html#FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_MoveNextLeaf">MoveNextLeaf()</a> returns true.</p>
@@ -188,7 +189,7 @@ Dispose the searcher to release the leaf page it holds.</p>
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_CurrentResults" data-uid="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch`5.CurrentResults">
   CurrentResults
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBplusTreeBulkSearch.cs/#L106"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBplusTreeBulkSearch.cs/#L107"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>The search results for the current leaf. Each entry describes one search key and the index range it matched in the leaf.</p>
@@ -224,7 +225,7 @@ Dispose the searcher to release the leaf page it holds.</p>
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_MoveNextLeaf" data-uid="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch`5.MoveNextLeaf">
   MoveNextLeaf()
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBplusTreeBulkSearch.cs/#L96"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBplusTreeBulkSearch.cs/#L97"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Advances to the next leaf that has search keys mapped to it, exposing its matches through
@@ -258,7 +259,7 @@ Dispose the searcher to release the leaf page it holds.</p>
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_Start__0___System_Int32_" data-uid="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch`5.Start(`0[],System.Int32)">
   Start(K[], int)
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBplusTreeBulkSearch.cs/#L81"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBplusTreeBulkSearch.cs/#L82"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Begins a search for a batch of keys, sorting them internally before routing them to the leaves.</p>
@@ -299,7 +300,7 @@ Dispose the searcher to release the leaf page it holds.</p>
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_Start__0___System_Int32_System_Int32___" data-uid="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch`5.Start(`0[],System.Int32,System.Int32[])">
   Start(K[], int, int[])
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBplusTreeBulkSearch.cs/#L89"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBplusTreeBulkSearch.cs/#L90"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Begins a search for a batch of keys using precomputed sorted indices, avoiding an internal sort.</p>
@@ -343,7 +344,7 @@ Dispose the searcher to release the leaf page it holds.</p>
 </article>
 
         <div class="contribution d-print-none">
-          <a href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBplusTreeBulkSearch.cs/#L71" class="edit-link">Edit this page</a>
+          <a href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBplusTreeBulkSearch.cs/#L72" class="edit-link">Edit this page</a>
         </div>
 
 

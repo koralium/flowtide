@@ -279,7 +279,7 @@ page writes may continue after this returns. Durability requires
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_CreateBulkInserter" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.CreateBulkInserter">
   CreateBulkInserter()
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L155"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L159"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Creates an inserter that applies a batch of rows in one pass, more efficiently than inserting each row on its own.</p>
@@ -341,6 +341,48 @@ More efficient than calling <a class="xref" href="FlowtideDotNet.Storage.Tree.IB
     <dt><code>TComparer</code></dt>
     <dd><p>The comparer type used to locate the keys.</p>
 </dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+  <a id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_CreateFirstMatchBulkSearcher_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.CreateFirstMatchBulkSearcher*"></a>
+
+  <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_CreateFirstMatchBulkSearcher__1___0_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.CreateFirstMatchBulkSearcher``1(``0)">
+  CreateFirstMatchBulkSearcher&lt;TComparer&gt;(TComparer)
+  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L153"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>A bulk searcher that answers each key by its first row.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">IBplusTreeBulkSearch&lt;K, V, TKeyContainer, TValueContainer, TComparer&gt; CreateFirstMatchBulkSearcher&lt;TComparer&gt;(TComparer comparer) where TComparer : IBplusTreeComparer&lt;K, TKeyContainer&gt;</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>comparer</code> <span class="xref">TComparer</span></dt>
+    <dd></dd>
+  </dl>
+
+  <h4 class="section">Returns</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html">IBplusTreeBulkSearch</a>&lt;K, V, TKeyContainer, TValueContainer, TComparer&gt;</dt>
+    <dd></dd>
+  </dl>
+
+  <h4 class="section">Type Parameters</h4>
+  <dl class="parameters">
+    <dt><code>TComparer</code></dt>
+    <dd></dd>
   </dl>
 
 

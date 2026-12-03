@@ -52337,6 +52337,24 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTree(Of K, V, TKeyContainer, TValueContainer).CreateBulkSearcher(Of TComparer)(TComparer)
   nameWithType: IBPlusTree<K, V, TKeyContainer, TValueContainer>.CreateBulkSearcher<TComparer>(TComparer)
   nameWithType.vb: IBPlusTree(Of K, V, TKeyContainer, TValueContainer).CreateBulkSearcher(Of TComparer)(TComparer)
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTree`4.CreateFirstMatchBulkSearcher*
+  name: CreateFirstMatchBulkSearcher
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_CreateFirstMatchBulkSearcher_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.IBPlusTree`4.CreateFirstMatchBulkSearcher
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTree<K, V, TKeyContainer, TValueContainer>.CreateFirstMatchBulkSearcher
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTree(Of K, V, TKeyContainer, TValueContainer).CreateFirstMatchBulkSearcher
+  nameWithType: IBPlusTree<K, V, TKeyContainer, TValueContainer>.CreateFirstMatchBulkSearcher
+  nameWithType.vb: IBPlusTree(Of K, V, TKeyContainer, TValueContainer).CreateFirstMatchBulkSearcher
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTree`4.CreateFirstMatchBulkSearcher``1(``0)
+  name: CreateFirstMatchBulkSearcher<TComparer>(TComparer)
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_CreateFirstMatchBulkSearcher__1___0_
+  commentId: M:FlowtideDotNet.Storage.Tree.IBPlusTree`4.CreateFirstMatchBulkSearcher``1(``0)
+  name.vb: CreateFirstMatchBulkSearcher(Of TComparer)(TComparer)
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTree<K, V, TKeyContainer, TValueContainer>.CreateFirstMatchBulkSearcher<TComparer>(TComparer)
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTree(Of K, V, TKeyContainer, TValueContainer).CreateFirstMatchBulkSearcher(Of TComparer)(TComparer)
+  nameWithType: IBPlusTree<K, V, TKeyContainer, TValueContainer>.CreateFirstMatchBulkSearcher<TComparer>(TComparer)
+  nameWithType.vb: IBPlusTree(Of K, V, TKeyContainer, TValueContainer).CreateFirstMatchBulkSearcher(Of TComparer)(TComparer)
 - uid: FlowtideDotNet.Storage.Tree.IBPlusTree`4.CreateIterator
   name: CreateIterator()
   href: api/FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_CreateIterator
