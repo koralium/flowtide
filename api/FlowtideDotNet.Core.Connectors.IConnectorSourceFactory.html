@@ -246,13 +246,14 @@ So each new read relation will have to be called with CanHandle and CreateSource
 
   <h3 id="FlowtideDotNet_Core_Connectors_IConnectorSourceFactory_GetRowStoreKeyColumns_FlowtideDotNet_Substrait_Relations_ReadRelation_" data-uid="FlowtideDotNet.Core.Connectors.IConnectorSourceFactory.GetRowStoreKeyColumns(FlowtideDotNet.Substrait.Relations.ReadRelation)">
   GetRowStoreKeyColumns(ReadRelation)
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Connectors/IConnectorSourceFactory.cs/#L59"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Connectors/IConnectorSourceFactory.cs/#L60"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>The names of the read's key columns, which are never stored.
 Declared by a source that can keep columns in a row store.
 Only a source built on <a class="xref" href="FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.html">ColumnBatchReadBaseOperator</a> can.
 Every key column the source uses, named as in the schema.
+The keys name one live row of the source.
 A source without keys gives an empty list.
 Null, the default, never gets a row store.</p>
 </div>
