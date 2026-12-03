@@ -128,6 +128,42 @@ namespace FlowtideDotNet.Core.Tests.Exchange
             }
         }
 
+        /// <summary>
+        /// A fresh substream joining a peer's wave before any operator is wired still finishes its handshake,
+        /// reseeding above a higher epoch the peer already recorded for it and recording the peer's epoch.
+        /// </summary>
+        [Fact]
+        public async Task APeerJoiningAWaveWithALowerEpochReseedsAndReachesAgreement()
+        {
+            var hub = new LocalSubstreamCommunicationHub();
+            var wave = new RecoveryWave(3, Guid.NewGuid());
+            var (wavesB, durabilityB, pointB) = Substream(hub, "subB", "subC");
+            Assert.True(wavesB.TryEnter(wave));
+            durabilityB.EnterWave(wavesB.ForStart());
+            durabilityB.LocalInit(5);
+
+            // A dead generation of C announced a clock epoch ahead of the local clock while B is in init.
+            var deadC = hub.CreateFactory("subC").GetCommunicationHandler("subB", "subC");
+            await deadC.SendInitializeRequest(7, DateTime.UtcNow.Ticks + TimeSpan.FromDays(1).Ticks, false, wave, default);
+
+            // Fresh C joins B's wave from RecoveryWave.None before any operator is wired, with a lower clock epoch.
+            var (wavesC, durabilityC, pointC) = Substream(hub, "subC", "subB");
+            durabilityC.EnterWave(wavesC.ForStart());
+            await pointC.InitializeOperator(0);
+            durabilityC.LocalInit(0);
+
+            using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            try
+            {
+                Assert.Equal(0, await SubstreamReadOperator.WhenGroupVersionKnown(durabilityC, cancel.Token).WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.Equal(0, await SubstreamReadOperator.WhenGroupVersionKnown(durabilityB, cancel.Token).WaitAsync(TimeSpan.FromSeconds(5)));
+            }
+            finally
+            {
+                cancel.Cancel();
+            }
+        }
+
         private static (SubstreamRecoveryWaves, SubstreamDurabilityCoordinator, SubstreamCommunicationPoint) Substream(LocalSubstreamCommunicationHub hub, string self, string peer)
         {
             var waves = new SubstreamRecoveryWaves();
