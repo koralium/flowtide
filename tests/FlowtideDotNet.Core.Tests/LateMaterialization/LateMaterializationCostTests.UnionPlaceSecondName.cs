@@ -49,4 +49,35 @@ public partial class LateMaterializationCostTests
         // Both names sit behind one reference, nothing is read before
         Assert.False(FetchedBefore(union), $"carried [{string.Join(",", carried)}]; {report}");
     }
+
+    // A self-join gives out its left side, one column twice
+    [Fact]
+    public void ASecondNameFromOneSideOfASelfJoinPassesAUnionBesideNullRows()
+    {
+        var a = Wide("a", 8, new StringType());
+        ReferenceRelation Source() => new() { RelationId = 0, ReferenceOutputLength = 9 };
+        var join = new MergeJoinRelation()
+        {
+            Left = Source(),
+            Right = Source(),
+            Type = JoinType.Inner,
+            LeftKeys = [Field(0)],
+            RightKeys = [Field(9)],
+            Emit = [0, 1, 1, 2, 3, 4, 5, 6, 7, 8]
+        };
+        var place = new StoreDataColumnsRelation() { Input = join };
+        var union = Union(place, Padding("helper", 9));
+        var plan = Write(FourJoins(union), 14);
+        plan.Relations.Insert(0, a);
+        var (report, connectors, functions) = Analyze(plan);
+        var carried = report.Unions.GetValueOrDefault(union) ?? [];
+
+        LateMaterializationPass.Run(plan, connectors, functions, 1, report.Selection(), report.OwnStores(), report.Unions);
+        RowStorePlaces.Remove(plan.Relations);
+        RowReferencePlanValidator.Validate(plan.Relations, functions, 1);
+        // The right side's copy is gone, one reference serves both names
+        Assert.Contains(1, carried);
+        Assert.Contains(2, carried);
+        Assert.False(FetchedBefore(union), $"carried [{string.Join(",", carried)}]; {report}");
+    }
 }

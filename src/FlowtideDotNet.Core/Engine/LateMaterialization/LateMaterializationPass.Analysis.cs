@@ -1223,7 +1223,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     Stored(right, Share(join.Right), join.Right, rightBefore);
                     var both = left.Concat(right).ToArray();
                     var joined = JoinOutput(join, both, left.Length);
-                    Split(leftBefore, rightBefore, joined);
+                    // What each side alone gives out of the join
+                    var fromLeft = JoinOutput(join, left.Concat(new Origin?[right.Length]).ToArray(), left.Length);
+                    var fromRight = JoinOutput(join, new Origin?[left.Length].Concat(right).ToArray(), left.Length);
+                    Split(leftBefore, rightBefore, fromLeft, fromRight);
                     return joined;
                 }
                 var group = new GroupReads() { Group = join.MultiJoinGroup.Value };
@@ -1268,11 +1271,17 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         origins[i] = now;
                     }
                 }
-                for (int i = 0; i < group.Inputs.Count; i++)
+                // A group's sides are not told apart: twice out is enough
+                var twice = origins.Where(x => x != null).GroupBy(x => x!, (IEqualityComparer<Origin>)ReferenceEqualityComparer.Instance).Where(x => x.Count() >= 2).Select(x => x.Key).ToArray();
+                if (twice.Length > 0)
                 {
-                    for (int k = i + 1; k < group.Inputs.Count; k++)
+                    var sides = group.Inputs.Select(x => Columns(x.Origins, group)).ToList();
+                    for (int i = 0; i < sides.Count; i++)
                     {
-                        Split(Columns(group.Inputs[i].Origins, group), Columns(group.Inputs[k].Origins, group), origins);
+                        for (int k = i + 1; k < sides.Count; k++)
+                        {
+                            Split(sides[i], sides[k], twice, twice);
+                        }
                     }
                 }
                 return origins;
@@ -1563,14 +1572,14 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             }
 
             // A column a join gives out from both inputs: a self-join
-            private void Split(Origin?[] first, Origin?[] second, Origin?[] output)
+            private void Split(Origin?[] first, Origin?[] second, Origin?[] firstOut, Origin?[] secondOut)
             {
-                foreach (var origin in first)
+                var other = new HashSet<Origin?>(second, ReferenceEqualityComparer.Instance);
+                var outFirst = new HashSet<Origin?>(firstOut, ReferenceEqualityComparer.Instance);
+                var outSecond = new HashSet<Origin?>(secondOut, ReferenceEqualityComparer.Instance);
+                foreach (var origin in first.Where(x => x != null && other.Contains(x) && outFirst.Contains(x) && outSecond.Contains(x)))
                 {
-                    if (origin != null && Array.IndexOf(second, origin) >= 0 && output.Count(x => ReferenceEquals(x, origin)) >= 2)
-                    {
-                        _split.Add(origin);
-                    }
+                    _split.Add(origin!);
                 }
             }
 
