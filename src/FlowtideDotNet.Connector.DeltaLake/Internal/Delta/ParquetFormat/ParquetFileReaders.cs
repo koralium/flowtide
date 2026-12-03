@@ -22,15 +22,16 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat
         private static readonly ArrowReaderProperties s_properties = CreateProperties(forDeletes: false);
         private static readonly ArrowReaderProperties s_deleteProperties = CreateProperties(forDeletes: true);
 
+        // Callers own and dispose the stream; leaving it open avoids a failed constructor's finalizer closing it later
         public static FileReader Open(Stream stream)
         {
-            return new FileReader(stream, null, s_properties);
+            return new FileReader(stream, null, s_properties, leaveOpen: true);
         }
 
         // Matching and rewriting read INT96 as microseconds
         public static FileReader OpenForDeletes(Stream stream)
         {
-            return new FileReader(stream, null, s_deleteProperties);
+            return new FileReader(stream, null, s_deleteProperties, leaveOpen: true);
         }
 
         // A local file read a row group at a time, in audited native bounds
