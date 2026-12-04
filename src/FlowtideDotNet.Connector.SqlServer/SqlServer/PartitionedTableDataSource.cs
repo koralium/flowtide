@@ -164,7 +164,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                             ConvertFunctions[i](reader, columns[i]);
                         }
 
-                        if (weights.Count >= 100)
+                        if (weights.Count >= 1000)
                         {
                             var eventBatchData = new EventBatchData(columns);
                             var weightedBatch = new EventBatchWeighted(weights, iterations, eventBatchData);
