@@ -48,6 +48,7 @@ namespace FlowtideDotNet.Core.Engine
         private TaskScheduler? _taskScheduler;
         private bool _useColumnStore = true;
         private LateMaterializationMode _lateMaterialization = LateMaterializationMode.Auto;
+        private int _lateMaterializationMinimumSaving = LateMaterialization.LateMaterializationPass.DefaultMinimumSaving;
         // Read at build, the options may change until then
         private StateManagerOptions? _stateManagerOptions;
         private int _cachePageCount => _stateManagerOptions?.CachePageCount ?? new StateManagerOptions().CachePageCount;
@@ -63,9 +64,35 @@ namespace FlowtideDotNet.Core.Engine
             return RowStoreWriteQueuePages(_cachePageCount, stores, readers);
         }
 
+        // The decision if it fits, else without added places
+        private LateMaterialization.LateMaterializationReport? Fitting(LateMaterialization.LateMaterializationReport decided, int minimumSaving, out string? reason)
+        {
+            reason = WhyNotPlaced(decided, minimumSaving);
+            if (reason == null)
+            {
+                return decided;
+            }
+            // Without the stores the estimate added, the plan may still do
+            var plain = decided.Proposed.Count > 0 ? LateMaterialization.LateMaterializationPass.Analyze(_plan!, _connectorManager, _functionsRegister, _parallelism, minimumSaving: minimumSaving) : null;
+            return plain != null && plain.Admitted > 0 && plain.Skipped.Length == 0 && WhyNotPlaced(plain, minimumSaving) == null ? plain : null;
+        }
+
+        private LateMaterialization.LateMaterializationReport? FittingAtUsualBar(int usualBar)
+        {
+            try
+            {
+                var usual = LateMaterialization.LateMaterializationPass.Decide(_plan!, _connectorManager, _functionsRegister, _parallelism, usualBar);
+                return usual.Admitted > 0 && usual.Skipped.Length == 0 ? Fitting(usual, usualBar, out _) : null;
+            }
+            catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
+            {
+                return null;
+            }
+        }
+
         // The rewrite cannot be undone, so it is tried on a copy of the plan.
         // Null when the copy's stores can be hashed and fit the cache.
-        private string? WhyNotPlaced(LateMaterialization.LateMaterializationReport report)
+        private string? WhyNotPlaced(LateMaterialization.LateMaterializationReport report, int minimumSaving)
         {
             Debug.Assert(_plan != null);
             Plan copy;
@@ -74,7 +101,7 @@ namespace FlowtideDotNet.Core.Engine
             {
                 // Connectors may have changed the plan since its first hash
                 copy = new SubstraitDeserializer().Deserialize(SubstraitSerializer.Serialize(_plan));
-                decided = LateMaterialization.LateMaterializationPass.Decide(copy, _connectorManager, _functionsRegister, _parallelism, report);
+                decided = LateMaterialization.LateMaterializationPass.Decide(copy, _connectorManager, _functionsRegister, _parallelism, report, minimumSaving);
             }
             catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
             {
@@ -334,6 +361,8 @@ namespace FlowtideDotNet.Core.Engine
 
         internal LateMaterializationMode LateMaterializationModeForTests => _lateMaterialization;
 
+        internal int LateMaterializationMinimumSavingForTests => _lateMaterializationMinimumSaving;
+
         /// <summary>
         /// Sets how the stream places row stores for wide columns.
         /// Read at <see cref="Build"/>, so it covers plans added without optimization.
@@ -341,6 +370,14 @@ namespace FlowtideDotNet.Core.Engine
         public FlowtideBuilder SetLateMaterialization(LateMaterializationMode mode)
         {
             _lateMaterialization = mode;
+            return this;
+        }
+
+        /// <summary>Bytes per row a store must save in Auto.</summary>
+        public FlowtideBuilder SetLateMaterializationMinimumSaving(int bytesPerRow)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bytesPerRow);
+            _lateMaterializationMinimumSaving = bytesPerRow;
             return this;
         }
 
@@ -513,7 +550,7 @@ namespace FlowtideDotNet.Core.Engine
                 {
                     // Not analysed when no store can come of it
                     report = _storageHoldsRowStores && _planSerializes
-                        ? LateMaterialization.LateMaterializationPass.Decide(_plan, _connectorManager, _functionsRegister, _parallelism)
+                        ? LateMaterialization.LateMaterializationPass.Decide(_plan, _connectorManager, _functionsRegister, _parallelism, _lateMaterializationMinimumSaving)
                         : new LateMaterialization.LateMaterializationReport();
                 }
                 catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
@@ -533,18 +570,27 @@ namespace FlowtideDotNet.Core.Engine
                     // A plan with stores must have a hash of its text
                     report.Skip("the plan cannot be serialized, so its version could not follow its stores");
                 }
-                else if (report.Admitted > 0 && WhyNotPlaced(report) is string reason)
+                else if (report.Admitted > 0)
                 {
-                    // Without the stores the estimate added, the plan may still do
-                    var plain = report.Proposed.Count > 0 ? LateMaterialization.LateMaterializationPass.Analyze(_plan, _connectorManager, _functionsRegister, _parallelism) : null;
-                    if (plain != null && plain.Admitted > 0 && plain.Skipped.Length == 0 && WhyNotPlaced(plain) == null)
+                    int usualBar = LateMaterialization.LateMaterializationPass.DefaultMinimumSaving;
+                    var fits = Fitting(report, _lateMaterializationMinimumSaving, out var reason);
+                    if (fits == null && _lateMaterializationMinimumSaving < usualBar)
                     {
-                        report = plain;
+                        // A low bar's stores did not fit, the usual bar's may
+                        fits = FittingAtUsualBar(usualBar);
+                        if (fits != null)
+                        {
+                            fits.Note = $"decided at {usualBar}, the stores at {_lateMaterializationMinimumSaving} were not placed: {reason}";
+                        }
+                    }
+                    if (fits != null)
+                    {
+                        report = fits;
                         LateMaterializationReport = report;
                     }
                     else
                     {
-                        report.Skip(reason);
+                        report.Skip(reason!);
                     }
                 }
                 // Also when the plan only has places for stores of their own

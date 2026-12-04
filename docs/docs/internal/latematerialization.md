@@ -11,7 +11,7 @@ With late materialization, which is on by default, such a column is stored once 
 
 ## When it is used
 
-The stream decides per plan. For every table it adds up the bytes a row store would save in the operators that hold the row, takes off what the references and the reads cost, and places a store only when the estimate saves at least 128 bytes per row. The estimate goes by the column types, so it does not know how long your texts are.
+The stream decides per plan. For every table it adds up the bytes a row store would save in the operators that hold the row, takes off what the references and the reads cost, and places a store only when the estimate saves at least 128 bytes per row (the default, see below). The estimate goes by the column types, so it does not know how long your texts are.
 
 A store pays off when:
 
@@ -76,7 +76,7 @@ What to know about the option:
 - A table joined with `=` on the marked table's own key is not counted as repeated, since each of its rows meets one row of the marked table: refunds joined on the transaction's key, or a grouped subquery joined on the key it groups by. The stream knows a key from the connector's key columns, from a `GROUP BY`, and through joins that keep one row per row. Where it cannot know the key, for example a source whose connector gives none, mark that table too if it grows with the marked one.
 - The effect follows the marked table's rows through filters, projections, joins, window functions, table functions, sorts, checks, buffered views, exchanges and `UNION ALL`. It ends where the number of rows no longer follows the table: an aggregate, a top N, a limit, another set operation or an iteration. It also ends where rows come from another substream, since the estimate is made per substream. Such rows count neither as growing nor as repeated. A join that only checks for a match (`EXISTS`, `IN`) follows its left side.
 - Only columns that are still in the rows count as repeated. A column joined to a marked table and then dropped is not, and in a `UNION ALL` a branch that was never joined to a marked table counts once.
-- With the option a store is placed as soon as it saves anything per joined row. The bar of 128 bytes is for a single copy and is passed many times over here.
+- With the option a store is placed as soon as it saves anything per joined row. The default bar of 128 bytes is for a single copy and is passed many times over here.
 
 ## How to turn it off
 
@@ -104,6 +104,19 @@ flowtideBuilder.SetLateMaterialization(LateMaterializationMode.Off);
 | `ForceOn` | Places a row store wherever the plan allows it, whatever it saves. For testing. |
 | `Placebo` | Makes the decision and writes it to the log, and leaves the plan as it is. |
 
+`Auto` places a row store when the estimate says it saves at least 128 bytes for each row. That bar is the default and can be set for a stream, on `FlowtideBuilder` or on the stream in dependency injection:
+
+```csharp
+flowtideBuilder.SetLateMaterializationMinimumSaving(40);
+
+services.AddFlowtideStream("stream")
+    .SetLateMaterializationMinimumSaving(40);
+```
+
+The value is in bytes for each row and is 1 or more; 1 places every store the estimate says saves anything. A lower value lets stores in that save less, a higher value only those that save more. Every row store costs a read when its values are needed again, so a very low bar trades time at the readers for the bytes. When the stores of a bar under 128 cannot be placed, for one because they do not fit the cache, the stream is decided again at 128 before it runs without stores.
+
+The log line of a stream gives the net saving of each candidate, at a source or in the middle of the plan (there, each whose saving before costs reaches the bar), and whether it was admitted; that is the number to look at before changing the bar, and the `Placebo` mode writes it without changing the plan. A view with `ROW_STORE` gets its store whatever the bar, and the `ForceOn` mode does not use the bar. Changing the bar can change where stores are placed, which changes the plan's version as changing the mode does.
+
 ## Changing the setting on an existing stream
 
 A plan with row stores stores its rows differently from the same plan without them. A stream cannot continue on the state it had before, in either direction.
@@ -127,9 +140,11 @@ Operators that only pass columns on, such as joins, the exchanges that split and
 
 A `UNION ALL` passes a reference on when every input carries the same stored columns. An input that has null in those columns, such as helper rows added to a wide table, also passes: it gives a null reference, which reads back as null in every stored column. A column that has other values in another input is read back before the union. This holds for every row store: one at a source, one of the stream's own, such as a view with `ROW_STORE`, and one that keeps other stores' references.
 
+The estimate has no row counts. For a `UNION ALL` it takes the rows with null in a column to be few beside the rows with a value, as helper rows beside a wide table are, unless the plan itself says otherwise: an input that is one partition of a scattered stream counts for its part of the rows. A value is counted only for the rows that hold one, also after the union: a column joined on a key that is null in the helper rows is null there too, and a column computed from such a column is counted as if it were, which is the careful guess where the expression is not followed. When the null inputs are in fact as large as the wide one, a store of a narrow column behind the union can cost slightly more than it saves.
+
 ## What to watch
 
-When a stream in `Auto` or `Placebo` on Reservoir storage has a place for a row store, it writes one line to the log when it starts, under `FlowtideDotNet.Core.LateMaterialization`, with what it decided: how many row stores it placed, and per source table the number of columns, the estimated saving and, when a store was declined, the reason. For row stores of their own the line only says how many of the possible places got one.
+When a stream in `Auto` or `Placebo` on Reservoir storage has a place for a row store, it writes one line to the log when it starts, under `FlowtideDotNet.Core.LateMaterialization`, with what it decided: how many row stores it placed, and per source table the number of columns, the estimated saving and, when a store was declined, the reason. Each row store of its own is in the line too, with its number of columns, its net saving and whether it was admitted. When a bar under 128 was set, its stores were not placed and the stores at 128 were, the line says the stream was decided at 128 and why.
 
 In the stream graph a row store of its own shows as `Store data columns` and a read in front of an operator as `Fetch required columns`. A source or a sink that holds a store looks as before.
 

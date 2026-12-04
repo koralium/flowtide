@@ -32,6 +32,7 @@ namespace FlowtideDotNet.DependencyInjection.Internal
 
         private PlanOptimizerSettings? _planOptimizerSettings;
         private LateMaterializationMode? _lateMaterialization;
+        private int? _lateMaterializationMinimumSaving;
 
         public FlowtideDIBuilder(string streamName, IServiceCollection services)
         {
@@ -113,6 +114,11 @@ namespace FlowtideDotNet.DependencyInjection.Internal
                 streamBuilder.SetLateMaterialization(_lateMaterialization.Value);
             }
 
+            if (_lateMaterializationMinimumSaving.HasValue)
+            {
+                streamBuilder.SetLateMaterializationMinimumSaving(_lateMaterializationMinimumSaving.Value);
+            }
+
             if (_streamVersionParts?.Count > 0)
             {
                 streamBuilder.SetVersionParts(_streamVersionParts);
@@ -174,6 +180,13 @@ namespace FlowtideDotNet.DependencyInjection.Internal
         public IFlowtideDIBuilder SetLateMaterialization(LateMaterializationMode mode)
         {
             _lateMaterialization = mode;
+            return this;
+        }
+
+        public IFlowtideDIBuilder SetLateMaterializationMinimumSaving(int bytesPerRow)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bytesPerRow);
+            _lateMaterializationMinimumSaving = bytesPerRow;
             return this;
         }
     }

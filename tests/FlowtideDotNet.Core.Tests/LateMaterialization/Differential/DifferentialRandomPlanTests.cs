@@ -11,18 +11,20 @@
 // limitations under the License.
 
 using FlowtideDotNet.Base;
+using FlowtideDotNet.Core.Engine;
 using FlowtideDotNet.Core.Operators.Write;
 using FlowtideDotNet.Substrait;
 using FlowtideDotNet.Substrait.Expressions;
 using FlowtideDotNet.Substrait.Expressions.Literals;
 using FlowtideDotNet.Substrait.FunctionExtensions;
 using FlowtideDotNet.Substrait.Relations;
+using Xunit.Abstractions;
 using static FlowtideDotNet.Core.Tests.LateMaterialization.Differential.DifferentialCarrierTests;
 
 namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
 {
     // Random plans, run with the planner on and off
-    public class DifferentialRandomPlanTests
+    public class DifferentialRandomPlanTests(ITestOutputHelper output)
     {
         private enum Kind
         {
@@ -235,7 +237,32 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
 
         [Theory]
         [MemberData(nameof(Seeds))]
-        public async Task ARandomPlanGivesTheSameRowsWithThePlannerOnAndOff(int seed)
+        public Task ARandomPlanGivesTheSameRowsWithThePlannerOnAndOff(int seed)
+        {
+            return RunSeed(seed, LateMaterializationMode.ForceOn, null);
+        }
+
+        public static IEnumerable<object[]> SeedsAndBars()
+        {
+            return Seeds().SelectMany(x => new[] { 1, 8 }.Select(bar => new object[] { x[0], bar }));
+        }
+
+        // Auto at a low bar places stores the default never did
+        [Theory]
+        [MemberData(nameof(SeedsAndBars))]
+        public async Task ARandomPlanGivesTheSameRowsInAutoAtALowMinimumSaving(int seed, int bar)
+        {
+            FlowtideBuilder? hosted = null;
+            await RunSeed(seed, LateMaterializationMode.Auto, builder =>
+            {
+                // Every build gets the bar, restarts too
+                builder.SetLateMaterializationMinimumSaving(bar);
+                hosted ??= builder;
+            });
+            output.WriteLine($"seed {seed} bar {bar}: {hosted?.LateMaterializationReport}");
+        }
+
+        private async Task RunSeed(int seed, LateMaterializationMode mode, Action<FlowtideBuilder>? configure)
         {
             var first = new Generator(seed);
             first.Build();
@@ -254,8 +281,9 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
                     table.MaxBatch = batch[x];
                     return table;
                 }).ToArray(),
-                null,
-                first.GroupedSink ? () => new DifferentialDestination() { Mode = seed % 2 == 0 ? ExecutionMode.OnCheckpoint : ExecutionMode.OnWatermark } : null);
+                configure,
+                first.GroupedSink ? () => new DifferentialDestination() { Mode = seed % 2 == 0 ? ExecutionMode.OnCheckpoint : ExecutionMode.OnWatermark } : null,
+                mode);
             try
             {
                 async Task Compare()
