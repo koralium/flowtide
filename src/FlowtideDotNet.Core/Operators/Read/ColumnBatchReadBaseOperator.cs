@@ -1323,7 +1323,7 @@ namespace FlowtideDotNet.Core.Operators.Read
                             }
                         }
                     }
-                    if (weights.Count >= 100)
+                    if (weights.Count >= 1000)
                     {
                         IColumn[] columns = new IColumn[_emitList.Count];
 
