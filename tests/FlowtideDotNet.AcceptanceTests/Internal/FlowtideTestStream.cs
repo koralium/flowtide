@@ -476,7 +476,7 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
             }
 
             flowtideBuilder
-                .AddPlan(plan, false)
+                .AddPlan(plan, false, planOptimizerSettings)
                 .SetParallelism(parallelism)
 #if DEBUG_WRITE
                 .WithLoggerFactory(loggerFactory)

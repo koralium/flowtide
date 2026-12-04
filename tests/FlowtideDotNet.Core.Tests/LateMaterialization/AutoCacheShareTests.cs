@@ -27,6 +27,7 @@ using FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk;
 using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Substrait.Expressions.Literals;
 using FlowtideDotNet.Substrait.FunctionExtensions;
+using FlowtideDotNet.Substrait;
 using FlowtideDotNet.Substrait.Relations;
 using FlowtideDotNet.Substrait.Type;
 using System.Threading.Tasks.Dataflow;
@@ -133,24 +134,43 @@ public class AutoCacheShareTests
         };
     }
 
-    [Theory]
-    [InlineData("reservoir")]
-    [InlineData("file")]
-    [InlineData("unset")]
-    public void AutoPlacesAStoreOnlyWhereTheStorageCanHoldOne(string kind)
+    [Fact]
+    public void AutoPlacesTheSameStoresOnEveryStorageAndFailsWhereTheyCannotBeHeld()
     {
-        using var persistent = StorageOf(kind);
-        var plan = Write(FourJoins(Wide("fact", 8)), 13);
-        var builder = new FlowtideBuilder("auto-safety-" + kind)
-            .AddPlan(plan, false)
-            .AddConnectorManager(Connectors())
-            .WithStateOptions(new StateManagerOptions() { PersistentStorage = persistent })
-            .SetLateMaterialization(LateMaterializationMode.Auto);
+        var plans = new Dictionary<string, string>();
+        var reports = new Dictionary<string, string>();
+        foreach (var kind in new[] { "reservoir", "file", "unset" })
+        {
+            using var persistent = StorageOf(kind);
+            var plan = Write(FourJoins(Wide("fact", 8)), 13);
+            var builder = new FlowtideBuilder("auto-safety-" + kind)
+                .AddPlan(plan, false)
+                .AddConnectorManager(Connectors())
+                .WithStateOptions(new StateManagerOptions() { PersistentStorage = persistent })
+                .SetLateMaterialization(LateMaterializationMode.Auto);
 
-        Assert.Throws<NotSupportedException>(() => builder.Build());
+            var error = Record.Exception(() => builder.Build());
 
-        bool stores = RowStoreHostCollector.UsesRowStores(plan.Relations);
-        Assert.True(stores == (kind == "reservoir"), $"{kind}: stores placed {stores}; {builder.LateMaterializationReport}");
+            if (kind == "reservoir")
+            {
+                // The test sources cannot be created, the build got that far
+                Assert.IsType<NotSupportedException>(error);
+            }
+            else
+            {
+                var refused = Assert.IsType<InvalidOperationException>(error);
+                Assert.Contains("they need Reservoir storage", refused.Message);
+            }
+            plans[kind] = SubstraitSerializer.SerializeToJson(plan);
+            reports[kind] = builder.LateMaterializationReport!.ToString();
+        }
+
+        // The storage does not decide the plan
+        Assert.Contains("RowStoreDefinition", plans["reservoir"]);
+        Assert.Equal(plans["reservoir"], plans["file"]);
+        Assert.Equal(plans["reservoir"], plans["unset"]);
+        Assert.Equal(reports["reservoir"], reports["file"]);
+        Assert.Equal(reports["reservoir"], reports["unset"]);
     }
 
     [Fact]

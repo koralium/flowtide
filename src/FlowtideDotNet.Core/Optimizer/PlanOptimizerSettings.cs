@@ -10,6 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using FlowtideDotNet.Core.Engine;
 using FlowtideDotNet.Core.Optimizer.DistributedMode;
 
 namespace FlowtideDotNet.Core.Optimizer
@@ -77,5 +78,44 @@ namespace FlowtideDotNet.Core.Optimizer
         /// controls the partitioning instead.
         /// </summary>
         public DistributedPlanOptions? DistributedPlanOptions { get; set; }
+
+        private LateMaterializationMode _lateMaterialization = LateMaterializationMode.Auto;
+
+        /// <summary>
+        /// How the stream places row stores, Auto by default.
+        /// </summary>
+        public LateMaterializationMode LateMaterialization
+        {
+            get => _lateMaterialization;
+            set
+            {
+                if (!Enum.IsDefined(value))
+                {
+                    throw new ArgumentOutOfRangeException(nameof(value), value, "Not a late materialization mode.");
+                }
+                _lateMaterialization = value;
+            }
+        }
+
+        private int _lateMaterializationMinimumSaving = Engine.LateMaterialization.LateMaterializationPass.DefaultMinimumSaving;
+
+        /// <summary>
+        /// Bytes per row a store must save in Auto, default 128.
+        /// </summary>
+        public int LateMaterializationMinimumSaving
+        {
+            get => _lateMaterializationMinimumSaving;
+            set
+            {
+                ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
+                _lateMaterializationMinimumSaving = value;
+            }
+        }
+
+        // A stream keeps its own, later changes do not reach it
+        internal PlanOptimizerSettings Copy()
+        {
+            return (PlanOptimizerSettings)MemberwiseClone();
+        }
     }
 }

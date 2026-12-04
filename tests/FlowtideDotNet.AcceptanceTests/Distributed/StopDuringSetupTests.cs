@@ -409,8 +409,9 @@ namespace FlowtideDotNet.AcceptanceTests.Distributed
 
             var logProvider = _logBuffers.GetOrAdd(substreamName, _ => new RingBufferLoggerProvider());
             var builder = new FlowtideBuilder($"{testName.Length}_{testName}_{substreamName}")
-                .WithSuiteLateMaterialization()
                 .AddPlan(CreatePlan(), false)
+                // After the plan, a plan added later resets the settings
+                .WithSuiteLateMaterialization()
                 .WithStateOptions(new StateManagerOptions()
                 {
                     CachePageCount = 100_000,

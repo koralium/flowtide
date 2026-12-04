@@ -221,34 +221,27 @@ public class AutoDeclineTests
     }
 
     [Fact]
-    public async Task AutoDeclinesWhenPersistentStorageIsNotReservoir()
+    public void AutoFailsTheBuildWhenPersistentStorageIsNotReservoir()
     {
         var tempDir = Path.Combine(Path.GetTempPath(), "lm-nonreservoir-" + Guid.NewGuid().ToString("N"));
         try
         {
             var done = new TaskCompletionSource<List<string>>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var failed = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
             var connectors = new ConnectorManager();
             connectors.AddSource(new KeyedSourceFactory(false));
             connectors.AddSink(new CollectSinkFactory([0], done));
 
-            await using var stream = new FlowtideBuilder("auto-default-storage-red")
+            var builder = new FlowtideBuilder("auto-default-storage")
                 .AddPlan(WideNormalizedFourJoins(), false)
                 .AddConnectorManager(connectors)
-                .WithFailureListener(ex => { if (ex != null) failed.TrySetResult(ex); })
                 .WithStateOptions(new StateManagerOptions
                 {
                     TemporaryStorageOptions = new FlowtideDotNet.Storage.FileCacheOptions { DirectoryPath = tempDir }
-                })
-                .Build();
+                });
 
-            await stream.StartAsync();
-            var finished = await Task.WhenAny(done.Task, failed.Task).WaitAsync(TimeSpan.FromSeconds(15));
-            if (finished == failed.Task)
-            {
-                throw await failed.Task;
-            }
-            Assert.Equal(256, (await done.Task).Count);
+            var refused = Assert.Throws<InvalidOperationException>(() => builder.Build());
+            Assert.Contains("they need Reservoir storage", refused.Message);
+            Assert.Contains("LateMaterialization to Off", refused.Message);
         }
         finally
         {

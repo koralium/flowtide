@@ -52,15 +52,13 @@ public class AutoFileCacheStorageTests
         ];
     }
 
-    [Theory]
-    [InlineData(LateMaterializationMode.Off)]
-    [InlineData(LateMaterializationMode.Auto)]
-    public async Task AStreamOnFileCacheStorageRunsUnderTheDefaultMode(LateMaterializationMode mode)
+    [Fact]
+    public async Task AStreamOnFileCacheStorageRunsWithLateMaterializationOff()
     {
         var directory = Path.Combine(Path.GetTempPath(), "flowtide-file-cache-a-" + Guid.NewGuid().ToString("N"));
         using var storage = new FileCachePersistentStorage(new FileCacheOptions() { DirectoryPath = directory });
         await using var stream = new DifferentialStream(Chain, builder => builder
-            .SetLateMaterialization(mode)
+            .SetLateMaterialization(LateMaterializationMode.Off)
             .WithStateOptions(new StateManagerOptions() { PersistentStorage = storage }), ChainTables());
         await stream.StartAsync();
         var deadline = DateTime.UtcNow.AddSeconds(30);
@@ -72,5 +70,18 @@ public class AutoFileCacheStorageTests
         Assert.True(stream.Failures.IsEmpty, string.Join(Environment.NewLine, stream.Failures.Select(x => x?.GetType().Name + ": " + x?.Message)));
         Assert.True(stream.Completed > 0);
         Assert.NotEmpty(stream.Result());
+    }
+
+    [Fact]
+    public async Task AStreamOnFileCacheStorageThatGetsStoresIsRefusedWhenBuilt()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "flowtide-file-cache-b-" + Guid.NewGuid().ToString("N"));
+        using var storage = new FileCachePersistentStorage(new FileCacheOptions() { DirectoryPath = directory });
+        await using var stream = new DifferentialStream(Chain, builder => builder
+            .SetLateMaterialization(LateMaterializationMode.Auto)
+            .WithStateOptions(new StateManagerOptions() { PersistentStorage = storage }), ChainTables());
+
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => stream.StartAsync());
+        Assert.Contains("they need Reservoir storage", refused.Message);
     }
 }

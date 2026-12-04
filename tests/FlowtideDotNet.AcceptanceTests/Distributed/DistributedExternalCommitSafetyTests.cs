@@ -812,8 +812,9 @@ namespace FlowtideDotNet.AcceptanceTests.Distributed
             connectorManager.AddSink(new MockSinkFactory("*", data => latestData[substreamName] = data, 0, _ => { }, onCompact: onCompact, onCommitVersion: onCommitVersion));
 
             var builder = new FlowtideBuilder($"{testName.Length}_{testName}_{substreamName}")
-                .WithSuiteLateMaterialization()
                 .AddPlan(CreatePlan(sql), false)
+                // After the plan, a plan added later resets the settings
+                .WithSuiteLateMaterialization()
                 .WithStateOptions(new Storage.StateManager.StateManagerOptions()
                 {
                     CachePageCount = 100_000,

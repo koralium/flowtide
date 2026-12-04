@@ -11,6 +11,7 @@
 // limitations under the License.
 
 using FlowtideDotNet.Core.Engine;
+using FlowtideDotNet.Core.Optimizer;
 using FlowtideDotNet.Core.Sinks;
 using FlowtideDotNet.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection;
@@ -39,8 +40,8 @@ namespace FlowtideDotNet.Lineage.DataHub.Tests
         public async Task AStreamDecidesAboutRowStoresUnlessTheModeIsOff()
         {
             var byDefault = await Build(_ => { });
-            var off = await Build(x => x.SetLateMaterialization(LateMaterializationMode.Off));
-            var placebo = await Build(x => x.SetLateMaterialization(LateMaterializationMode.Placebo));
+            var off = await Build(x => x.SetOptimizerSettings(new PlanOptimizerSettings() { LateMaterialization = LateMaterializationMode.Off }));
+            var placebo = await Build(x => x.SetOptimizerSettings(new PlanOptimizerSettings() { LateMaterialization = LateMaterializationMode.Placebo }));
 
             Assert.NotNull(byDefault.LateMaterializationReport);
             Assert.Null(off.LateMaterializationReport);
@@ -54,28 +55,19 @@ namespace FlowtideDotNet.Lineage.DataHub.Tests
         [InlineData(LateMaterializationMode.Placebo)]
         public async Task TheModeSetOnTheStreamIsTheModeItsBuilderGets(LateMaterializationMode mode)
         {
-            var built = await Build(x => x.SetLateMaterialization(mode));
+            var built = await Build(x => x.SetOptimizerSettings(new PlanOptimizerSettings() { LateMaterialization = mode }));
 
-            Assert.Equal(mode, built.LateMaterializationModeForTests);
+            Assert.Equal(mode, built.OptimizerSettings.LateMaterialization);
         }
 
         [Fact]
         public async Task TheMinimumSavingSetOnTheStreamIsWhatItsBuilderGets()
         {
-            var built = await Build(x => x.SetLateMaterializationMinimumSaving(40));
+            var built = await Build(x => x.SetOptimizerSettings(new PlanOptimizerSettings() { LateMaterializationMinimumSaving = 40 }));
             var byDefault = await Build(_ => { });
 
-            Assert.Equal(40, built.LateMaterializationMinimumSavingForTests);
-            Assert.Equal(128, byDefault.LateMaterializationMinimumSavingForTests);
-        }
-
-        [Theory]
-        [InlineData(-1)]
-        [InlineData(0)]
-        public void AMinimumSavingUnderOneIsRefusedOnTheStream(int minimumSaving)
-        {
-            var services = new ServiceCollection();
-            Assert.Throws<ArgumentOutOfRangeException>(() => services.AddFlowtideStream("mode").SetLateMaterializationMinimumSaving(minimumSaving));
+            Assert.Equal(40, built.OptimizerSettings.LateMaterializationMinimumSaving);
+            Assert.Equal(128, byDefault.OptimizerSettings.LateMaterializationMinimumSaving);
         }
 
         [Fact]
@@ -83,7 +75,7 @@ namespace FlowtideDotNet.Lineage.DataHub.Tests
         {
             var built = await Build(_ => { });
 
-            Assert.Equal(LateMaterializationMode.Auto, built.LateMaterializationModeForTests);
+            Assert.Equal(LateMaterializationMode.Auto, built.OptimizerSettings.LateMaterialization);
         }
     }
 }

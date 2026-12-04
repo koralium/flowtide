@@ -114,7 +114,7 @@ public partial class LateMaterializationCostTests
     }
 
     [Fact]
-    public async Task AutoDeclinesTheDefaultUnsupportedStorage()
+    public void AutoOnTheDefaultStorageIsRefusedWhenItGetsStores()
     {
         var builder = RunnableBuilder(Write(FourJoins(new NormalizationRelation()
         {
@@ -122,8 +122,9 @@ public partial class LateMaterializationCostTests
             KeyIndex = [0]
         }), 13), LateMaterializationMode.Auto).WithStateOptions(new StateManagerOptions());
 
-        await using var stream = builder.Build();
-        Assert.Equal(0, builder.LateMaterializationReport!.Admitted);
+        var refused = Assert.Throws<InvalidOperationException>(() => builder.Build());
+        Assert.Contains("they need Reservoir storage", refused.Message);
+        Assert.True(builder.LateMaterializationReport!.Admitted > 0);
     }
 
     [Fact]
@@ -240,7 +241,7 @@ public partial class LateMaterializationCostTests
     }
 
     [Fact]
-    public async Task AdmissionReadsTheEffectiveCacheOptions()
+    public void TheCacheCheckReadsTheEffectiveCacheOptions()
     {
         using var storage = new ReservoirPersistentStorage(new ReservoirStorageOptions() { FileProvider = new MemoryFileProvider() });
         var options = new StateManagerOptions() { PersistentStorage = storage, CachePageCount = 10000 };
@@ -249,8 +250,10 @@ public partial class LateMaterializationCostTests
         options.CachePageCount = 40;
         options.MinCachePageCount = 40;
 
-        await using var stream = builder.Build();
-        Assert.Equal(0, builder.LateMaterializationReport!.Admitted);
+        var refused = Assert.Throws<InvalidOperationException>(() => builder.Build());
+        Assert.Contains("a cache of 40 pages cannot hold their pages", refused.Message);
+        // Decided as with any cache
+        Assert.True(builder.LateMaterializationReport!.Admitted > 0);
     }
 
     [Fact]

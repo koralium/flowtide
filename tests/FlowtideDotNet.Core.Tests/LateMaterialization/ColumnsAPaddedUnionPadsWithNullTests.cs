@@ -163,11 +163,10 @@ public class ColumnsAPaddedUnionPadsWithNullTests(Xunit.Abstractions.ITestOutput
         connectors.AddSink(new Sinks());
         var (plan, union) = ScatteredFactWithAPlainColumnPadded(factColumns, joinsAfter);
         using var storage = new ReservoirPersistentStorage(new ReservoirStorageOptions() { FileProvider = new MemoryFileProvider() });
-        // Too small for the places: the plain analysis decides
         var builder = new FlowtideBuilder("padded-null-" + Guid.NewGuid().ToString("N"))
             .AddPlan(plan, false)
             .AddConnectorManager(connectors)
-            .WithStateOptions(new StateManagerOptions() { PersistentStorage = storage, CachePageCount = 140, MinCachePageCount = 140 });
+            .WithStateOptions(new StateManagerOptions() { PersistentStorage = storage });
         await using var stream = builder.Build();
         var report = builder.LateMaterializationReport!;
         bool placed = RowStorePlaces.Walk(plan.Relations).Any(x => x is StoreDataColumnsRelation store && ReferenceEquals(store.Input, union));
@@ -237,9 +236,9 @@ public class ColumnsAPaddedUnionPadsWithNullTests(Xunit.Abstractions.ITestOutput
     }
 
     [Theory]
-    [InlineData(60, 140)]
-    [InlineData(120, 1000)]
-    public async Task AStreamAtTheDefaultBarDoesNotStoreACarriedColumnReadAfterTheUnion(int joinsAfter, int cachePages)
+    [InlineData(60)]
+    [InlineData(120)]
+    public async Task AStreamAtTheDefaultBarDoesNotStoreACarriedColumnReadAfterTheUnion(int joinsAfter)
     {
         var connectors = new ConnectorManager();
         connectors.AddSource(new KeyedSources());
@@ -249,7 +248,7 @@ public class ColumnsAPaddedUnionPadsWithNullTests(Xunit.Abstractions.ITestOutput
         var builder = new FlowtideBuilder("padded-read-" + Guid.NewGuid().ToString("N"))
             .AddPlan(plan, false)
             .AddConnectorManager(connectors)
-            .WithStateOptions(new StateManagerOptions() { PersistentStorage = storage, CachePageCount = cachePages, MinCachePageCount = cachePages });
+            .WithStateOptions(new StateManagerOptions() { PersistentStorage = storage });
         await using var stream = builder.Build();
         var report = builder.LateMaterializationReport!;
         bool placed = RowStorePlaces.Walk(plan.Relations).Any(x => x is StoreDataColumnsRelation store && ReferenceEquals(store.Input, reader));

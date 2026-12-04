@@ -38,7 +38,17 @@ public class DistributedStorageRecoveryTests
         var connectors = new ConnectorManager();
         connectors.AddSource(new MockSourceFactory("*", db, false));
         connectors.AddSink(new MockSinkFactory("*", _ => { }, 0, _ => { }, onCommitVersion: commit));
-        return new FlowtideBuilder(name).WithSuiteLateMaterialization().AddPlan(plan.GetPlan(), false)
+        var builder = new FlowtideBuilder(name).AddPlan(plan.GetPlan(), false);
+        if (storage == null)
+        {
+            // Legacy storage is the subject, it holds no row store
+            builder.SetOptimizerSettings(new Core.Optimizer.PlanOptimizerSettings() { LateMaterialization = LateMaterializationMode.Off });
+        }
+        else
+        {
+            builder.WithSuiteLateMaterialization();
+        }
+        return builder
             .AddConnectorManager(connectors)
             .WithStateOptions(new StateManagerOptions { PersistentStorage = storage })
             .SetDistributedOptions(new DistributedOptions(member, null, hub.CreateFactory(member)))

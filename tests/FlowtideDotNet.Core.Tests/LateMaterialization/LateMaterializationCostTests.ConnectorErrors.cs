@@ -19,41 +19,6 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization;
 
 public partial class LateMaterializationCostTests
 {
-    [Fact]
-    public async Task AutoOnStorageWithoutStoresAsksNoSink()
-    {
-        var sinks = new SinksThatCountKeyQuestions();
-        var connectors = new ConnectorManager();
-        connectors.AddSource(new RunnableSources());
-        connectors.AddSink(sinks);
-        var builder = new FlowtideBuilder("keys-auto-nostore-" + Guid.NewGuid().ToString("N"))
-            .AddPlan(Write(FourJoins(Wide("fact", 8)), 13), false)
-            .AddConnectorManager(connectors)
-            .SetLateMaterialization(LateMaterializationMode.Auto)
-            .WithStateOptions(new StateManagerOptions());
-
-        await using var stream = builder.Build();
-
-        Assert.Equal(0, sinks.Asked);
-        Assert.Contains("cannot hold row stores", builder.LateMaterializationReport!.Skipped);
-    }
-
-    [Fact]
-    public async Task AutoOnStorageWithoutStoresBuildsWhenALookupWouldFail()
-    {
-        var connectors = new ConnectorManager();
-        connectors.AddSource(new RunnableSources());
-        connectors.AddSink(new SinksThatCountKeyQuestions() { Fails = true });
-        var builder = new FlowtideBuilder("keys-auto-nostore-fail-" + Guid.NewGuid().ToString("N"))
-            .AddPlan(Write(FourJoins(Wide("fact", 8)), 13), false)
-            .AddConnectorManager(connectors)
-            .SetLateMaterialization(LateMaterializationMode.Auto)
-            .WithStateOptions(new StateManagerOptions());
-
-        await using var stream = builder.Build();
-
-        Assert.NotNull(stream);
-    }
 }
 
 public partial class LateMaterializationCostTests
@@ -98,17 +63,17 @@ public partial class LateMaterializationCostTests
             .AddPlan(Write(FourJoins(Wide("fact", 8)), 13), false)
             .AddConnectorManager(connectors)
             .SetLateMaterialization(LateMaterializationMode.Auto)
-            .WithStateOptions(new StateManagerOptions() { PersistentStorage = storage, CachePageCount = 80, MinCachePageCount = 80 });
+            .WithStateOptions(new StateManagerOptions() { PersistentStorage = storage });
 
-        FlowtideDotNet.Base.Engine.DataflowStream? stream = null;
-        var error = Record.Exception(() => stream = builder.Build());
-        if (stream != null)
+        if (fails)
         {
-            await stream.DisposeAsync();
+            // The connector's error fails the build, stores are not dropped
+            Assert.Throws<RowStoreKeyLookupException>(() => builder.Build());
+            return;
         }
-
-        var report = builder.LateMaterializationReport;
-        Assert.True(error != null || (report != null && report.Admitted > 0 && report.Skipped.Length == 0), "built without stores: " + report?.Skipped);
+        await using var stream = builder.Build();
+        var report = builder.LateMaterializationReport!;
+        Assert.True(report.Admitted > 0 && report.Skipped.Length == 0, "built without stores: " + report.Skipped);
     }
 }
 

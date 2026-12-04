@@ -15,6 +15,7 @@ using FlowtideDotNet.Connector.StarRocks.Internal;
 using FlowtideDotNet.Connector.StarRocks.Internal.HttpApi;
 using FlowtideDotNet.Core;
 using FlowtideDotNet.Core.Engine;
+using FlowtideDotNet.Core.Optimizer;
 using FlowtideDotNet.Core.Operators.Write;
 using FlowtideDotNet.Core.Sources.Generic;
 using FlowtideDotNet.Storage.Persistence.Reservoir;
@@ -221,9 +222,8 @@ namespace FlowtideDotNet.Connector.StarRocks.Tests
             using var storage = new ReservoirPersistentStorage(new ReservoirStorageOptions { FileProvider = new MemoryFileProvider() });
 
             await using var stream = new FlowtideBuilder("starrocks-fetch-" + Guid.NewGuid().ToString("N"))
-                .AddPlan(new Plan { Relations = [write] }, false)
+                .AddPlan(new Plan { Relations = [write] }, false, new PlanOptimizerSettings() { LateMaterialization = LateMaterializationMode.ForceOn })
                 .AddConnectorManager(connectors)
-                .SetLateMaterialization(LateMaterializationMode.ForceOn)
                 .WithCheckpointListener(checkpoints)
                 .WithFailureListener(e => failures.Enqueue(e))
                 .WithStateOptions(new StateManagerOptions { PersistentStorage = storage })
@@ -309,10 +309,9 @@ namespace FlowtideDotNet.Connector.StarRocks.Tests
             var failures1 = new ConcurrentQueue<Exception?>();
 
             await using (var run1 = new FlowtideBuilder(streamName)
-                .AddPlan(MakePlan(), false)
+                .AddPlan(MakePlan(), false, new PlanOptimizerSettings() { LateMaterialization = LateMaterializationMode.ForceOn })
                 .AddConnectorManager(connectors1)
                 .SetVersion("v1")
-                .SetLateMaterialization(LateMaterializationMode.ForceOn)
                 .WithCheckpointListener(checkpoints)
                 .WithFailureListener(e => failures1.Enqueue(e))
                 .WithStateOptions(new StateManagerOptions { PersistentStorage = storage })
@@ -340,10 +339,9 @@ namespace FlowtideDotNet.Connector.StarRocks.Tests
             var failures2 = new ConcurrentQueue<Exception?>();
 
             await using var run2 = new FlowtideBuilder(streamName)
-                .AddPlan(MakePlan(), false)
+                .AddPlan(MakePlan(), false, new PlanOptimizerSettings() { LateMaterialization = LateMaterializationMode.ForceOn })
                 .AddConnectorManager(connectors2)
                 .SetVersion("v1")
-                .SetLateMaterialization(LateMaterializationMode.ForceOn)
                 .WithFailureListener(e => failures2.Enqueue(e))
                 .WithStateOptions(new StateManagerOptions { PersistentStorage = storage })
                 .Build();
@@ -378,9 +376,8 @@ namespace FlowtideDotNet.Connector.StarRocks.Tests
 
             using var storage = new ReservoirPersistentStorage(new ReservoirStorageOptions { FileProvider = new MemoryFileProvider() });
             await using var stream = new FlowtideBuilder("starrocks-off-" + Guid.NewGuid().ToString("N"))
-                .AddPlan(new Plan { Relations = [CreateWrite("Id", "Payload")] }, false)
+                .AddPlan(new Plan { Relations = [CreateWrite("Id", "Payload")] }, false, new PlanOptimizerSettings() { LateMaterialization = LateMaterializationMode.Off })
                 .AddConnectorManager(connectors)
-                .SetLateMaterialization(LateMaterializationMode.Off)
                 .WithStateOptions(new StateManagerOptions { PersistentStorage = storage })
                 .Build();
 

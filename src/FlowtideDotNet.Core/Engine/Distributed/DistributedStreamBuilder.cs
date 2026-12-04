@@ -58,7 +58,8 @@ namespace FlowtideDotNet.Core.Engine.Distributed
         {
             _planFactory = planFactory;
             _optimizePlan = optimize;
-            _planOptimizerSettings = planOptimizerSettings;
+            // Its own copy, later changes do not reach the substreams
+            _planOptimizerSettings = planOptimizerSettings?.Copy();
             return this;
         }
 
@@ -147,32 +148,53 @@ namespace FlowtideDotNet.Core.Engine.Distributed
 
             var hub = new LocalSubstreamCommunicationHub();
             var substreams = new Dictionary<string, Base.Engine.DataflowStream>();
-            foreach (var substreamName in substreamNames)
+            try
             {
-                // Length prefixed for the same reason as the Orleans grain key, a plain
-                // "{stream}_{substream}" is not injective and two streams in one process
-                // could collide on the same stream identity.
-                var builder = new FlowtideBuilder($"{_streamName.Length}_{_streamName}_{substreamName}")
-                    .AddPlan(CreatePlan(), false)
-                    .WithStateOptions(_stateOptionsFactory(_streamName, substreamName));
-
-                if (_connectorManagerFactory != null)
+                foreach (var substreamName in substreamNames)
                 {
-                    builder.AddConnectorManager(_connectorManagerFactory(_streamName, substreamName));
+                    // Length prefixed for the same reason as the Orleans grain key,
+                    // a plain "{stream}_{substream}" is not injective and two
+                    // streams in one process could collide on the same stream identity.
+                    var builder = new FlowtideBuilder($"{_streamName.Length}_{_streamName}_{substreamName}")
+                        // Late materialization is decided per substream at build
+                        .AddPlan(CreatePlan(), false, _planOptimizerSettings)
+                        .WithStateOptions(_stateOptionsFactory(_streamName, substreamName));
+
+                    if (_connectorManagerFactory != null)
+                    {
+                        builder.AddConnectorManager(_connectorManagerFactory(_streamName, substreamName));
+                    }
+                    if (_loggerFactory != null)
+                    {
+                        builder.WithLoggerFactory(_loggerFactory);
+                    }
+
+                    builder.SetDistributedOptions(new DistributedOptions(
+                        substreamName,
+                        default,
+                        hub.CreateFactory(substreamName)));
+
+                    _configureSubstream?.Invoke(substreamName, builder);
+
+                    substreams.Add(substreamName, builder.Build());
                 }
-                if (_loggerFactory != null)
+            }
+            catch
+            {
+                // The substreams built so far have no owner yet
+                foreach (var built in substreams.Values)
                 {
-                    builder.WithLoggerFactory(_loggerFactory);
+                    try
+                    {
+                        // Off the caller's context, a wait there could deadlock
+                        Task.Run(async () => await built.DisposeAsync().ConfigureAwait(false)).GetAwaiter().GetResult();
+                    }
+                    catch (Exception)
+                    {
+                        // The build's own failure is the one to report
+                    }
                 }
-
-                builder.SetDistributedOptions(new DistributedOptions(
-                    substreamName,
-                    default,
-                    hub.CreateFactory(substreamName)));
-
-                _configureSubstream?.Invoke(substreamName, builder);
-
-                substreams.Add(substreamName, builder.Build());
+                throw;
             }
 
             return new DistributedFlowtideStream(_streamName, substreams, _loggerFactory?.CreateLogger<DistributedFlowtideStream>());
@@ -191,7 +213,8 @@ namespace FlowtideDotNet.Core.Engine.Distributed
             {
                 // Distribution runs as the last step inside the optimizer, after joins have
                 // been converted to merge joins so they can be partitioned across substreams.
-                var settings = _planOptimizerSettings ?? new PlanOptimizerSettings();
+                // A copy for each plan, the distribution is written into it
+                var settings = _planOptimizerSettings?.Copy() ?? new PlanOptimizerSettings();
                 if (_distributedPlanOptions != null)
                 {
                     settings.DistributedPlanOptions = _distributedPlanOptions;

@@ -31,8 +31,6 @@ namespace FlowtideDotNet.DependencyInjection.Internal
         private readonly List<(string? stringVersion, bool? addHashVersion)> _streamVersionParts = [];
 
         private PlanOptimizerSettings? _planOptimizerSettings;
-        private LateMaterializationMode? _lateMaterialization;
-        private int? _lateMaterializationMinimumSaving;
 
         public FlowtideDIBuilder(string streamName, IServiceCollection services)
         {
@@ -109,16 +107,6 @@ namespace FlowtideDotNet.DependencyInjection.Internal
                 .AddPlan(plan, planOptimizerSettings: _planOptimizerSettings)
                 .WithStateOptions(stateManager);
 
-            if (_lateMaterialization.HasValue)
-            {
-                streamBuilder.SetLateMaterialization(_lateMaterialization.Value);
-            }
-
-            if (_lateMaterializationMinimumSaving.HasValue)
-            {
-                streamBuilder.SetLateMaterializationMinimumSaving(_lateMaterializationMinimumSaving.Value);
-            }
-
             if (_streamVersionParts?.Count > 0)
             {
                 streamBuilder.SetVersionParts(_streamVersionParts);
@@ -174,19 +162,6 @@ namespace FlowtideDotNet.DependencyInjection.Internal
         public IFlowtideDIBuilder SetOptimizerSettings(PlanOptimizerSettings planOptimizerSettings)
         {
             _planOptimizerSettings = planOptimizerSettings;
-            return this;
-        }
-
-        public IFlowtideDIBuilder SetLateMaterialization(LateMaterializationMode mode)
-        {
-            _lateMaterialization = mode;
-            return this;
-        }
-
-        public IFlowtideDIBuilder SetLateMaterializationMinimumSaving(int bytesPerRow)
-        {
-            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bytesPerRow);
-            _lateMaterializationMinimumSaving = bytesPerRow;
             return this;
         }
     }
