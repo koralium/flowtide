@@ -61,5 +61,8 @@ namespace FlowtideDotNet.DependencyInjection
         /// Changing it changes the plan, so the stream starts from new state.
         /// </summary>
         IFlowtideDIBuilder SetLateMaterialization(LateMaterializationMode mode);
+
+        /// <summary>Bytes per row a store must save in Auto.</summary>
+        IFlowtideDIBuilder SetLateMaterializationMinimumSaving(int bytesPerRow);
     }
 }

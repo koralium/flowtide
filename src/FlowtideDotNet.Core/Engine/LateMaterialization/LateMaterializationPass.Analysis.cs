@@ -37,7 +37,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             public const int Hash = 8;
             // A keyed host reads the heap back when hashes meet
             public const int Verification = 8;
-            // A store must save this much to be placed
+            // A store must save this much, unless the stream says otherwise
             public const int Threshold = 128;
             // Copies counted for a row joined to a growing table
             public const int Repeat = 1024;
@@ -107,9 +107,6 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             private readonly Dictionary<Relation, IReadOnlyList<int[]>> _unique = new Dictionary<Relation, IReadOnlyList<int[]>>(ReferenceEqualityComparer.Instance);
             // Per union: the columns its inputs repeat where they give them
             private readonly Dictionary<Relation, HashSet<Origin>> _unionRepeated = new Dictionary<Relation, HashSet<Origin>>(ReferenceEqualityComparer.Instance);
-            // A padded union's row share, for what it saves
-            private readonly Dictionary<Relation, double> _unionShares = new Dictionary<Relation, double>(ReferenceEqualityComparer.Instance);
-            private readonly Dictionary<Relation, double> _readShares = new Dictionary<Relation, double>(ReferenceEqualityComparer.Instance);
             // Stands for a sink's key fetch, one per write
             private readonly Dictionary<Relation, Relation> _keyFetches = new Dictionary<Relation, Relation>(ReferenceEqualityComparer.Instance);
             // The relation a stand-in fetch sits on
@@ -259,12 +256,6 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 return _shares.TryGetValue(relation, out var share) ? share : 1;
             }
 
-            // The share readers pay for, never below the share that saves
-            private double ReadShare(Relation relation)
-            {
-                return _readShares.TryGetValue(relation, out var share) ? share : Share(relation);
-            }
-
             // A row that stays is repeated in rows that grow
             private double Repeat(Origin origin, Relation rows)
             {
@@ -278,7 +269,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 {
                     return null;
                 }
-                double share = ReadShare(input) * Repeat(origin, input);
+                double share = Share(input) * Repeat(origin, input);
                 // Counted for every origin, a store of its own pays fetches too
                 origin.Readers[reader] = origin.Readers.TryGetValue(reader, out var before) ? before + share : share;
                 for (var inner = origin.Inner; inner != null; inner = inner.Inner)
@@ -351,7 +342,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             }
 
             // The input keeps one copy of every column carried past it
-            private void Stored(Origin?[] origins, double share, Relation input, Origin?[] before)
+            private void Stored(Origin?[] origins, Relation input, Origin?[] before, double[] valued)
             {
                 for (int i = 0; i < origins.Length; i++)
                 {
@@ -370,17 +361,299 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                             Kept.Add(rows);
                         }
                         double repeat = Repeat(origins[i]!, rows);
-                        origins[i]!.Sites.TryAdd(input, share * repeat);
+                        double every = Share(rows);
+                        // A value is saved only in the rows that hold one
+                        double held = every * (i < valued.Length ? valued[i] : 1);
+                        origins[i]!.Sites.TryAdd(input, held * repeat);
                         // A null reference takes its 8 bytes too
-                        origins[i]!.Held.TryAdd(input, ReadShare(rows) * repeat);
+                        origins[i]!.Held.TryAdd(input, every * repeat);
                         for (var inner = origins[i]!.Inner; inner != null; inner = inner.Inner)
                         {
                             // Counted as without the place, the place takes the credit
-                            inner.Sites.TryAdd(input, share * repeat);
-                            inner.Held.TryAdd(input, ReadShare(rows) * repeat);
+                            inner.Sites.TryAdd(input, held * repeat);
+                            inner.Held.TryAdd(input, every * repeat);
                         }
                     }
                 }
+            }
+
+            private readonly Dictionary<Relation, double[]> _valued = new Dictionary<Relation, double[]>(ReferenceEqualityComparer.Instance);
+            private readonly Dictionary<Relation, List<Relation>> _inputsOf = new Dictionary<Relation, List<Relation>>(ReferenceEqualityComparer.Instance);
+
+            private static double[] Full(int length)
+            {
+                var full = new double[length];
+                Array.Fill(full, 1);
+                return full;
+            }
+
+            // The part of the rows that hold a value, by column
+            private double[] Valued(Relation relation)
+            {
+                if (_loopDepth > 0)
+                {
+                    // Nothing is stored in a loop, its roots are unread
+                    return Full(relation.OutputLength);
+                }
+                if (_valued.TryGetValue(relation, out var known))
+                {
+                    return known;
+                }
+                // A loop back to here counts every row
+                _valued[relation] = Full(relation.OutputLength);
+                double[]? values = null;
+                // These give out their target's columns as they are
+                bool emits = relation.EmitSet;
+                switch (relation)
+                {
+                    case ReferenceRelation reference when reference.RelationId >= 0 && reference.RelationId < _relations.Count:
+                        values = Reached(reference.RelationId);
+                        emits = false;
+                        break;
+                    case StandardOutputExchangeReferenceRelation output when output.RelationId >= 0 && output.RelationId < _relations.Count:
+                        values = Reached(output.RelationId);
+                        emits = false;
+                        break;
+                    case SubStreamRootRelation root:
+                        values = Valued(root.Input);
+                        emits = false;
+                        break;
+                    case IterationRelation iteration:
+                        // The loop's rows are not followed, its roots may be unread
+                        values = Full(relation.OutputLength);
+                        if (iteration.Input != null)
+                        {
+                            Array.Fill(values, Least(Valued(iteration.Input)));
+                        }
+                        emits = false;
+                        break;
+                    case SetRelation set when set.Operation == SetOperation.UnionAll && set.Inputs.Count > 0:
+                        values = UnionValued(set);
+                        break;
+                    case MergeJoinRelation join:
+                        values = JoinValued(join);
+                        break;
+                    case ProjectRelation project:
+                        var input = Valued(project.Input);
+                        values = new double[input.Length + project.Expressions.Count];
+                        input.CopyTo(values, 0);
+                        for (int i = 0; i < project.Expressions.Count; i++)
+                        {
+                            values[input.Length + i] = ExpressionValued(project.Expressions[i], input);
+                        }
+                        break;
+                    case ConsistentPartitionWindowRelation window:
+                        var windowed = Valued(window.Input);
+                        values = new double[windowed.Length + window.WindowFunctions.Count];
+                        windowed.CopyTo(values, 0);
+                        // A function's result is not followed: the least of its input
+                        Array.Fill(values, Least(windowed), windowed.Length, window.WindowFunctions.Count);
+                        break;
+                    case FilterRelation filter:
+                        values = Valued(filter.Input);
+                        break;
+                    case NormalizationRelation normalization:
+                        values = Valued(normalization.Input);
+                        break;
+                    case ExchangeRelation exchange:
+                        values = Valued(exchange.Input);
+                        break;
+                    case StoreDataColumnsRelation place:
+                        values = Valued(place.Input);
+                        break;
+                    case BufferRelation buffer:
+                        values = Valued(buffer.Input);
+                        break;
+                    case SortRelation sort:
+                        values = Valued(sort.Input);
+                        break;
+                    case CheckRelation check:
+                        values = Valued(check.Input);
+                        break;
+                }
+                if (values != null && emits && relation.Emit != null)
+                {
+                    var emitted = new double[relation.Emit.Count];
+                    for (int i = 0; i < emitted.Length; i++)
+                    {
+                        emitted[i] = relation.Emit[i] >= 0 && relation.Emit[i] < values.Length ? values[relation.Emit[i]] : Least(values);
+                    }
+                    values = emitted;
+                }
+                if (values == null || values.Length != relation.OutputLength)
+                {
+                    // Not followed: no column is raised above the inputs' least
+                    double least = 1;
+                    if (_inputsOf.TryGetValue(relation, out var inputs))
+                    {
+                        foreach (var from in inputs)
+                        {
+                            least = Math.Min(least, Least(Valued(from)));
+                        }
+                    }
+                    values = Full(relation.OutputLength);
+                    Array.Fill(values, least);
+                }
+                _valued[relation] = values;
+                return values;
+            }
+
+            // A numbered relation is read first, so its shares are known
+            private double[]? Reached(int relationId)
+            {
+                Root(relationId);
+                // Still being read: a cycle, not followed
+                return _rootState[relationId] == 2 ? Valued(_relations[relationId]) : null;
+            }
+
+            private sealed class NullFinder : ExpressionVisitor<object?, object?>
+            {
+                public bool Found { get; private set; }
+
+                public override object? VisitNullLiteral(Substrait.Expressions.Literals.NullLiteral nullLiteral, object? state)
+                {
+                    Found = true;
+                    return null;
+                }
+            }
+
+            private static double Least(double[] values)
+            {
+                double least = 1;
+                foreach (var value in values)
+                {
+                    least = Math.Min(least, value);
+                }
+                return least;
+            }
+
+            // A cast keeps null; else the least of what is read
+            private double ExpressionValued(Expression expression, double[] input)
+            {
+                switch (expression)
+                {
+                    case Substrait.Expressions.Literals.NullLiteral:
+                        return 0;
+                    case CastExpression cast:
+                        return ExpressionValued(cast.Expression, input);
+                    case DirectFieldReference { Root: RootReference, ReferenceSegment: StructReferenceSegment { Child: null } segment } when segment.Field >= 0 && segment.Field < input.Length:
+                        return input[segment.Field];
+                }
+                var nulls = new NullFinder();
+                nulls.Visit(expression, null);
+                if (nulls.Found)
+                {
+                    // A null inside may make it null, counted as it does
+                    return 0;
+                }
+                var need = Needed(input.Length, [expression]);
+                if (need == null)
+                {
+                    return Least(input);
+                }
+                double least = 1;
+                for (int i = 0; i < need.Length; i++)
+                {
+                    if (need[i])
+                    {
+                        least = Math.Min(least, input[i]);
+                    }
+                }
+                return least;
+            }
+
+            // An input's rows with null there hold no value
+            private double[] UnionValued(SetRelation set)
+            {
+                int length = Valued(set.Inputs[0]).Length;
+                var rows = new double[length];
+                double total = 0;
+                foreach (var input in set.Inputs)
+                {
+                    double share = Share(input);
+                    total += share;
+                    var values = Valued(input);
+                    var nulls = _nulls.Of(input);
+                    for (int c = 0; c < length; c++)
+                    {
+                        bool isNull = c < nulls.Length && nulls[c];
+                        rows[c] += isNull ? 0 : share * (c < values.Length ? values[c] : 1);
+                    }
+                }
+                // The partitions come together again, as the share does
+                total = Math.Min(1, total);
+                for (int c = 0; c < length; c++)
+                {
+                    rows[c] = total > 0 ? Math.Min(1, Math.Min(1, rows[c]) / total) : 1;
+                }
+                return rows;
+            }
+
+            // A side is null where the other side's key is
+            private double[] JoinValued(MergeJoinRelation join)
+            {
+                var left = Valued(join.Left);
+                var right = Valued(join.Right);
+                // A null key meets no comparison, equal or range
+                double leftKeys = KeysValued(left, join.LeftKeys, 0);
+                double rightKeys = KeysValued(right, join.RightKeys, left.Length);
+                if (join.PostJoinFilter != null)
+                {
+                    // The filter decides a match as the keys do
+                    var read = Needed(left.Length + right.Length, [join.PostJoinFilter]);
+                    for (int i = 0; i < left.Length + right.Length; i++)
+                    {
+                        if (read != null && !read[i])
+                        {
+                            continue;
+                        }
+                        if (i < left.Length)
+                        {
+                            leftKeys = Math.Min(leftKeys, left[i]);
+                        }
+                        else
+                        {
+                            rightKeys = Math.Min(rightKeys, right[i - left.Length]);
+                        }
+                    }
+                }
+                if (join.Type == JoinType.LeftMark)
+                {
+                    var marked = new double[left.Length + 1];
+                    left.CopyTo(marked, 0);
+                    marked[left.Length] = 1;
+                    return marked;
+                }
+                // An inner join drops those rows, counted as without values
+                bool scaleLeft = join.Type is JoinType.Inner or JoinType.Right or JoinType.Outer;
+                bool scaleRight = join.Type is JoinType.Inner or JoinType.Left or JoinType.Outer;
+                var both = new double[left.Length + right.Length];
+                for (int i = 0; i < left.Length; i++)
+                {
+                    both[i] = left[i] * (scaleLeft ? rightKeys : 1);
+                }
+                for (int i = 0; i < right.Length; i++)
+                {
+                    both[left.Length + i] = right[i] * (scaleRight ? leftKeys : 1);
+                }
+                return both;
+            }
+
+            private static double KeysValued(double[] values, List<FieldReference> keys, int offset)
+            {
+                double least = 1;
+                foreach (var key in keys)
+                {
+                    if (key is DirectFieldReference { Root: RootReference, ReferenceSegment: StructReferenceSegment { Child: null } segment })
+                    {
+                        int field = segment.Field - offset;
+                        if (field >= 0 && field < values.Length)
+                        {
+                            least = Math.Min(least, values[field]);
+                        }
+                    }
+                }
+                return least;
             }
 
             private static Origin?[] Emitted(Relation relation, Origin?[] origins)
@@ -475,12 +748,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 {
                     Growing.Add(table.NamedTable.DotSeperated);
                 }
-                _shares[relation] = ShareOf(relation, inputs, Share);
-                double readShare = ShareOf(relation, inputs, ReadShare);
-                if (readShare != _shares[relation])
-                {
-                    _readShares[relation] = readShare;
-                }
+                _shares[relation] = ShareOf(relation, inputs);
+                _inputsOf[relation] = inputs;
                 return relation;
             }
 
@@ -840,7 +1109,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             }
 
             // A scatter sends each row to one of its targets
-            private double ShareOf(Relation relation, List<Relation> inputs, Func<Relation, double> share)
+            private double ShareOf(Relation relation, List<Relation> inputs)
             {
                 if (relation is StandardOutputExchangeReferenceRelation output && output.RelationId >= 0 && output.RelationId < _relations.Count)
                 {
@@ -850,13 +1119,13 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         // A target without partitions of its own gets every row
                         int partitions = exchange.PartitionCount ?? exchange.Targets.Count;
                         int mine = output.TargetId >= 0 && output.TargetId < exchange.Targets.Count ? exchange.Targets[output.TargetId].PartitionIds.Count : 0;
-                        return share(target) * (mine == 0 || partitions <= 0 ? 1 : Math.Min(1, (double)mine / partitions));
+                        return Share(target) * (mine == 0 || partitions <= 0 ? 1 : Math.Min(1, (double)mine / partitions));
                     }
-                    return share(target);
+                    return Share(target);
                 }
                 if (relation is ReferenceRelation reference && reference.RelationId >= 0 && reference.RelationId < _relations.Count)
                 {
-                    return share(_relations[reference.RelationId]);
+                    return Share(_relations[reference.RelationId]);
                 }
                 if (inputs.Count == 0)
                 {
@@ -865,10 +1134,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 if (relation is SetRelation set && set.Operation == SetOperation.UnionAll)
                 {
                     // The partitions come together again
-                    return share == Share && _unionShares.TryGetValue(set, out var padded) ? padded : Math.Min(1, inputs.Sum(share));
+                    return Math.Min(1, inputs.Sum(Share));
                 }
                 // A join's rows follow its smallest input's part
-                return inputs.Min(share);
+                return inputs.Min(Share);
             }
 
             // Any other relation reads whole rows from every input
@@ -1219,8 +1488,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     Read(left, need?.AsSpan(0, left.Length).ToArray(), SideFetch(join.Left), all, join.Left);
                     Read(right, need?.AsSpan(left.Length).ToArray(), SideFetch(join.Right), all, join.Right);
                     // Each input of a join keeps its rows
-                    Stored(left, Share(join.Left), join.Left, leftBefore);
-                    Stored(right, Share(join.Right), join.Right, rightBefore);
+                    Stored(left, join.Left, leftBefore, Valued(join.Left));
+                    Stored(right, join.Right, rightBefore, Valued(join.Right));
                     var both = left.Concat(right).ToArray();
                     var joined = JoinOutput(join, both, left.Length);
                     // What each side alone gives out of the join
@@ -1234,7 +1503,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 var after = new Dictionary<Origin, Origin?>(ReferenceEqualityComparer.Instance);
                 foreach (var (input, relation) in group.Inputs)
                 {
-                    double share = Share(relation);
+                    var valued = Valued(relation);
                     var here = new HashSet<Origin>(ReferenceEqualityComparer.Instance);
                     var copies = new Dictionary<Origin, Origin?>(ReferenceEqualityComparer.Instance);
                     for (int i = 0; i < input.Length; i++)
@@ -1259,7 +1528,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         else
                         {
                             // A group keeps each input once, whatever its joins
-                            Stored([origin], share, relation, [origin]);
+                            Stored([origin], relation, [origin], [i < valued.Length ? valued[i] : 1]);
                             after.TryAdd(name, origin);
                         }
                     }
@@ -1523,28 +1792,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         }
                     }
                 }
-                double share = 1;
-                bool any = false;
-                for (int c = 0; c < length; c++)
-                {
-                    if (carried[c] == null)
-                    {
-                        continue;
-                    }
-                    any = true;
-                    // Rows of an input without the column are not its rows
-                    double rows = 0;
-                    foreach (var input in set.Inputs)
-                    {
-                        rows += ReferenceEquals(_origins[input][c], carried[c]) ? Share(input) : 0;
-                    }
-                    share = Math.Min(share, rows);
-                }
-                if (!any)
+                if (!carried.Any(x => x != null))
                 {
                     return null;
                 }
-                _unionShares[set] = share;
                 // The rewrite passes on these columns and no others
                 Unions[set] = Enumerable.Range(0, length).Where(x => carried[x] != null).ToList();
                 return carried;
@@ -1670,7 +1921,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     }
                     Read(origins, need, keyFetch, write.Input);
                     // The sink keeps its rows and reads the rest at upload
-                    Stored(origins, Share(write.Input), write, before);
+                    Stored(origins, write, before, Valued(write.Input));
                     _atUpload = true;
                 }
                 Read(origins, write, write.Input);
@@ -1682,10 +1933,14 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         /// <summary>
         /// Decides which hosts get a store, the plan is not changed.
         /// </summary>
-        public static LateMaterializationReport Analyze(Plan plan, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, bool everyPlace = false)
+        public static LateMaterializationReport Analyze(Plan plan, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, bool everyPlace = false, int minimumSaving = Cost.Threshold)
         {
-            return Analyze(plan, connectorManager, functions, parallelism, everyPlace, null).Report;
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(minimumSaving);
+            return Analyze(plan, connectorManager, functions, parallelism, everyPlace, new Trial() { MinimumSaving = minimumSaving }).Report;
         }
+
+        // What a store must save when the stream sets nothing
+        public const int DefaultMinimumSaving = Cost.Threshold;
 
         // What one try of the estimate is given
         private sealed class Trial
@@ -1700,6 +1955,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             public Dictionary<Relation, IReadOnlyList<int>?> SinkKeys { get; init; } = new Dictionary<Relation, IReadOnlyList<int>?>(ReferenceEqualityComparer.Instance);
             // Analyses the tries may still run
             public int Left { get; set; }
+            // Bytes a row a store must save to be placed
+            public int MinimumSaving { get; init; } = Cost.Threshold;
+            // Stores a later look declined, never tried again
+            public HashSet<Relation> Rejected { get; init; } = new HashSet<Relation>(ReferenceEqualityComparer.Instance);
         }
 
         // Looks at one plan until its own stores are settled
@@ -1714,9 +1973,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         /// Analyze, and tries a store wherever rows are kept.
         /// Places that pay are in the report, the plan is unchanged.
         /// </summary>
-        public static LateMaterializationReport Decide(Plan plan, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism)
+        public static LateMaterializationReport Decide(Plan plan, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, int minimumSaving = Cost.Threshold)
         {
-            var keys = new Trial();
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(minimumSaving);
+            var keys = new Trial() { MinimumSaving = minimumSaving };
             var (report, analysis) = Analyze(plan, connectorManager, functions, parallelism, false, keys);
             if (analysis == null || report.Skipped.Length > 0 || OwnStoresOnlyForTests)
             {
@@ -1775,21 +2035,22 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         /// <summary>
         /// Decides a copy of a plan as that plan was decided.
         /// </summary>
-        public static LateMaterializationReport Decide(Plan copy, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, LateMaterializationReport like)
+        public static LateMaterializationReport Decide(Plan copy, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, LateMaterializationReport like, int minimumSaving = Cost.Threshold)
         {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(minimumSaving);
             if (like.ProposedAt.Count == 0 && like.WithoutAt.Count == 0)
             {
-                return Analyze(copy, connectorManager, functions, parallelism);
+                return Analyze(copy, connectorManager, functions, parallelism, minimumSaving: minimumSaving);
             }
             var walk = RowStorePlaces.Walk(copy.Relations);
             if (like.ProposedAt.Concat(like.WithoutAt).Any(x => x < 0 || x >= walk.Count))
             {
                 // Not the same plan, the caller sees that
-                return Analyze(copy, connectorManager, functions, parallelism);
+                return Analyze(copy, connectorManager, functions, parallelism, minimumSaving: minimumSaving);
             }
             var chosen = like.ProposedAt.Select(x => (Target: walk[x], Place: new StoreDataColumnsRelation() { Input = walk[x] })).ToList();
             var without = like.WithoutAt.Select(x => walk[x]).ToHashSet((IEqualityComparer<Relation>)ReferenceEqualityComparer.Instance);
-            var trial = new Trial() { Without = without };
+            var trial = new Trial() { Without = without, MinimumSaving = minimumSaving };
             trial.Proposed.UnionWith(chosen.Select(x => x.Place));
             RowStorePlaces.Insert(copy.Relations, chosen);
             LateMaterializationReport report;
@@ -1824,7 +2085,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 for (int round = 0; round < 4 && keys.Left > 0; round++)
                 {
                     keys.Left--;
-                    var trial = new Trial() { Without = left, SourceKeys = keys.SourceKeys, SinkKeys = keys.SinkKeys };
+                    var trial = new Trial() { Without = left, SourceKeys = keys.SourceKeys, SinkKeys = keys.SinkKeys, MinimumSaving = keys.MinimumSaving };
                     trial.Proposed.UnionWith(places.Select(x => x.Place));
                     var (report, analysis) = Analyze(plan, connectorManager, functions, parallelism, false, trial);
                     // Every further look is an analysis the budget pays for
@@ -1883,6 +2144,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 return (report, null);
             }
             var analysis = new Analysis(plan.Relations, connectorManager, functions, parallelism, scan, trial);
+            // What a store must save for each row to be placed
+            int bar = trial?.MinimumSaving ?? Cost.Threshold;
             for (int i = 0; i < plan.Relations.Count; i++)
             {
                 analysis.Root(i);
@@ -1929,9 +2192,9 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 {
                     candidate.Reason = "no column passes a stored copy before it is read";
                 }
-                else if (candidate.Net < Cost.Threshold && !analysis.AskedHosts.Contains(host))
+                else if (candidate.Net < bar && !analysis.AskedHosts.Contains(host))
                 {
-                    candidate.Reason = $"saves {candidate.Net} bytes per row, under {Cost.Threshold}";
+                    candidate.Reason = $"saves {candidate.Net} bytes per row, under {bar}";
                 }
                 else
                 {
@@ -2009,7 +2272,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 }
                 // ForceOn asks for every place, a place by hand for itself
                 bool asked = everyPlace || (producer.Key is StoreDataColumnsRelation && !analysis.Proposed(producer.Key));
-                if (saving >= Cost.Threshold || asked)
+                if (saving >= bar || asked)
                 {
                     var candidate = new MidPlanCandidate()
                     {
@@ -2025,7 +2288,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     bool stores = positions.Count > 0 && positions.Count < output.Length;
                     // A store of references alone may keep no column
                     stores |= nested.Count > 0 && producer.Key is StoreDataColumnsRelation;
-                    candidate.Admitted = stores && analysis.Mismatch == null && (candidate.Net >= Cost.Threshold || asked);
+                    candidate.Admitted = stores && analysis.Mismatch == null && (candidate.Net >= bar || asked) && !(trial?.Rejected.Contains(producer.Key) ?? false);
                     report.MidPlan.Add(candidate);
                 }
             }
@@ -2045,6 +2308,25 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             }
             var admittedStores = report.MidPlan.Where(x => x.Admitted && x.Relation != null && x.Relation is not StoreDataColumnsRelation).Select(x => x.Relation!).ToHashSet((IEqualityComparer<Relation>)ReferenceEqualityComparer.Instance);
             int looks = trial?.Looks ?? 0;
+            var declined = trial?.Own?.Where(x => !admittedStores.Contains(x)).ToList();
+            if (declined != null && declined.Count > 0 && report.Skipped.Length == 0)
+            {
+                // A known store that stopped paying is read without, for good
+                var rejected = new HashSet<Relation>(trial!.Rejected, ReferenceEqualityComparer.Instance);
+                rejected.UnionWith(declined);
+                var without = new Trial()
+                {
+                    Without = trial.Without,
+                    SourceKeys = trial.SourceKeys,
+                    SinkKeys = trial.SinkKeys,
+                    Own = admittedStores,
+                    Looks = looks + 1,
+                    MinimumSaving = trial.MinimumSaving,
+                    Rejected = rejected
+                };
+                without.Proposed.UnionWith(trial.Proposed);
+                return Analyze(plan, connectorManager, functions, parallelism, everyPlace, without);
+            }
             if (trial?.Own != null)
             {
                 // The known stores only grow, so the looks end
@@ -2060,7 +2342,9 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     SourceKeys = trial?.SourceKeys ?? new Dictionary<Relation, IReadOnlyList<string>?>(ReferenceEqualityComparer.Instance),
                     SinkKeys = trial?.SinkKeys ?? new Dictionary<Relation, IReadOnlyList<int>?>(ReferenceEqualityComparer.Instance),
                     Own = admittedStores,
-                    Looks = looks + 1
+                    Looks = looks + 1,
+                    MinimumSaving = trial?.MinimumSaving ?? Cost.Threshold,
+                    Rejected = trial?.Rejected ?? new HashSet<Relation>(ReferenceEqualityComparer.Instance)
                 };
                 if (trial != null)
                 {
@@ -2127,12 +2411,12 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 references += Cost.Reference * Places(store.SelectMany(x => x.Held)).Values.Sum();
             }
             var all = columns.Concat(nested).ToList();
-            // The heap copy, the index entry, a reference per site, a fetch per reader
+            // Heap copy, index entry, held references, a fetch per reader
             double index = keptWidth + Cost.Hash + Cost.Reference + sizeof(long) + Cost.Verification;
             double fetches = Math.Max(1, Readers(all).Values.Sum());
             long saving = (long)Math.Round(columns.Sum(x => x.Width * x.Copies) + references);
             // Its rows are as many as the copies saved
-            long cost = (long)Math.Round((heap + index) * scale + Cost.Reference * Sites(all).Values.Sum() + Cost.Fetch * fetches);
+            long cost = (long)Math.Round((heap + index) * scale + Cost.Reference * Places(all.SelectMany(x => x.Held)).Values.Sum() + Cost.Fetch * fetches);
             return (positions, saving, cost);
         }
 

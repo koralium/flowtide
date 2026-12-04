@@ -58,6 +58,9 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         // Why the whole plan was left alone, if it was
         public string Skipped { get; private set; } = "";
 
+        // Said in the log line after the decision
+        public string Note { get; set; } = "";
+
         // Places the estimate adds, and the relation each goes behind
         public List<(Relation Target, StoreDataColumnsRelation Place)> Proposed { get; } = new List<(Relation, StoreDataColumnsRelation)>();
 
@@ -154,6 +157,15 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             if (MidPlan.Count > 0)
             {
                 text.Append("; ").Append(MidPlan.Count(x => x.Admitted)).Append(" of ").Append(MidPlan.Count).Append(" stores of their own admitted");
+                foreach (var place in MidPlan)
+                {
+                    text.Append("; ").Append(place.Producer).Append(": ").Append(place.Columns).Append(" columns, net ").Append(place.Net)
+                        .Append(" bytes per row, ").Append(place.Admitted ? "admitted" : "declined");
+                }
+            }
+            if (Note.Length > 0)
+            {
+                text.Append("; ").Append(Note);
             }
             return text.ToString();
         }

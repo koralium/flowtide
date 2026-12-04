@@ -60,6 +60,25 @@ namespace FlowtideDotNet.Lineage.DataHub.Tests
         }
 
         [Fact]
+        public async Task TheMinimumSavingSetOnTheStreamIsWhatItsBuilderGets()
+        {
+            var built = await Build(x => x.SetLateMaterializationMinimumSaving(40));
+            var byDefault = await Build(_ => { });
+
+            Assert.Equal(40, built.LateMaterializationMinimumSavingForTests);
+            Assert.Equal(128, byDefault.LateMaterializationMinimumSavingForTests);
+        }
+
+        [Theory]
+        [InlineData(-1)]
+        [InlineData(0)]
+        public void AMinimumSavingUnderOneIsRefusedOnTheStream(int minimumSaving)
+        {
+            var services = new ServiceCollection();
+            Assert.Throws<ArgumentOutOfRangeException>(() => services.AddFlowtideStream("mode").SetLateMaterializationMinimumSaving(minimumSaving));
+        }
+
+        [Fact]
         public async Task WithoutASettingTheModeIsAuto()
         {
             var built = await Build(_ => { });
