@@ -88,7 +88,7 @@ public partial class LateMaterializationCostTests
         var last = Assert.Single(report.MidPlan, x => ReferenceEquals(x.Relation, lastProducer));
         Assert.Equal(192, last.Saving);
         Assert.False(last.Admitted, report.ToString());
-        Assert.True(!report.Unions.TryGetValue(lastUnion, out var columns) || (!columns.Contains(1) && !columns.Contains(2)),
+        Assert.True(!report.Unions.TryGetValue(lastUnion, out var columns) || columns is null || (!columns.Contains(1) && !columns.Contains(2)),
             $"Declined last producer leaves union columns [{string.Join(",", columns ?? [])}]; net={last.Net}; stages={stages}");
     }
 }

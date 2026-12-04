@@ -135,7 +135,7 @@ public class DeclinedOnALaterLookTests
         var r = LateMaterializationPass.Analyze(plan, connectors, functions, 1, minimumSaving: 8);
         var own = r.OwnStores();
         Assert.False(own.ContainsKey(src), "Expected src to be declined on Look 1 when 2nd reader drops Net below 8");
-        Assert.True(!r.Unions.TryGetValue(union, out var cols) || cols.Count == 0,
+        Assert.True(!r.Unions.TryGetValue(union, out var cols) || cols is null || cols.Count == 0,
             $"src is NOT in OwnStores(), yet report.Unions[union] still contains columns [{string.Join(",", cols ?? [])}]!");
     }
 }

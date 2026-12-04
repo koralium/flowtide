@@ -2309,10 +2309,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             var admittedStores = report.MidPlan.Where(x => x.Admitted && x.Relation != null && x.Relation is not StoreDataColumnsRelation).Select(x => x.Relation!).ToHashSet((IEqualityComparer<Relation>)ReferenceEqualityComparer.Instance);
             int looks = trial?.Looks ?? 0;
             var declined = trial?.Own?.Where(x => !admittedStores.Contains(x)).ToList();
-            if (declined != null && declined.Count > 0 && report.Skipped.Length == 0)
+            if (trial != null && declined != null && declined.Count > 0 && report.Skipped.Length == 0)
             {
                 // A known store that stopped paying is read without, for good
-                var rejected = new HashSet<Relation>(trial!.Rejected, ReferenceEqualityComparer.Instance);
+                var rejected = new HashSet<Relation>(trial.Rejected, ReferenceEqualityComparer.Instance);
                 rejected.UnionWith(declined);
                 var without = new Trial()
                 {
