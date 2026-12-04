@@ -91,7 +91,8 @@
 
 
   <h1 id="FlowtideDotNet_Base_AbstractWatermarkValue_1" data-uid="FlowtideDotNet.Base.AbstractWatermarkValue`1" class="text-break">
-Class AbstractWatermarkValue&lt;T&gt;  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L23"><i class="bi bi-code-slash"></i></a>
+    <span dir="auto">Class AbstractWatermarkValue&lt;T&gt;</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L23"><i class="bi bi-code-slash"></i></a>
   </h1>
 
   <div class="facts text-secondary">
@@ -190,11 +191,50 @@ by ensuring that comparisons only occur between watermarks of the exact same typ
 </h2>
 
 
-  <a id="FlowtideDotNet_Base_AbstractWatermarkValue_1_Compare_" data-uid="FlowtideDotNet.Base.AbstractWatermarkValue`1.Compare*"></a>
+  <a id="FlowtideDotNet_Base_AbstractWatermarkValue_1_Compare_" data-uid="FlowtideDotNet.Base.AbstractWatermarkValue`1.Compare*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Base_AbstractWatermarkValue_1_Compare__0_" data-uid="FlowtideDotNet.Base.AbstractWatermarkValue`1.Compare(`0)">
+    <span dir="auto">Compare(T?)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L55"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>Compares the current strongly-typed watermark value with another of the same type.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public abstract int Compare(T? other)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>other</code> <span class="xref">T</span></dt>
+    <dd><p>The other strongly-typed watermark value to compare with.</p>
+</dd>
+  </dl>
+
+  <h4 class="section">Returns</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></dt>
+    <dd><p>An integer that indicates whether the current instance precedes, follows, or occurs in the same position in the sort order as the other object.</p>
+</dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
+  <a id="FlowtideDotNet_Base_AbstractWatermarkValue_1_Compare_" data-uid="FlowtideDotNet.Base.AbstractWatermarkValue`1.Compare*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Base_AbstractWatermarkValue_1_Compare_FlowtideDotNet_Base_AbstractWatermarkValue_" data-uid="FlowtideDotNet.Base.AbstractWatermarkValue`1.Compare(FlowtideDotNet.Base.AbstractWatermarkValue)">
-  Compare(AbstractWatermarkValue?)
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L34"><i class="bi bi-code-slash"></i></a>
+    <span dir="auto">Compare(AbstractWatermarkValue?)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L34"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Compares the current watermark value with another watermark value.</p>
@@ -229,45 +269,6 @@ by ensuring that comparisons only occur between watermarks of the exact same typ
   <div class="markdown level1 remarks"><p>This method performs type-checking to ensure both values are of the same type <code class="typeparamref">T</code>
 before delegating to the strongly-typed <a class="xref" href="FlowtideDotNet.Base.AbstractWatermarkValue-1.html#FlowtideDotNet_Base_AbstractWatermarkValue_1_Compare__0_">Compare(T?)</a> method.</p>
 </div>
-
-
-
-
-  <a id="FlowtideDotNet_Base_AbstractWatermarkValue_1_Compare_" data-uid="FlowtideDotNet.Base.AbstractWatermarkValue`1.Compare*"></a>
-
-  <h3 id="FlowtideDotNet_Base_AbstractWatermarkValue_1_Compare__0_" data-uid="FlowtideDotNet.Base.AbstractWatermarkValue`1.Compare(`0)">
-  Compare(T?)
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L55"><i class="bi bi-code-slash"></i></a>
-  </h3>
-
-  <div class="markdown level1 summary"><p>Compares the current strongly-typed watermark value with another of the same type.</p>
-</div>
-  <div class="markdown level1 conceptual"></div>
-
-  <div class="codewrapper">
-    <pre><code class="lang-csharp hljs">public abstract int Compare(T? other)</code></pre>
-  </div>
-
-  <h4 class="section">Parameters</h4>
-  <dl class="parameters">
-    <dt><code>other</code> <span class="xref">T</span></dt>
-    <dd><p>The other strongly-typed watermark value to compare with.</p>
-</dd>
-  </dl>
-
-  <h4 class="section">Returns</h4>
-  <dl class="parameters">
-    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></dt>
-    <dd><p>An integer that indicates whether the current instance precedes, follows, or occurs in the same position in the sort order as the other object.</p>
-</dd>
-  </dl>
-
-
-
-
-
-
-
 
 
 

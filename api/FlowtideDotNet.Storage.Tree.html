@@ -146,11 +146,34 @@ When the key is not present both bounds are the bitwise complement of the index 
 Interfaces
 </h3>
     <dl class="jumplist">
+      <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.IBPlusTree-4.html">IBPlusTree&lt;K, V, TKeyContainer, TValueContainer&gt;</a></dt>
+      <dd><p>A persistent B+ tree mapping keys to values. Keys and values are held in containers and the tree is paged through
+a state client, so it can grow beyond memory, offload to storage and be persisted across checkpoints.
+Reads and writes are asynchronous because a lookup may need to load pages from storage.</p>
+</dd>
+    </dl>
+    <dl class="jumplist">
       <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.IBPlusTreeBulkInserter-4.html">IBPlusTreeBulkInserter&lt;K, V, TKeyContainer, TValueContainer&gt;</a></dt>
       <dd><p>Applies a whole batch of rows to a B+ tree in a single pass. The batch is sorted by key and grouped by the leaf
 each row lands in, so each affected leaf is loaded once and any required node splits and merges are handled
 together. This is more efficient than upserting rows one at a time when writing a large batch.
 Each row's effect (insert, update, delete or no change) is decided by an <a class="xref" href="FlowtideDotNet.Storage.Tree.IRowMutator-2.html">IRowMutator&lt;K, V&gt;</a>.</p>
+</dd>
+    </dl>
+    <dl class="jumplist">
+      <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html">IBplusTreeBulkSearch&lt;K, V, TKeyContainer, TValueContainer, TComparer&gt;</a></dt>
+      <dd><p>Searches many keys against a B+ tree in a single pass. The keys are sorted and grouped by the leaf they fall in,
+so each leaf is loaded once and the results are produced one leaf at a time. After <a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html#FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_Start__0___System_Int32_">Start(K[], int)</a>,
+call <a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html#FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_MoveNextLeaf">MoveNextLeaf()</a> in a loop and read <a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html#FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_CurrentLeaf">CurrentLeaf</a> and <a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html#FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_CurrentResults">CurrentResults</a> for
+each leaf until it returns false. A key whose match runs to the end of a leaf is carried over into the next leaf.
+A first-match searcher carries only a key past its leaf's end.
+Dispose the searcher to release the leaf page it holds.</p>
+</dd>
+    </dl>
+    <dl class="jumplist">
+      <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeComparer-2.html">IBplusTreeComparer&lt;K, TKeyContainer&gt;</a></dt>
+      <dd><p>Defines how keys are compared and located within a key container for a B+ tree. Implementations can provide a
+search strategy tailored to how the keys are stored, for example a binary search over a sorted list.</p>
 </dd>
     </dl>
     <dl class="jumplist">
@@ -175,38 +198,15 @@ in-place edits through <a class="xref" href="FlowtideDotNet.Storage.Tree.IBPlusT
 </dd>
     </dl>
     <dl class="jumplist">
+      <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeSerializer-1.html">IBplusTreeSerializer&lt;T&gt;</a></dt>
+      <dd></dd>
+    </dl>
+    <dl class="jumplist">
       <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.IBPlusTreeSerializerCheckpointContext.html">IBPlusTreeSerializerCheckpointContext</a></dt>
       <dd></dd>
     </dl>
     <dl class="jumplist">
       <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.IBPlusTreeSerializerInitializeContext.html">IBPlusTreeSerializerInitializeContext</a></dt>
-      <dd></dd>
-    </dl>
-    <dl class="jumplist">
-      <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.IBPlusTree-4.html">IBPlusTree&lt;K, V, TKeyContainer, TValueContainer&gt;</a></dt>
-      <dd><p>A persistent B+ tree mapping keys to values. Keys and values are held in containers and the tree is paged through
-a state client, so it can grow beyond memory, offload to storage and be persisted across checkpoints.
-Reads and writes are asynchronous because a lookup may need to load pages from storage.</p>
-</dd>
-    </dl>
-    <dl class="jumplist">
-      <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html">IBplusTreeBulkSearch&lt;K, V, TKeyContainer, TValueContainer, TComparer&gt;</a></dt>
-      <dd><p>Searches many keys against a B+ tree in a single pass. The keys are sorted and grouped by the leaf they fall in,
-so each leaf is loaded once and the results are produced one leaf at a time. After <a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html#FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_Start__0___System_Int32_">Start(K[], int)</a>,
-call <a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html#FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_MoveNextLeaf">MoveNextLeaf()</a> in a loop and read <a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html#FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_CurrentLeaf">CurrentLeaf</a> and <a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html#FlowtideDotNet_Storage_Tree_IBplusTreeBulkSearch_5_CurrentResults">CurrentResults</a> for
-each leaf until it returns false. A key whose match runs to the end of a leaf is carried over into the next leaf.
-A first-match searcher carries only a key past its leaf's end.
-Dispose the searcher to release the leaf page it holds.</p>
-</dd>
-    </dl>
-    <dl class="jumplist">
-      <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeComparer-2.html">IBplusTreeComparer&lt;K, TKeyContainer&gt;</a></dt>
-      <dd><p>Defines how keys are compared and located within a key container for a B+ tree. Implementations can provide a
-search strategy tailored to how the keys are stored, for example a binary search over a sorted list.</p>
-</dd>
-    </dl>
-    <dl class="jumplist">
-      <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeSerializer-1.html">IBplusTreeSerializer&lt;T&gt;</a></dt>
       <dd></dd>
     </dl>
     <dl class="jumplist">

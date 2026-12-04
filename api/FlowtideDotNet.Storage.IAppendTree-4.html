@@ -91,7 +91,8 @@
 
 
   <h1 id="FlowtideDotNet_Storage_IAppendTree_4" data-uid="FlowtideDotNet.Storage.IAppendTree`4" class="text-break">
-Interface IAppendTree&lt;K, V, TKeyContainer, TValueContainer&gt;  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/AppendTree/IAppendTree.cs/#L28"><i class="bi bi-code-slash"></i></a>
+    <span dir="auto">Interface IAppendTree&lt;K, V, TKeyContainer, TValueContainer&gt;</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/AppendTree/IAppendTree.cs/#L28"><i class="bi bi-code-slash"></i></a>
   </h1>
 
   <div class="facts text-secondary">
@@ -141,11 +142,11 @@ Data is paged through a state client so the tree can grow beyond memory and be p
 </h2>
 
 
-  <a id="FlowtideDotNet_Storage_IAppendTree_4_Append_" data-uid="FlowtideDotNet.Storage.IAppendTree`4.Append*"></a>
+  <a id="FlowtideDotNet_Storage_IAppendTree_4_Append_" data-uid="FlowtideDotNet.Storage.IAppendTree`4.Append*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Storage_IAppendTree_4_Append__0___1__" data-uid="FlowtideDotNet.Storage.IAppendTree`4.Append(`0@,`1@)">
-  Append(in K, in V)
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/AppendTree/IAppendTree.cs/#L37"><i class="bi bi-code-slash"></i></a>
+    <span dir="auto">Append(in K, in V)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/AppendTree/IAppendTree.cs/#L37"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Appends an entry to the end of the tree. The key must be greater than the last appended key,
@@ -183,11 +184,11 @@ otherwise an <a class="xref" href="https://learn.microsoft.com/dotnet/api/system
 
 
 
-  <a id="FlowtideDotNet_Storage_IAppendTree_4_Clear_" data-uid="FlowtideDotNet.Storage.IAppendTree`4.Clear*"></a>
+  <a id="FlowtideDotNet_Storage_IAppendTree_4_Clear_" data-uid="FlowtideDotNet.Storage.IAppendTree`4.Clear*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Storage_IAppendTree_4_Clear" data-uid="FlowtideDotNet.Storage.IAppendTree`4.Clear">
-  Clear()
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/AppendTree/IAppendTree.cs/#L67"><i class="bi bi-code-slash"></i></a>
+    <span dir="auto">Clear()</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/AppendTree/IAppendTree.cs/#L67"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Clears all data and resets the tree to an empty state. Useful for temporary storage that should be
@@ -216,11 +217,11 @@ discarded on demand.</p>
 
 
 
-  <a id="FlowtideDotNet_Storage_IAppendTree_4_Commit_" data-uid="FlowtideDotNet.Storage.IAppendTree`4.Commit*"></a>
+  <a id="FlowtideDotNet_Storage_IAppendTree_4_Commit_" data-uid="FlowtideDotNet.Storage.IAppendTree`4.Commit*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Storage_IAppendTree_4_Commit" data-uid="FlowtideDotNet.Storage.IAppendTree`4.Commit">
-  Commit()
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/AppendTree/IAppendTree.cs/#L44"><i class="bi bi-code-slash"></i></a>
+    <span dir="auto">Commit()</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/AppendTree/IAppendTree.cs/#L44"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Captures pending changes for the next checkpoint. With background commits enabled,
@@ -250,11 +251,11 @@ page writes may continue after this returns. Durability requires
 
 
 
-  <a id="FlowtideDotNet_Storage_IAppendTree_4_CreateIterator_" data-uid="FlowtideDotNet.Storage.IAppendTree`4.CreateIterator*"></a>
+  <a id="FlowtideDotNet_Storage_IAppendTree_4_CreateIterator_" data-uid="FlowtideDotNet.Storage.IAppendTree`4.CreateIterator*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Storage_IAppendTree_4_CreateIterator" data-uid="FlowtideDotNet.Storage.IAppendTree`4.CreateIterator">
-  CreateIterator()
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/AppendTree/IAppendTree.cs/#L61"><i class="bi bi-code-slash"></i></a>
+    <span dir="auto">CreateIterator()</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/AppendTree/IAppendTree.cs/#L61"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Creates an iterator that can seek to a key and enumerate entries in ascending key order.</p>
@@ -282,11 +283,11 @@ page writes may continue after this returns. Durability requires
 
 
 
-  <a id="FlowtideDotNet_Storage_IAppendTree_4_Prune_" data-uid="FlowtideDotNet.Storage.IAppendTree`4.Prune*"></a>
+  <a id="FlowtideDotNet_Storage_IAppendTree_4_Prune_" data-uid="FlowtideDotNet.Storage.IAppendTree`4.Prune*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Storage_IAppendTree_4_Prune__0_" data-uid="FlowtideDotNet.Storage.IAppendTree`4.Prune(`0)">
-  Prune(K)
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/AppendTree/IAppendTree.cs/#L51"><i class="bi bi-code-slash"></i></a>
+    <span dir="auto">Prune(K)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/AppendTree/IAppendTree.cs/#L51"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Removes data from the start of the tree up to <code class="paramref">key</code>. Whole leaf nodes are dropped without

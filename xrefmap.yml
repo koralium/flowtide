@@ -32439,6 +32439,22 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Core.Engine.FlowtideBuilder.SetLateMaterialization
   nameWithType: FlowtideBuilder.SetLateMaterialization
+- uid: FlowtideDotNet.Core.Engine.FlowtideBuilder.SetLateMaterializationMinimumSaving(System.Int32)
+  name: SetLateMaterializationMinimumSaving(int)
+  href: api/FlowtideDotNet.Core.Engine.FlowtideBuilder.html#FlowtideDotNet_Core_Engine_FlowtideBuilder_SetLateMaterializationMinimumSaving_System_Int32_
+  commentId: M:FlowtideDotNet.Core.Engine.FlowtideBuilder.SetLateMaterializationMinimumSaving(System.Int32)
+  name.vb: SetLateMaterializationMinimumSaving(Integer)
+  fullName: FlowtideDotNet.Core.Engine.FlowtideBuilder.SetLateMaterializationMinimumSaving(int)
+  fullName.vb: FlowtideDotNet.Core.Engine.FlowtideBuilder.SetLateMaterializationMinimumSaving(Integer)
+  nameWithType: FlowtideBuilder.SetLateMaterializationMinimumSaving(int)
+  nameWithType.vb: FlowtideBuilder.SetLateMaterializationMinimumSaving(Integer)
+- uid: FlowtideDotNet.Core.Engine.FlowtideBuilder.SetLateMaterializationMinimumSaving*
+  name: SetLateMaterializationMinimumSaving
+  href: api/FlowtideDotNet.Core.Engine.FlowtideBuilder.html#FlowtideDotNet_Core_Engine_FlowtideBuilder_SetLateMaterializationMinimumSaving_
+  commentId: Overload:FlowtideDotNet.Core.Engine.FlowtideBuilder.SetLateMaterializationMinimumSaving
+  isSpec: "True"
+  fullName: FlowtideDotNet.Core.Engine.FlowtideBuilder.SetLateMaterializationMinimumSaving
+  nameWithType: FlowtideBuilder.SetLateMaterializationMinimumSaving
 - uid: FlowtideDotNet.Core.Engine.FlowtideBuilder.SetMessageQueueSize(System.Int32)
   name: SetMessageQueueSize(int)
   href: api/FlowtideDotNet.Core.Engine.FlowtideBuilder.html#FlowtideDotNet_Core_Engine_FlowtideBuilder_SetMessageQueueSize_System_Int32_
@@ -39507,6 +39523,22 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.SetLateMaterialization
   nameWithType: IFlowtideDIBuilder.SetLateMaterialization
+- uid: FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.SetLateMaterializationMinimumSaving(System.Int32)
+  name: SetLateMaterializationMinimumSaving(int)
+  href: api/FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.html#FlowtideDotNet_DependencyInjection_IFlowtideDIBuilder_SetLateMaterializationMinimumSaving_System_Int32_
+  commentId: M:FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.SetLateMaterializationMinimumSaving(System.Int32)
+  name.vb: SetLateMaterializationMinimumSaving(Integer)
+  fullName: FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.SetLateMaterializationMinimumSaving(int)
+  fullName.vb: FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.SetLateMaterializationMinimumSaving(Integer)
+  nameWithType: IFlowtideDIBuilder.SetLateMaterializationMinimumSaving(int)
+  nameWithType.vb: IFlowtideDIBuilder.SetLateMaterializationMinimumSaving(Integer)
+- uid: FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.SetLateMaterializationMinimumSaving*
+  name: SetLateMaterializationMinimumSaving
+  href: api/FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.html#FlowtideDotNet_DependencyInjection_IFlowtideDIBuilder_SetLateMaterializationMinimumSaving_
+  commentId: Overload:FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.SetLateMaterializationMinimumSaving
+  isSpec: "True"
+  fullName: FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.SetLateMaterializationMinimumSaving
+  nameWithType: IFlowtideDIBuilder.SetLateMaterializationMinimumSaving
 - uid: FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.SetOptimizerSettings(FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings)
   name: SetOptimizerSettings(PlanOptimizerSettings)
   href: api/FlowtideDotNet.DependencyInjection.IFlowtideDIBuilder.html#FlowtideDotNet_DependencyInjection_IFlowtideDIBuilder_SetOptimizerSettings_FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_

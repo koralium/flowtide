@@ -92,7 +92,7 @@
 <p>A stream that joins tables stores the rows of its inputs. A <a href="multijoin.html">multi join</a> stores every table once, a chain of ordinary joins also stores the joined rows between them, and a sink that keeps the rows it has written stores them once more. A wide column, such as a long text, is stored in each of those places, although most of them never read it.</p>
 <p>With late materialization, which is on by default, such a column is stored once in a row store. The operators it passes through hold a reference of 8 bytes in its place. The value is read back where it is needed, which for most columns is at the sink. The result of the query is the same.</p>
 <h2 id="when-it-is-used">When it is used</h2>
-<p>The stream decides per plan. For every table it adds up the bytes a row store would save in the operators that hold the row, takes off what the references and the reads cost, and places a store only when the estimate saves at least 128 bytes per row. The estimate goes by the column types, so it does not know how long your texts are.</p>
+<p>The stream decides per plan. For every table it adds up the bytes a row store would save in the operators that hold the row, takes off what the references and the reads cost, and places a store only when the estimate saves at least 128 bytes per row (the default, see below). The estimate goes by the column types, so it does not know how long your texts are.</p>
 <p>A store pays off when:</p>
 <ul>
 <li>The columns are wide: texts, binaries, lists, maps and structs. A whole or floating point number, a boolean or a timestamp counts as 8 bytes, the size of a reference, and a decimal as 16. The stored columns of a table share one reference, so several such columns that pass through a few joins can be enough for a store, also without a wide column.</li>
@@ -174,7 +174,7 @@ LEFT JOIN accounts a ON a.AccountId = t.AccountId
 <li>A table joined with <code>=</code> on the marked table's own key is not counted as repeated, since each of its rows meets one row of the marked table: refunds joined on the transaction's key, or a grouped subquery joined on the key it groups by. The stream knows a key from the connector's key columns, from a <code>GROUP BY</code>, and through joins that keep one row per row. Where it cannot know the key, for example a source whose connector gives none, mark that table too if it grows with the marked one.</li>
 <li>The effect follows the marked table's rows through filters, projections, joins, window functions, table functions, sorts, checks, buffered views, exchanges and <code>UNION ALL</code>. It ends where the number of rows no longer follows the table: an aggregate, a top N, a limit, another set operation or an iteration. It also ends where rows come from another substream, since the estimate is made per substream. Such rows count neither as growing nor as repeated. A join that only checks for a match (<code>EXISTS</code>, <code>IN</code>) follows its left side.</li>
 <li>Only columns that are still in the rows count as repeated. A column joined to a marked table and then dropped is not, and in a <code>UNION ALL</code> a branch that was never joined to a marked table counts once.</li>
-<li>With the option a store is placed as soon as it saves anything per joined row. The bar of 128 bytes is for a single copy and is passed many times over here.</li>
+<li>With the option a store is placed as soon as it saves anything per joined row. The default bar of 128 bytes is for a single copy and is passed many times over here.</li>
 </ul>
 <h2 id="how-to-turn-it-off">How to turn it off</h2>
 <p>It is on by default. Turn it off on the stream:</p>
@@ -213,6 +213,14 @@ LEFT JOIN accounts a ON a.AccountId = t.AccountId
 </tr>
 </tbody>
 </table>
+<p><code>Auto</code> places a row store when the estimate says it saves at least 128 bytes for each row. That bar is the default and can be set for a stream, on <code>FlowtideBuilder</code> or on the stream in dependency injection:</p>
+<pre><code class="lang-csharp">flowtideBuilder.SetLateMaterializationMinimumSaving(40);
+
+services.AddFlowtideStream(&quot;stream&quot;)
+    .SetLateMaterializationMinimumSaving(40);
+</code></pre>
+<p>The value is in bytes for each row and is 1 or more; 1 places every store the estimate says saves anything. A lower value lets stores in that save less, a higher value only those that save more. Every row store costs a read when its values are needed again, so a very low bar trades time at the readers for the bytes. When the stores of a bar under 128 cannot be placed, for one because they do not fit the cache, the stream is decided again at 128 before it runs without stores.</p>
+<p>The log line of a stream gives the net saving of each candidate, at a source or in the middle of the plan (there, each whose saving before costs reaches the bar), and whether it was admitted; that is the number to look at before changing the bar, and the <code>Placebo</code> mode writes it without changing the plan. A view with <code>ROW_STORE</code> gets its store whatever the bar, and the <code>ForceOn</code> mode does not use the bar. Changing the bar can change where stores are placed, which changes the plan's version as changing the mode does.</p>
 <h2 id="changing-the-setting-on-an-existing-stream">Changing the setting on an existing stream</h2>
 <p>A plan with row stores stores its rows differently from the same plan without them. A stream cannot continue on the state it had before, in either direction.</p>
 <ul>
@@ -231,8 +239,9 @@ LEFT JOIN accounts a ON a.AccountId = t.AccountId
 </ul>
 <p>Operators that only pass columns on, such as joins, the exchanges that split and spread rows, and filters on other columns, pass the references on untouched. An operator that reads a stored column gets it read back in front of it.</p>
 <p>A <code>UNION ALL</code> passes a reference on when every input carries the same stored columns. An input that has null in those columns, such as helper rows added to a wide table, also passes: it gives a null reference, which reads back as null in every stored column. A column that has other values in another input is read back before the union. This holds for every row store: one at a source, one of the stream's own, such as a view with <code>ROW_STORE</code>, and one that keeps other stores' references.</p>
+<p>The estimate has no row counts. For a <code>UNION ALL</code> it takes the rows with null in a column to be few beside the rows with a value, as helper rows beside a wide table are, unless the plan itself says otherwise: an input that is one partition of a scattered stream counts for its part of the rows. A value is counted only for the rows that hold one, also after the union: a column joined on a key that is null in the helper rows is null there too, and a column computed from such a column is counted as if it were, which is the careful guess where the expression is not followed. When the null inputs are in fact as large as the wide one, a store of a narrow column behind the union can cost slightly more than it saves.</p>
 <h2 id="what-to-watch">What to watch</h2>
-<p>When a stream in <code>Auto</code> or <code>Placebo</code> on Reservoir storage has a place for a row store, it writes one line to the log when it starts, under <code>FlowtideDotNet.Core.LateMaterialization</code>, with what it decided: how many row stores it placed, and per source table the number of columns, the estimated saving and, when a store was declined, the reason. For row stores of their own the line only says how many of the possible places got one.</p>
+<p>When a stream in <code>Auto</code> or <code>Placebo</code> on Reservoir storage has a place for a row store, it writes one line to the log when it starts, under <code>FlowtideDotNet.Core.LateMaterialization</code>, with what it decided: how many row stores it placed, and per source table the number of columns, the estimated saving and, when a store was declined, the reason. Each row store of its own is in the line too, with its number of columns, its net saving and whether it was admitted. When a bar under 128 was set, its stores were not placed and the stores at 128 were, the line says the stream was decided at 128 and why.</p>
 <p>In the stream graph a row store of its own shows as <code>Store data columns</code> and a read in front of an operator as <code>Fetch required columns</code>. A source or a sink that holds a store looks as before.</p>
 <p>A sink that reads values back reports two gauges next to the ones every operator has:</p>
 <table>

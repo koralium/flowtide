@@ -91,7 +91,8 @@
 
 
   <h1 id="FlowtideDotNet_Storage_Comparers_PrimitiveListComparer_1" data-uid="FlowtideDotNet.Storage.Comparers.PrimitiveListComparer`1" class="text-break">
-Class PrimitiveListComparer&lt;T&gt;  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Comparers/PrimitiveListComparer.cs/#L24"><i class="bi bi-code-slash"></i></a>
+    <span dir="auto">Class PrimitiveListComparer&lt;T&gt;</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Comparers/PrimitiveListComparer.cs/#L24"><i class="bi bi-code-slash"></i></a>
   </h1>
 
   <div class="facts text-secondary">
@@ -169,11 +170,11 @@ and locates them with a binary search over the container's contiguous buffer.</p
 </h2>
 
 
-  <a id="FlowtideDotNet_Storage_Comparers_PrimitiveListComparer_1__ctor_" data-uid="FlowtideDotNet.Storage.Comparers.PrimitiveListComparer`1.#ctor*"></a>
+  <a id="FlowtideDotNet_Storage_Comparers_PrimitiveListComparer_1__ctor_" data-uid="FlowtideDotNet.Storage.Comparers.PrimitiveListComparer`1.#ctor*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Storage_Comparers_PrimitiveListComparer_1__ctor" data-uid="FlowtideDotNet.Storage.Comparers.PrimitiveListComparer`1.#ctor">
-  PrimitiveListComparer()
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Comparers/PrimitiveListComparer.cs/#L40"><i class="bi bi-code-slash"></i></a>
+    <span dir="auto">PrimitiveListComparer()</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Comparers/PrimitiveListComparer.cs/#L40"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Creates a comparer that orders keys by their natural ordering.</p>
@@ -200,11 +201,11 @@ and locates them with a binary search over the container's contiguous buffer.</p
 </h2>
 
 
-  <a id="FlowtideDotNet_Storage_Comparers_PrimitiveListComparer_1_SeekNextPageForValue_" data-uid="FlowtideDotNet.Storage.Comparers.PrimitiveListComparer`1.SeekNextPageForValue*"></a>
+  <a id="FlowtideDotNet_Storage_Comparers_PrimitiveListComparer_1_SeekNextPageForValue_" data-uid="FlowtideDotNet.Storage.Comparers.PrimitiveListComparer`1.SeekNextPageForValue*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Storage_Comparers_PrimitiveListComparer_1_SeekNextPageForValue" data-uid="FlowtideDotNet.Storage.Comparers.PrimitiveListComparer`1.SeekNextPageForValue">
-  SeekNextPageForValue
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Comparers/PrimitiveListComparer.cs/#L46"><i class="bi bi-code-slash"></i></a>
+    <span dir="auto">SeekNextPageForValue</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Comparers/PrimitiveListComparer.cs/#L46"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Set to true if seek in iterator should check the next page for the value if it is not found in the current page
@@ -237,11 +238,54 @@ and the key to search was the largest in the page.</p>
 </h2>
 
 
-  <a id="FlowtideDotNet_Storage_Comparers_PrimitiveListComparer_1_CompareTo_" data-uid="FlowtideDotNet.Storage.Comparers.PrimitiveListComparer`1.CompareTo*"></a>
+  <a id="FlowtideDotNet_Storage_Comparers_PrimitiveListComparer_1_CompareTo_" data-uid="FlowtideDotNet.Storage.Comparers.PrimitiveListComparer`1.CompareTo*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Storage_Comparers_PrimitiveListComparer_1_CompareTo__0___0__" data-uid="FlowtideDotNet.Storage.Comparers.PrimitiveListComparer`1.CompareTo(`0@,`0@)">
+    <span dir="auto">CompareTo(in T, in T)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Comparers/PrimitiveListComparer.cs/#L49"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>Compares two keys with each other.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public int CompareTo(in T x, in T y)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>x</code> <span class="xref">T</span></dt>
+    <dd><p>The first key.</p>
+</dd>
+    <dt><code>y</code> <span class="xref">T</span></dt>
+    <dd><p>The second key.</p>
+</dd>
+  </dl>
+
+  <h4 class="section">Returns</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></dt>
+    <dd><p>A negative number when <code class="paramref">x</code> is less than <code class="paramref">y</code>, zero when they are equal,
+and a positive number when <code class="paramref">x</code> is greater.</p>
+</dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
+  <a id="FlowtideDotNet_Storage_Comparers_PrimitiveListComparer_1_CompareTo_" data-uid="FlowtideDotNet.Storage.Comparers.PrimitiveListComparer`1.CompareTo*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Storage_Comparers_PrimitiveListComparer_1_CompareTo__0__FlowtideDotNet_Storage_Tree_PrimitiveListKeyContainer__0___System_Int32__" data-uid="FlowtideDotNet.Storage.Comparers.PrimitiveListComparer`1.CompareTo(`0@,FlowtideDotNet.Storage.Tree.PrimitiveListKeyContainer{`0}@,System.Int32@)">
-  CompareTo(in T, in PrimitiveListKeyContainer&lt;T&gt;, in int)
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Comparers/PrimitiveListComparer.cs/#L56"><i class="bi bi-code-slash"></i></a>
+    <span dir="auto">CompareTo(in T, in PrimitiveListKeyContainer&lt;T&gt;, in int)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Comparers/PrimitiveListComparer.cs/#L56"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Compares the key against the key stored at the given index in the container.</p>
@@ -286,54 +330,11 @@ and a positive number when <code class="paramref">key</code> is greater.</p>
 
 
 
-  <a id="FlowtideDotNet_Storage_Comparers_PrimitiveListComparer_1_CompareTo_" data-uid="FlowtideDotNet.Storage.Comparers.PrimitiveListComparer`1.CompareTo*"></a>
-
-  <h3 id="FlowtideDotNet_Storage_Comparers_PrimitiveListComparer_1_CompareTo__0___0__" data-uid="FlowtideDotNet.Storage.Comparers.PrimitiveListComparer`1.CompareTo(`0@,`0@)">
-  CompareTo(in T, in T)
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Comparers/PrimitiveListComparer.cs/#L49"><i class="bi bi-code-slash"></i></a>
-  </h3>
-
-  <div class="markdown level1 summary"><p>Compares two keys with each other.</p>
-</div>
-  <div class="markdown level1 conceptual"></div>
-
-  <div class="codewrapper">
-    <pre><code class="lang-csharp hljs">public int CompareTo(in T x, in T y)</code></pre>
-  </div>
-
-  <h4 class="section">Parameters</h4>
-  <dl class="parameters">
-    <dt><code>x</code> <span class="xref">T</span></dt>
-    <dd><p>The first key.</p>
-</dd>
-    <dt><code>y</code> <span class="xref">T</span></dt>
-    <dd><p>The second key.</p>
-</dd>
-  </dl>
-
-  <h4 class="section">Returns</h4>
-  <dl class="parameters">
-    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></dt>
-    <dd><p>A negative number when <code class="paramref">x</code> is less than <code class="paramref">y</code>, zero when they are equal,
-and a positive number when <code class="paramref">x</code> is greater.</p>
-</dd>
-  </dl>
-
-
-
-
-
-
-
-
-
-
-
-  <a id="FlowtideDotNet_Storage_Comparers_PrimitiveListComparer_1_FindBoundries_" data-uid="FlowtideDotNet.Storage.Comparers.PrimitiveListComparer`1.FindBoundries*"></a>
+  <a id="FlowtideDotNet_Storage_Comparers_PrimitiveListComparer_1_FindBoundries_" data-uid="FlowtideDotNet.Storage.Comparers.PrimitiveListComparer`1.FindBoundries*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Storage_Comparers_PrimitiveListComparer_1_FindBoundries__0__FlowtideDotNet_Storage_Tree_PrimitiveListKeyContainer__0___System_Int32_System_Int32_" data-uid="FlowtideDotNet.Storage.Comparers.PrimitiveListComparer`1.FindBoundries(`0@,FlowtideDotNet.Storage.Tree.PrimitiveListKeyContainer{`0}@,System.Int32,System.Int32)">
-  FindBoundries(in T, in PrimitiveListKeyContainer&lt;T&gt;, int, int)
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Comparers/PrimitiveListComparer.cs/#L68"><i class="bi bi-code-slash"></i></a>
+    <span dir="auto">FindBoundries(in T, in PrimitiveListKeyContainer&lt;T&gt;, int, int)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Comparers/PrimitiveListComparer.cs/#L68"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Finds the inclusive index range of the entries that match the key, searching within the given bounds.
@@ -378,11 +379,11 @@ Handles duplicate keys by returning the first and last matching index.</p>
 
 
 
-  <a id="FlowtideDotNet_Storage_Comparers_PrimitiveListComparer_1_FindIndex_" data-uid="FlowtideDotNet.Storage.Comparers.PrimitiveListComparer`1.FindIndex*"></a>
+  <a id="FlowtideDotNet_Storage_Comparers_PrimitiveListComparer_1_FindIndex_" data-uid="FlowtideDotNet.Storage.Comparers.PrimitiveListComparer`1.FindIndex*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Storage_Comparers_PrimitiveListComparer_1_FindIndex__0__FlowtideDotNet_Storage_Tree_PrimitiveListKeyContainer__0___" data-uid="FlowtideDotNet.Storage.Comparers.PrimitiveListComparer`1.FindIndex(`0@,FlowtideDotNet.Storage.Tree.PrimitiveListKeyContainer{`0}@)">
-  FindIndex(in T, in PrimitiveListKeyContainer&lt;T&gt;)
-  <a class="header-action link-secondary" title="View source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Comparers/PrimitiveListComparer.cs/#L62"><i class="bi bi-code-slash"></i></a>
+    <span dir="auto">FindIndex(in T, in PrimitiveListKeyContainer&lt;T&gt;)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Comparers/PrimitiveListComparer.cs/#L62"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Finds the index of the key in the container.

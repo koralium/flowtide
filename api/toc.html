@@ -92,10 +92,10 @@
                                                   <a href="FlowtideDotNet.Base.Engine.ICheckFailureListener.html" name="" title="ICheckFailureListener">ICheckFailureListener</a>
                                               </li>
                                               <li>
-                                                  <a href="FlowtideDotNet.Base.Engine.ICheckStatusListener.html" name="" title="ICheckStatusListener">ICheckStatusListener</a>
+                                                  <a href="FlowtideDotNet.Base.Engine.ICheckpointListener.html" name="" title="ICheckpointListener">ICheckpointListener</a>
                                               </li>
                                               <li>
-                                                  <a href="FlowtideDotNet.Base.Engine.ICheckpointListener.html" name="" title="ICheckpointListener">ICheckpointListener</a>
+                                                  <a href="FlowtideDotNet.Base.Engine.ICheckStatusListener.html" name="" title="ICheckStatusListener">ICheckStatusListener</a>
                                               </li>
                                               <li>
                                                   <a href="FlowtideDotNet.Base.Engine.IFailureListener.html" name="" title="IFailureListener">IFailureListener</a>
@@ -229,6 +229,12 @@
                                                   <a href="FlowtideDotNet.Base.Vertices.FixedPointVertex-1.html" name="" title="FixedPointVertex&lt;T&gt;">FixedPointVertex&lt;T&gt;</a>
                                               </li>
                                               <li>
+                                                  <a href="FlowtideDotNet.Base.Vertices.IngressOutput-1.html" name="" title="IngressOutput&lt;T&gt;">IngressOutput&lt;T&gt;</a>
+                                              </li>
+                                              <li>
+                                                  <a href="FlowtideDotNet.Base.Vertices.IngressVertex-1.html" name="" title="IngressVertex&lt;TData&gt;">IngressVertex&lt;TData&gt;</a>
+                                              </li>
+                                              <li>
                                                   <a href="FlowtideDotNet.Base.Vertices.IStreamEgressVertex.html" name="" title="IStreamEgressVertex">IStreamEgressVertex</a>
                                               </li>
                                               <li>
@@ -236,12 +242,6 @@
                                               </li>
                                               <li>
                                                   <a href="FlowtideDotNet.Base.Vertices.IStreamVertex.html" name="" title="IStreamVertex">IStreamVertex</a>
-                                              </li>
-                                              <li>
-                                                  <a href="FlowtideDotNet.Base.Vertices.IngressOutput-1.html" name="" title="IngressOutput&lt;T&gt;">IngressOutput&lt;T&gt;</a>
-                                              </li>
-                                              <li>
-                                                  <a href="FlowtideDotNet.Base.Vertices.IngressVertex-1.html" name="" title="IngressVertex&lt;TData&gt;">IngressVertex&lt;TData&gt;</a>
                                               </li>
                                               <li>
                                                   <a href="FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex-1.html" name="" title="MultipleInputRoundVertex&lt;T&gt;">MultipleInputRoundVertex&lt;T&gt;</a>
@@ -253,10 +253,10 @@
                                                   <a href="FlowtideDotNet.Base.Vertices.MultipleInputVertex-1.html" name="" title="MultipleInputVertex&lt;T&gt;">MultipleInputVertex&lt;T&gt;</a>
                                               </li>
                                               <li>
-                                                  <a href="FlowtideDotNet.Base.Vertices.PartitionVertex-1.html" name="" title="PartitionVertex&lt;T&gt;">PartitionVertex&lt;T&gt;</a>
+                                                  <a href="FlowtideDotNet.Base.Vertices.PartitionedOutputVertex-1.html" name="" title="PartitionedOutputVertex&lt;T&gt;">PartitionedOutputVertex&lt;T&gt;</a>
                                               </li>
                                               <li>
-                                                  <a href="FlowtideDotNet.Base.Vertices.PartitionedOutputVertex-1.html" name="" title="PartitionedOutputVertex&lt;T&gt;">PartitionedOutputVertex&lt;T&gt;</a>
+                                                  <a href="FlowtideDotNet.Base.Vertices.PartitionVertex-1.html" name="" title="PartitionVertex&lt;T&gt;">PartitionVertex&lt;T&gt;</a>
                                               </li>
                                               <li>
                                                   <a href="FlowtideDotNet.Base.Vertices.RoundMessage-1.html" name="" title="RoundMessage&lt;T&gt;">RoundMessage&lt;T&gt;</a>
@@ -588,6 +588,9 @@
                                                   <a href="FlowtideDotNet.Connector.Kafka.FlowtideKafkaSourceOptions.html" name="" title="FlowtideKafkaSourceOptions">FlowtideKafkaSourceOptions</a>
                                               </li>
                                               <li>
+                                                  <a href="FlowtideDotNet.Connector.Kafka.FlowtidekafkaStringKeyDeserializer.html" name="" title="FlowtidekafkaStringKeyDeserializer">FlowtidekafkaStringKeyDeserializer</a>
+                                              </li>
+                                              <li>
                                                   <a href="FlowtideDotNet.Connector.Kafka.FlowtideKafkaStringKeySerializer.html" name="" title="FlowtideKafkaStringKeySerializer">FlowtideKafkaStringKeySerializer</a>
                                               </li>
                                               <li>
@@ -595,9 +598,6 @@
                                               </li>
                                               <li>
                                                   <a href="FlowtideDotNet.Connector.Kafka.FlowtideKafkaUpsertJsonSerializer.html" name="" title="FlowtideKafkaUpsertJsonSerializer">FlowtideKafkaUpsertJsonSerializer</a>
-                                              </li>
-                                              <li>
-                                                  <a href="FlowtideDotNet.Connector.Kafka.FlowtidekafkaStringKeyDeserializer.html" name="" title="FlowtidekafkaStringKeyDeserializer">FlowtidekafkaStringKeyDeserializer</a>
                                               </li>
                                               <li>
                                                   <a href="FlowtideDotNet.Connector.Kafka.IFlowtideKafkaDeserializer.html" name="" title="IFlowtideKafkaDeserializer">IFlowtideKafkaDeserializer</a>
@@ -1008,10 +1008,10 @@
                                                             <a href="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchBPlusTreeSerializer.html" name="" title="EventBatchBPlusTreeSerializer">EventBatchBPlusTreeSerializer</a>
                                                         </li>
                                                         <li>
-                                                            <a href="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchDeserializeResult.html" name="" title="EventBatchDeserializeResult">EventBatchDeserializeResult</a>
+                                                            <a href="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchDeserializer.html" name="" title="EventBatchDeserializer">EventBatchDeserializer</a>
                                                         </li>
                                                         <li>
-                                                            <a href="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchDeserializer.html" name="" title="EventBatchDeserializer">EventBatchDeserializer</a>
+                                                            <a href="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchDeserializeResult.html" name="" title="EventBatchDeserializeResult">EventBatchDeserializeResult</a>
                                                         </li>
                                                         <li>
                                                             <a href="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.html" name="" title="EventBatchSerializer">EventBatchSerializer</a>
@@ -1210,13 +1210,13 @@
                                                             </ul>
                                                         </li>
                                                         <li>
+                                                            <a href="FlowtideDotNet.Core.Compute.Columnar.ColumnarExpressionVisitor.html" name="" title="ColumnarExpressionVisitor">ColumnarExpressionVisitor</a>
+                                                        </li>
+                                                        <li>
                                                             <a href="FlowtideDotNet.Core.Compute.Columnar.ColumnParameterInfo.html" name="" title="ColumnParameterInfo">ColumnParameterInfo</a>
                                                         </li>
                                                         <li>
                                                             <a href="FlowtideDotNet.Core.Compute.Columnar.ColumnTableFunctionDefinition.html" name="" title="ColumnTableFunctionDefinition">ColumnTableFunctionDefinition</a>
-                                                        </li>
-                                                        <li>
-                                                            <a href="FlowtideDotNet.Core.Compute.Columnar.ColumnarExpressionVisitor.html" name="" title="ColumnarExpressionVisitor">ColumnarExpressionVisitor</a>
                                                         </li>
                                                         <li>
                                                             <a href="FlowtideDotNet.Core.Compute.Columnar.ITableFunctionOutput.html" name="" title="ITableFunctionOutput">ITableFunctionOutput</a>
@@ -1525,10 +1525,10 @@
                                                             <a href="FlowtideDotNet.Core.Operators.Read.DeltaReadEvent.html" name="" title="DeltaReadEvent">DeltaReadEvent</a>
                                                         </li>
                                                         <li>
-                                                            <a href="FlowtideDotNet.Core.Operators.Read.IStatefulReadState.html" name="" title="IStatefulReadState">IStatefulReadState</a>
+                                                            <a href="FlowtideDotNet.Core.Operators.Read.IngressData.html" name="" title="IngressData">IngressData</a>
                                                         </li>
                                                         <li>
-                                                            <a href="FlowtideDotNet.Core.Operators.Read.IngressData.html" name="" title="IngressData">IngressData</a>
+                                                            <a href="FlowtideDotNet.Core.Operators.Read.IStatefulReadState.html" name="" title="IStatefulReadState">IStatefulReadState</a>
                                                         </li>
                                                         <li>
                                                             <a href="FlowtideDotNet.Core.Operators.Read.ReadBaseOperator.html" name="" title="ReadBaseOperator">ReadBaseOperator</a>
@@ -1693,10 +1693,10 @@
                                                   <a href="FlowtideDotNet.Core.Sources.Generic.GenericDataSink-1.html" name="" title="GenericDataSink&lt;T&gt;">GenericDataSink&lt;T&gt;</a>
                                               </li>
                                               <li>
-                                                  <a href="FlowtideDotNet.Core.Sources.Generic.GenericDataSourceAsync-1.html" name="" title="GenericDataSourceAsync&lt;T&gt;">GenericDataSourceAsync&lt;T&gt;</a>
+                                                  <a href="FlowtideDotNet.Core.Sources.Generic.GenericDataSource-1.html" name="" title="GenericDataSource&lt;T&gt;">GenericDataSource&lt;T&gt;</a>
                                               </li>
                                               <li>
-                                                  <a href="FlowtideDotNet.Core.Sources.Generic.GenericDataSource-1.html" name="" title="GenericDataSource&lt;T&gt;">GenericDataSource&lt;T&gt;</a>
+                                                  <a href="FlowtideDotNet.Core.Sources.Generic.GenericDataSourceAsync-1.html" name="" title="GenericDataSourceAsync&lt;T&gt;">GenericDataSourceAsync&lt;T&gt;</a>
                                               </li>
                                               <li>
                                                   <a href="FlowtideDotNet.Core.Sources.Generic.IDeltaLoadContext-1.html" name="" title="IDeltaLoadContext&lt;T&gt;">IDeltaLoadContext&lt;T&gt;</a>
@@ -2284,13 +2284,13 @@
                                                             <a href="FlowtideDotNet.Storage.StateManager.Internal.IStateSerializer.html" name="" title="IStateSerializer">IStateSerializer</a>
                                                         </li>
                                                         <li>
+                                                            <a href="FlowtideDotNet.Storage.StateManager.Internal.IStateSerializer-1.html" name="" title="IStateSerializer&lt;T&gt;">IStateSerializer&lt;T&gt;</a>
+                                                        </li>
+                                                        <li>
                                                             <a href="FlowtideDotNet.Storage.StateManager.Internal.IStateSerializerCheckpointWriter.html" name="" title="IStateSerializerCheckpointWriter">IStateSerializerCheckpointWriter</a>
                                                         </li>
                                                         <li>
                                                             <a href="FlowtideDotNet.Storage.StateManager.Internal.IStateSerializerInitializeReader.html" name="" title="IStateSerializerInitializeReader">IStateSerializerInitializeReader</a>
-                                                        </li>
-                                                        <li>
-                                                            <a href="FlowtideDotNet.Storage.StateManager.Internal.IStateSerializer-1.html" name="" title="IStateSerializer&lt;T&gt;">IStateSerializer&lt;T&gt;</a>
                                                         </li>
                                                         <li>
                                                             <a href="FlowtideDotNet.Storage.StateManager.Internal.StateClientMetadata-1.html" name="" title="StateClientMetadata&lt;T&gt;">StateClientMetadata&lt;T&gt;</a>
@@ -2307,10 +2307,10 @@
                                                   <a href="FlowtideDotNet.Storage.StateManager.IStateManager.html" name="" title="IStateManager">IStateManager</a>
                                               </li>
                                               <li>
-                                                  <a href="FlowtideDotNet.Storage.StateManager.IStateManagerClient.html" name="" title="IStateManagerClient">IStateManagerClient</a>
+                                                  <a href="FlowtideDotNet.Storage.StateManager.IStateManager-1.html" name="" title="IStateManager&lt;TMetadata&gt;">IStateManager&lt;TMetadata&gt;</a>
                                               </li>
                                               <li>
-                                                  <a href="FlowtideDotNet.Storage.StateManager.IStateManager-1.html" name="" title="IStateManager&lt;TMetadata&gt;">IStateManager&lt;TMetadata&gt;</a>
+                                                  <a href="FlowtideDotNet.Storage.StateManager.IStateManagerClient.html" name="" title="IStateManagerClient">IStateManagerClient</a>
                                               </li>
                                               <li>
                                                   <a href="FlowtideDotNet.Storage.StateManager.IStorageMetadata.html" name="" title="IStorageMetadata">IStorageMetadata</a>
@@ -2363,7 +2363,16 @@
                                                   <a href="FlowtideDotNet.Storage.Tree.GenericWriteOperation.html" name="" title="GenericWriteOperation">GenericWriteOperation</a>
                                               </li>
                                               <li>
+                                                  <a href="FlowtideDotNet.Storage.Tree.IBPlusTree-4.html" name="" title="IBPlusTree&lt;K, V, TKeyContainer, TValueContainer&gt;">IBPlusTree&lt;K, V, TKeyContainer, TValueContainer&gt;</a>
+                                              </li>
+                                              <li>
                                                   <a href="FlowtideDotNet.Storage.Tree.IBPlusTreeBulkInserter-4.html" name="" title="IBPlusTreeBulkInserter&lt;K, V, TKeyContainer, TValueContainer&gt;">IBPlusTreeBulkInserter&lt;K, V, TKeyContainer, TValueContainer&gt;</a>
+                                              </li>
+                                              <li>
+                                                  <a href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html" name="" title="IBplusTreeBulkSearch&lt;K, V, TKeyContainer, TValueContainer, TComparer&gt;">IBplusTreeBulkSearch&lt;K, V, TKeyContainer, TValueContainer, TComparer&gt;</a>
+                                              </li>
+                                              <li>
+                                                  <a href="FlowtideDotNet.Storage.Tree.IBplusTreeComparer-2.html" name="" title="IBplusTreeComparer&lt;K, TKeyContainer&gt;">IBplusTreeComparer&lt;K, TKeyContainer&gt;</a>
                                               </li>
                                               <li>
                                                   <a href="FlowtideDotNet.Storage.Tree.IBPlusTreeIterator-4.html" name="" title="IBPlusTreeIterator&lt;K, V, TKeyContainer, TValueContainer&gt;">IBPlusTreeIterator&lt;K, V, TKeyContainer, TValueContainer&gt;</a>
@@ -2375,22 +2384,13 @@
                                                   <a href="FlowtideDotNet.Storage.Tree.IBPlusTreePageIterator-4.html" name="" title="IBPlusTreePageIterator&lt;K, V, TKeyContainer, TValueContainer&gt;">IBPlusTreePageIterator&lt;K, V, TKeyContainer, TValueContainer&gt;</a>
                                               </li>
                                               <li>
+                                                  <a href="FlowtideDotNet.Storage.Tree.IBplusTreeSerializer-1.html" name="" title="IBplusTreeSerializer&lt;T&gt;">IBplusTreeSerializer&lt;T&gt;</a>
+                                              </li>
+                                              <li>
                                                   <a href="FlowtideDotNet.Storage.Tree.IBPlusTreeSerializerCheckpointContext.html" name="" title="IBPlusTreeSerializerCheckpointContext">IBPlusTreeSerializerCheckpointContext</a>
                                               </li>
                                               <li>
                                                   <a href="FlowtideDotNet.Storage.Tree.IBPlusTreeSerializerInitializeContext.html" name="" title="IBPlusTreeSerializerInitializeContext">IBPlusTreeSerializerInitializeContext</a>
-                                              </li>
-                                              <li>
-                                                  <a href="FlowtideDotNet.Storage.Tree.IBPlusTree-4.html" name="" title="IBPlusTree&lt;K, V, TKeyContainer, TValueContainer&gt;">IBPlusTree&lt;K, V, TKeyContainer, TValueContainer&gt;</a>
-                                              </li>
-                                              <li>
-                                                  <a href="FlowtideDotNet.Storage.Tree.IBplusTreeBulkSearch-5.html" name="" title="IBplusTreeBulkSearch&lt;K, V, TKeyContainer, TValueContainer, TComparer&gt;">IBplusTreeBulkSearch&lt;K, V, TKeyContainer, TValueContainer, TComparer&gt;</a>
-                                              </li>
-                                              <li>
-                                                  <a href="FlowtideDotNet.Storage.Tree.IBplusTreeComparer-2.html" name="" title="IBplusTreeComparer&lt;K, TKeyContainer&gt;">IBplusTreeComparer&lt;K, TKeyContainer&gt;</a>
-                                              </li>
-                                              <li>
-                                                  <a href="FlowtideDotNet.Storage.Tree.IBplusTreeSerializer-1.html" name="" title="IBplusTreeSerializer&lt;T&gt;">IBplusTreeSerializer&lt;T&gt;</a>
                                               </li>
                                               <li>
                                                   <a href="FlowtideDotNet.Storage.Tree.IBplusTreeValueSerializer-2.html" name="" title="IBplusTreeValueSerializer&lt;V, TValueContainer&gt;">IBplusTreeValueSerializer&lt;V, TValueContainer&gt;</a>
@@ -2541,13 +2541,13 @@
                                                   <a href="FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html" name="" title="StoreDataColumnsRelation">StoreDataColumnsRelation</a>
                                               </li>
                                               <li>
-                                                  <a href="FlowtideDotNet.Substrait.CustomProtobuf.SubStreamRootRelation.html" name="" title="SubStreamRootRelation">SubStreamRootRelation</a>
-                                              </li>
-                                              <li>
                                                   <a href="FlowtideDotNet.Substrait.CustomProtobuf.SubstreamExchangeReferenceRelation.html" name="" title="SubstreamExchangeReferenceRelation">SubstreamExchangeReferenceRelation</a>
                                               </li>
                                               <li>
                                                   <a href="FlowtideDotNet.Substrait.CustomProtobuf.SubstreamExchangeTarget.html" name="" title="SubstreamExchangeTarget">SubstreamExchangeTarget</a>
+                                              </li>
+                                              <li>
+                                                  <a href="FlowtideDotNet.Substrait.CustomProtobuf.SubStreamRootRelation.html" name="" title="SubStreamRootRelation">SubStreamRootRelation</a>
                                               </li>
                                               <li>
                                                   <a href="FlowtideDotNet.Substrait.CustomProtobuf.TableFunction.html" name="" title="TableFunction">TableFunction</a>
@@ -2935,13 +2935,13 @@
                                                   <a href="FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html" name="" title="StoreDataColumnsRelation">StoreDataColumnsRelation</a>
                                               </li>
                                               <li>
-                                                  <a href="FlowtideDotNet.Substrait.Relations.SubStreamRootRelation.html" name="" title="SubStreamRootRelation">SubStreamRootRelation</a>
-                                              </li>
-                                              <li>
                                                   <a href="FlowtideDotNet.Substrait.Relations.SubstreamExchangeReferenceRelation.html" name="" title="SubstreamExchangeReferenceRelation">SubstreamExchangeReferenceRelation</a>
                                               </li>
                                               <li>
                                                   <a href="FlowtideDotNet.Substrait.Relations.SubstreamExchangeTarget.html" name="" title="SubstreamExchangeTarget">SubstreamExchangeTarget</a>
+                                              </li>
+                                              <li>
+                                                  <a href="FlowtideDotNet.Substrait.Relations.SubStreamRootRelation.html" name="" title="SubStreamRootRelation">SubStreamRootRelation</a>
                                               </li>
                                               <li>
                                                   <a href="FlowtideDotNet.Substrait.Relations.TableFunctionRelation.html" name="" title="TableFunctionRelation">TableFunctionRelation</a>
