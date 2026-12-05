@@ -929,7 +929,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 yield break;
             }
 
-            var waitTask = _l1Lock.WaitAsync();
+            using var waitCts = new CancellationTokenSource();
+            var waitTask = _l1Lock.WaitAsync(waitCts.Token);
+            try
+            {
             while (!waitTask.IsCompleted)
             {
                 bool drainedAny = false;
@@ -955,8 +958,30 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                     await WaitAnyDrainChannelOrTask(waitTask);
                 }
             }
-            await waitTask;
-            token.Held = true;
+                await waitTask;
+                token.Held = true;
+            }
+            finally
+            {
+                if (!token.Held)
+                {
+                    waitCts.Cancel();
+                    if (waitTask.IsCompletedSuccessfully)
+                    {
+                        _l1Lock.Release();
+                    }
+                    else
+                    {
+                        _ = waitTask.ContinueWith(static (t, state) =>
+                        {
+                            if (t.IsCompletedSuccessfully)
+                            {
+                                ((SemaphoreSlim)state!).Release();
+                            }
+                        }, _l1Lock, TaskScheduler.Default);
+                    }
+                }
+            }
         }
 
         private async IAsyncEnumerable<StreamEventBatch> ProcessWithL1Lock(int targetId, StreamEventBatch msg)
@@ -1238,9 +1263,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 if (!finished)
                 {
                     // Consumer stopped early or threw while holding a batch: cancel so no drainer blocks on a full channel
+                    bool alreadyFaulted = task.IsFaulted;
                     _drainCts?.Cancel();
                     await LetGoOfUnread(channel.Reader);
-                    if (handedOut)
+                    if (handedOut && alreadyFaulted)
                     {
                         // Consumer stopped/threw before seeing a drainer failure
                         await task;
@@ -1278,9 +1304,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
         }
 
-        private async Task AbandonStagedDrainsAsync()
+        private async Task AbandonStagedDrainsAsync(bool clearTrees = true)
         {
             _drainCts?.Cancel();
+            List<Task>? pending = null;
             for (int i = 0; i < _inputs.Length; i++)
             {
                 var staged = _inputs[i].Staged;
@@ -1290,13 +1317,23 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 staged.DrainTask = null;
                 if (channel != null)
                 {
-                    await LetGoOfUnread(channel.Reader);
+                    (pending ??= new List<Task>()).Add(LetGoOfUnread(channel.Reader).AsTask());
                 }
                 if (task != null)
                 {
-                    await task.ContinueWith(static x => _ = x.Exception, TaskScheduler.Default);
+                    (pending ??= new List<Task>()).Add(task.ContinueWith(static x => _ = x.Exception, TaskScheduler.Default));
                 }
-                await staged.ClearAll();
+            }
+            if (pending != null)
+            {
+                await Task.WhenAll(pending);
+            }
+            if (clearTrees)
+            {
+                for (int i = 0; i < _inputs.Length; i++)
+                {
+                    await _inputs[i].Staged.ClearAll();
+                }
             }
         }
 
@@ -1305,18 +1342,18 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             if (!_disposed)
             {
                 _disposed = true;
-                await AbandonStagedDrainsAsync();
-            _drainCts?.Dispose();
-            AbandonLookups();
-            foreach (var input in _inputs)
-            {
-                input.Defer.ReturnPending();
-                input.ReleaseScratch();
-            }
-            Volatile.Write(ref _deferredRows, 0);
-            DisposeCursors();
-                _l1Lock.Dispose();
+                await AbandonStagedDrainsAsync(clearTrees: false);
+                _drainCts?.Dispose();
                 _drainCts = null;
+                AbandonLookups();
+                foreach (var input in _inputs)
+                {
+                    input.Defer.ReturnPending();
+                    input.ReleaseScratch();
+                }
+                Volatile.Write(ref _deferredRows, 0);
+                DisposeCursors();
+                _l1Lock.Dispose();
             }
             await base.DisposeAsync();
         }
