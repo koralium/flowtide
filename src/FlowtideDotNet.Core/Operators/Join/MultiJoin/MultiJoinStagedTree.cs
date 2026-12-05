@@ -50,6 +50,8 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
 
         public Channel<StreamEventBatch>? DrainChannel { get; set; }
 
+        public Task<bool>? PendingWaitToRead { get; set; }
+
         public bool IsDraining => DrainTask != null;
 
         public MultiJoinStagedTree(MultiJoinInput plan, int index)
@@ -70,6 +72,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             DrainingRows = 0;
             DrainTask = null;
             DrainChannel = null;
+            PendingWaitToRead = null;
             Active = false;
         }
 

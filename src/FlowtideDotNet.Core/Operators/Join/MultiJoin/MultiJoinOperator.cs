@@ -121,6 +121,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         private IHistogram<float>? _stagedInsertMs;
         private long _stagedSwapsCount;
         private long _l1LockContentions;
+        private long _stagedChannelWaitReuses;
 
         /// <summary>
         /// Number of staged temporary tree swaps performed, for tests.
@@ -131,6 +132,11 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         /// Number of times direct processing contended on the main-tree lock with a staged drainer, for tests.
         /// </summary>
         internal long L1LockContentionsForTests => Volatile.Read(ref _l1LockContentions);
+
+        /// <summary>
+        /// Number of times a still-pending drain channel wait was reused instead of registering a duplicate reader, for tests.
+        /// </summary>
+        internal long StagedChannelWaitReusesForTests => Volatile.Read(ref _stagedChannelWaitReuses);
 
         /// <summary>
         /// Called when direct processing contends on the main-tree lock with a staged drainer, for tests.
@@ -920,14 +926,38 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             _drainWaits.Clear();
             for (int i = 0; i < _inputs.Length; i++)
             {
-                var channel = _inputs[i].Staged.DrainChannel;
-                if (channel != null && !channel.Reader.Completion.IsCompleted)
+                var staged = _inputs[i].Staged;
+                var channel = staged.DrainChannel;
+                if (channel == null)
                 {
+                    continue;
+                }
+                var pending = staged.PendingWaitToRead;
+                if (pending != null)
+                {
+                    if (!pending.IsCompleted)
+                    {
+                        Interlocked.Increment(ref _stagedChannelWaitReuses);
+                        if (_drainWaits.Count == 0)
+                        {
+                            _drainWaits.Add(primary);
+                        }
+                        _drainWaits.Add(pending);
+                        continue;
+                    }
+                    // Observe any faulted wait task before discarding
+                    _ = pending.Exception;
+                    staged.PendingWaitToRead = null;
+                }
+                if (!channel.Reader.Completion.IsCompleted)
+                {
+                    var waitTask = channel.Reader.WaitToReadAsync().AsTask();
+                    staged.PendingWaitToRead = waitTask;
                     if (_drainWaits.Count == 0)
                     {
                         _drainWaits.Add(primary);
                     }
-                    _drainWaits.Add(channel.Reader.WaitToReadAsync().AsTask());
+                    _drainWaits.Add(waitTask);
                 }
             }
             if (_drainWaits.Count == 0)
@@ -937,6 +967,22 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             var wait = Task.WhenAny(_drainWaits);
             _drainWaits.Clear();
             return wait;
+        }
+
+        private static async ValueTask DrainAndClearChannel(Channel<StreamEventBatch> channel, Task<bool>? pendingWait)
+        {
+            if (pendingWait != null)
+            {
+                try
+                {
+                    await pendingWait.ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Observed here; the drainer task itself carries the failure
+                }
+            }
+            await LetGoOfUnread(channel.Reader).ConfigureAwait(false);
         }
 
         private async IAsyncEnumerable<StreamEventBatch> AcquireL1LockAndDrain(L1LockToken token)
@@ -995,11 +1041,18 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                     {
                         _ = waitTask.ContinueWith(static (t, state) =>
                         {
+                            _ = t.Exception;
                             if (t.IsCompletedSuccessfully)
                             {
-                                ((SemaphoreSlim)state!).Release();
+                                try
+                                {
+                                    ((SemaphoreSlim)state!).Release();
+                                }
+                                catch (ObjectDisposedException)
+                                {
+                                }
                             }
-                        }, _l1Lock, TaskScheduler.Default);
+                        }, _l1Lock, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                     }
                 }
             }
@@ -1292,6 +1345,8 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
             finally
             {
+                var pendingWait = staged.PendingWaitToRead;
+                staged.PendingWaitToRead = null;
                 if (staged.DrainTask != null)
                 {
                     staged.DrainTask = null;
@@ -1303,7 +1358,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                     // Consumer stopped early or threw while holding a batch: cancel so no drainer blocks on a full channel
                     bool alreadyFaulted = task.IsFaulted;
                     _drainCts?.Cancel();
-                    await LetGoOfUnread(channel.Reader);
+                    await DrainAndClearChannel(channel, pendingWait);
                     if (handedOut && alreadyFaulted)
                     {
                         // Consumer stopped/threw before seeing a drainer failure
@@ -1316,7 +1371,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 }
                 else
                 {
-                    await LetGoOfUnread(channel.Reader);
+                    await DrainAndClearChannel(channel, pendingWait);
                     await task;
                 }
             }
@@ -1345,17 +1400,24 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         private async Task AbandonStagedDrainsAsync(bool clearTrees = true)
         {
             _drainCts?.Cancel();
+            _drainWaits.Clear();
             List<Task>? pending = null;
             for (int i = 0; i < _inputs.Length; i++)
             {
                 var staged = _inputs[i].Staged;
                 var channel = staged.DrainChannel;
                 var task = staged.DrainTask;
+                var pendingWait = staged.PendingWaitToRead;
                 staged.DrainChannel = null;
                 staged.DrainTask = null;
+                staged.PendingWaitToRead = null;
                 if (channel != null)
                 {
-                    (pending ??= new List<Task>()).Add(LetGoOfUnread(channel.Reader).AsTask());
+                    (pending ??= new List<Task>()).Add(DrainAndClearChannel(channel, pendingWait).AsTask());
+                }
+                else if (pendingWait != null)
+                {
+                    (pending ??= new List<Task>()).Add(pendingWait.ContinueWith(static x => _ = x.Exception, TaskScheduler.Default));
                 }
                 if (task != null)
                 {

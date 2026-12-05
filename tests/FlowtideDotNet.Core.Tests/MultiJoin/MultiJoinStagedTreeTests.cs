@@ -827,6 +827,145 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         }
 
         [Fact]
+        public async Task ConcurrentMultiInputDrainsPumpBothChannelsWithoutDuplicateWaiters()
+        {
+            using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 1024, drainPages: 1);
+            var op = await Start(Chain());
+
+            // Preload C and initial B so A's drain produces output across multiple chunks
+            var rowsC = Enumerable.Range(0, 10).Select(k => (new object?[] { (long)k, $"c_{k}" }, 1)).ToList();
+            var rowsBInit = Enumerable.Range(0, 10).Select(k => (new object?[] { (long)k, (long)k, $"b_init_{k}" }, 1)).ToList();
+            await op.Targets[2].SendAsync(CreateMessage(rowsC, 2));
+            await op.Targets[1].SendAsync(CreateMessage(rowsBInit, 3));
+            var actual = new Dictionary<string, long>();
+            await DrainUntilCheckpoint(op, actual, 1);
+
+            var prevBudget = MultiJoinOperator.RowBudget;
+            MultiJoinOperator.RowBudget = 4;
+            var firstChunkEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondChunkEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var releaseFirstChunk = new ManualResetEventSlim(false);
+            using var releaseSecondChunk = new ManualResetEventSlim(false);
+            int hookCalls = 0;
+            MultiJoinOperator.JoinHookForTests = () =>
+            {
+                int call = Interlocked.Increment(ref hookCalls);
+                if (call == 1)
+                {
+                    firstChunkEntered.TrySetResult();
+                    releaseFirstChunk.Wait(TimeSpan.FromSeconds(10));
+                }
+                else if (call == 2)
+                {
+                    secondChunkEntered.TrySetResult();
+                    releaseSecondChunk.Wait(TimeSpan.FromSeconds(10));
+                }
+            };
+            try
+            {
+                // Start drainer on input 0 with enough rows to span multiple leaf pages
+                var rowsA = Enumerable.Range(0, 1500).Select(i => (new object?[] { (long)(i % 10), $"a_{i}_" + new string('a', 64) }, 1)).ToList();
+                await StageDirect(op, 0, rowsA, 2);
+                await firstChunkEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+                // Start a second concurrent drainer on input 1 while input 0 holds _l1Lock (input 1's channel stays empty)
+                var rowsB = Enumerable.Range(0, 40).Select(i => (new object?[] { (long)(i % 10), (long)(i % 10), $"b2_{i}_" + new string('b', 64) }, 1)).ToList();
+                await StageDirect(op, 1, rowsB, 3);
+
+                // Checkpoint enters FinishStagedDrain(0) -> WaitAnyDrainChannelOrTask registers waiters on BOTH channels
+                var cpTask = DrainUntilCheckpoint(op, actual, 2);
+                releaseFirstChunk.Set();
+                await secondChunkEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                releaseSecondChunk.Set();
+                await cpTask.WaitAsync(TimeSpan.FromSeconds(15));
+            }
+            finally
+            {
+                releaseFirstChunk.Set();
+                releaseSecondChunk.Set();
+                MultiJoinOperator.JoinHookForTests = null;
+                MultiJoinOperator.RowBudget = prevBudget;
+            }
+
+            Assert.False(op.HasDeferredRows);
+            Assert.True(op.StagedChannelWaitReusesForTests >= 1, "Expected pending WaitToReadAsync on concurrent drain channel to be reused");
+            // 1500 A rows join with 1 b_init + 4 b2 rows per key = 7500 distinct joined rows
+            Assert.Equal(7500, actual.Count);
+            Assert.All(actual.Values, w => Assert.Equal(1L, w));
+        }
+
+        [Fact]
+        public async Task ConcurrentDrainerFaultOnSecondInputSurfacesWithoutUnobservedTaskException()
+        {
+            using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 1024, drainPages: 1);
+            var op = await Start(Chain());
+
+            var rowsC = Enumerable.Range(0, 5).Select(k => (new object?[] { (long)k, $"c_{k}" }, 1)).ToList();
+            await op.Targets[2].SendAsync(CreateMessage(rowsC, 2));
+            var init = new Dictionary<string, long>();
+            await DrainUntilCheckpoint(op, init, 1);
+
+            var unobserved = new List<Exception>();
+            EventHandler<UnobservedTaskExceptionEventArgs> onUnobserved = (_, e) =>
+            {
+                lock (unobserved)
+                {
+                    unobserved.Add(e.Exception);
+                }
+                e.SetObserved();
+            };
+            TaskScheduler.UnobservedTaskException += onUnobserved;
+
+            var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var releaseFirst = new ManualResetEventSlim(false);
+            int hookCalls = 0;
+            MultiJoinOperator.JoinHookForTests = () =>
+            {
+                int call = Interlocked.Increment(ref hookCalls);
+                if (call == 1)
+                {
+                    firstEntered.TrySetResult();
+                    releaseFirst.Wait(TimeSpan.FromSeconds(10));
+                }
+                else if (call == 2)
+                {
+                    throw new InvalidOperationException("Second concurrent drainer failed");
+                }
+            };
+            try
+            {
+                var rowsA = Enumerable.Range(0, 40).Select(i => (new object?[] { (long)(i % 5), $"a_{i}_" + new string('a', 48) }, 1)).ToList();
+                await StageDirect(op, 0, rowsA, 2);
+                await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+                var rowsB = Enumerable.Range(0, 40).Select(i => (new object?[] { (long)(i % 5), (long)(i % 5), $"b_{i}_" + new string('b', 48) }, 1)).ToList();
+                await StageDirect(op, 1, rowsB, 3);
+
+                var cp = new Checkpoint(1, 2, 2);
+                for (int i = 0; i < op.Targets.Length; i++)
+                {
+                    await op.Targets[i].SendAsync(cp);
+                }
+                releaseFirst.Set();
+
+                var error = await Assert.ThrowsAnyAsync<Exception>(() => op.Completion.WaitAsync(TimeSpan.FromSeconds(10)));
+                Assert.Contains("Second concurrent drainer failed", error.ToString());
+            }
+            finally
+            {
+                releaseFirst.Set();
+                MultiJoinOperator.JoinHookForTests = null;
+                await op.DisposeAsync();
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                TaskScheduler.UnobservedTaskException -= onUnobserved;
+            }
+
+            Assert.Empty(unobserved);
+        }
+
+        [Fact]
         public async Task StagedDrainerFailurePropagatesCleanlyAndRecoversOnRestore()
         {
             using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 512, drainPages: 1);
