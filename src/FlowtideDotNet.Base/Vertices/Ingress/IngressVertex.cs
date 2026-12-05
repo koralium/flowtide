@@ -56,6 +56,8 @@ namespace FlowtideDotNet.Base.Vertices
         private readonly List<(ITargetBlock<IStreamEvent>, DataflowLinkOptions)> _links = new List<(ITargetBlock<IStreamEvent>, DataflowLinkOptions)>();
         private IngressState<TData>? _ingressState;
         private readonly Dictionary<int, Task> _runningTasks;
+        // Each task's removal from the list, the completion waits for it
+        private readonly Dictionary<int, Task> _taskCleanups = new Dictionary<int, Task>();
         private int _taskIdCounter;
         private ILogger? _logger;
         private bool _isHealthy = true;
@@ -131,12 +133,13 @@ namespace FlowtideDotNet.Base.Vertices
                 {
                     throw new InvalidOperationException("ExecutionDataflowBlockOptions CancellationToken is already cancalled, can not create the block");
                 }
-                _ingressState = new IngressState<TData>();
-                _ingressState._checkpointLock = new SemaphoreSlim(1, 1);
-                _ingressState._block = new BufferBlock<IStreamEvent>(options);
-                _ingressState._linkCount = _links.Count;
+                // Published whole: an earlier run's gauges read it
+                var ingressState = new IngressState<TData>();
+                ingressState._checkpointLock = new SemaphoreSlim(1, 1);
+                ingressState._block = new BufferBlock<IStreamEvent>(options);
+                ingressState._linkCount = _links.Count;
 
-                ISourceBlock<IStreamEvent> source = _ingressState._block;
+                ISourceBlock<IStreamEvent> source = ingressState._block;
 
                 if (_links.Count > 1)
                 {
@@ -146,24 +149,32 @@ namespace FlowtideDotNet.Base.Vertices
                         BoundedCapacity = options.BoundedCapacity
                     });
                     source = broadcastBlock;
-                    _ingressState._block.LinkTo(broadcastBlock, new DataflowLinkOptions() { PropagateCompletion = true });
+                    ingressState._block.LinkTo(broadcastBlock, new DataflowLinkOptions() { PropagateCompletion = true });
                 }
 
-                _ingressState._sourceBlock = source;
-                _ingressState._output = new IngressOutput<TData>(_ingressState, _ingressState._block);
-                _ingressState._tokenSource = new CancellationTokenSource();
+                ingressState._sourceBlock = source;
+                ingressState._output = new IngressOutput<TData>(ingressState, ingressState._block);
+                ingressState._tokenSource = new CancellationTokenSource();
+                _ingressState = ingressState;
                 // Completion may be dispatched after recovery created another run.
                 // Its cancellation and task gate belong to this block's state only.
-                var ingressState = _ingressState;
                 ingressState._block.Completion.ContinueWith(t =>
                 {
-                    Logger.LogDebug(t.Exception, "Block failure");
-                    lock (_stateLock)
+                    try
                     {
-                        ingressState._taskEnabled = false;
+                        // No logger yet when the block ends before Initialize
+                        _logger?.LogDebug(t.Exception, "Block failure");
                     }
+                    finally
+                    {
+                        // Whatever the log call does, the run's tasks are stopped
+                        lock (_stateLock)
+                        {
+                            ingressState._taskEnabled = false;
+                        }
 
-                    ingressState._tokenSource.Cancel();
+                        ingressState._tokenSource.Cancel();
+                    }
                 });
             }
         }
@@ -187,6 +198,11 @@ namespace FlowtideDotNet.Base.Vertices
                 {
                     tasks.Add(task);
                 }
+                // Done only when no finished task is still listed as running
+                foreach (var cleanup in _taskCleanups.Values)
+                {
+                    tasks.Add(cleanup);
+                }
 
                 return Task.WhenAll(tasks);
             }
@@ -207,11 +223,21 @@ namespace FlowtideDotNet.Base.Vertices
             Debug.Assert(_ingressState?._block != null, nameof(_ingressState._block));
             Debug.Assert(_ingressState?._tokenSource != null, nameof(_ingressState._tokenSource));
 
+            IngressState<TData> ingressState;
             lock (_stateLock)
             {
-                _ingressState._taskEnabled = false;
-                _ingressState._tokenSource.Cancel();
-                _ingressState._block.Complete();
+                ingressState = _ingressState;
+                ingressState._taskEnabled = false;
+            }
+            try
+            {
+                // Outside the lock: its callbacks run here and may need it
+                ingressState._tokenSource!.Cancel();
+            }
+            finally
+            {
+                // After the cancel: a send in flight throws, its rent freed
+                ingressState._block!.Complete();
             }
         }
 
@@ -244,11 +270,20 @@ namespace FlowtideDotNet.Base.Vertices
                 // storage initialization) has nothing to fault.
                 return;
             }
+            IngressState<TData> ingressState;
             lock (_stateLock)
             {
-                _ingressState._taskEnabled = false;
-                _ingressState._tokenSource.Cancel();
-                (_ingressState._block as IDataflowBlock).Fault(exception);
+                ingressState = _ingressState;
+                ingressState._taskEnabled = false;
+            }
+            try
+            {
+                // Outside the lock: its callbacks run here and may need it
+                ingressState._tokenSource!.Cancel();
+            }
+            finally
+            {
+                (ingressState._block as IDataflowBlock)!.Fault(exception);
             }
         }
 
@@ -432,9 +467,9 @@ namespace FlowtideDotNet.Base.Vertices
             TaskState tState;
             lock (_stateLock)
             {
-                if (_ingressState._block.Completion.IsFaulted || !_ingressState._taskEnabled)
+                if (_ingressState._block.Completion.IsCompleted || !_ingressState._taskEnabled)
                 {
-                    _logger?.LogDebug("Ingress {name} dropped a task, block faulted: {faulted}, tasks enabled: {enabled}", Name, _ingressState._block.Completion.IsFaulted, _ingressState._taskEnabled);
+                    _logger?.LogDebug("Ingress {name} dropped a task, block status: {status}, tasks enabled: {enabled}", Name, _ingressState._block.Completion.Status, _ingressState._taskEnabled);
                     return Task.CompletedTask;
                 }
 
@@ -449,23 +484,34 @@ namespace FlowtideDotNet.Base.Vertices
 
 
                 _runningTasks.Add(taskId, t);
-                t.ContinueWith((task, state) =>
+                var cleanup = t.ContinueWith((task, state) =>
                 {
                     var taskState = (TaskState)state!;
-                    if (task.IsCanceled && !taskState.ingressOutput.CancellationToken.IsCancellationRequested)
+                    try
                     {
-                        _logger?.LogDebug("Ingress {name} task was canceled without cancellation being requested, faulting output", Name);
-                        taskState.ingressOutput.Fault(new InvalidOperationException($"Task was canceled without cancellation being requested"));
+                        if (task.IsCanceled && !taskState.ingressOutput.CancellationToken.IsCancellationRequested)
+                        {
+                            // Faulted first, a log call that throws must not skip it
+                            taskState.ingressOutput.Fault(new InvalidOperationException($"Task was canceled without cancellation being requested"));
+                            _logger?.LogDebug("Ingress {name} task was canceled without cancellation being requested, faulting output", Name);
+                        }
+                        if (task.IsFaulted)
+                        {
+                            taskState.ingressOutput.Fault(task.Exception ?? new AggregateException("Error in task without exception"));
+                        }
                     }
-                    if (t.IsFaulted)
+                    finally
                     {
-                        taskState.ingressOutput.Fault(task.Exception ?? new AggregateException("Error in task without exception"));
-                    }
-                    lock (_stateLock)
-                    {
-                        _runningTasks.Remove(taskState.taskId);
+                        // Always unlisted, or every later start would refuse
+                        lock (_stateLock)
+                        {
+                            _runningTasks.Remove(taskState.taskId);
+                            _taskCleanups.Remove(taskState.taskId);
+                        }
                     }
                 }, tState, default, TaskContinuationOptions.None, TaskScheduler.Default);
+                // Under the lock, so the removal above comes after it
+                _taskCleanups.Add(taskId, cleanup);
 
 
                 return t;
@@ -536,9 +582,12 @@ namespace FlowtideDotNet.Base.Vertices
                 Debug.Assert(_ingressState?._block != null, nameof(_ingressState._block));
 
                 var backpressurevalue = ((float)_ingressState._block.Count) / options.BoundedCapacity;
-                if (_runningTasks.Count > 0)
+                lock (_stateLock)
                 {
-                    return (1.0f - backpressurevalue);
+                    if (_runningTasks.Count > 0)
+                    {
+                        return (1.0f - backpressurevalue);
+                    }
                 }
                 return 0.0f;
             });
