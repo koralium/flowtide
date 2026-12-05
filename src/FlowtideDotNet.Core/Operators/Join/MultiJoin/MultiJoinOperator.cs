@@ -85,6 +85,44 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         internal static bool DeferEveryBatch;
 
         /// <summary>
+        /// Forces every batch into the staged temporary B+ trees immediately, for tests.
+        /// </summary>
+        internal static bool StageEveryBatch;
+
+        /// <summary>
+        /// Escalates scattered inputs past the flat deferred buffer into double-buffered temporary B+ trees.
+        /// </summary>
+        internal static bool StagedTreeBuffering = true;
+
+        /// <summary>
+        /// Minimum bytes in the active staged tree before starting a drain when the drainer is idle.
+        /// </summary>
+        internal static long StagedTreeMinSwapBytes = 32L * 1024 * 1024;
+
+        /// <summary>
+        /// Optional hard byte ceiling per active staged tree while the drainer is still busy.
+        /// 0 means unbounded: keep inserting into the active tree until the drainer finishes and swaps.
+        /// </summary>
+        internal static long StagedTreeMaxBytes = 0;
+
+        /// <summary>
+        /// Consecutive sorted leaf pages drained per chunk from the swapped temporary B+ tree.
+        /// </summary>
+        internal static int StagedTreeDrainPages = 32;
+
+        private readonly SemaphoreSlim _l1Lock = new SemaphoreSlim(1, 1);
+        private CancellationTokenSource? _drainCts = new CancellationTokenSource();
+        private bool _disposed;
+        private ICounter<long>? _stagedSwaps;
+        private IHistogram<float>? _stagedInsertMs;
+        private long _stagedSwapsCount;
+
+        /// <summary>
+        /// Number of staged temporary tree swaps performed, for tests.
+        /// </summary>
+        internal long StagedSwapsCount => Volatile.Read(ref _stagedSwapsCount);
+
+        /// <summary>
         /// Called when a batch taken on its own is about to be joined, for tests.
         /// </summary>
         internal static Action? JoinHookForTests;
@@ -170,7 +208,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         /// <summary>
         /// Whether a batch is held back for a later flush, for tests.
         /// </summary>
-        internal bool HasDeferredRows => _inputs.Any(x => x.Defer.HasPending);
+        internal bool HasDeferredRows => _inputs.Any(x => x.Defer.HasPending || x.Staged.HasActiveData || x.Staged.IsDraining);
 
         /// <summary>
         /// The most rows one lookup part has given in any cursor, for tests.
@@ -211,6 +249,8 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             _padCorrectionMs ??= Metrics.CreateHistogram<float>("pad_correction_ms");
             _roundBatches ??= Metrics.CreateCounter<long>("round_batches");
             _parallelLookups ??= Metrics.CreateCounter<long>("parallel_lookups");
+            _stagedSwaps ??= Metrics.CreateCounter<long>("staged_swaps");
+            _stagedInsertMs ??= Metrics.CreateHistogram<float>("staged_insert_ms");
             if (!_deferredRowsGauge)
             {
                 _deferredRowsGauge = true;
@@ -218,7 +258,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
             Volatile.Write(ref _deferredRows, 0);
 
-            // A message cut short by the failure may have left lookups open
+            // A message cut short by the failure may have left lookups or staged drains open
+            await AbandonStagedDrainsAsync();
+            _drainCts?.Dispose();
+            _drainCts = new CancellationTokenSource();
             AbandonLookups();
             _storedLayout = await stateManagerClient.GetOrCreateObjectStateAsync<string>("layout");
             string layout = DescribeLayout();
@@ -265,7 +308,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         {
             foreach (var input in _inputs)
             {
-                if (input.Defer.HasPending)
+                if (input.Defer.HasPending || input.Staged.HasActiveData || input.Staged.IsDraining)
                 {
                     throw new InvalidOperationException("Deferred join data pending at checkpoint, OnCheckpointFlush should have flushed it.");
                 }
@@ -285,7 +328,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             return string.Join(";", parts);
         }
 
-        protected override int MaxRoundMessages => Rounds && !DeferEveryBatch ? RoundMessages : 1;
+        protected override int MaxRoundMessages => Rounds && !DeferEveryBatch && !StageEveryBatch ? RoundMessages : 1;
 
         protected override long MaxRoundCostPerInput => RoundRowsPerInput;
 
@@ -293,6 +336,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
 
         public override IAsyncEnumerable<StreamEventBatch> OnRecieveRound(IReadOnlyList<RoundMessage<StreamEventBatch>> messages, long time)
         {
+            if (HasAnyStagedOrDraining())
+            {
+                return base.OnRecieveRound(messages, time);
+            }
             for (int i = 0; i < messages.Count; i++)
             {
                 if (_inputs[messages[i].TargetId].Defer.Buffering)
@@ -631,11 +678,15 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         public override IAsyncEnumerable<StreamEventBatch> OnRecieve(int targetId, StreamEventBatch msg, long time)
         {
             _eventsProcessed!.Add(msg.Data.Weights.Count);
+            if (StagedTreeBuffering && (_inputs[targetId].Staged.Active || StageEveryBatch))
+            {
+                return StageBatch(targetId, msg);
+            }
             if (_inputs[targetId].Defer.Buffering || DeferEveryBatch)
             {
                 return BufferBatch(targetId, msg);
             }
-            return Process(targetId, msg);
+            return HasAnyDraining() ? ProcessWithL1Lock(targetId, msg) : Process(targetId, msg);
         }
 
         private async IAsyncEnumerable<StreamEventBatch> BufferBatch(int targetId, StreamEventBatch msg)
@@ -665,7 +716,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             Interlocked.Add(ref _deferredRows, -combined.Count);
             try
             {
-                await foreach (var batch in Process(targetId, new StreamEventBatch(combined)))
+                await foreach (var batch in ProcessWithL1Lock(targetId, new StreamEventBatch(combined)))
                 {
                     yield return batch;
                 }
@@ -674,12 +725,20 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             {
                 combined.Return();
             }
+            if (StagedTreeBuffering && !DeferEveryBatch && buffer.ShouldEscalate)
+            {
+                _inputs[targetId].Staged.Active = true;
+            }
         }
 
         private async IAsyncEnumerable<StreamEventBatch> FlushAll()
         {
             for (int i = 0; i < _inputs.Length; i++)
             {
+                await foreach (var batch in FlushStaged(i))
+                {
+                    yield return batch;
+                }
                 await foreach (var batch in FlushPending(i))
                 {
                     yield return batch;
@@ -696,6 +755,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             foreach (var input in _inputs)
             {
                 input.Defer.ExitBuffering();
+                input.Staged.Active = false;
             }
         }
 
@@ -711,8 +771,542 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             return FlushAll();
         }
 
-        public override ValueTask DisposeAsync()
+        private sealed class L1LockToken
         {
+            public bool Held;
+        }
+
+        private bool HasAnyStagedOrDraining()
+        {
+            if (StageEveryBatch && StagedTreeBuffering)
+            {
+                return true;
+            }
+            for (int i = 0; i < _inputs.Length; i++)
+            {
+                if (_inputs[i].Staged.Active || _inputs[i].Staged.IsDraining)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private bool HasAnyDraining()
+        {
+            for (int i = 0; i < _inputs.Length; i++)
+            {
+                if (_inputs[i].Staged.IsDraining)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool HasNonZeroIterations(PrimitiveList<uint> iterations)
+        {
+            var span = iterations.Span;
+            for (int i = 0; i < span.Length; i++)
+            {
+                if (span[i] != 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private async IAsyncEnumerable<StreamEventBatch> StageBatch(int targetId, StreamEventBatch msg)
+        {
+            int count = msg.Data.Weights.Count;
+            if (count == 0)
+            {
+                yield break;
+            }
+            if (HasNonZeroIterations(msg.Data.Iterations))
+            {
+                await foreach (var part in FlushStaged(targetId))
+                {
+                    yield return part;
+                }
+                await foreach (var part in ProcessWithL1Lock(targetId, msg))
+                {
+                    yield return part;
+                }
+                yield break;
+            }
+
+            var staged = _inputs[targetId].Staged;
+            long started = Stopwatch.GetTimestamp();
+            await staged.AddBatch(msg.Data.EventBatchData, msg.Data.Weights, count, MemoryAllocator);
+            _stagedInsertMs!.Record((float)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            Interlocked.Add(ref _deferredRows, count);
+
+            // Drain any joined outputs already produced by background drainers without blocking
+            foreach (var ready in DrainAvailableOutputs())
+            {
+                _eventsCounter!.Add(ready.Data.Weights.Count);
+                try
+                {
+                    yield return ready;
+                }
+                finally
+                {
+                    ready.Return();
+                }
+            }
+
+            if (staged.IsDraining)
+            {
+                if (staged.DrainTask!.IsCompleted)
+                {
+                    // Drainer finished: collect any remaining outputs and immediately swap if enough data is staged
+                    await foreach (var part in FinishStagedDrain(targetId))
+                    {
+                        yield return part;
+                    }
+                    if (staged.ActiveBytes >= StagedTreeMinSwapBytes)
+                    {
+                        StartStagedDrain(targetId);
+                    }
+                }
+                else if (StagedTreeMaxBytes > 0 && staged.ActiveBytes >= StagedTreeMaxBytes)
+                {
+                    // Optional backpressure cap reached while drainer is still busy
+                    await foreach (var part in FinishStagedDrain(targetId))
+                    {
+                        yield return part;
+                    }
+                    StartStagedDrain(targetId);
+                }
+            }
+            else if (staged.ActiveBytes >= StagedTreeMinSwapBytes)
+            {
+                StartStagedDrain(targetId);
+            }
+        }
+
+        private IEnumerable<StreamEventBatch> DrainAvailableOutputs()
+        {
+            for (int i = 0; i < _inputs.Length; i++)
+            {
+                var channel = _inputs[i].Staged.DrainChannel;
+                if (channel == null)
+                {
+                    continue;
+                }
+                while (channel.Reader.TryRead(out var ready))
+                {
+                    yield return ready;
+                }
+            }
+        }
+
+        private Task WaitAnyDrainChannelOrTask(Task primary)
+        {
+            List<Task>? waits = null;
+            for (int i = 0; i < _inputs.Length; i++)
+            {
+                var channel = _inputs[i].Staged.DrainChannel;
+                if (channel != null && !channel.Reader.Completion.IsCompleted)
+                {
+                    if (waits == null)
+                    {
+                        waits = new List<Task>(_inputs.Length + 1) { primary };
+                    }
+                    waits.Add(channel.Reader.WaitToReadAsync().AsTask());
+                }
+            }
+            return waits == null ? primary : Task.WhenAny(waits);
+        }
+
+        private async IAsyncEnumerable<StreamEventBatch> AcquireL1LockAndDrain(L1LockToken token)
+        {
+            if (_l1Lock.Wait(0))
+            {
+                token.Held = true;
+                yield break;
+            }
+
+            var waitTask = _l1Lock.WaitAsync();
+            while (!waitTask.IsCompleted)
+            {
+                bool drainedAny = false;
+                foreach (var ready in DrainAvailableOutputs())
+                {
+                    drainedAny = true;
+                    _eventsCounter!.Add(ready.Data.Weights.Count);
+                    try
+                    {
+                        yield return ready;
+                    }
+                    finally
+                    {
+                        ready.Return();
+                    }
+                }
+                if (waitTask.IsCompleted)
+                {
+                    break;
+                }
+                if (!drainedAny)
+                {
+                    await WaitAnyDrainChannelOrTask(waitTask);
+                }
+            }
+            await waitTask;
+            token.Held = true;
+        }
+
+        private async IAsyncEnumerable<StreamEventBatch> ProcessWithL1Lock(int targetId, StreamEventBatch msg)
+        {
+            if (!HasAnyDraining())
+            {
+                await foreach (var part in Process(targetId, msg))
+                {
+                    yield return part;
+                }
+                yield break;
+            }
+
+            var token = new L1LockToken();
+            try
+            {
+                await foreach (var ready in AcquireL1LockAndDrain(token))
+                {
+                    yield return ready;
+                }
+                await foreach (var part in Process(targetId, msg))
+                {
+                    yield return part;
+                }
+            }
+            finally
+            {
+                if (token.Held)
+                {
+                    _l1Lock.Release();
+                }
+            }
+        }
+
+        private void StartStagedDrain(int targetId)
+        {
+            var staged = _inputs[targetId].Staged;
+            var (drainingTree, rows) = staged.SwapForDrain();
+            Interlocked.Increment(ref _stagedSwapsCount);
+            _stagedSwaps!.Add(1);
+            var channel = Channel.CreateBounded<StreamEventBatch>(new BoundedChannelOptions(64) { SingleReader = true, SingleWriter = true });
+            var ct = (_drainCts ??= new CancellationTokenSource()).Token;
+            staged.DrainChannel = channel;
+            staged.DrainTask = Task.Factory.StartNew(
+                () => DrainStagedTreeAsync(targetId, drainingTree, rows, channel.Writer, ct),
+                CancellationToken.None,
+                TaskCreationOptions.None,
+                _scheduler).Unwrap();
+        }
+
+        private async Task DrainStagedTreeAsync(int targetId, MultiJoinTreeWriter draining, long stagedRows, ChannelWriter<StreamEventBatch> output, CancellationToken ct)
+        {
+            long drainedRows = 0;
+            try
+            {
+                using (var iter = draining.Tree.CreateIterator())
+                {
+                    await iter.SeekFirst();
+                    await using var enumerator = iter.GetAsyncEnumerator(ct);
+                    int columnCount = _inputs[targetId].Plan.ColumnCount;
+
+                    while (true)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        var chunk = await MultiJoinStagedTree.ReadSortedChunk(enumerator, columnCount, StagedTreeDrainPages, MemoryAllocator);
+                        if (chunk == null)
+                        {
+                            break;
+                        }
+                        try
+                        {
+                            await _l1Lock.WaitAsync(ct);
+                            try
+                            {
+                                await ProcessPreSortedChunkToChannel(targetId, chunk, output, ct);
+                                drainedRows += chunk.Count;
+                                Interlocked.Add(ref _deferredRows, -chunk.Count);
+                            }
+                            finally
+                            {
+                                _l1Lock.Release();
+                            }
+                        }
+                        finally
+                        {
+                            chunk.Return();
+                        }
+                    }
+                }
+
+                long canceled = stagedRows - drainedRows;
+                if (canceled != 0)
+                {
+                    Interlocked.Add(ref _deferredRows, -canceled);
+                }
+                await _inputs[targetId].Staged.ClearDraining();
+                output.TryComplete();
+            }
+            catch (Exception ex)
+            {
+                output.TryComplete(ex);
+                throw;
+            }
+        }
+
+        private async Task ProcessPreSortedChunkToChannel(int targetId, EventBatchWeighted chunk, ChannelWriter<StreamEventBatch> output, CancellationToken ct)
+        {
+            int count = chunk.Weights.Count;
+            if (count == 0)
+            {
+                return;
+            }
+            var msg = new StreamEventBatch(chunk);
+            var cursor = _cursors[targetId];
+            bool joined = false;
+            Task? insert = null;
+            if (ParallelInserts && count >= ParallelInsertMinRows && cursor.Program.TableJoins.Length == 0)
+            {
+                insert = StartInsert(targetId, msg, count, preSorted: true, updateDeferSignal: false);
+            }
+            long lookupTicks = 0;
+            long padTicks = 0;
+            try
+            {
+                JoinHookForTests?.Invoke();
+                if (cursor.Start(chunk))
+                {
+                    while (true)
+                    {
+                        long started = Stopwatch.GetTimestamp();
+                        bool more = await cursor.MoveNext();
+                        lookupTicks += Stopwatch.GetTimestamp() - started;
+                        if (!more)
+                        {
+                            break;
+                        }
+                        var part = cursor.Current;
+                        part.Rent(1);
+                        try
+                        {
+                            await output.WriteAsync(part, ct);
+                        }
+                        catch
+                        {
+                            part.Return();
+                            throw;
+                        }
+                    }
+
+                    var tableJoins = cursor.Program.TableJoins;
+                    for (int t = 0; t < tableJoins.Length; t++)
+                    {
+                        var table = _tables[tableJoins[t]];
+                        if (!table.HasRows)
+                        {
+                            continue;
+                        }
+                        await using var drained = table.Drain().GetAsyncEnumerator();
+                        while (true)
+                        {
+                            long started = Stopwatch.GetTimestamp();
+                            bool more = await drained.MoveNextAsync();
+                            padTicks += Stopwatch.GetTimestamp() - started;
+                            if (!more)
+                            {
+                                break;
+                            }
+                            var padPart = drained.Current;
+                            padPart.Rent(1);
+                            try
+                            {
+                                await output.WriteAsync(padPart, ct);
+                            }
+                            catch
+                            {
+                                padPart.Return();
+                                throw;
+                            }
+                        }
+                    }
+
+                    _lookupMs!.Record((float)Stopwatch.GetElapsedTime(0, lookupTicks).TotalMilliseconds);
+                    long beside = cursor.TakeLookupsRunBeside();
+                    if (beside > 0)
+                    {
+                        _parallelLookups!.Add(beside);
+                    }
+                    if (tableJoins.Length > 0)
+                    {
+                        _padCorrectionMs!.Record((float)Stopwatch.GetElapsedTime(0, padTicks).TotalMilliseconds);
+                    }
+                }
+                joined = true;
+            }
+            finally
+            {
+                if (!joined)
+                {
+                    AbandonLookups();
+                    if (insert != null)
+                    {
+                        await insert.ContinueWith(static x => _ = x.Exception, TaskScheduler.Default);
+                    }
+                }
+            }
+            if (insert != null)
+            {
+                await insert;
+            }
+            else
+            {
+                await Insert(targetId, msg, count, false, preSorted: true, updateDeferSignal: false);
+            }
+        }
+
+        private async IAsyncEnumerable<StreamEventBatch> FinishStagedDrain(int targetId)
+        {
+            var staged = _inputs[targetId].Staged;
+            if (!staged.IsDraining)
+            {
+                yield break;
+            }
+            var task = staged.DrainTask!;
+            var channel = staged.DrainChannel!;
+            bool finished = false;
+            bool handedOut = false;
+            try
+            {
+                // Pump ALL active drain channels while waiting so another drainer holding _l1Lock can never stall
+                while (!task.IsCompleted)
+                {
+                    bool drainedAny = false;
+                    foreach (var ready in DrainAvailableOutputs())
+                    {
+                        drainedAny = true;
+                        _eventsCounter!.Add(ready.Data.Weights.Count);
+                        handedOut = true;
+                        try
+                        {
+                            yield return ready;
+                            handedOut = false;
+                        }
+                        finally
+                        {
+                            ready.Return();
+                        }
+                    }
+                    if (task.IsCompleted)
+                    {
+                        break;
+                    }
+                    if (!drainedAny)
+                    {
+                        await WaitAnyDrainChannelOrTask(task);
+                    }
+                }
+
+                // Drain any remaining items written to this input's channel before task completed
+                while (channel.Reader.TryRead(out var tail))
+                {
+                    _eventsCounter!.Add(tail.Data.Weights.Count);
+                    handedOut = true;
+                    try
+                    {
+                        yield return tail;
+                        handedOut = false;
+                    }
+                    finally
+                    {
+                        tail.Return();
+                    }
+                }
+                finished = true;
+            }
+            finally
+            {
+                staged.DrainTask = null;
+                staged.DrainChannel = null;
+                if (!finished)
+                {
+                    // Consumer stopped early or threw while holding a batch: cancel so no drainer blocks on a full channel
+                    _drainCts?.Cancel();
+                    await LetGoOfUnread(channel.Reader);
+                    if (handedOut)
+                    {
+                        // Consumer stopped/threw before seeing a drainer failure
+                        await task;
+                    }
+                    else
+                    {
+                        await task.ContinueWith(static x => _ = x.Exception, TaskScheduler.Default);
+                    }
+                }
+                else
+                {
+                    await LetGoOfUnread(channel.Reader);
+                    await task;
+                }
+            }
+        }
+
+        private async IAsyncEnumerable<StreamEventBatch> FlushStaged(int targetId)
+        {
+            var staged = _inputs[targetId].Staged;
+            if (staged.IsDraining)
+            {
+                await foreach (var part in FinishStagedDrain(targetId))
+                {
+                    yield return part;
+                }
+            }
+            if (staged.HasActiveData)
+            {
+                StartStagedDrain(targetId);
+                await foreach (var part in FinishStagedDrain(targetId))
+                {
+                    yield return part;
+                }
+            }
+        }
+
+        private async Task AbandonStagedDrainsAsync()
+        {
+            _drainCts?.Cancel();
+            for (int i = 0; i < _inputs.Length; i++)
+            {
+                var staged = _inputs[i].Staged;
+                var channel = staged.DrainChannel;
+                var task = staged.DrainTask;
+                staged.DrainChannel = null;
+                staged.DrainTask = null;
+                if (channel != null)
+                {
+                    await LetGoOfUnread(channel.Reader);
+                }
+                if (task != null)
+                {
+                    await task.ContinueWith(static x => _ = x.Exception, TaskScheduler.Default);
+                }
+                await staged.ClearAll();
+            }
+        }
+
+        public override async ValueTask DisposeAsync()
+        {
+            if (!_disposed)
+            {
+                _disposed = true;
+                await AbandonStagedDrainsAsync();
+            _drainCts?.Dispose();
             AbandonLookups();
             foreach (var input in _inputs)
             {
@@ -721,10 +1315,13 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
             Volatile.Write(ref _deferredRows, 0);
             DisposeCursors();
-            return base.DisposeAsync();
+                _l1Lock.Dispose();
+                _drainCts = null;
+            }
+            await base.DisposeAsync();
         }
 
-        private Task StartInsert(int targetId, StreamEventBatch msg, int count)
+        private Task StartInsert(int targetId, StreamEventBatch msg, int count, bool preSorted = false, bool updateDeferSignal = true)
         {
             var columns = msg.Data.EventBatchData.Columns;
             for (int i = 0; i < columns.Count; i++)
@@ -736,17 +1333,17 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 }
             }
             return Task.Factory.StartNew(
-                () => Insert(targetId, msg, count, true),
+                () => Insert(targetId, msg, count, true, preSorted, updateDeferSignal),
                 CancellationToken.None,
                 TaskCreationOptions.None,
                 _scheduler).Unwrap();
         }
 
-        private async Task Insert(int targetId, StreamEventBatch msg, int count, bool parallel)
+        private async Task Insert(int targetId, StreamEventBatch msg, int count, bool parallel, bool preSorted = false, bool updateDeferSignal = true)
         {
             long started = Stopwatch.GetTimestamp();
             // A large batch updates the indexes of its input side by side
-            await _inputs[targetId].Insert(msg.Data.EventBatchData, msg.Data.Weights, count, MemoryAllocator, parallel || (ParallelInserts && count >= ParallelInsertMinRows) ? _scheduler : null);
+            await _inputs[targetId].Insert(msg.Data.EventBatchData, msg.Data.Weights, count, MemoryAllocator, parallel || (ParallelInserts && count >= ParallelInsertMinRows) ? _scheduler : null, preSorted, updateDeferSignal);
             _insertMs!.Record((float)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         }
 

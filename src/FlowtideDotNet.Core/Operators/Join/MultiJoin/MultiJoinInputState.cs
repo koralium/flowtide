@@ -634,6 +634,17 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             Sorter.SortDataWithTags(SortColumns, ref indirect, ref tags);
         }
 
+        public void PreparePreSorted(EventBatchData batch, int count)
+        {
+            EnsureCapacity(count);
+            for (int i = 0; i < count; i++)
+            {
+                Refs[i] = new ColumnRowReference() { referenceBatch = batch, RowIndex = i };
+                Sorted[i] = i;
+                Tags[i] = i;
+            }
+        }
+
         public void Release(int count)
         {
             Array.Clear(Refs, 0, Math.Min(count, Refs.Length));
@@ -909,6 +920,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
     {
         public MultiJoinInput Plan { get; }
         public DeferredInsertBuffer Defer { get; } = new DeferredInsertBuffer();
+        public MultiJoinStagedTree Staged { get; }
 
         private readonly int _index;
         private MultiJoinTreeWriter? _primary;
@@ -929,6 +941,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         {
             Plan = plan;
             _index = index;
+            Staged = new MultiJoinStagedTree(plan, index);
         }
 
         internal static async Task<MultiJoinTreeWriter> CreateWriter(IStateManagerClient client, string name, List<int> order, int columnCount, IMemoryAllocator allocator, bool ephemeral = false, bool orderIsUnique = false)
@@ -960,6 +973,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         public async Task Initialize(IStateManagerClient client, IMemoryAllocator allocator)
         {
             ReleaseScratch();
+            Staged.Initialize(client);
             _primary = await CreateWriter(client, $"p{_index}", Plan.PrimaryOrder, Plan.ColumnCount, allocator);
 
             _secondaries = new MultiJoinSecondaryIndex[Plan.SecondaryLayouts.Count];
@@ -1091,7 +1105,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         /// <summary>
         /// Applies a batch to the stored rows and then to the secondary indexes.
         /// </summary>
-        public async ValueTask Insert(EventBatchData batch, PrimitiveList<int> weights, int count, IMemoryAllocator allocator, TaskScheduler? scheduler = null)
+        public async ValueTask Insert(EventBatchData batch, PrimitiveList<int> weights, int count, IMemoryAllocator allocator, TaskScheduler? scheduler = null, bool preSorted = false, bool updateDeferSignal = true)
         {
             var primary = _primary!;
             if (_changes.Length < count)
@@ -1102,11 +1116,26 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
             Array.Clear(_changes, 0, count);
 
+            long missesBefore = updateDeferSignal ? primary.Tree.CacheMisses : 0;
+            if (updateDeferSignal)
+            {
+                for (int s = 0; s < _secondaries.Length; s++)
+                {
+                    missesBefore += _secondaries[s].Writer.Tree.CacheMisses;
+                }
+            }
             int changedCount = 0;
             PrimitiveList<int>? changed = null;
             try
             {
-                primary.Prepare(batch, count);
+                if (preSorted)
+                {
+                    primary.PreparePreSorted(batch, count);
+                }
+                else
+                {
+                    primary.Prepare(batch, count);
+                }
                 MemoryMarshal.Cast<int, MultiJoinWeight>(weights.Span.Slice(0, count)).CopyTo(primary.Values);
                 await primary.Inserter.ApplyBatch(
                     primary.Refs,
@@ -1210,7 +1239,15 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 }
             }
 
-            Defer.OnBatchApplied(signalRows, signalHits);
+            if (updateDeferSignal)
+            {
+                long missesAfter = primary.Tree.CacheMisses;
+                for (int s = 0; s < _secondaries.Length; s++)
+                {
+                    missesAfter += _secondaries[s].Writer.Tree.CacheMisses;
+                }
+                Defer.OnBatchApplied(signalRows, signalHits, missesAfter - missesBefore);
+            }
         }
 
         private static void Scatter(ReadOnlySpan<int> rows, int[] deltas, MultiJoinWeight[] values, int count)

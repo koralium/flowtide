@@ -48,6 +48,17 @@ namespace FlowtideDotNet.Core.Operators
         public bool HasPending => _pending.Count > 0;
 
         /// <summary>
+        /// True when the last TakePending flushed because the byte ceiling was reached.
+        /// </summary>
+        public bool LastFlushHitByteCeiling { get; private set; }
+
+        /// <summary>
+        /// True when even a byte-ceiling flush still scattered below EnterDensityThreshold,
+        /// signaling callers that support a larger staged tree to escalate.
+        /// </summary>
+        public bool ShouldEscalate { get; private set; }
+
+        /// <summary>
         /// Buffers a batch, returns true when the cap is reached.
         /// </summary>
         public bool Add(EventBatchWeighted data)
@@ -66,6 +77,7 @@ namespace FlowtideDotNet.Core.Operators
         /// </summary>
         public EventBatchWeighted TakePending(IMemoryAllocator memoryAllocator)
         {
+            LastFlushHitByteCeiling = _pendingBytes >= MaxPendingBytes;
             EventBatchWeighted result;
             if (_pending.Count == 1)
             {
@@ -105,16 +117,26 @@ namespace FlowtideDotNet.Core.Operators
         /// <summary>
         /// Updates the latch and flush cap from an insert's leaf hits.
         /// </summary>
-        public void OnBatchApplied(int rowCount, int leafHits)
+        public void OnBatchApplied(int rowCount, int leafHits, long cacheMisses = 0)
         {
             if (rowCount < MinRowsForSignal || leafHits <= 0)
             {
+                LastFlushHitByteCeiling = false;
                 return;
             }
 
             if (rowCount < leafHits * EnterDensityThreshold)
             {
                 Buffering = true;
+            }
+
+            // Escalate to Tier 3 when a buffered flush is missing most of the leaves it touches
+            // (L1 has spilled past the page cache), or when even a full 16 MB flush still scatters
+            // below EnterDensityThreshold (huge tree, even while still in RAM).
+            bool heavyCacheMiss = Buffering && cacheMisses >= 1000 && cacheMisses * 2 >= leafHits;
+            if (heavyCacheMiss || (LastFlushHitByteCeiling && rowCount < leafHits * EnterDensityThreshold))
+            {
+                ShouldEscalate = true;
             }
 
             double estimatedLeaves;
@@ -133,6 +155,7 @@ namespace FlowtideDotNet.Core.Operators
             // At most one doubling per measurement
             long next = Math.Clamp(desired, _flushRowCap / 2L, _flushRowCap * 2L);
             _flushRowCap = (int)Math.Clamp(next, InitialRowCap, MaxRowCap);
+            LastFlushHitByteCeiling = false;
         }
 
         /// <summary>
@@ -141,6 +164,8 @@ namespace FlowtideDotNet.Core.Operators
         public void ExitBuffering()
         {
             Buffering = false;
+            LastFlushHitByteCeiling = false;
+            ShouldEscalate = false;
         }
 
         /// <summary>
