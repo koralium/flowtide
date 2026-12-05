@@ -144,7 +144,7 @@ Reservoir is the storage system used by the current file, temporary, and Azure h
 - AddFileStorage("./state/orders") persists to local disk; the directory must survive process/container replacement if recovery is required.
 - AddTemporaryStorage() uses temporary disk for development and tests, with cleanup on disposal.
 - AddAzureBlobStorage(connectionString, containerName, directoryPath: "orders", localCacheDirectory: "./cache/orders") persists to Azure Blob Storage. Install FlowtideDotNet.Storage.Azure; credential-based and options-delegate overloads are also available.
-- FasterKV helpers and AddTemporaryDevelopmentStorage are older APIs still found in samples. Prefer the Reservoir helpers for new applications.
+- FasterKV helpers are older APIs still found in samples. AddTemporaryDevelopmentStorage gives the same temporary Reservoir storage as AddTemporaryStorage. A stream built without a storage also gets temporary Reservoir storage.
 
 Storage paths must be isolated between independent streams. Distributed substreams need their own storage keyed by stream and substream. Reservoir builders expose SetCacheSize, SetMaxDataFileSize, SetSnapshotCheckpointInterval, and OldStreamVersionsRetention. Storage configuration also exposes MaxProcessMemory, MinPageCount, ZstdPageCompression, and NoCompression.
 

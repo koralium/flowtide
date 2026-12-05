@@ -92,7 +92,7 @@
 
   <h1 id="FlowtideDotNet_DependencyInjection_FlowtideStorageExtensions" data-uid="FlowtideDotNet.DependencyInjection.FlowtideStorageExtensions" class="text-break">
     <span dir="auto">Class FlowtideStorageExtensions</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.DependencyInjection/Extensions/FlowtideStorageExtensions.cs/#L22"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.DependencyInjection/Extensions/FlowtideStorageExtensions.cs/#L21"><i class="bi bi-code-slash"></i></a>
   </h1>
 
   <div class="facts text-secondary">
@@ -159,7 +159,7 @@
 
   <h3 id="FlowtideDotNet_DependencyInjection_FlowtideStorageExtensions_AddFileStorage_FlowtideDotNet_DependencyInjection_IFlowtideStorageBuilder_System_String_" data-uid="FlowtideDotNet.DependencyInjection.FlowtideStorageExtensions.AddFileStorage(FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder,System.String)">
     <span dir="auto">AddFileStorage(IFlowtideStorageBuilder, string)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.DependencyInjection/Extensions/FlowtideStorageExtensions.cs/#L54"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.DependencyInjection/Extensions/FlowtideStorageExtensions.cs/#L63"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -197,10 +197,10 @@
 
   <h3 id="FlowtideDotNet_DependencyInjection_FlowtideStorageExtensions_AddTemporaryDevelopmentStorage_FlowtideDotNet_DependencyInjection_IFlowtideStorageBuilder_System_Action_FlowtideDotNet_Storage_FileCacheOptions__" data-uid="FlowtideDotNet.DependencyInjection.FlowtideStorageExtensions.AddTemporaryDevelopmentStorage(FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder,System.Action{FlowtideDotNet.Storage.FileCacheOptions})">
     <span dir="auto">AddTemporaryDevelopmentStorage(IFlowtideStorageBuilder, Action&lt;FileCacheOptions&gt;?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.DependencyInjection/Extensions/FlowtideStorageExtensions.cs/#L30"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.DependencyInjection/Extensions/FlowtideStorageExtensions.cs/#L29"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Add temporary development storage, use ZLib compression as default</p>
+  <div class="markdown level1 summary"><p>Adds temporary Reservoir storage for development, removed when the application closes.</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
@@ -213,7 +213,8 @@
     <dt><code>storageBuilder</code> <a class="xref" href="FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.html">IFlowtideStorageBuilder</a></dt>
     <dd></dd>
     <dt><code>options</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.action-1">Action</a>&lt;<a class="xref" href="FlowtideDotNet.Storage.FileCacheOptions.html">FileCacheOptions</a>&gt;</dt>
-    <dd></dd>
+    <dd><p>Only the directory is read, for the temporary files.</p>
+</dd>
   </dl>
 
   <h4 class="section">Returns</h4>
@@ -236,7 +237,7 @@
 
   <h3 id="FlowtideDotNet_DependencyInjection_FlowtideStorageExtensions_AddTemporaryStorage_FlowtideDotNet_DependencyInjection_IFlowtideStorageBuilder_System_String_" data-uid="FlowtideDotNet.DependencyInjection.FlowtideStorageExtensions.AddTemporaryStorage(FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder,System.String)">
     <span dir="auto">AddTemporaryStorage(IFlowtideStorageBuilder, string?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.DependencyInjection/Extensions/FlowtideStorageExtensions.cs/#L81"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.DependencyInjection/Extensions/FlowtideStorageExtensions.cs/#L90"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Add temporary storage that uses the local disk for development and testing purposes.
@@ -281,7 +282,7 @@ This is not recommended for production use.</p>
 
   <h3 id="FlowtideDotNet_DependencyInjection_FlowtideStorageExtensions_NoCompression_FlowtideDotNet_DependencyInjection_IFlowtideStorageBuilder_" data-uid="FlowtideDotNet.DependencyInjection.FlowtideStorageExtensions.NoCompression(FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder)">
     <span dir="auto">NoCompression(IFlowtideStorageBuilder)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.DependencyInjection/Extensions/FlowtideStorageExtensions.cs/#L49"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.DependencyInjection/Extensions/FlowtideStorageExtensions.cs/#L58"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -317,7 +318,7 @@ This is not recommended for production use.</p>
 
   <h3 id="FlowtideDotNet_DependencyInjection_FlowtideStorageExtensions_ZstdPageCompression_FlowtideDotNet_DependencyInjection_IFlowtideStorageBuilder_System_Int32_" data-uid="FlowtideDotNet.DependencyInjection.FlowtideStorageExtensions.ZstdPageCompression(FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder,System.Int32)">
     <span dir="auto">ZstdPageCompression(IFlowtideStorageBuilder, int)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.DependencyInjection/Extensions/FlowtideStorageExtensions.cs/#L39"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.DependencyInjection/Extensions/FlowtideStorageExtensions.cs/#L48"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -355,7 +356,7 @@ This is not recommended for production use.</p>
 </article>
 
         <div class="contribution d-print-none">
-          <a href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.DependencyInjection/Extensions/FlowtideStorageExtensions.cs/#L22" class="edit-link">Edit this page</a>
+          <a href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.DependencyInjection/Extensions/FlowtideStorageExtensions.cs/#L21" class="edit-link">Edit this page</a>
         </div>
 
 

@@ -232,6 +232,8 @@ It is responsible for persisting the data at checkpoint intervals to ensure the 
 <h5>Warning</h5>
 <p>Temporary storage is not suitable for production. All data is deleted when the application exits.</p>
 </div>
+<p><code>AddTemporaryDevelopmentStorage</code> gives the same storage. It used to give the legacy file cache storage; it is Reservoir now, so a stream that uses it can hold <a href="internal/latematerialization.html">row stores</a>.</p>
+<p>A stream that is built without any persistent storage, with <code>StateManagerOptions.PersistentStorage</code> left unset, also gets temporary Reservoir storage. Its files go under <code>./data/temporaryState</code> and are removed when the stream closes.</p>
 <h3 id="reservoir-builder-options">Reservoir Builder Options</h3>
 <p>All reservoir storage providers (<code>AddAzureBlobStorage</code>, <code>AddFileStorage</code>, <code>AddTemporaryStorage</code>) return an <code>IReservoirBuilder</code> that exposes shared tuning options:</p>
 <pre><code class="lang-csharp">builder.Services.AddFlowtideStream(&quot;yourstream&quot;)
