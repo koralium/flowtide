@@ -931,6 +931,8 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         /// Batches whose indexes were updated side by side, for tests.
         /// </summary>
         internal int ParallelIndexUpdates;
+        internal long PrimaryCacheMissesForTests => _primary?.Tree.CacheMisses ?? 0;
+        internal long SecondaryCacheMissesForTests => _secondaries.Sum(s => s.Writer.Tree.CacheMisses);
         private int[]? _secondaryHits;
         private MultiJoinSecondaryIndex[] _secondaries = Array.Empty<MultiJoinSecondaryIndex>();
         private sbyte[] _changes = Array.Empty<sbyte>();
@@ -1116,15 +1118,13 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
             Array.Clear(_changes, 0, count);
 
-            bool trackMisses = updateDeferSignal && Defer.Buffering;
-            long missesBefore = trackMisses ? primary.Tree.CacheMisses : 0;
-            if (trackMisses)
+            bool wasBuffering = updateDeferSignal && Defer.Buffering;
+            bool hitByteCeiling = updateDeferSignal && Staged.NextFlushHitByteCeiling;
+            if (hitByteCeiling)
             {
-                for (int s = 0; s < _secondaries.Length; s++)
-                {
-                    missesBefore += _secondaries[s].Writer.Tree.CacheMisses;
-                }
+                Staged.NextFlushHitByteCeiling = false;
             }
+            long primaryMissesBefore = wasBuffering ? primary.Tree.CacheMisses : 0;
             int changedCount = 0;
             PrimitiveList<int>? changed = null;
             try
@@ -1168,8 +1168,9 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 primary.Release(count);
             }
 
+            int primaryHits = primary.Inserter.LeafHitCount;
             int signalRows = count;
-            int signalHits = primary.Inserter.LeafHitCount;
+            int signalHits = primaryHits;
 
             if (changed != null && changedCount > 0)
             {
@@ -1242,17 +1243,12 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
 
             if (updateDeferSignal)
             {
-                long missesDelta = 0;
-                if (trackMisses)
+                Defer.OnBatchApplied(signalRows, signalHits);
+                if (wasBuffering || hitByteCeiling)
                 {
-                    long missesAfter = primary.Tree.CacheMisses;
-                    for (int s = 0; s < _secondaries.Length; s++)
-                    {
-                        missesAfter += _secondaries[s].Writer.Tree.CacheMisses;
-                    }
-                    missesDelta = missesAfter - missesBefore;
+                    long primaryMissesDelta = wasBuffering ? primary.Tree.CacheMisses - primaryMissesBefore : 0;
+                    Staged.RecordPrimaryFlush(count, primaryHits, primaryMissesDelta, wasBuffering, hitByteCeiling);
                 }
-                Defer.OnBatchApplied(signalRows, signalHits, missesDelta);
             }
         }
 

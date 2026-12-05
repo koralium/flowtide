@@ -33,8 +33,14 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         private int _active;
         private long _activeRows;
         private long _activeBytes;
+        private volatile int _drainingIndex = -1;
+        private long _drainingRows;
 
         public bool Active { get; set; }
+
+        public bool NextFlushHitByteCeiling { get; set; }
+
+        public bool ShouldEscalate { get; private set; }
 
         public bool HasActiveData => _activeRows > 0;
 
@@ -42,15 +48,17 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
 
         public long ActiveBytes => _activeBytes;
 
-        public int DrainingIndex { get; private set; } = -1;
+        public int DrainingIndex => _drainingIndex;
 
-        public long DrainingRows { get; private set; }
+        public long DrainingRows => Volatile.Read(ref _drainingRows);
 
         public Task? DrainTask { get; set; }
 
         public Channel<StreamEventBatch>? DrainChannel { get; set; }
 
         public Task<bool>? PendingWaitToRead { get; set; }
+
+        public CancellationTokenSource? DrainCts { get; set; }
 
         public bool IsDraining => DrainTask != null;
 
@@ -62,18 +70,53 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
 
         public void Initialize(IStateManagerClient client)
         {
+            ResetInMemory();
             _client = client;
+        }
+
+        /// <summary>
+        /// Drops references to state clients and resets in-memory tracking without touching disposed clients.
+        /// </summary>
+        public void ResetInMemory()
+        {
+            _client = null;
             _trees[0] = null;
             _trees[1] = null;
             _active = 0;
             _activeRows = 0;
             _activeBytes = 0;
-            DrainingIndex = -1;
-            DrainingRows = 0;
+            _drainingIndex = -1;
+            Volatile.Write(ref _drainingRows, 0);
             DrainTask = null;
             DrainChannel = null;
             PendingWaitToRead = null;
+            DrainCts = null;
             Active = false;
+            NextFlushHitByteCeiling = false;
+            ShouldEscalate = false;
+        }
+
+        /// <summary>
+        /// Updates the Tier-3 escalation latch from primary-tree flush density and cache misses.
+        /// </summary>
+        public void RecordPrimaryFlush(int rowCount, int primaryLeafHits, long primaryCacheMisses, bool wasBuffering, bool hitByteCeiling)
+        {
+            if (rowCount < DeferredInsertBuffer.MinRowsForSignal || primaryLeafHits <= 0)
+            {
+                return;
+            }
+            bool heavyCacheMiss = wasBuffering && primaryCacheMisses >= 1000 && primaryCacheMisses * 2 >= primaryLeafHits;
+            if (heavyCacheMiss || (hitByteCeiling && rowCount < primaryLeafHits * DeferredInsertBuffer.EnterDensityThreshold))
+            {
+                ShouldEscalate = true;
+            }
+        }
+
+        public void ClearEscalation()
+        {
+            Active = false;
+            NextFlushHitByteCeiling = false;
+            ShouldEscalate = false;
         }
 
         private async ValueTask EnsureTrees(IMemoryAllocator allocator)
@@ -127,7 +170,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         /// </summary>
         public (MultiJoinTreeWriter Tree, long Rows) SwapForDrain()
         {
-            if (DrainingIndex >= 0)
+            if (_drainingIndex >= 0)
             {
                 throw new InvalidOperationException("Cannot swap staged tree while previous draining tree has not been cleared.");
             }
@@ -136,8 +179,8 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             _active ^= 1;
             _activeRows = 0;
             _activeBytes = 0;
-            DrainingIndex = drainIdx;
-            DrainingRows = rows;
+            Volatile.Write(ref _drainingRows, rows);
+            _drainingIndex = drainIdx;
             return (_trees[drainIdx]!, rows);
         }
 
@@ -146,43 +189,27 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         /// </summary>
         public void RevertSwap(long previousBytes)
         {
-            if (DrainingIndex < 0)
+            int idx = _drainingIndex;
+            if (idx < 0)
             {
                 return;
             }
-            _active = DrainingIndex;
-            _activeRows = DrainingRows;
+            _active = idx;
+            _activeRows = Volatile.Read(ref _drainingRows);
             _activeBytes = previousBytes;
-            DrainingIndex = -1;
-            DrainingRows = 0;
+            _drainingIndex = -1;
+            Volatile.Write(ref _drainingRows, 0);
         }
 
         public async Task ClearDraining()
         {
-            int idx = DrainingIndex;
+            int idx = _drainingIndex;
             if (idx >= 0 && _trees[idx] != null)
             {
                 await _trees[idx]!.Tree.Clear();
             }
-            DrainingIndex = -1;
-            DrainingRows = 0;
-        }
-
-        public async Task ClearAll()
-        {
-            if (_trees[0] != null)
-            {
-                await _trees[0]!.Tree.Clear();
-            }
-            if (_trees[1] != null)
-            {
-                await _trees[1]!.Tree.Clear();
-            }
-            _activeRows = 0;
-            _activeBytes = 0;
-            DrainingIndex = -1;
-            DrainingRows = 0;
-            Active = false;
+            Volatile.Write(ref _drainingRows, 0);
+            _drainingIndex = -1;
         }
 
         /// <summary>
@@ -194,6 +221,8 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             int maxPages,
             IMemoryAllocator allocator)
         {
+            ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(maxPages, 0);
+
             IColumn[]? columns = null;
             PrimitiveList<int>? weights = null;
             PrimitiveList<uint>? iterations = null;
@@ -219,8 +248,9 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                         {
                             columns[c] = Column.Create(allocator);
                         }
-                        weights = new PrimitiveList<int>(allocator, count * Math.Min(maxPages, 4));
-                        iterations = new PrimitiveList<uint>(allocator, count * Math.Min(maxPages, 4));
+                        int initialCapacity = (int)Math.Min((long)count * maxPages, 1_048_576);
+                        weights = new PrimitiveList<int>(allocator, initialCapacity);
+                        iterations = new PrimitiveList<uint>(allocator, initialCapacity);
                     }
 
                     var pageBatch = keys._data;
@@ -229,12 +259,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                         columns[c].InsertRangeFrom(columns[c].Count, pageBatch.Columns[c], 0, count);
                     }
 
-                    var pageValues = page.Values;
-                    for (int i = 0; i < count; i++)
-                    {
-                        weights!.Add(pageValues.Get(i).Value);
-                        iterations!.Add(0);
-                    }
+                    int offset = weights!.Count;
+                    weights.MoveAtIndex(offset, count);
+                    MemoryMarshal.Cast<byte, int>(page.Values.SlicedSpan.Slice(0, count * sizeof(int))).CopyTo(weights.Span.Slice(offset, count));
+                    iterations!.InsertStaticRange(offset, 0u, count);
 
                     totalRows += count;
                     pagesTaken++;

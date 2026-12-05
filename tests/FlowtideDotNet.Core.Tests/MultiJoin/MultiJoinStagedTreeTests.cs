@@ -31,18 +31,31 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
     public class MultiJoinStagedTreeTests : OperatorTestBase, IDisposable, IAsyncLifetime
     {
         private readonly BufferBlock<IStreamEvent> _outputBlock = new BufferBlock<IStreamEvent>();
-        private readonly string _directory = $"./data/multiJoinStagedTests/{Guid.NewGuid():N}";
+        private readonly string _directory = Path.Combine(Path.GetTempPath(), "flowtide-mj-staged-tests", Guid.NewGuid().ToString("N"));
         private readonly List<MultiJoinOperator> _operators = new List<MultiJoinOperator>();
         private FileCachePersistentStorage? _storage;
+        private int? _cachePageCount;
+        private int? _pageSizeBytes;
 
         protected override StateManagerOptions CreateStateManagerOptions()
         {
-            _storage = new FileCachePersistentStorage(new FileCacheOptions() { DirectoryPath = $"{_directory}/persistent" });
-            return new StateManagerOptions()
+            _storage?.Dispose();
+            _storage = new FileCachePersistentStorage(new FileCacheOptions() { DirectoryPath = $"{_directory}/persistent_{Guid.NewGuid():N}" });
+            var opts = new StateManagerOptions()
             {
                 PersistentStorage = _storage,
-                TemporaryStorageOptions = new FileCacheOptions() { DirectoryPath = $"{_directory}/tmp" }
+                TemporaryStorageOptions = new FileCacheOptions() { DirectoryPath = $"{_directory}/tmp_{Guid.NewGuid():N}" }
             };
+            if (_cachePageCount.HasValue)
+            {
+                opts.CachePageCount = _cachePageCount.Value;
+                opts.MinCachePageCount = Math.Min(16, _cachePageCount.Value);
+            }
+            if (_pageSizeBytes.HasValue)
+            {
+                opts.DefaultBPlusTreePageSizeBytes = _pageSizeBytes.Value;
+            }
+            return opts;
         }
 
         public Task InitializeAsync() => Task.CompletedTask;
@@ -218,6 +231,17 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             }
         }
 
+        private async Task<IStreamEvent> ReceiveOrFail(MultiJoinOperator op, int timeoutSeconds = 15)
+        {
+            var receive = _outputBlock.ReceiveAsync(TimeSpan.FromSeconds(timeoutSeconds));
+            if (await Task.WhenAny(receive, op.Completion) != receive)
+            {
+                await op.Completion;
+                throw new InvalidOperationException("Operator completed before producing expected output.");
+            }
+            return await receive;
+        }
+
         private async Task DrainUntilCheckpoint(MultiJoinOperator op, Dictionary<string, long> actual, long checkpointTime)
         {
             var cp = new Checkpoint(checkpointTime - 1, checkpointTime, checkpointTime);
@@ -227,7 +251,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             }
             while (true)
             {
-                var ev = await _outputBlock.ReceiveAsync();
+                var ev = await ReceiveOrFail(op);
                 if (ev is StreamMessage<StreamEventBatch> msg)
                 {
                     Accumulate(msg.Data, actual);
@@ -245,12 +269,29 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             await target.SendAsync(new Watermark(name, LongWatermarkValue.Create(value)));
         }
 
-        private async Task<long> ReceiveUntilOutputRows(int expectedMinRows, Dictionary<string, long> actual)
+        private async Task ReceiveUntilWatermark(MultiJoinOperator op, Dictionary<string, long> actual)
+        {
+            while (true)
+            {
+                var ev = await ReceiveOrFail(op);
+                if (ev is StreamMessage<StreamEventBatch> msg)
+                {
+                    Accumulate(msg.Data, actual);
+                    msg.Data.Return();
+                }
+                else if (ev is Watermark)
+                {
+                    break;
+                }
+            }
+        }
+
+        private async Task<long> ReceiveUntilOutputRows(MultiJoinOperator op, int expectedMinRows, Dictionary<string, long> actual)
         {
             long received = 0;
             while (received < expectedMinRows)
             {
-                var ev = await _outputBlock.ReceiveAsync();
+                var ev = await ReceiveOrFail(op);
                 if (ev is StreamMessage<StreamEventBatch> msg)
                 {
                     received += msg.Data.Data.Count;
@@ -558,7 +599,8 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             await SendWatermark(op.Targets[2], "t2", 1);
 
             var actual = new Dictionary<string, long>();
-            await ReceiveUntilOutputRows(1, actual);
+            // Wait for the echoed Watermark so OnWatermark completes post-FlushAll cleanup before staging again
+            await ReceiveUntilWatermark(op, actual);
             Assert.Single(actual);
             Assert.True(actual.ContainsKey("1|a1|1|2|b1|2|c1"));
 
@@ -574,7 +616,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 await target.SendAsync(prepare);
             }
 
-            await ReceiveUntilOutputRows(1, actual);
+            await ReceiveUntilOutputRows(op, 1, actual);
             Assert.Equal(2, actual.Count);
             Assert.True(actual.ContainsKey("10|a10|10|20|b10|20|c20"));
         }
@@ -613,130 +655,130 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             await StageDirect(op, 0, new[] { (new object?[] { 1L, "a_iter0" }, 1) }, 2, iteration: 0);
             Assert.True(op.HasDeferredRows);
 
-            // Non-zero iteration batch on input 0 must flush input 0's staged tree first, then process with iteration preserved
+            // Non-zero iteration batch on input 0 must flush all staged inputs first, preserving iteration 5
             await op.Targets[0].SendAsync(CreateMessage(new[] { (new object?[] { 1L, "a_iter5" }, 1) }, 2, iteration: 5));
 
-            var actual = new Dictionary<string, long>();
-            await DrainUntilCheckpoint(op, actual, 1);
-            Assert.Equal(2, actual.Count);
-            Assert.True(actual.ContainsKey("1|a_iter0|1|2|b1|2|c1"));
-            Assert.True(actual.ContainsKey("1|a_iter5|1|2|b1|2|c1"));
+            var cp = new Checkpoint(0, 1, 1);
+            for (int i = 0; i < op.Targets.Length; i++)
+            {
+                await op.Targets[i].SendAsync(cp);
+            }
+            var actualWithIter = new Dictionary<(string row, uint iteration), long>();
+            var container = new DataValueContainer();
+            while (true)
+            {
+                var ev = await ReceiveOrFail(op);
+                if (ev is StreamMessage<StreamEventBatch> msg)
+                {
+                    try
+                    {
+                        var data = msg.Data.Data.EventBatchData;
+                        var weights = msg.Data.Data.Weights;
+                        var iters = msg.Data.Data.Iterations;
+                        for (int r = 0; r < msg.Data.Data.Count; r++)
+                        {
+                            var parts = new string[data.Columns.Count];
+                            for (int c = 0; c < data.Columns.Count; c++)
+                            {
+                                data.Columns[c].GetValueAt(r, container, default);
+                                parts[c] = container.IsNull ? "null" : container.Type == ArrowTypeId.Int64 ? container.AsLong.ToString() : container.AsString.ToString();
+                            }
+                            AddWeight(actualWithIter, (string.Join("|", parts), iters[r]), weights[r]);
+                        }
+                    }
+                    finally
+                    {
+                        msg.Data.Return();
+                    }
+                }
+                else if (ev is Checkpoint)
+                {
+                    break;
+                }
+            }
+
+            Assert.Equal(2, actualWithIter.Count);
+            Assert.True(actualWithIter.ContainsKey(("1|a_iter0|1|2|b1|2|c1", 0u)));
+            Assert.True(actualWithIter.ContainsKey(("1|a_iter5|1|2|b1|2|c1", 5u)));
         }
 
         [Fact]
         public void EscalationTriggerActivatesOnHeavyCacheMissesAndLowDensityByteCeiling()
         {
-            var allocator = GlobalMemoryManager.Instance;
+            var plan = MultiJoinPlanBuilder.Discover(Chain(), 9)!;
+            var staged = new MultiJoinStagedTree(plan.Inputs[0], 0);
 
-            // 1. Small in-RAM flush (0 misses, density 10 >= 4) -> never escalates
-            var buf = new DeferredInsertBuffer();
-            buf.OnBatchApplied(rowCount: 10_000, leafHits: 1_000, cacheMisses: 0);
-            Assert.False(buf.ShouldEscalate);
+            // 1. High-density in-RAM flush (0 misses, density 10 >= 4) never escalates
+            staged.RecordPrimaryFlush(rowCount: 10_000, primaryLeafHits: 1_000, primaryCacheMisses: 0, wasBuffering: false, hitByteCeiling: false);
+            Assert.False(staged.ShouldEscalate);
 
-            // 2. Enter buffering (density 2 < 4), then buffered flush with >= 50% cache misses (>= 1000 misses) -> escalates even without 16 MB ceiling
-            buf.OnBatchApplied(rowCount: 2_000, leafHits: 1_000, cacheMisses: 0);
-            Assert.True(buf.Buffering);
-            Assert.False(buf.ShouldEscalate);
+            // 2. Buffered flush with >= 50% primary cache misses (>= 1000 misses) escalates without byte ceiling
+            staged.RecordPrimaryFlush(rowCount: 20_000, primaryLeafHits: 4_000, primaryCacheMisses: 2_500, wasBuffering: true, hitByteCeiling: false);
+            Assert.True(staged.ShouldEscalate);
 
-            buf.OnBatchApplied(rowCount: 20_000, leafHits: 4_000, cacheMisses: 2_500);
-            Assert.True(buf.ShouldEscalate);
+            staged.ClearEscalation();
+            Assert.False(staged.ShouldEscalate);
 
-            buf.ExitBuffering();
-            Assert.False(buf.ShouldEscalate);
-            Assert.False(buf.Buffering);
+            // 3. Heavy cache misses do not escalate when not yet buffering (Tier 1)
+            staged.RecordPrimaryFlush(rowCount: 20_000, primaryLeafHits: 4_000, primaryCacheMisses: 2_500, wasBuffering: false, hitByteCeiling: false);
+            Assert.False(staged.ShouldEscalate);
 
-            // 3. Full 16 MB byte-ceiling flush with low density (< 4 rows/leaf), even at 0 cache misses -> escalates
-            var cols = new IColumn[] { Column.Create(allocator) };
-            var weights = new PrimitiveList<int>(allocator, 100_000);
-            var iters = new PrimitiveList<uint>(allocator, 100_000);
-            var bigStr = new StringValue(new string('x', 200));
-            for (int i = 0; i < 100_000; i++)
-            {
-                cols[0].Add(bigStr);
-                weights.Add(1);
-                iters.Add(0);
-            }
-            var batch = new EventBatchWeighted(weights, iters, new EventBatchData(cols));
-            batch.Rent(1);
-            try
-            {
-                Assert.True(buf.Add(batch)); // > 16 MB
-                var taken = buf.TakePending(allocator);
-                try
-                {
-                    Assert.True(buf.LastFlushHitByteCeiling);
-                    buf.OnBatchApplied(rowCount: 100_000, leafHits: 30_000, cacheMisses: 0);
-                    Assert.True(buf.ShouldEscalate);
-                }
-                finally
-                {
-                    taken.Return();
-                }
-            }
-            finally
-            {
-                batch.Return();
-            }
+            // 4. Full 16 MB byte-ceiling flush with low primary density (< 4 rows/leaf), even at 0 misses, escalates
+            staged.RecordPrimaryFlush(rowCount: 100_000, primaryLeafHits: 30_000, primaryCacheMisses: 0, wasBuffering: true, hitByteCeiling: true);
+            Assert.True(staged.ShouldEscalate);
+
+            // 5. Full 16 MB byte-ceiling flush with dense primary (>= 4 rows/leaf) and 0 misses does not escalate
+            staged.ClearEscalation();
+            staged.RecordPrimaryFlush(rowCount: 100_000, primaryLeafHits: 10_000, primaryCacheMisses: 0, wasBuffering: true, hitByteCeiling: true);
+            Assert.False(staged.ShouldEscalate);
         }
 
         [Fact]
         public async Task DirectInputPreemptsActivelyDrainingStagedInputWithoutDeadlock()
         {
-            using var _ = WithStagedSettings(stageEveryBatch: false, minSwapBytes: 1024, drainPages: 1);
-            var op = await Start(Chain());
-
-            // Preload B and C on direct path so A's drain produces lots of joined output batches (filling DrainChannel)
-            var rowsB = Enumerable.Range(0, 10).SelectMany(k => Enumerable.Range(0, 20).Select(j => (new object?[] { (long)k, (long)k, $"b_{k}_{j}" }, 1))).ToList();
-            var rowsC = Enumerable.Range(0, 10).Select(k => (new object?[] { (long)k, $"c_{k}" }, 1)).ToList();
-            await op.Targets[1].SendAsync(CreateMessage(rowsB, 3));
-            await op.Targets[2].SendAsync(CreateMessage(rowsC, 2));
-
-            var actual = new Dictionary<string, long>();
-            await DrainUntilCheckpoint(op, actual, 1);
-
-            // Force ONLY input 0 into Tier 3, keeping inputs 1 and 2 on direct path (Tier 1)
-            MultiJoinOperator.StageEveryBatch = false;
             var prevBudget = MultiJoinOperator.RowBudget;
-            MultiJoinOperator.RowBudget = 8; // Small output parts to exercise DrainChannel backpressure
-            var drainerEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            using var releaseDrainer = new ManualResetEventSlim(false);
-            int hookCalls = 0;
-            MultiJoinOperator.JoinHookForTests = () =>
-            {
-                if (Interlocked.Increment(ref hookCalls) == 1)
-                {
-                    drainerEntered.TrySetResult();
-                    releaseDrainer.Wait(TimeSpan.FromSeconds(10));
-                }
-            };
-            MultiJoinOperator.L1LockContendedHookForTests = () => releaseDrainer.Set();
+            MultiJoinOperator.RowBudget = 1; // Set before Start so cursors capture RowBudget=1 and saturate the 64-slot channel
+            using var _ = WithStagedSettings(stageEveryBatch: false, minSwapBytes: 1024, drainPages: 1);
+            var channelSaturated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            MultiJoinOperator.ChannelWriteBlockedHookForTests = () => channelSaturated.TrySetResult();
             try
             {
-                // Stage enough data on input 0 to trigger a background drain
+                var op = await Start(Chain());
+
+                // Preload B and C on direct path so A's drain produces 4000 1-row parts (well above the 64-slot channel)
+                var rowsB = Enumerable.Range(0, 10).SelectMany(k => Enumerable.Range(0, 20).Select(j => (new object?[] { (long)k, (long)k, $"b_{k}_{j}" }, 1))).ToList();
+                var rowsC = Enumerable.Range(0, 10).Select(k => (new object?[] { (long)k, $"c_{k}" }, 1)).ToList();
+                await op.Targets[1].SendAsync(CreateMessage(rowsB, 3));
+                await op.Targets[2].SendAsync(CreateMessage(rowsC, 2));
+
+                var actual = new Dictionary<string, long>();
+                await DrainUntilCheckpoint(op, actual, 1);
+
+                // Stage enough data on input 0 to start a background drain and saturate DrainChannel while holding _l1Lock
                 MultiJoinOperator.StageEveryBatch = true;
                 var rowsA = Enumerable.Range(0, 200).Select(i => (new object?[] { (long)(i % 10), $"a_{i}_" + new string('x', 40) }, 1)).ToList();
                 await op.Targets[0].SendAsync(CreateMessage(rowsA, 2));
 
-                await drainerEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                await channelSaturated.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
-                // Switch off StageEveryBatch so input 2 takes the direct Tier-1 path and contends on _l1Lock
+                // Switch off StageEveryBatch so input 2 takes the direct Tier-1 path and must pump DrainChannel to avoid deadlock
                 MultiJoinOperator.StageEveryBatch = false;
                 await op.Targets[2].SendAsync(CreateMessage(new[] { (new object?[] { 0L, "c_extra" }, 1) }, 2));
 
                 await DrainUntilCheckpoint(op, actual, 2);
+
+                Assert.True(op.MaxPartRows <= MultiJoinOperator.RoundPartBudgets, $"Expected low RowBudget to cap part size, got {op.MaxPartRows}");
+                Assert.True(op.ChannelWritesBlockedForTests >= 1, "Expected DrainChannel to saturate under RowBudget=1");
+                Assert.True(op.L1LockContentionsForTests >= 1, "Expected direct Tier-1 input to contend on _l1Lock while drainer held it");
+                // Expected: 200 A * 20 B * 1 C = 4000, plus 20 A (k=0) * 20 B * 1 c_extra = 400 -> 4400 distinct joined rows
+                Assert.Equal(4400, actual.Count);
+                Assert.All(actual.Values, w => Assert.Equal(1L, w));
             }
             finally
             {
-                releaseDrainer.Set();
-                MultiJoinOperator.JoinHookForTests = null;
-                MultiJoinOperator.L1LockContendedHookForTests = null;
+                MultiJoinOperator.ChannelWriteBlockedHookForTests = null;
                 MultiJoinOperator.RowBudget = prevBudget;
             }
-
-            Assert.True(op.L1LockContentionsForTests >= 1, "Expected direct Tier-1 input to contend on _l1Lock while drainer held it");
-            // Expected: 200 A rows * 20 B rows * 1 original C row = 4000, plus 20 A rows (k=0) * 20 B rows * 1 c_extra = 400 -> 4400 distinct joined rows
-            Assert.Equal(4400, actual.Count);
-            Assert.All(actual.Values, w => Assert.Equal(1L, w));
         }
 
         [Fact]
@@ -781,32 +823,34 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         [Fact]
         public async Task EarlyConsumerStopDuringFullDrainChannelDoesNotHangOrLeakLock()
         {
-            using var _ = WithStagedSettings(stageEveryBatch: false, minSwapBytes: 1024, maxBytes: 1024, drainPages: 1);
-            var op = await Start(Chain());
-
-            var rowsB = Enumerable.Range(0, 10).SelectMany(k => Enumerable.Range(0, 20).Select(j => (new object?[] { (long)k, (long)k, $"b_{k}_{j}" }, 1))).ToList();
-            var rowsC = Enumerable.Range(0, 10).Select(k => (new object?[] { (long)k, $"c_{k}" }, 1)).ToList();
-            await op.Targets[1].SendAsync(CreateMessage(rowsB, 3));
-            await op.Targets[2].SendAsync(CreateMessage(rowsC, 2));
-            var init = new Dictionary<string, long>();
-            await DrainUntilCheckpoint(op, init, 1);
-
             var prevBudget = MultiJoinOperator.RowBudget;
-            MultiJoinOperator.RowBudget = 8;
-            MultiJoinOperator.StageEveryBatch = true;
+            MultiJoinOperator.RowBudget = 1; // Set before Start so DrainChannel genuinely saturates
+            using var _ = WithStagedSettings(stageEveryBatch: false, minSwapBytes: 1024, maxBytes: 0, drainPages: 1);
+            var channelSaturated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            MultiJoinOperator.ChannelWriteBlockedHookForTests = () => channelSaturated.TrySetResult();
             try
             {
-                // First batch starts a background drainer that fills the bounded 64-slot output channel
+                var op = await Start(Chain());
+
+                var rowsB = Enumerable.Range(0, 10).SelectMany(k => Enumerable.Range(0, 20).Select(j => (new object?[] { (long)k, (long)k, $"b_{k}_{j}" }, 1))).ToList();
+                var rowsC = Enumerable.Range(0, 10).Select(k => (new object?[] { (long)k, $"c_{k}" }, 1)).ToList();
+                await op.Targets[1].SendAsync(CreateMessage(rowsB, 3));
+                await op.Targets[2].SendAsync(CreateMessage(rowsC, 2));
+                var init = new Dictionary<string, long>();
+                await DrainUntilCheckpoint(op, init, 1);
+
+                // First batch starts a background drainer that fills the 64-slot channel and blocks in WriteAsync
+                MultiJoinOperator.StageEveryBatch = true;
                 var rowsA1 = Enumerable.Range(0, 200).Select(i => (new object?[] { (long)(i % 10), $"a1_{i}_" + new string('x', 40) }, 1)).ToList();
                 await StageDirect(op, 0, rowsA1, 2);
+                await channelSaturated.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
-                // Second batch exceeds maxBytes so StageBatch enters FinishStagedDrain; stop enumerating after first part
-                var rowsA2 = Enumerable.Range(0, 40).Select(i => (new object?[] { (long)(i % 10), $"a2_{i}_" + new string('y', 40) }, 1)).ToList();
-                var msgA2 = CreateMessage(rowsA2, 2);
+                // Non-zero iteration enters FlushAllAndProcess -> FinishStagedDrain(0) directly; break after first yielded part
+                var trigger = CreateMessage(new[] { (new object?[] { 0L, "trigger" }, 1) }, 2, iteration: 1);
                 int receivedParts = 0;
                 try
                 {
-                    await foreach (var __ in op.OnRecieve(0, msgA2.Data, 0))
+                    await foreach (var __ in op.OnRecieve(0, trigger.Data, 0))
                     {
                         receivedParts++;
                         break;
@@ -814,14 +858,18 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 }
                 finally
                 {
-                    msgA2.Data.Data.Return();
+                    trigger.Data.Data.Return();
                 }
 
                 Assert.Equal(1, receivedParts);
+                Assert.True(op.ChannelWritesBlockedForTests >= 1, "Expected channel backpressure before early break");
+                Assert.True(op.FinishStagedDrainEntriesForTests >= 1, "Expected early break to occur inside FinishStagedDrain");
+                Assert.True(op.L1LockAvailableForTests, "Expected _l1Lock to be released before DisposeAsync");
                 await op.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
             }
             finally
             {
+                MultiJoinOperator.ChannelWriteBlockedHookForTests = null;
                 MultiJoinOperator.RowBudget = prevBudget;
             }
         }
@@ -829,54 +877,55 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         [Fact]
         public async Task ConcurrentMultiInputDrainsPumpBothChannelsWithoutDuplicateWaiters()
         {
-            using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 1024, drainPages: 1);
-            var op = await Start(Chain());
-
-            // Preload C and initial B so A's drain produces output across multiple chunks
-            var rowsC = Enumerable.Range(0, 10).Select(k => (new object?[] { (long)k, $"c_{k}" }, 1)).ToList();
-            var rowsBInit = Enumerable.Range(0, 10).Select(k => (new object?[] { (long)k, (long)k, $"b_init_{k}" }, 1)).ToList();
-            await op.Targets[2].SendAsync(CreateMessage(rowsC, 2));
-            await op.Targets[1].SendAsync(CreateMessage(rowsBInit, 3));
-            var actual = new Dictionary<string, long>();
-            await DrainUntilCheckpoint(op, actual, 1);
-
             var prevBudget = MultiJoinOperator.RowBudget;
-            MultiJoinOperator.RowBudget = 4;
+            MultiJoinOperator.RowBudget = 4; // Set before Start so cursors use budget 4
+            using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 1024, drainPages: 1);
             var firstChunkEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var secondChunkEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             using var releaseFirstChunk = new ManualResetEventSlim(false);
             using var releaseSecondChunk = new ManualResetEventSlim(false);
             int hookCalls = 0;
-            MultiJoinOperator.JoinHookForTests = () =>
-            {
-                int call = Interlocked.Increment(ref hookCalls);
-                if (call == 1)
-                {
-                    firstChunkEntered.TrySetResult();
-                    releaseFirstChunk.Wait(TimeSpan.FromSeconds(10));
-                }
-                else if (call == 2)
-                {
-                    secondChunkEntered.TrySetResult();
-                    releaseSecondChunk.Wait(TimeSpan.FromSeconds(10));
-                }
-            };
-            int waitHookCalls = 0;
-            MultiJoinOperator.WaitDrainChannelHookForTests = () =>
-            {
-                int w = Interlocked.Increment(ref waitHookCalls);
-                if (w == 1)
-                {
-                    // Both channels now have PendingWaitToRead registered while empty; release chunk 1
-                    releaseFirstChunk.Set();
-                }
-                else if (w >= 2 && op.StagedChannelWaitReusesForTests >= 1)
-                {
-                    releaseSecondChunk.Set();
-                }
-            };
             try
             {
+                var op = await Start(Chain());
+
+                // Preload C and initial B so A's drain produces output across multiple chunks
+                var rowsC = Enumerable.Range(0, 10).Select(k => (new object?[] { (long)k, $"c_{k}" }, 1)).ToList();
+                var rowsBInit = Enumerable.Range(0, 10).Select(k => (new object?[] { (long)k, (long)k, $"b_init_{k}" }, 1)).ToList();
+                await op.Targets[2].SendAsync(CreateMessage(rowsC, 2));
+                await op.Targets[1].SendAsync(CreateMessage(rowsBInit, 3));
+                var actual = new Dictionary<string, long>();
+                await DrainUntilCheckpoint(op, actual, 1);
+
+                MultiJoinOperator.JoinHookForTests = () =>
+                {
+                    int call = Interlocked.Increment(ref hookCalls);
+                    if (call == 1)
+                    {
+                        firstChunkEntered.TrySetResult();
+                        releaseFirstChunk.Wait(TimeSpan.FromSeconds(10));
+                    }
+                    else if (call == 2)
+                    {
+                        secondChunkEntered.TrySetResult();
+                        releaseSecondChunk.Wait(TimeSpan.FromSeconds(10));
+                    }
+                };
+                int waitHookCalls = 0;
+                MultiJoinOperator.WaitDrainChannelHookForTests = () =>
+                {
+                    int w = Interlocked.Increment(ref waitHookCalls);
+                    if (w == 1)
+                    {
+                        // Both channels now have PendingWaitToRead registered while empty; release chunk 1
+                        releaseFirstChunk.Set();
+                    }
+                    else if (w >= 2 && op.StagedChannelWaitReusesForTests >= 1)
+                    {
+                        releaseSecondChunk.Set();
+                    }
+                };
+
                 // Start drainer on input 0 with enough rows to span multiple leaf pages
                 var rowsA = Enumerable.Range(0, 1500).Select(i => (new object?[] { (long)(i % 10), $"a_{i}_" + new string('a', 64) }, 1)).ToList();
                 await StageDirect(op, 0, rowsA, 2);
@@ -894,6 +943,12 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                     releaseSecondChunk.Set();
                 }
                 await cpTask.WaitAsync(TimeSpan.FromSeconds(15));
+
+                Assert.False(op.HasDeferredRows);
+                Assert.True(op.StagedChannelWaitReusesForTests >= 1, "Expected pending WaitToReadAsync on concurrent drain channel to be reused");
+                // 1500 A rows join with 1 b_init + 4 b2 rows per key = 7500 distinct joined rows
+                Assert.Equal(7500, actual.Count);
+                Assert.All(actual.Values, w => Assert.Equal(1L, w));
             }
             finally
             {
@@ -903,12 +958,6 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 MultiJoinOperator.JoinHookForTests = null;
                 MultiJoinOperator.RowBudget = prevBudget;
             }
-
-            Assert.False(op.HasDeferredRows);
-            Assert.True(op.StagedChannelWaitReusesForTests >= 1, "Expected pending WaitToReadAsync on concurrent drain channel to be reused");
-            // 1500 A rows join with 1 b_init + 4 b2 rows per key = 7500 distinct joined rows
-            Assert.Equal(7500, actual.Count);
-            Assert.All(actual.Values, w => Assert.Equal(1L, w));
         }
 
         [Fact]
@@ -925,11 +974,14 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             var unobserved = new List<Exception>();
             EventHandler<UnobservedTaskExceptionEventArgs> onUnobserved = (_, e) =>
             {
-                lock (unobserved)
+                if (e.Exception.ToString().Contains("Second concurrent drainer failed", StringComparison.Ordinal))
                 {
-                    unobserved.Add(e.Exception);
+                    lock (unobserved)
+                    {
+                        unobserved.Add(e.Exception);
+                    }
+                    e.SetObserved();
                 }
-                e.SetObserved();
             };
             TaskScheduler.UnobservedTaskException += onUnobserved;
 
@@ -1032,12 +1084,601 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 MultiJoinOperator.JoinHookForTests = null;
             }
 
-            // Recovery via ReinitializeOperator must abandon cleanly and leave no stale staged rows
+            // Engine recovery disposes the faulted vertex, recreates its block, and reinitializes the same instance
+            await DisposeAndRestart(op);
+            Assert.False(op.HasDeferredRows);
+
+            // Post-recovery staged drain must succeed on the same instance and produce exact output
+            var postRowsA = Enumerable.Range(0, 30).Select(i => (new object?[] { 1L, $"post_{i}_" + new string('z', 32) }, 1)).ToList();
+            await op.Targets[0].SendAsync(CreateMessage(postRowsA, 2));
+            var postActual = new Dictionary<string, long>();
+            await DrainUntilCheckpoint(op, postActual, 3);
+            Assert.Equal(30, postActual.Count);
+            Assert.False(op.HasDeferredRows);
+
+            await op.DisposeAsync();
+            await op.DisposeAsync();
+            Assert.False(op.HasDeferredRows);
+        }
+
+        [Fact]
+        public async Task AutoEscalatesFromTier1ToTier2ToTier3AndDeactivatesOnWatermark()
+        {
+            _cachePageCount = 32;
+            _pageSizeBytes = 1024;
+            using var _ = WithStagedSettings(stageEveryBatch: false, minSwapBytes: 1024, drainPages: 2);
+            try
+            {
+                var op = await Start(Chain());
+
+                for (int i = 0; i < op.Targets.Length; i++)
+                {
+                    await SendWatermarkInitialize(op.Targets[i], new HashSet<string>() { "t" + i });
+                }
+
+                // Preload B and C on Tier 1
+                await op.Targets[1].SendAsync(CreateMessage(Enumerable.Range(0, 50).Select(k => (new object?[] { (long)k, (long)k, $"b_{k}" }, 1)).ToList(), 3));
+                await op.Targets[2].SendAsync(CreateMessage(Enumerable.Range(0, 50).Select(k => (new object?[] { (long)k, $"c_{k}" }, 1)).ToList(), 2));
+                var actual = new Dictionary<string, long>();
+                await DrainUntilCheckpoint(op, actual, 1);
+
+                // Seed ~2000 1 KB leaves on input 0 (> 32 cache pages) so scattered buffered flushes hit >= 1000 misses
+                var payload = new string('p', 160);
+                int totalA = 0;
+                for (int b = 0; b < 50; b++)
+                {
+                    var seedRows = Enumerable.Range(0, 200)
+                        .Select(i => (new object?[] { (long)((b * 200 + i) % 50), $"seed_{(b * 200 + i):D6}_{payload}" }, 1))
+                        .ToList();
+                    totalA += seedRows.Count;
+                    await op.Targets[0].SendAsync(CreateMessage(seedRows, 2));
+                }
+                await DrainUntilCheckpoint(op, actual, 2);
+
+                // Stream scattered batches without mid-loop checkpoints so Tier 2 buffers and hits heavy cache misses -> Tier 3
+                var rng = new Random(99);
+                for (int round = 0; round < 30 && !op.IsStagedActiveForTests(0); round++)
+                {
+                    var batch = new List<(object?[] row, int weight)>(250);
+                    for (int i = 0; i < 250; i++)
+                    {
+                        long k = rng.Next(0, 50);
+                        batch.Add((new object?[] { k, $"seed_{rng.Next(0, 10000):D6}_esc_{round}_{i}_{payload}" }, 1));
+                    }
+                    totalA += batch.Count;
+                    await op.Targets[0].SendAsync(CreateMessage(batch, 2));
+                }
+                await DrainUntilCheckpoint(op, actual, 3);
+
+                Assert.True(op.IsStagedActiveForTests(0), "Expected input 0 to auto-escalate to Tier-3 staging");
+
+                // Send one more batch after escalation so it flows through Tier 3 and triggers a staged swap
+                var stagedBatch = Enumerable.Range(0, 100)
+                    .Select(i => (new object?[] { (long)(i % 50), $"post_esc_{i}_{payload}" }, 1))
+                    .ToList();
+                totalA += stagedBatch.Count;
+                await op.Targets[0].SendAsync(CreateMessage(stagedBatch, 2));
+
+                // Watermark must flush staged rows and deactivate Tier 3 back to Tier 1
+                await SendWatermark(op.Targets[0], "t0", 1);
+                await SendWatermark(op.Targets[1], "t1", 1);
+                await SendWatermark(op.Targets[2], "t2", 1);
+                await ReceiveUntilWatermark(op, actual);
+
+                Assert.True(op.StagedSwapsCount >= 1, "Expected at least one Tier-3 staged swap after auto-escalation");
+                Assert.False(op.IsStagedActiveForTests(0), "Expected watermark to deactivate Tier-3 staging");
+                Assert.False(op.ShouldEscalateForTests(0));
+                Assert.False(op.HasDeferredRows);
+                Assert.Equal(totalA, actual.Count);
+            }
+            finally
+            {
+                _cachePageCount = null;
+                _pageSizeBytes = null;
+            }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task PrimaryScatterAloneDecidesStagedEscalation(bool scatterPrimary)
+        {
+            _cachePageCount = 32;
+            _pageSizeBytes = 1024;
+            using var _ = WithStagedSettings(stageEveryBatch: false, minSwapBytes: 1024, drainPages: 2);
+            try
+            {
+                // Star input 0 is a(k1, k2, v): primary ordered (k1, k2, v), secondary ordered by k2
+                var op = await Start(Star());
+                var payload = new string('s', 160);
+                var rng = new Random(7);
+                long nextK1 = 0;
+
+                // Seed ~2,000+ leaves in both primary and secondary (minPageSizeBeforeSplit=16 keeps ~8-16 rows/leaf)
+                for (int round = 0; round < 60; round++)
+                {
+                    var batch = new List<(object?[] row, int weight)>(400);
+                    for (int i = 0; i < 400; i++)
+                    {
+                        long k1 = scatterPrimary ? rng.Next(0, 1_000_000) : nextK1++;
+                        string k2 = $"{rng.Next(0, 1_000_000):D8}_{payload}";
+                        batch.Add((new object?[] { k1, k2, $"v_{round}_{i}" }, 1));
+                    }
+                    await op.Targets[0].SendAsync(CreateMessage(batch, 3));
+                }
+                var actual = new Dictionary<string, long>();
+                await DrainUntilCheckpoint(op, actual, 1);
+
+                // Send one 400-row batch across the seeded leaves so low secondary density enters Tier-2 buffering
+                var triggerBatch = new List<(object?[] row, int weight)>(400);
+                for (int i = 0; i < 400; i++)
+                {
+                    long k1 = scatterPrimary ? rng.Next(0, 1_000_000) : nextK1++;
+                    string k2 = $"{rng.Next(0, 1_000_000):D8}_{payload}";
+                    triggerBatch.Add((new object?[] { k1, k2, $"t_{i}" }, 1));
+                }
+                await op.Targets[0].SendAsync(CreateMessage(triggerBatch, 3));
+                await DrainUntilCheckpoint(op, actual, 2);
+
+                // Measure a single buffered flush across the ~2,000+ seeded leaves while Defer.Buffering is active
+                // 12 x 400 = 4,800 rows (~1 MB) stays well under the 16 MB Defer cap so all 4,800 rows flush in one Insert
+                long secMissesBefore = op.SecondaryCacheMissesForTests(0);
+                long priMissesBefore = op.PrimaryCacheMissesForTests(0);
+                bool wasBufferingBeforeProbe = op.IsBufferingForTests(0);
+                for (int round = 0; round < 12; round++)
+                {
+                    var batch = new List<(object?[] row, int weight)>(400);
+                    for (int i = 0; i < 400; i++)
+                    {
+                        long k1 = scatterPrimary ? rng.Next(0, 1_000_000) : nextK1++;
+                        string k2 = $"{rng.Next(0, 1_000_000):D8}_{payload}";
+                        batch.Add((new object?[] { k1, k2, $"p_{round}_{i}" }, 1));
+                    }
+                    await StageDirect(op, 0, batch, 3);
+                }
+                if (!scatterPrimary)
+                {
+                    // Confirm the entire probe stayed buffered without hitting an intermediate flush before the checkpoint
+                    Assert.True(op.HasDeferredRows, "Expected probe rows to remain buffered for a single checkpoint flush");
+                    Assert.Equal(secMissesBefore, op.SecondaryCacheMissesForTests(0));
+                }
+                await DrainUntilCheckpoint(op, actual, 3);
+
+                long secMissesDelta = op.SecondaryCacheMissesForTests(0) - secMissesBefore;
+                long priMissesDelta = op.PrimaryCacheMissesForTests(0) - priMissesBefore;
+
+                Assert.True(op.SecondaryCacheMissesForTests(0) >= 1000, $"Expected >= 1000 secondary cache misses, got {op.SecondaryCacheMissesForTests(0)}");
+                Assert.True(op.ShouldEscalateForTests(0) == scatterPrimary,
+                    $"Expected ShouldEscalate={scatterPrimary} (secMissesDelta={secMissesDelta}, priMissesDelta={priMissesDelta})");
+                Assert.True(op.IsStagedActiveForTests(0) == scatterPrimary,
+                    $"Expected IsStagedActive={scatterPrimary} (secMissesDelta={secMissesDelta}, priMissesDelta={priMissesDelta})");
+                if (!scatterPrimary)
+                {
+                    Assert.True(wasBufferingBeforeProbe, "Expected secondary scatter to enter Tier-2 buffering before the probe flush");
+                    Assert.True(secMissesDelta >= 1500, $"Expected >= 1500 secondary cache misses in a single flush (healthy margin above 1000 floor), got {secMissesDelta}");
+                    Assert.True(priMissesDelta < 1000, $"Expected aligned primary to stay below 1000 misses, got {priMissesDelta}");
+                }
+            }
+            finally
+            {
+                _cachePageCount = null;
+                _pageSizeBytes = null;
+            }
+        }
+
+        [Fact]
+        public async Task ReinitializeAfterDisposingOldStateManagerDoesNotThrow()
+        {
+            using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 512, drainPages: 1);
+            var op = await Start(Chain());
+
+            await op.Targets[1].SendAsync(CreateMessage(new[] { (new object?[] { 1L, 2L, "b1" }, 1) }, 3));
+            await op.Targets[2].SendAsync(CreateMessage(new[] { (new object?[] { 2L, "c1" }, 1) }, 2));
+            await op.Targets[0].SendAsync(CreateMessage(Enumerable.Range(0, 30).Select(i => (new object?[] { 1L, $"a1_{i}_" + new string('q', 32) }, 1)).ToList(), 2));
+            var init = new Dictionary<string, long>();
+            await DrainUntilCheckpoint(op, init, 1);
+
+            // Dispose operator AND old StateManager (mirrors stop -> start with a fresh StateManagerSync)
+            await op.DisposeAsync();
+            Dispose();
+
+            await InitializeOperator(op);
+
+            await op.Targets[1].SendAsync(CreateMessage(new[] { (new object?[] { 2L, 3L, "b2" }, 1) }, 3));
+            await op.Targets[2].SendAsync(CreateMessage(new[] { (new object?[] { 3L, "c2" }, 1) }, 2));
+            await op.Targets[0].SendAsync(CreateMessage(Enumerable.Range(0, 30).Select(i => (new object?[] { 2L, $"a2_{i}_" + new string('q', 32) }, 1)).ToList(), 2));
+            var after = new Dictionary<string, long>();
+            await DrainUntilCheckpoint(op, after, 2);
+
+            Assert.Equal(30, after.Count);
+            Assert.False(op.HasDeferredRows);
+        }
+
+        [Fact]
+        public async Task EarlyConsumerStopOnOneInputDoesNotCancelSiblingDrainer()
+        {
+            var prevBudget = MultiJoinOperator.RowBudget;
+            MultiJoinOperator.RowBudget = 1;
+            using var _ = WithStagedSettings(stageEveryBatch: false, minSwapBytes: 512, drainPages: 1);
+            var input0Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var releaseInput0 = new ManualResetEventSlim(false);
+            var channelSaturated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int joinCalls = 0;
+            try
+            {
+                var op = await Start(Chain());
+
+                // Preload rows: k1=0 saturates input 0's channel (20 B rows x 1 C row); k1=1,k2=2 matches input 2's staged rows
+                var rowsB = Enumerable.Range(0, 20).Select(j => (new object?[] { 0L, 0L, $"b0_{j}" }, 1))
+                    .Append((new object?[] { 1L, 2L, "b1" }, 1))
+                    .ToList();
+                await op.Targets[0].SendAsync(CreateMessage(new[] { (new object?[] { 1L, "a_pre" }, 1) }, 2));
+                await op.Targets[1].SendAsync(CreateMessage(rowsB, 3));
+                await op.Targets[2].SendAsync(CreateMessage(new[] { (new object?[] { 0L, "c0" }, 1) }, 2));
+                var init = new Dictionary<string, long>();
+                await DrainUntilCheckpoint(op, init, 1);
+
+                // Gate input 0's drainer while holding _l1Lock so input 2 can start without pumping input 0 to completion
+                MultiJoinOperator.JoinHookForTests = () =>
+                {
+                    if (Interlocked.Increment(ref joinCalls) == 1)
+                    {
+                        input0Entered.TrySetResult();
+                        releaseInput0.Wait(TimeSpan.FromSeconds(10));
+                    }
+                };
+                MultiJoinOperator.ChannelWriteBlockedHookForTests = () => channelSaturated.TrySetResult();
+
+                MultiJoinOperator.StageEveryBatch = true;
+                var rowsA = Enumerable.Range(0, 40).Select(i => (new object?[] { 0L, $"a_{i}_" + new string('x', 40) }, 1)).ToList();
+                await StageDirect(op, 0, rowsA, 2);
+                await input0Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+                var rowsC2 = Enumerable.Range(0, 20).Select(i => (new object?[] { 2L, $"c2_{i}_" + new string('y', 40) }, 1)).ToList();
+                await StageDirect(op, 2, rowsC2, 2);
+                Assert.True(op.IsStagedDrainingForTests(0));
+                Assert.True(op.IsStagedDrainingForTests(2));
+
+                // Release input 0 to fill its 64-slot channel while still holding _l1Lock; input 2 remains blocked on _l1Lock
+                releaseInput0.Set();
+                await channelSaturated.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.True(op.IsStagedDrainingForTests(0));
+                Assert.True(op.IsStagedDrainingForTests(2));
+
+                // Break early during FinishStagedDrain(0); per-drain CTS must cancel ONLY input 0, not sibling input 2
+                var trigger = CreateMessage(new[] { (new object?[] { 0L, "t" }, 1) }, 2, iteration: 1);
+                var firstPart = new Dictionary<string, long>();
+                try
+                {
+                    await foreach (var part in op.OnRecieve(0, trigger.Data, 0))
+                    {
+                        Accumulate(part, firstPart);
+                        break;
+                    }
+                }
+                finally
+                {
+                    trigger.Data.Data.Return();
+                }
+
+                Assert.Equal(1, op.FinishStagedDrainEntriesForTests);
+                Assert.NotEmpty(firstPart);
+                Assert.All(firstPart.Keys, k =>
+                {
+                    Assert.Contains("|a_", k);
+                    Assert.DoesNotContain("|c2_", k);
+                });
+                Assert.False(op.IsStagedDrainingForTests(0));
+
+                // Sibling input 2's drainer must remain uncancelled and emit all 20 staged rows plus the direct batch
+                var c2Final = await ReceiveDirect(op, 2, new[] { (new object?[] { 2L, "c2_done" }, 1) }, 2, iteration: 1);
+                Assert.Equal(21, c2Final.Count);
+                for (int i = 0; i < 20; i++)
+                {
+                    Assert.Equal(1L, c2Final[$"1|a_pre|1|2|b1|2|c2_{i}_" + new string('y', 40)]);
+                }
+                Assert.Equal(1L, c2Final["1|a_pre|1|2|b1|2|c2_done"]);
+            }
+            finally
+            {
+                releaseInput0.Set();
+                MultiJoinOperator.JoinHookForTests = null;
+                MultiJoinOperator.ChannelWriteBlockedHookForTests = null;
+                MultiJoinOperator.RowBudget = prevBudget;
+            }
+        }
+
+        [Fact]
+        public async Task EarlyConsumerStopDoesNotSuppressParallelInsertFailure()
+        {
+            var prevBudget = MultiJoinOperator.RowBudget;
+            var prevMinParallel = MultiJoinOperator.ParallelInsertMinRows;
+            MultiJoinOperator.RowBudget = 1;
+            MultiJoinOperator.ParallelInsertMinRows = 16;
+            using var _ = WithStagedSettings(stageEveryBatch: false, minSwapBytes: 512, drainPages: 32);
+            var channelSaturated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseInsertFault = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            MultiJoinOperator.ChannelWriteBlockedHookForTests = () =>
+            {
+                channelSaturated.TrySetResult();
+                releaseInsertFault.TrySetResult();
+            };
+            MultiJoinOperator.StagedInsertHookForTests = _ =>
+            {
+                releaseInsertFault.Task.GetAwaiter().GetResult();
+                throw new IOException("Injected parallel insert failure");
+            };
+            try
+            {
+                var op = await Start(Chain());
+
+                var rowsB = Enumerable.Range(0, 10).SelectMany(k => Enumerable.Range(0, 20).Select(j => (new object?[] { (long)k, (long)k, $"b_{k}_{j}" }, 1))).ToList();
+                var rowsC = Enumerable.Range(0, 10).Select(k => (new object?[] { (long)k, $"c_{k}" }, 1)).ToList();
+                await op.Targets[1].SendAsync(CreateMessage(rowsB, 3));
+                await op.Targets[2].SendAsync(CreateMessage(rowsC, 2));
+                var init = new Dictionary<string, long>();
+                await DrainUntilCheckpoint(op, init, 1);
+
+                MultiJoinOperator.StageEveryBatch = true;
+                var rowsA = Enumerable.Range(0, 200).Select(i => (new object?[] { (long)(i % 10), $"a_{i}_" + new string('x', 40) }, 1)).ToList();
+                await StageDirect(op, 0, rowsA, 2);
+                await channelSaturated.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+                var trigger = CreateMessage(new[] { (new object?[] { 0L, "t" }, 1) }, 2, iteration: 1);
+                try
+                {
+                    var ex = await Assert.ThrowsAsync<IOException>(async () =>
+                    {
+                        await foreach (var __ in op.OnRecieve(0, trigger.Data, 0))
+                        {
+                            break;
+                        }
+                    });
+                    Assert.Contains("Injected parallel insert failure", ex.Message);
+                }
+                finally
+                {
+                    trigger.Data.Data.Return();
+                }
+            }
+            finally
+            {
+                releaseInsertFault.TrySetResult();
+                MultiJoinOperator.ChannelWriteBlockedHookForTests = null;
+                MultiJoinOperator.StagedInsertHookForTests = null;
+                MultiJoinOperator.ParallelInsertMinRows = prevMinParallel;
+                MultiJoinOperator.RowBudget = prevBudget;
+            }
+        }
+
+        [Fact]
+        public async Task ReadSortedChunkRejectsNonPositiveMaxPages()
+        {
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
+            {
+                await MultiJoinStagedTree.ReadSortedChunk(null!, columnCount: 2, maxPages: 0, GlobalMemoryManager.Instance);
+            });
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
+            {
+                await MultiJoinStagedTree.ReadSortedChunk(null!, columnCount: 2, maxPages: -1, GlobalMemoryManager.Instance);
+            });
+        }
+
+        // Mirrors FailureStreamState.StopAndDispose() -> StartStreamState on the same vertex instance
+        private async Task DisposeAndRestart(MultiJoinOperator op)
+        {
+            await op.DisposeAsync();
+            op.Setup("stream", "1");
+            op.CreateBlock();
+            op.Link();
             await ReinitializeOperator(op);
-            Assert.False(op.HasDeferredRows);
+        }
+
+        private static async Task<Dictionary<string, long>> ReceiveDirect(MultiJoinOperator op, int targetId, IReadOnlyList<(object?[] row, int weight)> rows, int columnCount, uint iteration)
+        {
+            var actual = new Dictionary<string, long>();
+            var message = CreateMessage(rows, columnCount, iteration);
+            try
+            {
+                await foreach (var part in op.OnRecieve(targetId, message.Data, 0))
+                {
+                    Accumulate(part, actual);
+                }
+            }
+            finally
+            {
+                message.Data.Data.Return();
+            }
+            return actual;
+        }
+
+        [Fact]
+        public async Task DisposeAsyncThenReinitializeSupportsStagedDrainAndSecondDispose()
+        {
+            using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 512, drainPages: 1);
+            var op = await Start(Chain());
+
+            await op.Targets[1].SendAsync(CreateMessage(new[] { (new object?[] { 1L, 2L, "b1" }, 1) }, 3));
+            await op.Targets[2].SendAsync(CreateMessage(new[] { (new object?[] { 2L, "c1" }, 1) }, 2));
+            var initActual = new Dictionary<string, long>();
+            await DrainUntilCheckpoint(op, initActual, 1);
+
+            await DisposeAndRestart(op);
+
+            var rowsA = Enumerable.Range(0, 40).Select(i => (new object?[] { 1L, $"a_{i}_" + new string('z', 32) }, 1)).ToList();
+            await op.Targets[0].SendAsync(CreateMessage(rowsA, 2));
+
+            var actual = new Dictionary<string, long>();
+            var drainTask = DrainUntilCheckpoint(op, actual, 2);
+            var completed = await Task.WhenAny(drainTask, op.Completion).WaitAsync(TimeSpan.FromSeconds(10));
+            if (completed == op.Completion && op.Completion.IsFaulted)
+            {
+                await op.Completion;
+            }
+            await drainTask.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(40, actual.Count);
+
             await op.DisposeAsync();
+            Assert.False(op.HasDeferredRows);
+            Assert.False(op.L1LockAvailableForTests);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task StagedDrainWorksAfterDisposeAndRestart(bool restartFirst)
+        {
+            using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 1024 * 1024);
+            var op = await Start(Chain());
+            if (restartFirst)
+            {
+                await DisposeAndRestart(op);
+            }
+
+            await ReceiveDirect(op, 1, new[] { (new object?[] { 1L, 2L, "b1" }, 1) }, 3, iteration: 1);
+            await ReceiveDirect(op, 2, new[] { (new object?[] { 2L, "c1" }, 1) }, 2, iteration: 1);
+            await StageDirect(op, 0, new[] { (new object?[] { 1L, "a1" }, 1) }, 2);
+            Assert.True(op.HasDeferredRows);
+
+            var actual = await ReceiveDirect(op, 0, new[] { (new object?[] { 1L, "a2" }, 1) }, 2, iteration: 1);
+
+            Assert.False(op.HasDeferredRows);
+            Assert.Equal(2, actual.Count);
+            Assert.True(actual.ContainsKey("1|a1|1|2|b1|2|c1"));
+            Assert.True(actual.ContainsKey("1|a2|1|2|b1|2|c1"));
+        }
+
+        [Fact]
+        public async Task DisposeAfterRestartReturnsPendingDeferredBatches()
+        {
+            using var _ = WithStagedSettings(stageEveryBatch: false);
+            var op = await Start(Chain());
+            await DisposeAndRestart(op);
+
+            bool prevDefer = MultiJoinOperator.DeferEveryBatch;
+            MultiJoinOperator.DeferEveryBatch = true;
+            try
+            {
+                await StageDirect(op, 0, new[] { (new object?[] { 1L, "a1" }, 1) }, 2);
+                Assert.True(op.HasDeferredRows);
+            }
+            finally
+            {
+                MultiJoinOperator.DeferEveryBatch = prevDefer;
+            }
+
             await op.DisposeAsync();
             Assert.False(op.HasDeferredRows);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task NonZeroIterationIsPreservedWhenOtherInputsHavePendingRows(bool stageTargetInput)
+        {
+            using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 1024 * 1024);
+            var op = await Start(Chain());
+
+            await StageDirect(op, 1, new[] { (new object?[] { 1L, 2L, "b1" }, 1) }, 3);
+            await StageDirect(op, 2, new[] { (new object?[] { 2L, "c1" }, 1) }, 2);
+            await StageDirect(op, 0, new[] { (new object?[] { 1L, "a_iter0" }, 1) }, 2, iteration: 0);
+            Assert.True(op.HasDeferredRows);
+
+            // When stageTargetInput is false, input 0 arrives on the Tier-1 direct path while inputs 1/2 have staged rows
+            MultiJoinOperator.StageEveryBatch = stageTargetInput;
+            await op.Targets[0].SendAsync(CreateMessage(new[] { (new object?[] { 1L, "a_iter5" }, 1) }, 2, iteration: 5));
+
+            var cp = new Checkpoint(0, 1, 1);
+            for (int i = 0; i < op.Targets.Length; i++)
+            {
+                await op.Targets[i].SendAsync(cp);
+            }
+
+            var actualWithIter = new Dictionary<(string row, uint iteration), long>();
+            var container = new DataValueContainer();
+            while (true)
+            {
+                var ev = await _outputBlock.ReceiveAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                if (ev is StreamMessage<StreamEventBatch> msg)
+                {
+                    try
+                    {
+                        var data = msg.Data.Data.EventBatchData;
+                        var weights = msg.Data.Data.Weights;
+                        var iters = msg.Data.Data.Iterations;
+                        for (int r = 0; r < msg.Data.Data.Count; r++)
+                        {
+                            var parts = new string[data.Columns.Count];
+                            for (int c = 0; c < data.Columns.Count; c++)
+                            {
+                                data.Columns[c].GetValueAt(r, container, default);
+                                parts[c] = container.IsNull ? "null" : container.Type == ArrowTypeId.Int64 ? container.AsLong.ToString() : container.AsString.ToString();
+                            }
+                            AddWeight(actualWithIter, (string.Join("|", parts), iters[r]), weights[r]);
+                        }
+                    }
+                    finally
+                    {
+                        msg.Data.Return();
+                    }
+                }
+                else if (ev is Checkpoint)
+                {
+                    break;
+                }
+            }
+
+            Assert.Equal(2, actualWithIter.Count);
+            Assert.True(actualWithIter.ContainsKey(("1|a_iter0|1|2|b1|2|c1", 0u)), "Expected a_iter0 with iteration 0");
+            Assert.True(actualWithIter.ContainsKey(("1|a_iter5|1|2|b1|2|c1", 5u)), "Expected a_iter5 to preserve iteration 5");
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task NonZeroIterationOnUnstagedInputFlushesOtherInputsBeforeProcessing(bool bufferTargetInput)
+        {
+            using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 1024 * 1024);
+            var op = await Start(Chain());
+
+            await StageDirect(op, 1, new[] { (new object?[] { 1L, 2L, "b1" }, 1) }, 3);
+            await StageDirect(op, 2, new[] { (new object?[] { 2L, "c1" }, 1) }, 2);
+            Assert.True(op.HasDeferredRows);
+            Assert.False(op.IsStagedActiveForTests(0));
+
+            MultiJoinOperator.StageEveryBatch = false;
+            bool prevDefer = MultiJoinOperator.DeferEveryBatch;
+            MultiJoinOperator.DeferEveryBatch = bufferTargetInput;
+            var trigger = CreateMessage(new[] { (new object?[] { 1L, "a_iter5" }, 1) }, 2, iteration: 5);
+            var actual = new Dictionary<(string row, uint iteration), long>();
+            var container = new DataValueContainer();
+            try
+            {
+                await foreach (var part in op.OnRecieve(0, trigger.Data, 0))
+                {
+                    var data = part.Data.EventBatchData;
+                    for (int r = 0; r < part.Data.Count; r++)
+                    {
+                        var parts = new string[data.Columns.Count];
+                        for (int c = 0; c < data.Columns.Count; c++)
+                        {
+                            data.Columns[c].GetValueAt(r, container, default);
+                            parts[c] = container.IsNull ? "null" : container.Type == ArrowTypeId.Int64 ? container.AsLong.ToString() : container.AsString.ToString();
+                        }
+                        AddWeight(actual, (string.Join("|", parts), part.Data.Iterations[r]), part.Data.Weights[r]);
+                    }
+                }
+            }
+            finally
+            {
+                trigger.Data.Data.Return();
+                MultiJoinOperator.DeferEveryBatch = prevDefer;
+            }
+
+            Assert.Single(actual);
+            Assert.Equal(1L, actual[("1|a_iter5|1|2|b1|2|c1", 5u)]);
+            Assert.False(op.HasDeferredRows);
+            Assert.False(op.IsStagedActiveForTests(0));
         }
 
         private static void AddWeight<TKey>(Dictionary<TKey, long> dict, TKey key, long delta) where TKey : notnull

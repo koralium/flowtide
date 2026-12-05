@@ -138,7 +138,18 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                             opt.CheckpointEvery = long.Parse(val, CultureInfo.InvariantCulture);
                             break;
                         case "--staged":
-                            opt.Staged = val.Equals("on", StringComparison.OrdinalIgnoreCase) || val.Equals("true", StringComparison.OrdinalIgnoreCase);
+                            if (val.Equals("on", StringComparison.OrdinalIgnoreCase) || val.Equals("true", StringComparison.OrdinalIgnoreCase) || val == "1")
+                            {
+                                opt.Staged = true;
+                            }
+                            else if (val.Equals("off", StringComparison.OrdinalIgnoreCase) || val.Equals("false", StringComparison.OrdinalIgnoreCase) || val == "0")
+                            {
+                                opt.Staged = false;
+                            }
+                            else
+                            {
+                                throw new ArgumentException($"Invalid --staged value '{val}', expected 'on' or 'off'.");
+                            }
                             break;
                         case "--staged-mb":
                             opt.StagedMb = int.Parse(val, CultureInfo.InvariantCulture);
@@ -159,6 +170,18 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                             throw new ArgumentException($"Unknown option: {arg}");
                     }
                 }
+                if (opt.Rows <= 0) throw new ArgumentException("--rows must be > 0.");
+                if (opt.Accounts <= 0) throw new ArgumentException("--accounts must be > 0.");
+                if (opt.Dim2 <= 0) throw new ArgumentException("--dim2 must be > 0.");
+                if (opt.CachePages <= 0) throw new ArgumentException("--cache-pages must be > 0.");
+                if (opt.PayloadBytes < 0) throw new ArgumentException("--payload-bytes must be >= 0.");
+                if (opt.BatchSize <= 0) throw new ArgumentException("--batch-size must be > 0.");
+                if (opt.WindowRows <= 0) throw new ArgumentException("--window must be > 0.");
+                if (opt.LookupUpdates < 0) throw new ArgumentException("--lookup-updates must be >= 0.");
+                if (opt.CheckpointEvery < 0) throw new ArgumentException("--checkpoint-every must be >= 0.");
+                if (opt.StagedMb < 0) throw new ArgumentException("--staged-mb must be >= 0.");
+                if (opt.MinSwapMb < 0) throw new ArgumentException("--min-swap-mb must be >= 0.");
+                if (opt.DrainPages <= 0) throw new ArgumentException("--drain-pages must be > 0.");
                 return opt;
             }
         }
@@ -923,6 +946,11 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
             string runDir = Path.Join(options.StateDirectory ?? Path.GetTempPath(), $"flowtide-{streamName}");
             Directory.CreateDirectory(runDir);
 
+            bool prevBuffering = MultiJoinOperator.StagedTreeBuffering;
+            long prevMinSwap = MultiJoinOperator.StagedTreeMinSwapBytes;
+            long prevMaxBytes = MultiJoinOperator.StagedTreeMaxBytes;
+            int prevDrainPages = MultiJoinOperator.StagedTreeDrainPages;
+
             MultiJoinOperator.StagedTreeBuffering = options.Staged;
             MultiJoinOperator.StagedTreeMinSwapBytes = (long)options.MinSwapMb * 1024L * 1024L;
             MultiJoinOperator.StagedTreeMaxBytes = (long)options.StagedMb * 1024L * 1024L;
@@ -964,7 +992,7 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                     .SetLateMaterialization(LateMaterializationMode.Off)
                     .AddConnectorManager(connectors)
                     .WithFailureListener(err => failures.Enqueue(err?.ToString() ?? "stream failure"))
-                    .SetMinimumTimeBetweenCheckpoint(TimeSpan.FromDays(1))
+                    .SetMinimumTimeBetweenCheckpoint(options.CheckpointEvery > 0 ? TimeSpan.Zero : TimeSpan.FromDays(1))
                     .WithStateOptions(new StateManagerOptions()
                     {
                         CachePageCount = options.CachePages,
@@ -1003,6 +1031,11 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                     var loadEndSnap = metrics.Snapshot(control.LoadSinkRows);
                     double loadSec = Stopwatch.GetElapsedTime(loadStartTs).TotalSeconds;
 
+                    if (control.LoadSinkRows != options.Rows)
+                    {
+                        throw new InvalidOperationException($"Expected {options.Rows:N0} joined rows in Phase 1, got {control.LoadSinkRows:N0}.");
+                    }
+                    using var proc = Process.GetCurrentProcess();
                     Console.WriteLine(new string('-', 132));
                     long totalHits = loadEndSnap.CacheHits - startSnap.CacheHits;
                     long totalMiss = loadEndSnap.CacheMisses - startSnap.CacheMisses;
@@ -1020,7 +1053,7 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                         loadEndSnap.TmpWriteMs - startSnap.TmpWriteMs,
                         totalHitPct,
                         totalMiss,
-                        Process.GetCurrentProcess().PeakWorkingSet64 / (1024.0 * 1024.0),
+                        proc.PeakWorkingSet64 / (1024.0 * 1024.0),
                         loadEndSnap.StagedInsertMs - startSnap.StagedInsertMs,
                         loadEndSnap.StagedSwaps - startSnap.StagedSwaps));
 
@@ -1074,6 +1107,10 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
             }
             finally
             {
+                MultiJoinOperator.StagedTreeBuffering = prevBuffering;
+                MultiJoinOperator.StagedTreeMinSwapBytes = prevMinSwap;
+                MultiJoinOperator.StagedTreeMaxBytes = prevMaxBytes;
+                MultiJoinOperator.StagedTreeDrainPages = prevDrainPages;
                 if (Directory.Exists(runDir))
                 {
                     try

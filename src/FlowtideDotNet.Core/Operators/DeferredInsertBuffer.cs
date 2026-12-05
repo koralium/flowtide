@@ -22,7 +22,7 @@ namespace FlowtideDotNet.Core.Operators
     internal sealed class DeferredInsertBuffer
     {
         // Density (rows per touched leaf) below this starts buffering
-        private const double EnterDensityThreshold = 4.0;
+        internal const double EnterDensityThreshold = 4.0;
 
         // Flush cap targets this density, must exceed the enter threshold
         private const double TargetDensity = 8.0;
@@ -33,10 +33,10 @@ namespace FlowtideDotNet.Core.Operators
         private const int MaxRowCap = 1_000_000;
 
         // Hard memory ceiling, flush happens regardless of row cap
-        private const long MaxPendingBytes = 16 * 1024 * 1024;
+        internal const long MaxPendingBytes = 16 * 1024 * 1024;
 
         // Smaller batches give too noisy a density signal
-        private const int MinRowsForSignal = 64;
+        internal const int MinRowsForSignal = 64;
 
         private readonly List<EventBatchWeighted> _pending = new List<EventBatchWeighted>();
         private int _pendingRows;
@@ -47,15 +47,7 @@ namespace FlowtideDotNet.Core.Operators
 
         public bool HasPending => _pending.Count > 0;
 
-        /// <summary>
-        /// True when the last TakePending flushed because the byte ceiling was reached.
-        /// </summary>
-        public bool LastFlushHitByteCeiling { get; private set; }
-
-        /// <summary>
-        /// True when flushes scatter too widely for the flat buffer and callers should escalate to a staged tree.
-        /// </summary>
-        public bool ShouldEscalate { get; private set; }
+        public long PendingBytes => _pendingBytes;
 
         /// <summary>
         /// Buffers a batch, returns true when the cap is reached.
@@ -76,7 +68,6 @@ namespace FlowtideDotNet.Core.Operators
         /// </summary>
         public EventBatchWeighted TakePending(IMemoryAllocator memoryAllocator)
         {
-            LastFlushHitByteCeiling = _pendingBytes >= MaxPendingBytes;
             EventBatchWeighted result;
             if (_pending.Count == 1)
             {
@@ -116,25 +107,16 @@ namespace FlowtideDotNet.Core.Operators
         /// <summary>
         /// Updates the latch and flush cap from an insert's leaf hits.
         /// </summary>
-        public void OnBatchApplied(int rowCount, int leafHits, long cacheMisses = 0)
+        public void OnBatchApplied(int rowCount, int leafHits)
         {
             if (rowCount < MinRowsForSignal || leafHits <= 0)
             {
-                LastFlushHitByteCeiling = false;
                 return;
             }
 
-            bool wasBuffering = Buffering;
             if (rowCount < leafHits * EnterDensityThreshold)
             {
                 Buffering = true;
-            }
-
-            // Escalate when buffered flushes miss most touched leaves or hit the byte ceiling at low density
-            bool heavyCacheMiss = wasBuffering && cacheMisses >= 1000 && cacheMisses * 2 >= leafHits;
-            if (heavyCacheMiss || (LastFlushHitByteCeiling && rowCount < leafHits * EnterDensityThreshold))
-            {
-                ShouldEscalate = true;
             }
 
             double estimatedLeaves;
@@ -153,7 +135,6 @@ namespace FlowtideDotNet.Core.Operators
             // At most one doubling per measurement
             long next = Math.Clamp(desired, _flushRowCap / 2L, _flushRowCap * 2L);
             _flushRowCap = (int)Math.Clamp(next, InitialRowCap, MaxRowCap);
-            LastFlushHitByteCeiling = false;
         }
 
         /// <summary>
@@ -162,8 +143,6 @@ namespace FlowtideDotNet.Core.Operators
         public void ExitBuffering()
         {
             Buffering = false;
-            LastFlushHitByteCeiling = false;
-            ShouldEscalate = false;
         }
 
         /// <summary>
