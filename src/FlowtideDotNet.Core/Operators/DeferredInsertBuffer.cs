@@ -22,7 +22,7 @@ namespace FlowtideDotNet.Core.Operators
     internal sealed class DeferredInsertBuffer
     {
         // Density (rows per touched leaf) below this starts buffering
-        private const double EnterDensityThreshold = 4.0;
+        internal const double EnterDensityThreshold = 4.0;
 
         // Flush cap targets this density, must exceed the enter threshold
         private const double TargetDensity = 8.0;
@@ -33,10 +33,10 @@ namespace FlowtideDotNet.Core.Operators
         private const int MaxRowCap = 1_000_000;
 
         // Hard memory ceiling, flush happens regardless of row cap
-        private const long MaxPendingBytes = 16 * 1024 * 1024;
+        internal const long MaxPendingBytes = 16 * 1024 * 1024;
 
         // Smaller batches give too noisy a density signal
-        private const int MinRowsForSignal = 64;
+        internal const int MinRowsForSignal = 64;
 
         private readonly List<EventBatchWeighted> _pending = new List<EventBatchWeighted>();
         private int _pendingRows;
@@ -46,6 +46,8 @@ namespace FlowtideDotNet.Core.Operators
         public bool Buffering { get; private set; }
 
         public bool HasPending => _pending.Count > 0;
+
+        public long PendingBytes => _pendingBytes;
 
         /// <summary>
         /// Buffers a batch, returns true when the cap is reached.

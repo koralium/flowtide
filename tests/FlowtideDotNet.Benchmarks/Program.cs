@@ -77,4 +77,9 @@ if (args.FirstOrDefault() == "--late-materialization")
     Environment.ExitCode = await FlowtideDotNet.Benchmarks.LateMaterialization.LmProgram.Run(args);
     return;
 }
+if (args.FirstOrDefault() == "--multi-join-scale")
+{
+    Environment.ExitCode = await FlowtideDotNet.Benchmarks.MultiJoin.MultiJoinScaleBench.Run(args);
+    return;
+}
 var summaries = BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run(args);
