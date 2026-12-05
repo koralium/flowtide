@@ -109,6 +109,21 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             return ba;
         }
 
+        // Links only: the caller has set the running indexes
+        public void LinkDetached(BufferSegment segment)
+        {
+            Debug.Assert(segment != null);
+            Debug.Assert(Next == null);
+            _next = segment;
+            Next = segment;
+        }
+
+        // Its place in a chain it is not linked into yet
+        public void SetRunningIndex(long runningIndex)
+        {
+            RunningIndex = runningIndex;
+        }
+
         public void SetNext(BufferSegment segment)
         {
             Debug.Assert(segment != null);

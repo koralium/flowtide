@@ -137,6 +137,10 @@ builder.Services.AddFlowtideStream("yourstream")
 > [!WARNING]
 > Temporary storage is not suitable for production. All data is deleted when the application exits.
 
+`AddTemporaryDevelopmentStorage` gives the same storage. It used to give the legacy file cache storage; it is Reservoir now, so a stream that uses it can hold [row stores](internal/latematerialization.md).
+
+A stream that is built without any persistent storage, with `StateManagerOptions.PersistentStorage` left unset, also gets temporary Reservoir storage. Its files go under `./data/temporaryState` and are removed when the stream closes.
+
 
 ### Reservoir Builder Options
 

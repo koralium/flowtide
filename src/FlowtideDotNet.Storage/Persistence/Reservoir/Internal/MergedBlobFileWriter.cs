@@ -89,16 +89,34 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             {
                 throw new InvalidOperationException("Already adding sequences");
             }
+            if (_finished)
+            {
+                throw new InvalidOperationException("Cannot add sequences after the merged file has been finished");
+            }
             _sequencesMemory = _memoryAllocator.Allocate(16 * 1024 * estimatedCount, 64);
             _addingSequences = true;
             _sequencesOffset = 0;
+            _sequencesStartPages = _pageIds.Count;
+            _sequencesStartOffset = _globalOffset;
         }
+
+        // Where a batch began, a cancelled one goes back there
+        private int _sequencesStartPages;
+        private int _sequencesStartOffset;
 
         /// <summary>
         /// Abandons an in-progress sequence batch.
         /// </summary>
         public void CancelAddingSequences()
         {
+            if (_addingSequences)
+            {
+                // Its bytes are dropped, so its pages and offsets are too
+                Truncate(_pageIds, _sequencesStartPages);
+                Truncate(_pageOffset, _sequencesStartPages);
+                Truncate(_crc32s, _sequencesStartPages);
+                _globalOffset = _sequencesStartOffset;
+            }
             _sequencesMemory?.Dispose();
             _sequencesMemory = null;
             _addingSequences = false;
@@ -161,6 +179,12 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             _addingSequences = false;
         }
 
+        // True once this file returns the blob with itself
+        internal bool Holds(BlobFileWriter blobFileWriter)
+        {
+            return _files.Contains(blobFileWriter);
+        }
+
         public void AddBlobFile(BlobFileWriter blobFileWriter)
         {
             if (_finished)
@@ -169,16 +193,27 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             }
             _finished = false;
             blobFileWriter.FinishDataOnly();
-            _files.Add(blobFileWriter);
 
-            // Link the new file's data segments to the end of the current data
+            // All that can fail comes first, before any state changes
+            BufferSegment? first = null;
+            BufferSegment? last = null;
+            // Each clone gets its place as it is made, one pass
+            long runningIndex = _end.RunningIndex + _end.Length;
             var segment = blobFileWriter.DataStartSegment;
             while (segment != null)
             {
                 var clone = segment.CloneWithoutNextNoOwnership();
-                _end.SetNext(clone);
-                endIndex = clone.End;
-                _end = clone;
+                clone.SetRunningIndex(runningIndex);
+                runningIndex += clone.Length;
+                if (last == null)
+                {
+                    first = clone;
+                }
+                else
+                {
+                    last.LinkDetached(clone);
+                }
+                last = clone;
                 if (segment.Next != null)
                 {
                     if (segment.Next is BufferSegment bufferSegment)
@@ -195,15 +230,34 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
                     segment = null;
                 }
             }
+            int pages = blobFileWriter.PageIds.Count;
+            _pageIds.EnsureCapacity(_pageIds.Count + pages);
+            _pageOffset.EnsureCapacity(_pageOffset.Count + pages);
+            _crc32s.EnsureCapacity(_crc32s.Count + pages);
+            _files.Add(blobFileWriter);
 
-            for (int i = 0; i < blobFileWriter.PageIds.Count; i++)
+            // From here nothing fails: the room is there
+            for (int i = 0; i < pages; i++)
             {
                 _pageIds.Add(blobFileWriter.PageIds[i]);
                 _pageOffset.Add(blobFileWriter.PageOffsets[i] + _globalOffset);
                 _crc32s.Add(blobFileWriter.Crc32s[i]);
             }
-
+            if (first != null)
+            {
+                _end.LinkDetached(first);
+                _end = last!;
+                endIndex = last!.End;
+            }
             _globalOffset += blobFileWriter.WrittenLength;
+        }
+
+        private static void Truncate<T>(PrimitiveList<T> list, int count) where T : unmanaged
+        {
+            if (list.Count > count)
+            {
+                list.SetLength(count);
+            }
         }
 
         public override PrimitiveList<long> PageIds => _pageIds;
@@ -218,14 +272,35 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
 
         public void Finish()
         {
+            if (_finished)
+            {
+                // A second pass would move every page offset again
+                throw new InvalidOperationException("The merged file has already been finished");
+            }
+            // Made first, so nothing allocates after the file is marked finished
+            var crc64 = new System.IO.Hashing.Crc64();
+            int offsets = _pageOffset.Count;
             if (_pageIds.Count > 0)
             {
                 // We only add offset if there is any page
                 _pageOffset.Add(_globalOffset);
             }
-            
-            _pageIdsSegment.UpdateMemory_Unsafe(_pageIds.SlicedMemory);
-            _pageOffsetsSegment.UpdateMemory_Unsafe(_pageOffset.SlicedMemory);
+
+            Memory<byte> pageIdsMemory;
+            Memory<byte> pageOffsetsMemory;
+            try
+            {
+                pageIdsMemory = _pageIds.SlicedMemory;
+                pageOffsetsMemory = _pageOffset.SlicedMemory;
+            }
+            catch
+            {
+                // Without the end offset again, a later finish starts over
+                Truncate(_pageOffset, offsets);
+                throw;
+            }
+            _pageIdsSegment.UpdateMemory_Unsafe(pageIdsMemory);
+            _pageOffsetsSegment.UpdateMemory_Unsafe(pageOffsetsMemory);
             _head.UpdateRunningIndices();
 
             var pageIdsOffset = _pageIdsSegment.RunningIndex;
@@ -268,13 +343,17 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             BinaryPrimitives.WriteInt32LittleEndian(headerData, idsAndOffsetsOffset);
             _finished = true;
 
-            RecalculateCrc64();
+            RecalculateCrc64(crc64);
         }
 
         public void RecalculateCrc64()
         {
+            RecalculateCrc64(new System.IO.Hashing.Crc64());
+        }
+
+        private void RecalculateCrc64(System.IO.Hashing.Crc64 crc64)
+        {
             // Calculate crc64 of the entire file
-            System.IO.Hashing.Crc64 crc64 = new System.IO.Hashing.Crc64();
             foreach (var segment in WrittenData)
             {
                 crc64.Append(segment.Span);

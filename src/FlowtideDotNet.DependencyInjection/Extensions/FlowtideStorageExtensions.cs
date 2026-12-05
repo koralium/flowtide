@@ -11,7 +11,6 @@
 // limitations under the License.
 
 using FlowtideDotNet.Storage;
-using FlowtideDotNet.Storage.Persistence.CacheStorage;
 using FlowtideDotNet.Storage.Persistence.Reservoir;
 using FlowtideDotNet.Storage.Persistence.Reservoir.Internal;
 using FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk;
@@ -22,17 +21,27 @@ namespace FlowtideDotNet.DependencyInjection
     public static class FlowtideStorageExtensions
     {
         /// <summary>
-        /// Add temporary development storage, use ZLib compression as default
+        /// Adds temporary Reservoir storage for development, removed when the application closes.
         /// </summary>
         /// <param name="storageBuilder"></param>
-        /// <param name="options"></param>
+        /// <param name="options">Only the directory is read, for the temporary files.</param>
         /// <returns></returns>
         public static IFlowtideStorageBuilder AddTemporaryDevelopmentStorage(this IFlowtideStorageBuilder storageBuilder, Action<FileCacheOptions>? options = null)
         {
-            FileCacheOptions fileCacheOptions = new FileCacheOptions();
-            options?.Invoke(fileCacheOptions);
-            storageBuilder.SetPersistentStorage(new FileCachePersistentStorage(fileCacheOptions));
-            storageBuilder.ZstdPageCompression();
+            string? directory = null;
+            if (options != null)
+            {
+                FileCacheOptions fileCacheOptions = new FileCacheOptions();
+                string unset = fileCacheOptions.DirectoryPath;
+                options.Invoke(fileCacheOptions);
+                if (fileCacheOptions.DirectoryPath != unset)
+                {
+                    // Only a directory the caller chose replaces the default
+                    directory = fileCacheOptions.DirectoryPath;
+                }
+            }
+            // Reservoir, so the stream can hold row stores
+            storageBuilder.AddTemporaryStorage(directory);
             return storageBuilder;
         }
 
@@ -82,7 +91,7 @@ namespace FlowtideDotNet.DependencyInjection
         {
             ReservoirBuilder reservoirBuilder = new ReservoirBuilder();
 
-            if (directory == null)
+            if (string.IsNullOrWhiteSpace(directory))
             {
                 directory = Path.Combine(Path.GetTempPath(), "flowtide-state");
             }

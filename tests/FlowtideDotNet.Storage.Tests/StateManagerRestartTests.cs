@@ -224,7 +224,7 @@ namespace FlowtideDotNet.Storage.Tests
         }
 
         [Fact]
-        public async Task EveryRecoveryOnTheDefaultStorageStartsFromEmptyAndKeepsTheClientsUsable()
+        public async Task EveryRecoveryOnTheDefaultStorageRestoresItsLastCheckpointAndKeepsTheClientsUsable()
         {
             using var stateManager = new StateManagerSync<object>(new StateManagerOptions()
             {
@@ -239,9 +239,9 @@ namespace FlowtideDotNet.Storage.Tests
                 var tree = await CreateTree(stateManager.GetOrCreateClient("node1"), "tree");
                 if (epoch > 1)
                 {
-                    // The file cache overwrites pages in place, it cannot hand back a checkpoint.
+                    // The temporary Reservoir hands back its last checkpoint while it lives.
                     var (previousFound, _) = await tree.GetValue(epoch - 1);
-                    Assert.False(previousFound, $"Recovery {epoch - 1} kept the pages of the epoch before it");
+                    Assert.True(previousFound, $"Recovery {epoch - 1} lost the pages of the epoch before it");
                 }
                 await tree.Upsert(epoch, epoch);
                 await tree.Commit();
@@ -252,7 +252,7 @@ namespace FlowtideDotNet.Storage.Tests
 
                 // A failure recovery initializes again without a dispose, the clients keep their sessions.
                 await stateManager.InitializeAsync();
-                Assert.Equal(0, stateManager.LastCompletedCheckpointVersion);
+                Assert.Equal(epoch, stateManager.LastCompletedCheckpointVersion);
             }
         }
     }

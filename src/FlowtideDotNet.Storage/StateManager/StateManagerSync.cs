@@ -84,6 +84,9 @@ namespace FlowtideDotNet.Storage.StateManager
         readonly Dictionary<string, IStateManagerClient> _clients = new Dictionary<string, IStateManagerClient>();
         private readonly Dictionary<string, StateClient> _stateClients = new Dictionary<string, StateClient>();
         private Task? m_pendingDisposals;
+        // Where a stream without a storage keeps its temporary state
+        internal const string DefaultStorageDirectory = "./data/temporaryState";
+
         private IPersistentStorage? m_persistentStorage;
 
         /// <summary>
@@ -221,9 +224,10 @@ namespace FlowtideDotNet.Storage.StateManager
             }
             else if (options.PersistentStorage == null)
             {
-                m_persistentStorage = new FileCachePersistentStorage(new FileCacheOptions()
+                // Without a storage the state is temporary, kept by Reservoir
+                m_persistentStorage = new ReservoirPersistentStorage(new Persistence.Reservoir.ReservoirStorageOptions()
                 {
-                    DirectoryPath = "./data/fileCachePersistence"
+                    FileProvider = new Persistence.Reservoir.TemporaryDisk.TemporaryDiskProvider(DefaultStorageDirectory)
                 });
                 m_ownsPersistentStorage = true;
             }
@@ -746,8 +750,8 @@ namespace FlowtideDotNet.Storage.StateManager
                 m_cacheTable.ClearAndReturnRents();
                 await m_persistentStorage.InitializeAsync(new StorageInitializationMetadata(streamName, m_loggerFactory, _streamMemoryManager, streamVersionInformation)).ConfigureAwait(false);
 
-                // The file cache keeps no pages across a restore, it starts from empty instead of failing.
-                var startsEmptyWithoutMetadata = m_persistentStorage is FileCachePersistentStorage;
+                // A storage that keeps nothing once closed starts from empty.
+                var startsEmptyWithoutMetadata = m_persistentStorage is FileCachePersistentStorage || m_persistentStorage is ReservoirPersistentStorage { IsTemporary: true };
                 long restoreVersion = checkpointVersion ?? 0;
                 bool restore = restoreVersion > 0;
                 if (!checkpointVersion.HasValue)

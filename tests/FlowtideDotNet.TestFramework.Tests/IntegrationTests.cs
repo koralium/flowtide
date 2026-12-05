@@ -116,7 +116,7 @@ namespace FlowtideDotNet.TestFramework.Tests
         [Fact]
         public async Task DataHubEndpointServesStreamLineage()
         {
-            // Own directory, the shared default path stays locked.
+            // Own directory, apart from the other tests' storage.
             using var factory = _factory.WithWebHostBuilder(b =>
             {
                 b.ConfigureTestServices(services =>

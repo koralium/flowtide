@@ -136,13 +136,11 @@ public class StateManagerRestoreTests
         Assert.False(manager.Initialized);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task FileCacheRecoveryStartsEmpty(bool suppliedStorage)
+    [Fact]
+    public async Task FileCacheRecoveryStartsEmpty()
     {
-        var name = $"restore-filecache-{suppliedStorage}";
-        using var storage = suppliedStorage ? new FileCachePersistentStorage(new FileCacheOptions { DirectoryPath = $"./data/{name}/persist" }) : null;
+        var name = "restore-filecache";
+        using var storage = new FileCachePersistentStorage(new FileCacheOptions { DirectoryPath = $"./data/{name}/persist" });
         using var manager = new StateManagerSync<string>(new StateManagerOptions
         {
             CachePageCount = 1000,

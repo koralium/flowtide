@@ -81,8 +81,10 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             {
                 // Send non full file to persistent storage, this allows for writing multiple files in a checkpoint
                 // and then merging them together before writing to disk
-                await _persistentStorage.AddNonCompletedBlobFile(_fileWriter);
+                // Given away first: the storage owns it however the call ends
+                var handed = _fileWriter;
                 SetupFileWriter();
+                await _persistentStorage.AddNonCompletedBlobFile(handed);
             }
             lock (_lock)
             {

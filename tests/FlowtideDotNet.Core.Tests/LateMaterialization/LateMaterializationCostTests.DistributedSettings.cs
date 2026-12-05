@@ -38,7 +38,7 @@ public partial class LateMaterializationCostTests
                 connectors.AddSink(new RunnableSinks());
                 return connectors;
             })
-            .WithStateOptionsFactory((_, _) => new StateManagerOptions())
+            .WithStateOptionsFactory((_, _) => NotReservoir())
             .ConfigureSubstream((_, child) => childBuilder = child)
             .Build();
 

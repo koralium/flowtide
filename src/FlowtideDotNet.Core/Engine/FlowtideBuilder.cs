@@ -52,8 +52,8 @@ namespace FlowtideDotNet.Core.Engine
         // Read at build, the options may change until then
         private StateManagerOptions? _stateManagerOptions;
         private int _cachePageCount => _stateManagerOptions?.CachePageCount ?? new StateManagerOptions().CachePageCount;
-        // Without options the stream's storage is the file cache
-        private bool _storageHoldsRowStores => _stateManagerOptions?.PersistentStorage is global::FlowtideDotNet.Storage.Persistence.Reservoir.Internal.ReservoirPersistentStorage;
+        // Without a storage the stream gets a temporary Reservoir
+        private bool _storageHoldsRowStores => _stateManagerOptions?.PersistentStorage is null or global::FlowtideDotNet.Storage.Persistence.Reservoir.Internal.ReservoirPersistentStorage;
         // False when the plan could not be serialized
         private bool _planSerializes = true;
 
