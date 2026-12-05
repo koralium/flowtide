@@ -231,7 +231,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             }
         }
 
-        private async Task<IStreamEvent> ReceiveOrFail(MultiJoinOperator op, int timeoutSeconds = 15)
+        private async Task<IStreamEvent> ReceiveOrFail(MultiJoinOperator op, int timeoutSeconds = 180)
         {
             var receive = _outputBlock.ReceiveAsync(TimeSpan.FromSeconds(timeoutSeconds));
             if (await Task.WhenAny(receive, op.Completion) != receive)

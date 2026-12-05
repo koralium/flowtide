@@ -114,13 +114,13 @@ public partial class LateMaterializationCostTests
     }
 
     [Fact]
-    public void AutoOnTheDefaultStorageIsRefusedWhenItGetsStores()
+    public void AutoOnTheFileCacheStorageIsRefusedWhenItGetsStores()
     {
         var builder = RunnableBuilder(Write(FourJoins(new NormalizationRelation()
         {
             Input = Wide("fact", 8),
             KeyIndex = [0]
-        }), 13), LateMaterializationMode.Auto).WithStateOptions(new StateManagerOptions());
+        }), 13), LateMaterializationMode.Auto).WithStateOptions(NotReservoir());
 
         var refused = Assert.Throws<InvalidOperationException>(() => builder.Build());
         Assert.Contains("they need Reservoir storage", refused.Message);

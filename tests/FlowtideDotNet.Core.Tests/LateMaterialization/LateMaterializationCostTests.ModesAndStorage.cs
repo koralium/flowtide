@@ -14,6 +14,8 @@ using FlowtideDotNet.Core.Connectors;
 using FlowtideDotNet.Core.Engine;
 using FlowtideDotNet.Core.Engine.LateMaterialization;
 using FlowtideDotNet.Core.Optimizer;
+using FlowtideDotNet.Storage;
+using FlowtideDotNet.Storage.Persistence.CacheStorage;
 using FlowtideDotNet.Storage.Persistence.Reservoir;
 using FlowtideDotNet.Storage.Persistence.Reservoir.Internal;
 using FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk;
@@ -28,6 +30,15 @@ public partial class LateMaterializationCostTests
 {
     private static Plan WideFourJoins() => Write(FourJoins(Wide("fact", 8)), 13);
 
+    // State options with a storage that cannot hold row stores
+    private static StateManagerOptions NotReservoir()
+    {
+        return new StateManagerOptions()
+        {
+            PersistentStorage = new FileCachePersistentStorage(new FileCacheOptions() { DirectoryPath = $"./data/notReservoir/{Guid.NewGuid():N}" })
+        };
+    }
+
     [Theory]
     [InlineData(LateMaterializationMode.Off, false)]
     [InlineData(LateMaterializationMode.Placebo, false)]
@@ -38,7 +49,7 @@ public partial class LateMaterializationCostTests
         using var storage = new ReservoirPersistentStorage(new ReservoirStorageOptions() { FileProvider = new MemoryFileProvider() });
         var options = smallReservoirCache
             ? new StateManagerOptions() { PersistentStorage = storage, CachePageCount = 40, MinCachePageCount = 40 }
-            : new StateManagerOptions();
+            : NotReservoir();
         var plan = WideFourJoins();
         string before = SubstraitSerializer.SerializeToJson(plan);
         var builder = RunnableBuilder(plan, mode).WithStateOptions(options);
@@ -62,7 +73,7 @@ public partial class LateMaterializationCostTests
     public void ForceOnOnAStorageThatIsNotReservoirIsRefused()
     {
         var plan = WideFourJoins();
-        var builder = RunnableBuilder(plan, LateMaterializationMode.ForceOn).WithStateOptions(new StateManagerOptions());
+        var builder = RunnableBuilder(plan, LateMaterializationMode.ForceOn).WithStateOptions(NotReservoir());
 
         var refused = Assert.Throws<InvalidOperationException>(() => builder.Build());
         Assert.Contains("they need Reservoir storage", refused.Message);
@@ -78,7 +89,7 @@ public partial class LateMaterializationCostTests
         var builder = new FlowtideBuilder("lookup-first-" + Guid.NewGuid().ToString("N"))
             .AddPlan(WideFourJoins(), false)
             .AddConnectorManager(connectors)
-            .WithStateOptions(new StateManagerOptions());
+            .WithStateOptions(NotReservoir());
 
         // The decision comes before the storage is looked at
         Assert.Throws<RowStoreKeyLookupException>(() => builder.Build());
@@ -157,5 +168,17 @@ public partial class LateMaterializationCostTests
 
         Assert.Throws<ArgumentOutOfRangeException>(() => settings.LateMaterialization = (LateMaterializationMode)17);
         Assert.Equal(LateMaterializationMode.Auto, settings.LateMaterialization);
+    }
+
+    [Fact]
+    public async Task AStreamWithoutAStorageGetsATemporaryReservoirThatHoldsItsStores()
+    {
+        var plan = WideFourJoins();
+        var builder = RunnableBuilder(plan, LateMaterializationMode.Auto).WithStateOptions(new StateManagerOptions());
+
+        await using var stream = builder.Build();
+
+        Assert.Equal(1, builder.LateMaterializationReport!.Admitted);
+        Assert.True(RowStoreHostCollector.UsesRowStores(plan.Relations));
     }
 }

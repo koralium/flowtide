@@ -609,7 +609,8 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
         {
             if (_writeTasks != null)
             {
-                _channel.Writer.Complete();
+                // Already completed when a write failed, the wait gives that failure
+                _channel.Writer.TryComplete();
                 await Task.WhenAll(_writeTasks);
             }
 
@@ -776,7 +777,8 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
 
             if (_writeTasks != null)
             {
-                _channel.Writer.Complete();
+                // Already completed when a write failed, the wait gives that failure
+                _channel.Writer.TryComplete();
                 await Task.WhenAll(_writeTasks);
             }
 
@@ -1003,6 +1005,8 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
 
             // Create the page sizes
             var pageSizes = new PrimitiveList<int>(_memoryAllocator);
+            _bundleFileIds = fileIds;
+            _bundlePageSizes = pageSizes;
             for (int i = 0; i < mergedFile.PageIds.Count; i++)
             {
                 var offset = mergedFile.PageOffsets[i];
@@ -1090,6 +1094,8 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             // tell done writing to in flight buffers can be cleared
             mergedFile.DoneWriting();
             bundle.Return(); // Return the file when we are done
+            _bundleFileIds = null;
+            _bundlePageSizes = null;
             fileIds.Dispose();
             pageSizes.Dispose();
         }
@@ -1182,7 +1188,30 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             }
         }
 
+        // Held by a bundle checkpoint, released when its write fails
+        private PrimitiveList<ulong>? _bundleFileIds;
+        private PrimitiveList<int>? _bundlePageSizes;
+
+        // What the write loop holds, released when a write fails
+        private PagesFile? _writingFile;
+        private PrimitiveList<ulong>? _writingFileIds;
+        private PrimitiveList<int>? _writingPageSizes;
+
         private async Task WriteLoop()
+        {
+            try
+            {
+                await WriteFiles();
+            }
+            catch (Exception e)
+            {
+                // No writer is left: a producer must fail, not wait
+                _channel.Writer.TryComplete(e);
+                throw;
+            }
+        }
+
+        private async Task WriteFiles()
         {
             Debug.Assert(_cancellationTokenSource != null);
             while (!_cancellationTokenSource.Token.IsCancellationRequested)
@@ -1197,12 +1226,16 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
                     continue;
                 }
 
+                // Held from the dequeue on, so a failure below returns it
+                _writingFile = file;
                 ulong fileId = GetNextFileId();
 
                 var fileIds = new PrimitiveList<ulong>(_memoryAllocator);
+                _writingFileIds = fileIds;
                 fileIds.InsertStaticRange(0, fileId, file.PageIds.Count);
 
                 var pageSizes = new PrimitiveList<int>(_memoryAllocator);
+                _writingPageSizes = pageSizes;
                 for (int i = 0; i < file.PageIds.Count; i++)
                 {
                     var offset = file.PageOffsets[i];
@@ -1265,6 +1298,10 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
                 }
 
                 file.DoneWriting();
+                // Cleared before the release, so nothing is released twice
+                _writingFile = null;
+                _writingFileIds = null;
+                _writingPageSizes = null;
                 file.Return();
                 fileIds.Dispose();
                 pageSizes.Dispose();
@@ -1311,7 +1348,30 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
 
                 if (_writeTasks != null)
                 {
-                    await Task.WhenAll(_writeTasks);
+                    try
+                    {
+                        await Task.WhenAll(_writeTasks);
+                    }
+                    catch (Exception)
+                    {
+                        // The checkpoint that waited got the failure, the teardown goes on
+                    }
+                }
+
+                // Kept to here, reads find their pages in them until then
+                _writingFile?.Return();
+                _writingFileIds?.Dispose();
+                _writingPageSizes?.Dispose();
+                _writingFile = null;
+                _writingFileIds = null;
+                _writingPageSizes = null;
+                _bundleFileIds?.Dispose();
+                _bundlePageSizes?.Dispose();
+                _bundleFileIds = null;
+                _bundlePageSizes = null;
+                while (_channel.Reader.TryRead(out var queued))
+                {
+                    queued.Return();
                 }
 
                 _newCheckpoint.Dispose();

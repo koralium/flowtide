@@ -151,8 +151,9 @@ public class AutoCacheShareTests
 
             var error = Record.Exception(() => builder.Build());
 
-            if (kind == "reservoir")
+            if (kind != "file")
             {
+                // No storage set is a temporary Reservoir.
                 // The test sources cannot be created, the build got that far
                 Assert.IsType<NotSupportedException>(error);
             }

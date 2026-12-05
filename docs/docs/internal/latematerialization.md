@@ -44,7 +44,7 @@ The runs with a small cache had a cache of 2,000 pages. For the query whose sour
 ## What it needs
 
 - The column store, which is on by default.
-- Reservoir storage. A stream that gets row stores on another state storage fails when it is built, with a message that says so. Use Reservoir storage or turn late materialization off.
+- Reservoir storage, which is also what a stream gets when no storage is set and what the temporary development storage is. A stream that gets row stores on another state storage fails when it is built, with a message that says so. Use Reservoir storage or turn late materialization off.
 - Enough cache. A row store holds two pages and a write queue, and every place that reads values back holds one page per store it reads from. The cache must hold 20 times three pages per store plus one per reader, which is 400 pages for five stores and five readers. With a smaller cache the stream fails when it is built, and the message gives the `CachePageCount` it needs.
 
 Where the stores go is decided from the query, the settings below and the connectors' key columns. The cache size and the other state options do not change it, so changing them never changes the plan or its version.

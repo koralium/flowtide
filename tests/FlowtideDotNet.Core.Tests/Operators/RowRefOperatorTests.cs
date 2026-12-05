@@ -127,6 +127,8 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 var received = await receive;
                 if (received is ICheckpointEvent)
                 {
+                    // As a stream does after a barrier
+                    await SaveCheckpoint();
                     rows.Sort(StringComparer.Ordinal);
                     return rows;
                 }

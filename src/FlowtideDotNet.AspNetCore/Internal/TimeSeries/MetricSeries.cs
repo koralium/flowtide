@@ -58,6 +58,11 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
             {
                 MinCachePageCount = 0,
                 CachePageCount = 1000,
+                // Never checkpointed: the file cache store, as before
+                PersistentStorage = new FlowtideDotNet.Storage.Persistence.CacheStorage.FileCachePersistentStorage(new FlowtideDotNet.Storage.FileCacheOptions()
+                {
+                    DirectoryPath = "./data/fileCachePersistence"
+                })
             }, NullLoggerFactory.Instance, new System.Diagnostics.Metrics.Meter(string.Empty), string.Empty, GlobalMemoryManager.Instance);
 
             await _stateManager.InitializeAsync();

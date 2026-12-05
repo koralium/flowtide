@@ -236,6 +236,7 @@ public class AutoDeclineTests
                 .AddConnectorManager(connectors)
                 .WithStateOptions(new StateManagerOptions
                 {
+                    PersistentStorage = new FlowtideDotNet.Storage.Persistence.CacheStorage.FileCachePersistentStorage(new FlowtideDotNet.Storage.FileCacheOptions { DirectoryPath = Path.Combine(tempDir, "persistent") }),
                     TemporaryStorageOptions = new FlowtideDotNet.Storage.FileCacheOptions { DirectoryPath = tempDir }
                 });
 
@@ -299,6 +300,34 @@ public class AutoDeclineTests
                 Directory.Delete(cacheDir, true);
             }
         }
+    }
+
+    [Fact]
+    public async Task AutoPlacesStoresOnAStreamWithoutAStorageAndTheStreamRuns()
+    {
+        var done = new TaskCompletionSource<List<string>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failed = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connectors = new ConnectorManager();
+        connectors.AddSource(new KeyedSourceFactory(false));
+        connectors.AddSink(new CollectSinkFactory([0], done));
+        var plan = WideNormalizedFourJoins();
+        var builder = new FlowtideBuilder("auto-no-storage-" + Guid.NewGuid().ToString("N"))
+            .AddPlan(plan, false)
+            .AddConnectorManager(connectors)
+            .WithFailureListener(ex => { if (ex != null) failed.TrySetResult(ex); })
+            .WithStateOptions(new StateManagerOptions());
+
+        await using var stream = builder.Build();
+        Assert.True(builder.LateMaterializationReport!.Admitted > 0);
+        Assert.True(RowStoreHostCollector.UsesRowStores(plan.Relations));
+
+        await stream.StartAsync();
+        var finished = await Task.WhenAny(done.Task, failed.Task).WaitAsync(TimeSpan.FromSeconds(30));
+        if (finished == failed.Task)
+        {
+            throw await failed.Task;
+        }
+        Assert.Equal(256, (await done.Task).Count);
     }
 
     [Fact]

@@ -409,7 +409,7 @@ namespace FlowtideDotNet.Base.Engine
             }
             if (_requiresDistributedCheckpointRecovery && _stateManagerOptions.PersistentStorage?.SupportsDistributedCheckpoints != true)
             {
-                throw new NotSupportedException("Distributed substreams require storage with durable checkpoint recovery. Configure Reservoir with a file provider that supports file listing; legacy storage and non-listing Reservoir providers are not supported.");
+                throw new NotSupportedException("Distributed substreams require storage with durable checkpoint recovery. Configure Reservoir with a file provider that supports file listing; legacy storage, a stream without a storage and non-listing Reservoir providers are not supported.");
             }
             if (_stateHandler == null)
             {

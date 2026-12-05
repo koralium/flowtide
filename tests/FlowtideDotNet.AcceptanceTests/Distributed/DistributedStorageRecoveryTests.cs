@@ -41,7 +41,7 @@ public class DistributedStorageRecoveryTests
         var builder = new FlowtideBuilder(name).AddPlan(plan.GetPlan(), false);
         if (storage == null)
         {
-            // Legacy storage is the subject, it holds no row store
+            // No storage set is the subject: temporary, it recovers no checkpoint
             builder.SetOptimizerSettings(new Core.Optimizer.PlanOptimizerSettings() { LateMaterialization = LateMaterializationMode.Off });
         }
         else

@@ -4007,9 +4007,12 @@ namespace FlowtideDotNet.Storage.Tests
             }, NullLoggerFactory.Instance, new System.Diagnostics.Metrics.Meter("bgcommit_ownedstorage"), "bgcommit_ownedstorage", GlobalMemoryManager.Instance);
             await manager.InitializeAsync();
             await manager.CacheTable.StopCleanupTask();
-            var storage = (FileCachePersistentStorage)typeof(StateManagerSync).GetField("m_persistentStorage", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(manager)!;
-            var disposedField = storage.m_fileCache.GetType().GetField("disposedValue", BindingFlags.Instance | BindingFlags.NonPublic)!;
-            bool StorageDisposed() => (bool)disposedField.GetValue(storage.m_fileCache)!;
+            var storage = (FlowtideDotNet.Storage.Persistence.Reservoir.Internal.ReservoirPersistentStorage)typeof(StateManagerSync).GetField("m_persistentStorage", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(manager)!;
+            var provider = typeof(FlowtideDotNet.Storage.Persistence.Reservoir.Internal.ReservoirPersistentStorage).GetField("_fileProvider", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(storage)!;
+            var temporary = provider as FlowtideDotNet.Storage.Persistence.Reservoir.TemporaryDisk.TemporaryDiskProvider
+                ?? (FlowtideDotNet.Storage.Persistence.Reservoir.TemporaryDisk.TemporaryDiskProvider)provider.GetType().GetField("_internalProvider", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(provider)!;
+            // A disposed temporary storage has removed its folder
+            bool StorageDisposed() => !Directory.Exists(temporary.RootDirectory);
 
             var client = await manager.CreateClientAsync<TestPage, TestMetadata>(
                 "bgcommit_ownedstorage",

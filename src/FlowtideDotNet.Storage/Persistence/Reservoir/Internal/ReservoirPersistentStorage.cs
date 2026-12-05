@@ -65,6 +65,9 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
 
         public bool SupportsDistributedCheckpoints => _fileProvider.SupportsFileListing;
 
+        // True when the files are gone once the storage is closed
+        internal bool IsTemporary { get; }
+
         public ReservoirPersistentStorage(ReservoirBuilder reservoirBuilder)
             : this(reservoirBuilder.Build())
         {
@@ -78,6 +81,7 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
                 throw new ArgumentNullException(nameof(blobStorageOptions.FileProvider), "FileProvider must be provided in BlobStorageOptions.");
             }
             this._fileProvider = blobStorageOptions.FileProvider;
+            IsTemporary = blobStorageOptions.FileProvider is TemporaryDisk.TemporaryDiskProvider;
             _loggerFactory = NullLoggerFactory.Instance;
 
             // If the user provided a cache provider, we add the local cache provider
@@ -133,25 +137,115 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             Debug.Assert(_mergedBlobFileWriter != null, "Merged blob file writer must be initialized before adding blob files");
             Debug.Assert(_memoryAllocator != null, "Memory allocator must be initialized before adding blob files");
 
-            if (Volatile.Read(ref _takingCheckpoint))
-            {
-                throw new InvalidOperationException("Cannot add blob file while taking checkpoint. This is to ensure that all data that is added during checkpointing is included in the checkpoint");
-            }
-
             await _mergedBlobLock.WaitAsync();
-            _mergedBlobFileWriter.AddBlobFile(blobFileWriter);
-
-            if (_mergedBlobFileWriter.WrittenData.Length >= _maxFileSize)
+            try
             {
-                // Finish the file writer, this adds the page ids and offsets
-                _mergedBlobFileWriter.Finish();
+                // Under the lock: no checkpoint scope runs between check and merge
+                if (Volatile.Read(ref _takingCheckpoint))
+                {
+                    // The session gave it away, it is kept for its reads
+                    Reject(blobFileWriter);
+                    throw new InvalidOperationException("Cannot add blob file while taking checkpoint. This is to ensure that all data that is added during checkpointing is included in the checkpoint");
+                }
+                try
+                {
+                    _mergedBlobFileWriter.AddBlobFile(blobFileWriter);
+                }
+                catch
+                {
+                    // One owner: the merged file may have taken it already
+                    if (!_mergedBlobFileWriter.Holds(blobFileWriter))
+                    {
+                        Reject(blobFileWriter);
+                    }
+                    throw;
+                }
 
-                // Send the file to checkpoint handler
-                Interlocked.Increment(ref _numberOfWrittenFiles);
-                await _checkpointHandler.EnqueueFileAsync(_mergedBlobFileWriter);
-                _mergedBlobFileWriter = new MergedBlobFileWriter(_memoryPool, _memoryAllocator);
+                if (_mergedBlobFileWriter.WrittenData.Length >= _maxFileSize)
+                {
+                    // Finish the file writer, this adds the page ids and offsets
+                    var full = RollMergedFile();
+
+                    // Send the file to checkpoint handler
+                    Interlocked.Increment(ref _numberOfWrittenFiles);
+                    await Enqueue(full);
+                }
             }
-            _mergedBlobLock.Release();
+            finally
+            {
+                // A rejected file must not hold up the next commit
+                _mergedBlobLock.Release();
+            }
+        }
+
+        // Files the write queue refused, readable until the storage lets go
+        private readonly List<PagesFile> _rejectedFiles = new List<PagesFile>();
+
+        private async Task Enqueue(PagesFile file)
+        {
+            try
+            {
+                await _checkpointHandler!.EnqueueFileAsync(file);
+            }
+            catch
+            {
+                Reject(file);
+                throw;
+            }
+        }
+
+        // Swaps in an empty merged file and finishes the full one
+        private MergedBlobFileWriter RollMergedFile()
+        {
+            Debug.Assert(_mergedBlobFileWriter != null);
+            Debug.Assert(_memoryAllocator != null);
+            // Made first: a finished file never stays in place
+            var next = new MergedBlobFileWriter(_memoryPool, _memoryAllocator);
+            var full = _mergedBlobFileWriter;
+            try
+            {
+                full.Finish();
+            }
+            catch
+            {
+                // Stays in place with its pages, the next roll tries again
+                next.Return();
+                throw;
+            }
+            _mergedBlobFileWriter = next;
+            return full;
+        }
+
+        // Its sender gave it up: readable until the storage lets go
+        private void Reject(PagesFile file)
+        {
+            lock (_rejectedFiles)
+            {
+                if (!_disposed)
+                {
+                    _rejectedFiles.Add(file);
+                    return;
+                }
+            }
+            // The storage is closed, nothing reads it any more
+            file.Return();
+        }
+
+        private bool _disposed;
+
+        private void ReturnRejectedFiles(bool closing)
+        {
+            PagesFile[] rejected;
+            lock (_rejectedFiles)
+            {
+                _disposed = closing;
+                rejected = _rejectedFiles.ToArray();
+                _rejectedFiles.Clear();
+            }
+            foreach (var file in rejected)
+            {
+                file.Return();
+            }
         }
 
         internal async Task AddCompleteBlobFile(BlobFileWriter blobFileWriter)
@@ -163,7 +257,7 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             try
             {
                 Interlocked.Increment(ref _numberOfWrittenFiles);
-                await _checkpointHandler.EnqueueFileAsync(blobFileWriter);
+                await Enqueue(blobFileWriter);
             }
             finally
             {
@@ -318,12 +412,11 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             // After the read is completed, so no file is held
             if (_mergedBlobFileWriter.FileSize >= _maxFileSize)
             {
-                _mergedBlobFileWriter.Finish();
+                var full = RollMergedFile();
 
                 // Send the file to checkpoint handler
                 Interlocked.Increment(ref _numberOfWrittenFiles);
-                await _checkpointHandler.EnqueueFileAsync(_mergedBlobFileWriter);
-                _mergedBlobFileWriter = new MergedBlobFileWriter(_memoryPool, _memoryAllocator);
+                await Enqueue(full);
             }
         }
 
@@ -359,6 +452,8 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             Volatile.Write(ref _takingCheckpoint, true);
             try
             {
+                // The finished file of a bundle checkpoint, no commit adds meanwhile
+                MergedBlobFileWriter? bundle = null;
                 // If there is any data in the merged blob file writer, we need to finish it and send it to the checkpoint handler
                 await _mergedBlobLock.WaitAsync();
                 try
@@ -367,14 +462,17 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
                     await CompactFiles();
                     if (_mergedBlobFileWriter.PageIds.Count > 0)
                     {
-                        _mergedBlobFileWriter.Finish();
+                        var full = RollMergedFile();
                         // Send the file to checkpoint handler
                         if (Volatile.Read(ref _numberOfWrittenFiles) > 0)
                         {
                             // If we already sent files, send another one since we will do a "big" checkpoint
                             // If not we will do a bundle checkpoint to do a single write to the storage
-                            await _checkpointHandler.EnqueueFileAsync(_mergedBlobFileWriter);
-                            _mergedBlobFileWriter = new MergedBlobFileWriter(_memoryPool, _memoryAllocator);
+                            await Enqueue(full);
+                        }
+                        else
+                        {
+                            bundle = full;
                         }
                     }
                 }
@@ -389,11 +487,19 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
                     await _mergedBlobLock.WaitAsync();
                     try
                     {
-                        if (_mergedBlobFileWriter.PageIds.Count > 0)
+                        if (bundle != null)
                         {
-                            var file = _mergedBlobFileWriter;
-                            _mergedBlobFileWriter = new MergedBlobFileWriter(_memoryPool, _memoryAllocator);
-                            await _checkpointHandler.FinishCheckpoint(file);
+                            var file = bundle;
+                            try
+                            {
+                                await _checkpointHandler.FinishCheckpoint(file);
+                            }
+                            catch
+                            {
+                                // Returned with the storage, a second return of it does nothing
+                                Reject(file);
+                                throw;
+                            }
                             finishedCheckpoint = true;
                         }
                     }
@@ -653,34 +759,43 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
 
         public void Dispose()
         {
-            if (_mergedBlobFileWriter != null)
+            try
             {
-                _mergedBlobFileWriter.Return(); // Return file, will dispose when counter is 0, might be others dependent on the file still
-            }
+                if (_mergedBlobFileWriter != null)
+                {
+                    _mergedBlobFileWriter.Return(); // Return file, will dispose when counter is 0, might be others dependent on the file still
+                }
             
-            if (_checkpointHandler != null)
-            {
-                _checkpointHandler.Dispose();
-            }
-            if (_adminSession != null)
-            {
-                _adminSession.Dispose();
-            }
+                if (_checkpointHandler != null)
+                {
+                    _checkpointHandler.Dispose();
+                }
+                if (_adminSession != null)
+                {
+                    _adminSession.Dispose();
+                }
             
-            // Copied out, a session deregisters itself while it disposes.
-            ReservoirPersistentSession[] sessions;
-            lock (_sessionsLock)
-            {
-                sessions = _sessions.ToArray();
-            }
-            foreach (var session in sessions)
-            {
-                session.Dispose();
-            }
+                // Copied out, a session deregisters itself while it disposes.
+                ReservoirPersistentSession[] sessions;
+                lock (_sessionsLock)
+                {
+                    sessions = _sessions.ToArray();
+                }
+                foreach (var session in sessions)
+                {
+                    session.Dispose();
+                }
 
-            _temporaryPageLocations.Clear();
-
-            _fileProvider.Dispose();
+                _temporaryPageLocations.Clear();
+            }
+            finally
+            {
+                ReturnRejectedFiles(closing: true);
+                // Also after a failure above: the files and metrics must go
+                _fileProvider.Dispose();
+                _meter?.Dispose();
+                _meter = null;
+            }
         }
 
         private async Task<ReservoirStreamsMetadata> ReadMetadata(string streamName, CancellationToken cancellationToken)
@@ -737,7 +852,8 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
         public async Task InitializeAsync(StorageInitializationMetadata metadata)
         {
             _loggerFactory = metadata.LoggerFactory;
-            _meter = new Meter($"flowtide.{metadata.StreamName}.storage");
+            // Kept across restores, the provider's metrics hold on to it
+            _meter ??= new Meter($"flowtide.{metadata.StreamName}.storage");
 
             if (_memoryAllocator == null)
             {
@@ -778,6 +894,10 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             }
             
 
+            // No read reaches them once the locations are cleared below
+            ReturnRejectedFiles(closing: false);
+            // The one before holds pooled buffers
+            _adminSession?.Dispose();
             _adminSession = new ReservoirPersistentSession(this, _memoryAllocator, _maxFileSize);
             _temporaryPageLocations.Clear();
 

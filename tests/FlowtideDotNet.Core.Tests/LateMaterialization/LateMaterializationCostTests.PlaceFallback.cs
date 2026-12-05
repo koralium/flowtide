@@ -16,7 +16,7 @@ public partial class LateMaterializationCostTests
     {
         var (plan, _) = JoinedLookup(true);
         await using var stream = RunnableBuilder(plan, mode)
-            .WithStateOptions(new StateManagerOptions()).Build();
+            .WithStateOptions(NotReservoir()).Build();
         Assert.False(RowStoreHostCollector.UsesRowStores(plan.Relations));
         // The place itself is taken out, not left without a store
         Assert.False(RowStorePlaces.Any(plan.Relations));
@@ -26,7 +26,7 @@ public partial class LateMaterializationCostTests
     public void AMarkedViewWithUnsupportedStorageIsRefusedWhenBuilt()
     {
         var (plan, _) = JoinedLookup(true);
-        var builder = RunnableBuilder(plan, LateMaterializationMode.Auto).WithStateOptions(new StateManagerOptions());
+        var builder = RunnableBuilder(plan, LateMaterializationMode.Auto).WithStateOptions(NotReservoir());
 
         var refused = Assert.Throws<InvalidOperationException>(() => builder.Build());
         Assert.Contains("they need Reservoir storage", refused.Message);

@@ -112,9 +112,9 @@ public partial class LateMaterializationCostTests
                 connectors.AddSink(new RunnableSinks());
                 return connectors;
             })
-            .WithStateOptionsFactory((_, _) => new StateManagerOptions());
+            .WithStateOptionsFactory((_, _) => NotReservoir());
 
-        // Off places no row store, so default storage must build
+        // Off places no row store, the file cache storage builds
         await using var stream = builder.Build();
     }
 
@@ -140,7 +140,7 @@ public partial class LateMaterializationCostTests
         var builder = new FlowtideBuilder("dist-narrow-" + Guid.NewGuid().ToString("N"))
             .AddPlan(plan, false)
             .AddConnectorManager(connectors)
-            .WithStateOptions(new StateManagerOptions())
+            .WithStateOptions(NotReservoir())
             .SetDistributedOptions(new DistributedOptions("narrow", default, hub.CreateFactory("narrow")));
 
         await using var stream = builder.Build();

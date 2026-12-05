@@ -159,7 +159,10 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
         {
             var builder = Builder(Plan(Fetch(Read("rows"), "rows")), true)
                 .SetLateMaterialization(FlowtideDotNet.Core.Engine.LateMaterializationMode.Off)
-                .WithStateOptions(new FlowtideDotNet.Storage.StateManager.StateManagerOptions());
+                .WithStateOptions(new FlowtideDotNet.Storage.StateManager.StateManagerOptions()
+                {
+                    PersistentStorage = new FileCachePersistentStorage(new FlowtideDotNet.Storage.FileCacheOptions() { DirectoryPath = "./data/fileCachePersistence" })
+                });
 
             // Off places nothing, it does not take a written store out
             var exception = Assert.Throws<InvalidOperationException>(() => builder.Build());

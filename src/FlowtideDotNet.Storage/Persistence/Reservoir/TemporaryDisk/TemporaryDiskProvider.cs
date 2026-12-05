@@ -11,6 +11,8 @@
 // limitations under the License.
 
 using FlowtideDotNet.Storage.StateManager.Internal;
+using Microsoft.Win32.SafeHandles;
+using System.Buffers;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.IO.Pipelines;
@@ -18,28 +20,242 @@ using System.Text.RegularExpressions;
 
 namespace FlowtideDotNet.Storage.Persistence.Reservoir.TemporaryDisk
 {
+    /// <summary>
+    /// Keeps files on disk in its own folder until disposed.
+    /// </summary>
     internal class TemporaryDiskProvider : IReservoirStorageProvider
     {
         private const string CheckpointRegistryFileName = "checkpoints.registry";
+        private static readonly Regex s_dataFileName = new Regex(@"^dataFile_(?<fileId>\d+)\.data$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        private static readonly Regex s_checkpointFileName = new Regex(@"^(?<fileId>\d+)(?<isSnapshot>\.snapshot)?\.checkpoint$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        // Guards the open files, never held across a wait
+        private readonly object _lock = new object();
+        // One write at a time, no read of a half file
+        private readonly SemaphoreSlim _writeLock = new SemaphoreSlim(1, 1);
         private readonly Dictionary<string, FileStream> _openFiles = new Dictionary<string, FileStream>();
-        private readonly string optionDataDirectory;
+        // Writes not yet published, a delete or dispose removes them
+        private readonly List<PendingWrite> _pending = new List<PendingWrite>();
+        // Held while the provider has files, a neighbour cannot open it
+        private FileStream? _live;
+        private long _fileNumber;
+
+        private sealed class PendingWrite
+        {
+            public PendingWrite(string path)
+            {
+                Path = path;
+            }
+
+            public string Path { get; }
+        }
+        // Its own folder: two streams of one name do not meet
+        private readonly string _root;
         private string _dataFileDirectory;
         private string _checkpointFileDirectory;
         private string? _streamVersion;
-        private SemaphoreSlim _semaphore;
 
         public TemporaryDiskProvider(string path)
         {
-            optionDataDirectory = path;
-            _semaphore = new SemaphoreSlim(1, 1);
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                throw new ArgumentException("A directory for the temporary storage must be given.", nameof(path));
+            }
+            RemoveAbandoned(path);
+            _root = Path.Combine(path, Guid.NewGuid().ToString("N"));
             SetDirectories("default", "default");
         }
+
+        // Younger folders may belong to a provider that is starting
+        internal static readonly TimeSpan AbandonedAfter = TimeSpan.FromDays(1);
+        private const string LiveExtension = ".live";
+        // A lock file holds this, nothing else is swept
+        internal static readonly byte[] LiveMarker = "FlowtideDotNet temporary storage"u8.ToArray();
+        // Creation and dispose take it, page reads never do
+        private readonly object _lifeLock = new object();
+
+        private static void DeleteQuietly(string path)
+        {
+            try
+            {
+                File.Delete(path);
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+
+        private static bool HoldsMarker(FileStream live)
+        {
+            if (live.Length != LiveMarker.Length)
+            {
+                return false;
+            }
+            var bytes = new byte[LiveMarker.Length];
+            live.ReadExactly(bytes);
+            return bytes.AsSpan().SequenceEqual(LiveMarker);
+        }
+
+        // Removes what providers of dead processes left behind
+        private static void RemoveAbandoned(string path)
+        {
+            if (!Directory.Exists(path))
+            {
+                return;
+            }
+            foreach (var live in SafeEnumerate(() => Directory.EnumerateFiles(path, "*" + LiveExtension)))
+            {
+                try
+                {
+                    string folder = live.Substring(0, live.Length - LiveExtension.Length);
+                    // Only a lock file this provider names, never a user's own
+                    if (!Guid.TryParseExact(Path.GetFileName(folder), "N", out _))
+                    {
+                        continue;
+                    }
+                    // Opens only when no provider holds it
+                    using (var stream = new FileStream(live, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                    {
+                        // Another program's file of this name is left alone
+                        if (!HoldsMarker(stream))
+                        {
+                            continue;
+                        }
+                    }
+                    if (Directory.Exists(folder))
+                    {
+                        Directory.Delete(folder, true);
+                    }
+                    File.Delete(live);
+                }
+                catch (IOException)
+                {
+                    // Its provider lives, or another sweep has it
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+            foreach (var folder in SafeEnumerate(() => Directory.EnumerateDirectories(path)))
+            {
+                try
+                {
+                    // Only folders this provider names, never a user's own
+                    if (!Guid.TryParseExact(Path.GetFileName(folder), "N", out _) || File.Exists(folder + LiveExtension))
+                    {
+                        continue;
+                    }
+                    if (DateTime.UtcNow - Directory.GetLastWriteTimeUtc(folder) < AbandonedAfter)
+                    {
+                        continue;
+                    }
+                    if (!Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories).Any())
+                    {
+                        Directory.Delete(folder, true);
+                    }
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+
+        private static List<string> SafeEnumerate(Func<IEnumerable<string>> entries)
+        {
+            try
+            {
+                return entries().ToList();
+            }
+            catch (IOException)
+            {
+                return new List<string>();
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return new List<string>();
+            }
+        }
+
+        // A file for every write, gone at any exit
+        private FileStream Create(PendingWrite pending, string directory, FileShare share)
+        {
+            // One lock: no dispose between the check and the files
+            lock (_lifeLock)
+            {
+                string path = pending.Path;
+                bool replaces;
+                lock (_lock)
+                {
+                    if (!_pending.Contains(pending))
+                    {
+                        throw Dropped();
+                    }
+                    replaces = _openFiles.ContainsKey(path);
+                }
+                if (_live == null)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(_root)!);
+                    FileStream? live = null;
+                    try
+                    {
+                        // Inside the try: a failed open leaves no empty file
+                        live = new FileStream(_root + LiveExtension, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+                        live.Write(LiveMarker);
+                        // To the disk: a half written one is never swept
+                        live.Flush(flushToDisk: true);
+                    }
+                    catch
+                    {
+                        try
+                        {
+                            live?.Dispose();
+                        }
+                        catch
+                        {
+                            // The first failure is the one to report
+                        }
+                        // Without its marker no sweep would take it
+                        DeleteQuietly(_root + LiveExtension);
+                        throw;
+                    }
+                    _live = live;
+                }
+                Directory.CreateDirectory(directory);
+                // A replacement gets its own name beside the old file
+                string physical = replaces ? $"{path}.{++_fileNumber}" : path;
+                if (OperatingSystem.IsWindows())
+                {
+                    return new FileStream(physical, FileMode.Create, FileAccess.ReadWrite, share, 512, FileOptions.DeleteOnClose | FileOptions.RandomAccess);
+                }
+                var fileStream = new FileStream(physical, FileMode.Create, FileAccess.ReadWrite, share, 512, FileOptions.RandomAccess);
+                try
+                {
+                    // Unlinked while open: the system frees it at any exit
+                    File.Delete(physical);
+                }
+                catch
+                {
+                    fileStream.Dispose();
+                    throw;
+                }
+                return fileStream;
+            }
+        }
+
+        // The folder this provider keeps its files in, for tests
+        internal string RootDirectory => _root;
 
         [MemberNotNull(nameof(_dataFileDirectory), nameof(_checkpointFileDirectory))]
         private void SetDirectories(string streamName, string streamVersion)
         {
-            _dataFileDirectory = $"{optionDataDirectory}/{streamName}/{streamVersion}/";
-            _checkpointFileDirectory = $"{optionDataDirectory}/{streamName}/{streamVersion}/checkpoints/";
+            _dataFileDirectory = $"{_root}/{streamName}/{streamVersion}/";
+            _checkpointFileDirectory = $"{_root}/{streamName}/{streamVersion}/checkpoints/";
         }
 
         public bool SupportsFileListing => true;
@@ -49,7 +265,7 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.TemporaryDisk
             return $"{_dataFileDirectory}dataFile_{fileId}.data";
         }
 
-        private string GetCheckpointFileName(CheckpointId checkpointVersion, CancellationToken cancellationToken = default)
+        private static string GetCheckpointFileName(CheckpointId checkpointVersion)
         {
             if (checkpointVersion.IsSnapshot)
             {
@@ -61,96 +277,226 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.TemporaryDisk
             }
         }
 
-        public async Task DeleteCheckpointFileAsync(CheckpointId checkpointVersion, CancellationToken cancellationToken = default)
+        private string StreamsMetadataPath(string streamName)
         {
-            string fileName = GetCheckpointFileName(checkpointVersion);
-            var filePath = Path.Combine(_checkpointFileDirectory, fileName);
-            await _semaphore.WaitAsync(cancellationToken);
+            return $"{_root}/{streamName}/streamVersions.json";
+        }
+
+        // The handle stays open until released, also past a delete
+        private SafeFileHandle? Rent(string path)
+        {
+            lock (_lock)
+            {
+                if (!_openFiles.TryGetValue(path, out var fileStream))
+                {
+                    return null;
+                }
+                var handle = fileStream.SafeFileHandle;
+                bool rented = false;
+                handle.DangerousAddRef(ref rented);
+                return handle;
+            }
+        }
+
+        private static void ReadExactly(SafeFileHandle handle, Span<byte> buffer, long offset)
+        {
+            while (buffer.Length > 0)
+            {
+                int read = RandomAccess.Read(handle, buffer, offset);
+                if (read == 0)
+                {
+                    throw new EndOfStreamException("A temporary file ended before the bytes asked for.");
+                }
+                buffer = buffer.Slice(read);
+                offset += read;
+            }
+        }
+
+        // The whole file in memory, the caller reads without a lock
+        private async Task<PipeReader?> ReadFile(string path, bool waitForWrites, CancellationToken cancellationToken)
+        {
+            if (waitForWrites)
+            {
+                await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
             try
             {
-                if (_openFiles.TryGetValue(filePath, out var fileStream))
+                var handle = Rent(path);
+                if (handle == null)
                 {
-                    fileStream.Dispose();
-                    _openFiles.Remove(filePath);
+                    return null;
+                }
+                try
+                {
+                    var buffer = new byte[RandomAccess.GetLength(handle)];
+                    ReadExactly(handle, buffer, 0);
+                    return PipeReader.Create(new ReadOnlySequence<byte>(buffer));
+                }
+                finally
+                {
+                    handle.DangerousRelease();
                 }
             }
             finally
             {
-                _semaphore.Release();
+                if (waitForWrites)
+                {
+                    _writeLock.Release();
+                }
             }
         }
 
-        public async Task DeleteDataFileAsync(ulong fileId, CancellationToken cancellationToken = default)
+        private static ObjectDisposedException Dropped()
         {
-            await _semaphore.WaitAsync(cancellationToken);
+            return new ObjectDisposedException(nameof(TemporaryDiskProvider), "The file was deleted or the temporary storage disposed while it was written.");
+        }
+
+        private async Task WriteFile(string path, string directory, PipeReader data, FileShare share, CancellationToken cancellationToken)
+        {
+            // Known before the wait: a delete or dispose meanwhile drops it
+            var pending = new PendingWrite(path);
+            lock (_lock)
+            {
+                _pending.Add(pending);
+            }
             try
             {
-                if (_openFiles.TryGetValue(GetDataFileName(fileId), out var fileStream))
+                await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
                 {
-                    fileStream.Dispose();
-                    _openFiles.Remove(GetDataFileName(fileId));
+                    // A new file: a failed write leaves the one before it
+                    var fileStream = Create(pending, directory, share);
+                    try
+                    {
+                        await data.CopyToAsync(fileStream, cancellationToken).ConfigureAwait(false);
+                        // Reads go past the stream's buffer
+                        await fileStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        fileStream.Dispose();
+                        throw;
+                    }
+                    FileStream? replaced = null;
+                    bool published;
+                    lock (_lock)
+                    {
+                        published = _pending.Remove(pending);
+                        if (published)
+                        {
+                            _openFiles.Remove(path, out replaced);
+                            _openFiles[path] = fileStream;
+                        }
+                    }
+                    if (!published)
+                    {
+                        fileStream.Dispose();
+                        throw Dropped();
+                    }
+                    // A reader that rented it keeps its handle open
+                    replaced?.Dispose();
+                }
+                finally
+                {
+                    _writeLock.Release();
                 }
             }
             finally
             {
-                _semaphore.Release();
+                lock (_lock)
+                {
+                    _pending.Remove(pending);
+                }
             }
         }
 
-        public async ValueTask<ReadOnlyMemory<byte>> GetMemoryAsync(ulong fileId, int offset, int length, uint crc32, CancellationToken cancellationToken = default)
+        private void Close(string path)
         {
-           await _semaphore.WaitAsync(cancellationToken);
+            FileStream? fileStream;
+            lock (_lock)
+            {
+                // A write of it that is under way is not published
+                _pending.RemoveAll(x => x.Path == path);
+                if (!_openFiles.Remove(path, out fileStream))
+                {
+                    return;
+                }
+            }
+            fileStream.Dispose();
+        }
+
+        public Task DeleteCheckpointFileAsync(CheckpointId checkpointVersion, CancellationToken cancellationToken = default)
+        {
+            Close(Path.Combine(_checkpointFileDirectory, GetCheckpointFileName(checkpointVersion)));
+            return Task.CompletedTask;
+        }
+
+        public Task DeleteDataFileAsync(ulong fileId, CancellationToken cancellationToken = default)
+        {
+            Close(GetDataFileName(fileId));
+            return Task.CompletedTask;
+        }
+
+        public ValueTask<ReadOnlyMemory<byte>> GetMemoryAsync(ulong fileId, int offset, int length, uint crc32, CancellationToken cancellationToken = default)
+        {
+            var handle = Rent(GetDataFileName(fileId));
+            if (handle == null)
+            {
+                throw new InvalidOperationException("Tried to read a data file that has not been written, in temporary storage this is not supported.");
+            }
             try
             {
-                if (_openFiles.TryGetValue(GetDataFileName(fileId), out var fileStream))
-                {
-                    fileStream.Seek(offset, SeekOrigin.Begin);
-                    var buffer = new byte[length];
-                    fileStream.ReadExactly(buffer, 0, length);
-                    return buffer;
-                }
-                else
-                {
-                    throw new InvalidOperationException("Tried to read a data file that has not been written, in temporary storage this is not supported.");
-                }
+                var buffer = new byte[length];
+                ReadExactly(handle, buffer, offset);
+                return ValueTask.FromResult<ReadOnlyMemory<byte>>(buffer);
             }
             finally
             {
-                _semaphore.Release();
+                handle.DangerousRelease();
             }
         }
 
-        public async Task<IEnumerable<ulong>> GetStoredDataFileIdsAsync(CancellationToken cancellationToken = default)
+        // The stream version's data files, not its checkpoints
+        private List<ulong> DataFileIds(ulong above)
         {
-            List<ulong> storedFileIds = new List<ulong>();
-
-            string pattern = @"^dataFile_(?<fileId>.+)\.data$";
-            await _semaphore.WaitAsync(cancellationToken);
-            try
+            var ids = new List<ulong>();
+            lock (_lock)
             {
-                foreach (var file in _openFiles)
+                foreach (var path in _openFiles.Keys)
                 {
-                    if (!file.Key.StartsWith(_dataFileDirectory))
+                    if (!path.StartsWith(_dataFileDirectory, StringComparison.Ordinal))
                     {
                         continue;
                     }
-                    var fileName = Path.GetFileName(file.Key);
-                    Match match = Regex.Match(fileName, pattern);
-                    if (match.Success)
+                    var match = s_dataFileName.Match(path.Substring(_dataFileDirectory.Length));
+                    if (match.Success && ulong.TryParse(match.Groups["fileId"].Value, out var fileId) && fileId > above)
                     {
-                        string fileIdString = match.Groups["fileId"].Value;
-                        if (ulong.TryParse(fileIdString, out var fileId))
-                        {
-                            storedFileIds.Add(fileId);
-                        }
+                        ids.Add(fileId);
                     }
                 }
             }
-            finally
+            return ids;
+        }
+
+        public Task<IEnumerable<ulong>> GetStoredDataFileIdsAsync(CancellationToken cancellationToken = default)
+        {
+            var ids = new List<ulong>();
+            lock (_lock)
             {
-                _semaphore.Release();
+                foreach (var path in _openFiles.Keys)
+                {
+                    if (!path.StartsWith(_dataFileDirectory, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    var match = s_dataFileName.Match(path.Substring(_dataFileDirectory.Length));
+                    if (match.Success && ulong.TryParse(match.Groups["fileId"].Value, out var fileId))
+                    {
+                        ids.Add(fileId);
+                    }
+                }
             }
-            return storedFileIds;
+            return Task.FromResult<IEnumerable<ulong>>(ids);
         }
 
         public Task InitializeAsync(StorageProviderContext providerContext, CancellationToken cancellationToken = default)
@@ -160,315 +506,175 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.TemporaryDisk
             return Task.CompletedTask;
         }
 
-        public async Task<IEnumerable<ulong>> ListDataFilesAboveVersionAsync(ulong minVersion, CancellationToken cancellationToken = default)
+        public Task<IEnumerable<ulong>> ListDataFilesAboveVersionAsync(ulong minVersion, CancellationToken cancellationToken = default)
         {
-            await _semaphore.WaitAsync(cancellationToken);
-            try
-            {
-                return _openFiles.Keys
-                    .Where(fileName => fileName.StartsWith(_dataFileDirectory))
-                    .Select(fileName => ulong.Parse(fileName.Substring(fileName.LastIndexOf("dataFile_") + "dataFile_".Length, fileName.Length - fileName.LastIndexOf("dataFile_") - "dataFile_".Length - 5))) // Extract the fileId from the file name
-                    .Where(fileId => fileId > minVersion);
-            }
-            finally
-            {
-                _semaphore.Release();
-            }
+            return Task.FromResult<IEnumerable<ulong>>(DataFileIds(minVersion));
         }
 
-        public async ValueTask<T> ReadAsync<T>(ulong fileId, int offset, int length, uint crc32, IStateSerializer<T> stateSerializer, CancellationToken cancellationToken = default) where T : ICacheObject
+        public ValueTask<T> ReadAsync<T>(ulong fileId, int offset, int length, uint crc32, IStateSerializer<T> stateSerializer, CancellationToken cancellationToken = default) where T : ICacheObject
         {
-            await _semaphore.WaitAsync(cancellationToken);
+            var handle = Rent(GetDataFileName(fileId));
+            if (handle == null)
+            {
+                throw new InvalidOperationException("Tried to read a data file that has not been written, in temporary storage this is not supported.");
+            }
+            byte[] buffer;
             try
             {
-                if (_openFiles.TryGetValue(GetDataFileName(fileId), out var fileStream))
-                {
-                    fileStream.Seek(offset, SeekOrigin.Begin);
-                    var buffer = new byte[length];
-                    fileStream.ReadExactly(buffer, 0, length);
-                    return stateSerializer.Deserialize(new System.Buffers.ReadOnlySequence<byte>(buffer), length);
-                }
-                else
-                {
-                    throw new InvalidOperationException("Tried to read a data file that has not been written, in temporary storage this is not supported.");
-                }
-
+                buffer = new byte[length];
+                ReadExactly(handle, buffer, offset);
             }
             finally
             {
-                _semaphore.Release();
+                handle.DangerousRelease();
             }
+            // Decoded without a lock, readers do not wait for each other
+            return ValueTask.FromResult(stateSerializer.Deserialize(new ReadOnlySequence<byte>(buffer), length));
         }
 
         public async Task<PipeReader> ReadCheckpointFileAsync(CheckpointId checkpointVersion, CancellationToken cancellationToken = default)
         {
-            if (_checkpointFileDirectory == null)
-            {
-                throw new InvalidOperationException("Checkpoint directory is not configured.");
-            }
-            string fileName = GetCheckpointFileName(checkpointVersion);
-            var filePath = Path.Combine(_checkpointFileDirectory, fileName);
-            await _semaphore.WaitAsync(cancellationToken);
-            try
-            {
-                if (_openFiles.TryGetValue(filePath, out var fileStream))
-                {
-                    // Copy the file content into a new pipe to ensure the lock
-                    fileStream.Seek(0, SeekOrigin.Begin);
-                    var pipe = new Pipe();
-                    await fileStream.CopyToAsync(pipe.Writer, cancellationToken).ContinueWith(_ => pipe.Writer.Complete(), cancellationToken);
-                    return pipe.Reader;
-                }
-            }
-            finally
-            {
-                _semaphore.Release();
-            }
-            throw new InvalidOperationException("Tried to read a checkpoint file that has not been written, in temporary storage this is not supported.");
+            var filePath = Path.Combine(_checkpointFileDirectory, GetCheckpointFileName(checkpointVersion));
+            return await ReadFile(filePath, true, cancellationToken).ConfigureAwait(false)
+                ?? throw new InvalidOperationException("Tried to read a checkpoint file that has not been written, in temporary storage this is not supported.");
         }
 
-        public async Task<IEnumerable<CheckpointId>> ListCheckpointFilesAsync(CancellationToken cancellationToken = default)
+        public Task<IEnumerable<CheckpointId>> ListCheckpointFilesAsync(CancellationToken cancellationToken = default)
         {
-            await _semaphore.WaitAsync(cancellationToken);
-            try
+            var result = new List<CheckpointId>();
+            lock (_lock)
             {
-                var keys = _openFiles.Keys
-                    .Where(fileName => fileName.StartsWith(_checkpointFileDirectory));
-
-                var result = new List<CheckpointId>();
-                string pattern = @"^(?<fileId>\d+)(?<isSnapshot>\.snapshot)?\.checkpoint$";
-                foreach (var file in keys)
+                foreach (var path in _openFiles.Keys)
                 {
-                    var fileName = Path.GetFileName(file);
-                    Match match = Regex.Match(fileName, pattern);
-                    if (match.Success)
+                    if (!path.StartsWith(_checkpointFileDirectory, StringComparison.Ordinal))
                     {
-                        string fileIdString = match.Groups["fileId"].Value;
-                        bool isSnapshot = match.Groups["isSnapshot"].Success;
-                        if (ulong.TryParse(fileIdString, out var fileId))
-                        {
-                            result.Add(new CheckpointId(fileId, isSnapshot));
-                        }
+                        continue;
+                    }
+                    var match = s_checkpointFileName.Match(Path.GetFileName(path));
+                    if (match.Success && ulong.TryParse(match.Groups["fileId"].Value, out var fileId))
+                    {
+                        result.Add(new CheckpointId(fileId, match.Groups["isSnapshot"].Success));
                     }
                 }
-                return result;
             }
-            finally
-            {
-                _semaphore.Release();
-            }
+            return Task.FromResult<IEnumerable<CheckpointId>>(result);
         }
 
-        public async Task<PipeReader?> ReadCheckpointRegistryFileAsync(CancellationToken cancellationToken = default)
+        public Task<PipeReader?> ReadCheckpointRegistryFileAsync(CancellationToken cancellationToken = default)
         {
             Debug.Assert(_streamVersion != null);
-            if (_checkpointFileDirectory == null)
-            {
-                throw new InvalidOperationException("Checkpoint directory is not configured.");
-            }
-            var filePath = Path.Combine(_checkpointFileDirectory, CheckpointRegistryFileName);
-            await _semaphore.WaitAsync(cancellationToken);
-            try
-            {
-                if (_openFiles.TryGetValue(filePath, out var fileStream))
-                {
-                    fileStream.Seek(0, SeekOrigin.Begin);
-                    var pipe = new Pipe();
-                    await fileStream.CopyToAsync(pipe.Writer, cancellationToken).ContinueWith(_ => pipe.Writer.Complete(), cancellationToken);
-                    return pipe.Reader;
-                }
-                return default;
-            }
-            finally
-            {
-                _semaphore.Release();
-            }
+            return ReadFile(Path.Combine(_checkpointFileDirectory, CheckpointRegistryFileName), true, cancellationToken);
         }
 
         public async Task<PipeReader> ReadDataFileAsync(ulong fileId, int fileSize, CancellationToken cancellationToken = default)
         {
-            await _semaphore.WaitAsync(cancellationToken);
-            try
-            {
-                if (_openFiles.TryGetValue(GetDataFileName(fileId), out var fileStream))
-                {
-                    // Copy the file content into a new pipe to ensure the lock
-                    fileStream.Seek(0, SeekOrigin.Begin);
-                    var pipe = new Pipe();
-                    await fileStream.CopyToAsync(pipe.Writer, cancellationToken).ContinueWith(_ => pipe.Writer.Complete(), cancellationToken);
-                    return pipe.Reader;
-                }
-            }
-            finally
-            {
-                _semaphore.Release();
-            }
-
-            throw new InvalidOperationException("Tried to read a data file that has not been written, in temporary storage this is not supported.");
+            // A data file is written once, its read waits for nothing
+            return await ReadFile(GetDataFileName(fileId), false, cancellationToken).ConfigureAwait(false)
+                ?? throw new InvalidOperationException("Tried to read a data file that has not been written, in temporary storage this is not supported.");
         }
 
-        public async Task WriteCheckpointFileAsync(CheckpointId checkpointVersion, PipeReader data, CancellationToken cancellationToken = default)
+        public Task WriteCheckpointFileAsync(CheckpointId checkpointVersion, PipeReader data, CancellationToken cancellationToken = default)
         {
-            if (_checkpointFileDirectory == null)
-            {
-                throw new InvalidOperationException("Checkpoint directory is not configured.");
-            }
-            string fileName = GetCheckpointFileName(checkpointVersion);
-            var filePath = Path.Combine(_checkpointFileDirectory, fileName);
-            await _semaphore.WaitAsync(cancellationToken);
-            try
-            {
-                if (_openFiles.TryGetValue(filePath, out var fileStream))
-                {
-                    fileStream.Seek(0, SeekOrigin.Begin);
-                    await data.CopyToAsync(fileStream, cancellationToken);
-                    return;
-                }
-                if (!Directory.Exists(_checkpointFileDirectory))
-                {
-                    Directory.CreateDirectory(_checkpointFileDirectory);
-                }
-                fileStream = new FileStream(filePath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 512, FileOptions.DeleteOnClose | FileOptions.RandomAccess);
-                _openFiles[filePath] = fileStream;
-                await data.CopyToAsync(fileStream, cancellationToken);
-            }
-            finally
-            {
-                _semaphore.Release();
-            }
+            var filePath = Path.Combine(_checkpointFileDirectory, GetCheckpointFileName(checkpointVersion));
+            return WriteFile(filePath, _checkpointFileDirectory, data, FileShare.None, cancellationToken);
         }
 
-        public async Task WriteCheckpointRegistryFile(PipeReader data, CancellationToken cancellationToken = default)
+        public Task WriteCheckpointRegistryFile(PipeReader data, CancellationToken cancellationToken = default)
         {
             var filePath = Path.Combine(_checkpointFileDirectory, CheckpointRegistryFileName);
-            await _semaphore.WaitAsync(cancellationToken);
-            try
-            {
-                if (_openFiles.TryGetValue(filePath, out var fileStream))
-                {
-                    fileStream.Seek(0, SeekOrigin.Begin);
-                    await data.CopyToAsync(fileStream, cancellationToken);
-                    return;
-                }
-                fileStream = new FileStream(filePath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 512, FileOptions.DeleteOnClose | FileOptions.RandomAccess);
-                _openFiles[filePath] = fileStream;
-                await data.CopyToAsync(fileStream, cancellationToken);
-            }
-            finally
-            {
-                _semaphore.Release();
-            }
+            return WriteFile(filePath, _checkpointFileDirectory, data, FileShare.None, cancellationToken);
         }
 
-        public async Task WriteDataFileAsync(ulong fileId, ulong crc64, int size, bool isBundled, PipeReader data, CancellationToken cancellationToken = default)
+        public Task WriteDataFileAsync(ulong fileId, ulong crc64, int size, bool isBundled, PipeReader data, CancellationToken cancellationToken = default)
         {
-            await _semaphore.WaitAsync(cancellationToken);
-            try
-            {
-                if (!Directory.Exists(_dataFileDirectory))
-                {
-                    Directory.CreateDirectory(_dataFileDirectory);
-                }
-
-                if (!_openFiles.TryGetValue(GetDataFileName(fileId), out var fileStream))
-                {
-                    fileStream = new FileStream(GetDataFileName(fileId), FileMode.Create, FileAccess.ReadWrite, FileShare.None, 512, FileOptions.DeleteOnClose | FileOptions.RandomAccess);
-                    _openFiles[GetDataFileName(fileId)] = fileStream;
-                }
-                fileStream.Seek(0, SeekOrigin.Begin);
-                await data.CopyToAsync(fileStream, cancellationToken);
-            }
-            finally
-            {
-                _semaphore.Release();
-            }
+            return WriteFile(GetDataFileName(fileId), _dataFileDirectory, data, FileShare.None, cancellationToken);
         }
 
-        public async Task<PipeReader?> ReadStreamsMetadataFileAsync(string streamName, CancellationToken cancellationToken = default)
+        public Task<PipeReader?> ReadStreamsMetadataFileAsync(string streamName, CancellationToken cancellationToken = default)
         {
-            var dir = $"{optionDataDirectory}/{streamName}";
-            var path = $"{dir}/streamVersions.json";
-
-            await _semaphore.WaitAsync(cancellationToken);
-            try
-            {
-                if (_openFiles.TryGetValue(path, out var fileStream))
-                {
-                    fileStream.Seek(0, SeekOrigin.Begin);
-                    var pipe = new Pipe();
-                    _ = fileStream.CopyToAsync(pipe.Writer, cancellationToken).ContinueWith(_ => pipe.Writer.Complete(), cancellationToken);
-                    return pipe.Reader;
-                }
-                return default;
-            }
-            finally
-            {
-                _semaphore.Release();
-            }
+            return ReadFile(StreamsMetadataPath(streamName), true, cancellationToken);
         }
 
-        public async Task WriteStreamsMetadataFileAsync(string streamName, PipeReader data, CancellationToken cancellationToken = default)
+        public Task WriteStreamsMetadataFileAsync(string streamName, PipeReader data, CancellationToken cancellationToken = default)
         {
-            var dir = $"{optionDataDirectory}/{streamName}";
-            var path = $"{dir}/streamVersions.json";
-            if (!Directory.Exists(dir))
-            {
-                Directory.CreateDirectory(dir);
-            }
-            await _semaphore.WaitAsync(cancellationToken);
-            try
-            {
-                if (_openFiles.TryGetValue(path, out var fileStream))
-                {
-                    fileStream.Seek(0, SeekOrigin.Begin);
-                    await data.CopyToAsync(fileStream, cancellationToken);
-                    return;
-                }
-                fileStream = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, 512, FileOptions.DeleteOnClose | FileOptions.RandomAccess);
-                _openFiles[path] = fileStream;
-                await data.CopyToAsync(fileStream, cancellationToken);
-            }
-            finally
-            {
-                _semaphore.Release();
-            }
+            return WriteFile(StreamsMetadataPath(streamName), $"{_root}/{streamName}", data, FileShare.Read, cancellationToken);
         }
 
-        public async Task DeleteStreamVersionAsync(string streamName, string streamVersion, CancellationToken cancellationToken = default)
+        public Task DeleteStreamVersionAsync(string streamName, string streamVersion, CancellationToken cancellationToken = default)
         {
-            var dir = $"{optionDataDirectory}/{streamName}";
-            var path = $"{dir}/streamVersions.json";
-            await _semaphore.WaitAsync(cancellationToken);
-            try
+            // The files of that version, the list of versions stays
+            string prefix = $"{_root}/{streamName}/{streamVersion}/";
+            var closed = new List<FileStream>();
+            lock (_lock)
             {
-                if (_openFiles.TryGetValue(path, out var fileStream))
+                _pending.RemoveAll(x => x.Path.StartsWith(prefix, StringComparison.Ordinal));
+                foreach (var path in _openFiles.Keys.Where(x => x.StartsWith(prefix, StringComparison.Ordinal)).ToList())
                 {
-                    fileStream.Dispose();
+                    closed.Add(_openFiles[path]);
                     _openFiles.Remove(path);
                 }
             }
-            finally
+            foreach (var fileStream in closed)
             {
-                _semaphore.Release();
+                fileStream.Dispose();
+            }
+            return Task.CompletedTask;
+        }
+
+        /// <summary>
+        /// Closes and removes every file, the provider can be used again.
+        /// </summary>
+        public void Dispose()
+        {
+            lock (_lifeLock)
+            {
+                DisposeFiles();
             }
         }
 
-        public void Dispose()
+        private void DisposeFiles()
         {
-            _semaphore.Wait();
-            try
+            List<FileStream> files;
+            FileStream? live;
+            lock (_lock)
             {
-                // Dispose all open file streams
-                foreach (var fileStream in _openFiles.Values)
-                {
-                    fileStream.Dispose();
-                }
+                _pending.Clear();
+                files = _openFiles.Values.ToList();
                 _openFiles.Clear();
             }
-            finally
+            live = _live;
+            _live = null;
+            foreach (var fileStream in files)
             {
-                _semaphore.Release();
-                _semaphore.Dispose();
+                fileStream.Dispose();
+            }
+            try
+            {
+                if (Directory.Exists(_root))
+                {
+                    Directory.Delete(_root, true);
+                }
+            }
+            catch (IOException)
+            {
+                // A reader still holds a file, it goes at its close
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+            if (live != null)
+            {
+                live.Dispose();
+                try
+                {
+                    File.Delete(_root + LiveExtension);
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
             }
         }
     }

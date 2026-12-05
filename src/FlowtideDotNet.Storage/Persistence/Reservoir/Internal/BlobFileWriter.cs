@@ -462,7 +462,8 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             int current = Volatile.Read(ref _rentCounter);
             while (true)
             {
-                if (current == 0) return false;
+                // Never rented again once it is returned, also when returned twice
+                if (current <= 0) return false;
                 int old = Interlocked.CompareExchange(ref _rentCounter, current + 1, current);
                 if (old == current) return true;
                 current = old;
