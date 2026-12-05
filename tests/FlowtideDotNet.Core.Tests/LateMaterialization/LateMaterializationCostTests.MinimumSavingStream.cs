@@ -56,43 +56,6 @@ public partial class LateMaterializationCostTests
         Assert.NotEmpty(report.Proposed);
     }
 
-    [Fact]
-    public async Task ALowerBarOnASmallCacheKeepsTheStoreTheDefaultPlaces()
-    {
-        var atDefault = await ChainDecidedAt(LateMaterializationPass.DefaultMinimumSaving, 140);
-        Assert.True(Of(atDefault, "a").Admitted, atDefault.ToString());
-
-        var lower = await ChainDecidedAt(1, 140);
-        // A lower bar keeps the store the default places
-        Assert.True(Of(lower, "a").Admitted, lower.ToString());
-    }
-
-    [Theory]
-    [InlineData(160)]
-    [InlineData(240)]
-    [InlineData(360)]
-    public async Task ALowerBarOnAMidSizeCacheKeepsThePlaceTheDefaultProposes(int cachePages)
-    {
-        var atDefault = await ChainDecidedAt(LateMaterializationPass.DefaultMinimumSaving, cachePages);
-        Assert.Single(atDefault.Proposed);
-        Assert.Equal(2, atDefault.Admitted);
-
-        var lower = await ChainDecidedAt(1, cachePages);
-        // Decided again at 128 as the default is, its place too
-        Assert.Equal(atDefault.Proposed.Count, lower.Proposed.Count);
-        Assert.Equal(atDefault.Admitted, lower.Admitted);
-    }
-
-    [Fact]
-    public async Task ALowBarWhosePlaceDoesNotFitKeepsItsSourcesAtThatBar()
-    {
-        var lower = await ChainDecidedAt(1, 400);
-        Assert.Empty(lower.Skipped);
-        Assert.Empty(lower.Proposed);
-        // Declined at the default, kept by the plain decision at 1
-        Assert.True(Of(lower, "d").Admitted, lower.ToString());
-    }
-
     // The fetches of the chain in ForceOn at one bar
     private static async Task<int> ForcedFetchesAt(int bar)
     {

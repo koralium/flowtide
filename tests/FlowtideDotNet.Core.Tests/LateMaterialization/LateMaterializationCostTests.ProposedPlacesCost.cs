@@ -45,14 +45,4 @@ public partial class LateMaterializationCostTests
         var (report, _, _) = Decide(FactWithFourLookupTexts(), sinkKeys: [0]);
         Assert.True(report.Proposed.Count == 0, report + " | " + string.Join(" | ", report.MidPlan.Select(x => $"{x.Producer} refs {x.References} saving {x.Saving} cost {x.Cost} admitted {x.Admitted}")));
     }
-
-    [Fact]
-    public async Task AutoKeepsTheStoreItPlacedBeforeOnACacheThatHoldsOneStore()
-    {
-        // 100 pages hold one store and its reader, not two
-        var small = await Built(LateMaterializationMode.Auto, storage => new FlowtideDotNet.Storage.StateManager.StateManagerOptions() { PersistentStorage = storage, CachePageCount = 100, MinCachePageCount = 100 });
-
-        Assert.True(small.report!.Skipped.Length == 0, small.report.Skipped);
-        Assert.True(small.fetches > 0);
-    }
 }

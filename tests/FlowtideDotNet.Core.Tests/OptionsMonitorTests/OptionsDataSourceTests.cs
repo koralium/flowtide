@@ -121,7 +121,6 @@ namespace FlowtideDotNet.Core.Tests.OptionsMonitorTests
             var builder = new FlowtideDotNet.Core.Engine.FlowtideBuilder("opt_q5")
                 .AddPlan(plan, optimize: false)
                 .AddConnectorManager(connectorManager)
-                .SetLateMaterialization(FlowtideDotNet.Core.Engine.LateMaterializationMode.Auto)
                 .AddLineageListener(listener)
                 .WithStateOptions(new FlowtideDotNet.Storage.StateManager.StateManagerOptions
                 {

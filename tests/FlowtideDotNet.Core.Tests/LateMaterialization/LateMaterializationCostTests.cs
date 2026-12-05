@@ -565,33 +565,51 @@ public partial class LateMaterializationCostTests
     }
 
     [Fact]
-    public async Task AutoLeavesAStreamAloneWhoseCacheCannotHoldItsStores()
+    public async Task TheCacheSizeDoesNotChangeThePlanOrItsVersion()
     {
-        var off = await Built(LateMaterializationMode.Off);
-        var small = await Built(LateMaterializationMode.Auto, storage => new FlowtideDotNet.Storage.StateManager.StateManagerOptions() { PersistentStorage = storage, CachePageCount = 60, MinCachePageCount = 60 });
+        var usual = await Built(LateMaterializationMode.Auto);
+        var mid = await Built(LateMaterializationMode.Auto, storage => new FlowtideDotNet.Storage.StateManager.StateManagerOptions() { PersistentStorage = storage, CachePageCount = 400, MinCachePageCount = 400 });
 
-        Assert.Contains("cannot hold the pages of 2 row stores", small.report!.Skipped);
-        Assert.Equal(off.plan, small.plan);
-        Assert.Equal(off.hash, small.hash);
-        Assert.Equal(0, small.fetches);
+        Assert.Equal(2, usual.report!.Admitted);
+        Assert.Equal(usual.plan, mid.plan);
+        Assert.Equal(usual.hash, mid.hash);
+        Assert.Equal(usual.report.ToString(), mid.report!.ToString());
+        Assert.Equal(usual.fetches, mid.fetches);
     }
 
     [Fact]
-    public async Task AutoLeavesAStreamAloneWhoseStorageCannotHoldRowStores()
+    public async Task AutoOnACacheThatCannotHoldItsStoresIsRefusedWithTheSizeItNeeds()
+    {
+        var usual = await Built(LateMaterializationMode.Auto);
+        FlowtideBuilder? used = null;
+        Plan? built = null;
+        await using var stream = new DifferentialStream(() => built = Chain(), builder => used = builder.SetLateMaterialization(LateMaterializationMode.Auto), ChainTables())
+        {
+            StateOptions = storage => new FlowtideDotNet.Storage.StateManager.StateManagerOptions() { PersistentStorage = storage, CachePageCount = 60, MinCachePageCount = 60 }
+        };
+
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => stream.StartAsync());
+
+        // Decided and placed as with any cache, then refused
+        Assert.Equal(usual.report!.ToString(), used!.LateMaterializationReport!.ToString());
+        Assert.Equal(usual.plan, SubstraitSerializer.SerializeToJson(built!));
+        Assert.Contains("The plan has 2 row stores", refused.Message);
+        Assert.Contains("a cache of 60 pages cannot hold their pages", refused.Message);
+        Assert.Contains("Set CachePageCount to", refused.Message);
+    }
+
+    [Fact]
+    public async Task AutoOnAStorageThatCannotHoldRowStoresIsRefused()
     {
         var directory = Path.Join(Path.GetTempPath(), "lm-filecache-" + Guid.NewGuid().ToString("N"));
         try
         {
-            var off = await Built(LateMaterializationMode.Off);
-            var other = await Built(LateMaterializationMode.Auto, _ => new FlowtideDotNet.Storage.StateManager.StateManagerOptions()
+            var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => Built(LateMaterializationMode.Auto, _ => new FlowtideDotNet.Storage.StateManager.StateManagerOptions()
             {
                 PersistentStorage = new FlowtideDotNet.Storage.Persistence.CacheStorage.FileCachePersistentStorage(new FlowtideDotNet.Storage.FileCacheOptions() { DirectoryPath = directory })
-            });
+            }));
 
-            Assert.Contains("Reservoir", other.report!.Skipped);
-            Assert.Equal(off.plan, other.plan);
-            Assert.Equal(off.hash, other.hash);
-            Assert.Equal(0, other.fetches);
+            Assert.Contains("they need Reservoir storage", refused.Message);
         }
         finally
         {

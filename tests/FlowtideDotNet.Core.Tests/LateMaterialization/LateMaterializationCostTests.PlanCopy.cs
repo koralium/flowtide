@@ -106,7 +106,7 @@ public partial class LateMaterializationCostTests
     }
 
     [Fact]
-    public async Task ACopyThatAdmitsOtherColumnsAtTheSameHostPlacesNothing()
+    public void ACopyThatAdmitsOtherColumnsAtTheSameHostPlacesNothing()
     {
         var plan = ScatteredLog();
         var real = Of(Analyze(plan).report, "log");
@@ -119,13 +119,8 @@ public partial class LateMaterializationCostTests
         using var storage = new ReservoirPersistentStorage(new ReservoirStorageOptions() { FileProvider = new MemoryFileProvider() });
         var builder = LogBuilder(plan, LateMaterializationMode.Auto)
             .WithStateOptions(new StateManagerOptions() { PersistentStorage = storage });
-        try
-        {
-            await using var stream = builder.Build();
-        }
-        catch (Exception)
-        {
-        }
+        // This plan's exchange cannot run, the decision is tested
+        Assert.Throws<IndexOutOfRangeException>(() => builder.Build());
 
         Assert.Contains("reads back differently", builder.LateMaterializationReport!.Skipped);
         Assert.False(RowStoreHostCollector.UsesRowStores(plan.Relations));

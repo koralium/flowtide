@@ -53,10 +53,13 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         // One per store a fetch reads from
         public int Readers { get; private set; }
 
-        // The stores of a plan and the readers its fetches open
-        public static void Count(IReadOnlyList<Relation> relations, out int stores, out int readers)
+        // Set to count what one substream builds
+        private string? _substream;
+
+        // Stores and fetch readers of a plan, or of one substream
+        public static void Count(IReadOnlyList<Relation> relations, out int stores, out int readers, string? substream = null)
         {
-            var collector = new RowStoreHostCollector();
+            var collector = new RowStoreHostCollector() { _substream = substream };
             for (int i = 0; i < relations.Count; i++)
             {
                 collector.Visit(relations[i], null!);
@@ -125,6 +128,16 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             Fetches++;
             Readers += fetchRequiredColumnsRelation.Fetches.Count;
             return base.VisitFetchRequiredColumnsRelation(fetchRequiredColumnsRelation, state);
+        }
+
+        public override Relation VisitSubStreamRootRelation(SubStreamRootRelation subStreamRootRelation, object state)
+        {
+            if (_substream != null && subStreamRootRelation.Name != _substream)
+            {
+                // Another substream builds it
+                return subStreamRootRelation;
+            }
+            return base.VisitSubStreamRootRelation(subStreamRootRelation, state);
         }
 
         public override Relation VisitNormalizationRelation(NormalizationRelation normalizationRelation, object state)

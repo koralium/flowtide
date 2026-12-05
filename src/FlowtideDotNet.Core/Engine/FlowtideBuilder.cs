@@ -47,8 +47,8 @@ namespace FlowtideDotNet.Core.Engine
         private TimeSpan _getTimestampInterval = TimeSpan.FromHours(1);
         private TaskScheduler? _taskScheduler;
         private bool _useColumnStore = true;
-        private LateMaterializationMode _lateMaterialization = LateMaterializationMode.Auto;
-        private int _lateMaterializationMinimumSaving = LateMaterialization.LateMaterializationPass.DefaultMinimumSaving;
+        // Its own copy of the settings, read again at build
+        private PlanOptimizerSettings _planOptimizerSettings = new PlanOptimizerSettings();
         // Read at build, the options may change until then
         private StateManagerOptions? _stateManagerOptions;
         private int _cachePageCount => _stateManagerOptions?.CachePageCount ?? new StateManagerOptions().CachePageCount;
@@ -62,92 +62,6 @@ namespace FlowtideDotNet.Core.Engine
         private int WriteQueuePages(int stores, int readers)
         {
             return RowStoreWriteQueuePages(_cachePageCount, stores, readers);
-        }
-
-        // The decision if it fits, else without added places
-        private LateMaterialization.LateMaterializationReport? Fitting(LateMaterialization.LateMaterializationReport decided, int minimumSaving, out string? reason)
-        {
-            reason = WhyNotPlaced(decided, minimumSaving);
-            if (reason == null)
-            {
-                return decided;
-            }
-            // Without the stores the estimate added, the plan may still do
-            var plain = decided.Proposed.Count > 0 ? LateMaterialization.LateMaterializationPass.Analyze(_plan!, _connectorManager, _functionsRegister, _parallelism, minimumSaving: minimumSaving) : null;
-            return plain != null && plain.Admitted > 0 && plain.Skipped.Length == 0 && WhyNotPlaced(plain, minimumSaving) == null ? plain : null;
-        }
-
-        private LateMaterialization.LateMaterializationReport? FittingAtUsualBar(int usualBar)
-        {
-            try
-            {
-                var usual = LateMaterialization.LateMaterializationPass.Decide(_plan!, _connectorManager, _functionsRegister, _parallelism, usualBar);
-                return usual.Admitted > 0 && usual.Skipped.Length == 0 ? Fitting(usual, usualBar, out _) : null;
-            }
-            catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
-            {
-                return null;
-            }
-        }
-
-        // The rewrite cannot be undone, so it is tried on a copy of the plan.
-        // Null when the copy's stores can be hashed and fit the cache.
-        private string? WhyNotPlaced(LateMaterialization.LateMaterializationReport report, int minimumSaving)
-        {
-            Debug.Assert(_plan != null);
-            Plan copy;
-            LateMaterialization.LateMaterializationReport decided;
-            try
-            {
-                // Connectors may have changed the plan since its first hash
-                copy = new SubstraitDeserializer().Deserialize(SubstraitSerializer.Serialize(_plan));
-                decided = LateMaterialization.LateMaterializationPass.Decide(copy, _connectorManager, _functionsRegister, _parallelism, report, minimumSaving);
-            }
-            catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
-            {
-                return "the plan cannot be copied through its serialized form: " + e.Message;
-            }
-            // The copy stands for the plan only when it is decided the same
-            if (decided.Proposed.Count != report.Proposed.Count || !decided.Without.SequenceEqual(report.Without))
-            {
-                return "the plan reads back differently from its serialized form";
-            }
-            if (!decided.Hosts.Select(x => (x.Table, x.Admitted, string.Join(',', x.Columns))).SequenceEqual(report.Hosts.Select(x => (x.Table, x.Admitted, string.Join(',', x.Columns))))
-                || !decided.MidPlan.Select(x => (x.Producer, x.Admitted, string.Join(',', x.Positions))).SequenceEqual(report.MidPlan.Select(x => (x.Producer, x.Admitted, string.Join(',', x.Positions)))))
-            {
-                return "the plan reads back differently from its serialized form";
-            }
-            try
-            {
-                LateMaterialization.LateMaterializationPass.Place(copy, decided);
-                LateMaterialization.LateMaterializationPass.Run(copy, _connectorManager, _functionsRegister, _parallelism, decided.Selection(), decided.OwnStores(), decided.Unions);
-                SubstraitSerializer.SerializeToJson(copy, includeHints: false);
-            }
-            catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
-            {
-                return "the plan with its stores cannot be serialized for its version: " + e.Message;
-            }
-            try
-            {
-                // A store at a new point is checked on the copy
-                LateMaterialization.RowStorePlaces.Remove(copy.Relations);
-                LateMaterialization.RowReferencePlanValidator.Validate(copy.Relations, _functionsRegister, _parallelism);
-            }
-            catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
-            {
-                return "the plan with its stores is not a valid plan: " + e.Message;
-            }
-            LateMaterialization.RowStoreHostCollector.Count(copy.Relations, out int stores, out int readers);
-            if (stores == 0)
-            {
-                // A place whose one reference is left as it is
-                return "no place that was asked for got a row store";
-            }
-            if (WriteQueuePages(stores, readers) < 1)
-            {
-                return $"the cache of {_cachePageCount} pages cannot hold the pages of {stores} row stores and their {readers} readers";
-            }
-            return null;
         }
 
         // The cache lets one page in twenty be held outside eviction
@@ -183,6 +97,8 @@ namespace FlowtideDotNet.Core.Engine
             {
                 plan = Optimizer.PlanOptimizer.Optimize(plan, planOptimizerSettings);
             }
+            // Read at build, a plan without settings gets the defaults
+            _planOptimizerSettings = planOptimizerSettings?.Copy() ?? new PlanOptimizerSettings();
 
             _plan = plan;
             return this;
@@ -359,25 +275,21 @@ namespace FlowtideDotNet.Core.Engine
             return this;
         }
 
-        internal LateMaterializationMode LateMaterializationModeForTests => _lateMaterialization;
-
-        internal int LateMaterializationMinimumSavingForTests => _lateMaterializationMinimumSaving;
+        // A copy of the settings late materialization is decided with
+        internal PlanOptimizerSettings OptimizerSettings => _planOptimizerSettings.Copy();
 
         /// <summary>
-        /// Sets how the stream places row stores for wide columns.
-        /// Read at <see cref="Build"/>, so it covers plans added without optimization.
+        /// Sets the settings read at build, those of late materialization.
         /// </summary>
-        public FlowtideBuilder SetLateMaterialization(LateMaterializationMode mode)
+        public FlowtideBuilder SetOptimizerSettings(PlanOptimizerSettings planOptimizerSettings)
         {
-            _lateMaterialization = mode;
-            return this;
-        }
-
-        /// <summary>Bytes per row a store must save in Auto.</summary>
-        public FlowtideBuilder SetLateMaterializationMinimumSaving(int bytesPerRow)
-        {
-            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bytesPerRow);
-            _lateMaterializationMinimumSaving = bytesPerRow;
+            ArgumentNullException.ThrowIfNull(planOptimizerSettings);
+            if (_plan == null)
+            {
+                // AddPlan replaces the settings, these would be lost
+                throw new InvalidOperationException("Add the plan before setting its optimizer settings, or give them to AddPlan.");
+            }
+            _planOptimizerSettings = planOptimizerSettings.Copy();
             return this;
         }
 
@@ -446,7 +358,14 @@ namespace FlowtideDotNet.Core.Engine
                 var copy = new SubstraitDeserializer().Deserialize(SubstraitSerializer.Serialize(plan));
                 LateMaterialization.RowStorePlaces.Remove(copy.Relations);
                 _plan = copy;
-                return ComputePlanHash();
+                var hash = ComputePlanHash();
+                if (!_planSerializes)
+                {
+                    // The copy does not serialize, the plan itself did
+                    _planSerializes = true;
+                    return null;
+                }
+                return hash;
             }
             catch (Exception)
             {
@@ -521,6 +440,18 @@ namespace FlowtideDotNet.Core.Engine
                 throw new InvalidOperationException("No connector manager or ReadWriteFactory has been added.");
             }
 
+            if (_distributedOptions != null)
+            {
+                var substreamNames = _plan.Relations.OfType<SubStreamRootRelation>().Select(x => x.Name).Distinct().ToList();
+                if (substreamNames.Count > 0 && !substreamNames.Contains(_distributedOptions.SubstreamName))
+                {
+                    // Every substream root would be skipped, silently building an empty
+                    // stream that produces nothing while the other substreams wait for it.
+                    throw new InvalidOperationException(
+                        $"The substream name '{_distributedOptions.SubstreamName}' does not exist in the plan, it contains the substreams: {string.Join(", ", substreamNames)}.");
+                }
+            }
+
             // Safety net for plans added without optimization
             _plan = CheckExtractor.Extract(_plan);
 
@@ -536,76 +467,23 @@ namespace FlowtideDotNet.Core.Engine
                 planModifier.VisitPlan(_plan);
             }
 
-            if (_lateMaterialization == LateMaterializationMode.ForceOn && _useColumnStore)
+            LateMaterializationReport = null;
+            if (_useColumnStore)
             {
-                // Every place a store of its own can go, whatever it saves
-                var own = LateMaterialization.LateMaterializationPass.Analyze(_plan, _connectorManager, _functionsRegister, _parallelism, everyPlace: true).OwnStores();
-                LateMaterialization.LateMaterializationPass.Run(_plan, _connectorManager, _functionsRegister, _parallelism, null, own);
-            }
-            else if (_lateMaterialization != LateMaterializationMode.Off && _useColumnStore)
-            {
-                // Placebo decides and places nothing
-                LateMaterialization.LateMaterializationReport report;
-                try
-                {
-                    // Not analysed when no store can come of it
-                    report = _storageHoldsRowStores && _planSerializes
-                        ? LateMaterialization.LateMaterializationPass.Decide(_plan, _connectorManager, _functionsRegister, _parallelism, _lateMaterializationMinimumSaving)
-                        : new LateMaterialization.LateMaterializationReport();
-                }
-                catch (Exception e) when (e is not Connectors.RowStoreKeyLookupException)
-                {
-                    // A plan it cannot read runs without stores
-                    report = new LateMaterialization.LateMaterializationReport();
-                    report.Skip("the plan could not be analysed: " + e.Message);
-                }
+                // Decided from plan and connectors, not the state options
+                var report = Optimizer.LateMaterialization.LateMaterializationOptimizer.Optimize(_plan, _planOptimizerSettings, _connectorManager, _functionsRegister, _parallelism, _planSerializes);
                 LateMaterializationReport = report;
-                // Auto never fails a stream that runs without stores
-                if (!_storageHoldsRowStores)
+                // Also for places of own stores, and for a reason alone
+                if (report != null && (report.Hosts.Count > 0 || report.MidPlan.Count > 0 || report.Skipped.Length > 0))
                 {
-                    report.Skip("the state storage cannot hold row stores, they need Reservoir storage");
-                }
-                else if (!_planSerializes)
-                {
-                    // A plan with stores must have a hash of its text
-                    report.Skip("the plan cannot be serialized, so its version could not follow its stores");
-                }
-                else if (report.Admitted > 0)
-                {
-                    int usualBar = LateMaterialization.LateMaterializationPass.DefaultMinimumSaving;
-                    var fits = Fitting(report, _lateMaterializationMinimumSaving, out var reason);
-                    if (fits == null && _lateMaterializationMinimumSaving < usualBar)
-                    {
-                        // A low bar's stores did not fit, the usual bar's may
-                        fits = FittingAtUsualBar(usualBar);
-                        if (fits != null)
-                        {
-                            fits.Note = $"decided at {usualBar}, the stores at {_lateMaterializationMinimumSaving} were not placed: {reason}";
-                        }
-                    }
-                    if (fits != null)
-                    {
-                        report = fits;
-                        LateMaterializationReport = report;
-                    }
-                    else
-                    {
-                        report.Skip(reason!);
-                    }
-                }
-                // Also when the plan only has places for stores of their own
-                if (report.Hosts.Count > 0 || report.MidPlan.Count > 0)
-                {
-                    dataflowStreamBuilder.LoggerFactory?.CreateLogger("FlowtideDotNet.Core.LateMaterialization").LogInformation("Late materialization ({Mode}) for stream {Stream}: {Report}", _lateMaterialization, _streamName, report.ToString());
-                }
-                if (_lateMaterialization == LateMaterializationMode.Auto && report.Admitted > 0 && report.Skipped.Length == 0)
-                {
-                    LateMaterialization.LateMaterializationPass.Place(_plan, report);
-                    LateMaterialization.LateMaterializationPass.Run(_plan, _connectorManager, _functionsRegister, _parallelism, report.Selection(), report.OwnStores(), report.Unions);
+                    dataflowStreamBuilder.LoggerFactory?.CreateLogger("FlowtideDotNet.Core.LateMaterialization").LogInformation("Late materialization ({Mode}) for stream {Stream}: {Report}", _planOptimizerSettings.LateMaterialization, _streamName, report.ToString());
                 }
             }
             // A place for a store that got none is taken out
             LateMaterialization.RowStorePlaces.Remove(_plan.Relations);
+            // A row reference only goes where it can be taken
+            LateMaterialization.RowReferencePlanValidator.Validate(_plan.Relations, _functionsRegister, _parallelism, _useColumnStore);
+
             if (LateMaterialization.RowStoreHostCollector.UsesRowStores(_plan.Relations))
             {
                 // The version follows the final plan and its sinks' roles
@@ -640,20 +518,6 @@ namespace FlowtideDotNet.Core.Engine
 
             dataflowStreamBuilder.SetVersionInformation(hash, _version);
 
-            if (_distributedOptions != null)
-            {
-                var substreamNames = _plan.Relations.OfType<SubStreamRootRelation>().Select(x => x.Name).Distinct().ToList();
-                if (substreamNames.Count > 0 && !substreamNames.Contains(_distributedOptions.SubstreamName))
-                {
-                    // Every substream root would be skipped, silently building an empty
-                    // stream that produces nothing while the other substreams wait for it.
-                    throw new InvalidOperationException(
-                        $"The substream name '{_distributedOptions.SubstreamName}' does not exist in the plan, it contains the substreams: {string.Join(", ", substreamNames)}.");
-                }
-            }
-
-            // A row reference only goes where it can be taken
-            LateMaterialization.RowReferencePlanValidator.Validate(_plan.Relations, _functionsRegister, _parallelism, _useColumnStore);
 
             SubstraitVisitor visitor = new SubstraitVisitor(
                 _plan,
@@ -668,9 +532,15 @@ namespace FlowtideDotNet.Core.Engine
                 dataflowStreamBuilder.LoggerFactory,
                 _taskScheduler,
                 _distributedOptions);
-            LateMaterialization.RowStoreHostCollector.Count(_plan.Relations, out int rowStores, out int rowStoreReaders);
+            // Only what this substream builds needs its storage and cache
+            LateMaterialization.RowStoreHostCollector.Count(_plan.Relations, out int rowStores, out int rowStoreReaders, _distributedOptions?.SubstreamName);
             if (rowStores > 0)
             {
+                if (!_storageHoldsRowStores)
+                {
+                    // Every storage gets this plan, this one cannot run it
+                    throw new InvalidOperationException("The plan has row stores and the state storage cannot hold them, they need Reservoir storage. Use Reservoir storage, or set LateMaterialization to Off in the optimizer settings to run without the stores the stream places.");
+                }
                 // The cache sizes the stores, it does not choose them
                 visitor.RowStoreWriteQueuePages = WriteQueuePages(rowStores, rowStoreReaders);
                 if (visitor.RowStoreWriteQueuePages < 1)

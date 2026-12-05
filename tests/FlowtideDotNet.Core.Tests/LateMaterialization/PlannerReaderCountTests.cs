@@ -134,12 +134,7 @@ public class PlannerReaderCountTests
         Assert.Equal(readers, counted);
     }
 
-    [Theory]
-    [InlineData(LateMaterializationMode.Off, 8, 0, 200)]
-    [InlineData(LateMaterializationMode.Auto, 8, 0, 200)]
-    [InlineData(LateMaterializationMode.Off, 16, 8, 1000)]
-    [InlineData(LateMaterializationMode.Auto, 16, 8, 1000)]
-    public void AutoBuildsAPartitionedPlanWhereverOffBuildsIt(LateMaterializationMode mode, int partitions, int dimensionPayload, int cachePages)
+    private static Exception? BuildError(LateMaterializationMode mode, int partitions, int dimensionPayload, int cachePages)
     {
         using var storage = new ReservoirPersistentStorage(new ReservoirStorageOptions() { FileProvider = new MemoryFileProvider() });
         var builder = new FlowtideBuilder("reader-count-" + mode)
@@ -147,9 +142,26 @@ public class PlannerReaderCountTests
             .AddConnectorManager(Connectors())
             .WithStateOptions(new StateManagerOptions() { CachePageCount = cachePages, PersistentStorage = storage })
             .SetLateMaterialization(mode);
-
         var error = Record.Exception(() => builder.Build());
+        if (mode == LateMaterializationMode.Auto)
+        {
+            // Decided the same on every cache
+            Assert.True(builder.LateMaterializationReport!.Admitted > 0, builder.LateMaterializationReport.ToString());
+        }
+        return error;
+    }
 
-        Assert.True(error is NotSupportedException, $"{mode}: {error}; {builder.LateMaterializationReport}");
+    [Theory]
+    [InlineData(8, 0, 200, 220)]
+    [InlineData(16, 8, 1000, 1520)]
+    public void AutoOnAPartitionedPlanNamesTheCacheItNeedsAndBuildsWithIt(int partitions, int dimensionPayload, int cachePages, int needed)
+    {
+        // The test sources cannot be created, the build got that far
+        Assert.IsType<NotSupportedException>(BuildError(LateMaterializationMode.Off, partitions, dimensionPayload, cachePages));
+
+        var refused = Assert.IsType<InvalidOperationException>(BuildError(LateMaterializationMode.Auto, partitions, dimensionPayload, cachePages));
+        Assert.Contains($"a cache of {cachePages} pages cannot hold their pages. Set CachePageCount to {needed} or more.", refused.Message);
+
+        Assert.IsType<NotSupportedException>(BuildError(LateMaterializationMode.Auto, partitions, dimensionPayload, needed));
     }
 }

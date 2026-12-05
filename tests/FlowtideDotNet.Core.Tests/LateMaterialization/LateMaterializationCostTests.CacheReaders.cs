@@ -34,7 +34,7 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization;
 public partial class LateMaterializationCostTests
 {
     [Fact]
-    public async Task AutoDeclinesWhenUnionDemandCreatesMoreReadersThanAnalysisCounts()
+    public async Task AutoWithMoreReadersThanTheCacheHoldsIsRefusedWithTheSizeItNeeds()
     {
         Plan MakePlan()
         {
@@ -64,9 +64,13 @@ public partial class LateMaterializationCostTests
         var options = new StateManagerOptions() { PersistentStorage = storage, CachePageCount = 700, MinCachePageCount = 700 };
         await using var off = RunnableBuilder(MakePlan(), LateMaterializationMode.Off).WithStateOptions(options).Build();
         var builder = RunnableBuilder(MakePlan(), LateMaterializationMode.Auto).WithStateOptions(options);
-        await using var auto = builder.Build();
-        Assert.Equal(0, builder.LateMaterializationReport!.Admitted);
+        var refused = Assert.Throws<InvalidOperationException>(() => builder.Build());
+        // Every partition's fetch is a reader the cache must hold
+        Assert.Contains("a cache of 700 pages cannot hold their pages", refused.Message);
+        Assert.Contains("Set CachePageCount to", refused.Message);
+        Assert.True(builder.LateMaterializationReport!.Admitted > 0);
     }
+
     private sealed class PlanModifyingSink : RegexConnectorSinkFactory
     {
         public PlanModifyingSink() : base("*") { }

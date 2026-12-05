@@ -44,8 +44,10 @@ The runs with a small cache had a cache of 2,000 pages. For the query whose sour
 ## What it needs
 
 - The column store, which is on by default.
-- Reservoir storage. On another state storage a stream in `Auto` runs without row stores.
-- Enough cache. A row store holds two pages and a write queue, and every place that reads values back holds one page per store it reads from. The stream places row stores only when 20 times three pages per store plus one per reader fit in the cache, which is 400 pages for five stores and five readers. With a smaller cache it runs without row stores and says so in its log.
+- Reservoir storage. A stream that gets row stores on another state storage fails when it is built, with a message that says so. Use Reservoir storage or turn late materialization off.
+- Enough cache. A row store holds two pages and a write queue, and every place that reads values back holds one page per store it reads from. The cache must hold 20 times three pages per store plus one per reader, which is 400 pages for five stores and five readers. With a smaller cache the stream fails when it is built, and the message gives the `CachePageCount` it needs.
+
+Where the stores go is decided from the query, the settings below and the connectors' key columns. The cache size and the other state options do not change it, so changing them never changes the plan or its version.
 
 ### Where the store sits
 
@@ -80,20 +82,39 @@ What to know about the option:
 
 ## How to turn it off
 
-It is on by default. Turn it off on the stream:
+It is on by default. Turn it off in the optimizer settings of the stream:
 
 ```csharp
 builder.Services.AddFlowtideStream("stream")
     .AddSqlFileAsPlan("query.sql")
-    .SetLateMaterialization(LateMaterializationMode.Off)
+    .SetOptimizerSettings(new PlanOptimizerSettings()
+    {
+        LateMaterialization = LateMaterializationMode.Off
+    })
     // connectors, storage and the rest as before
 ```
 
-Or on the builder, when you build the stream yourself:
+Or with the plan, when you build the stream yourself:
 
 ```csharp
-flowtideBuilder.SetLateMaterialization(LateMaterializationMode.Off);
+flowtideBuilder.AddPlan(plan, planOptimizerSettings: new PlanOptimizerSettings()
+{
+    LateMaterialization = LateMaterializationMode.Off
+});
 ```
+
+The stores are placed when the stream is built, after the connectors have had their say about the plan. The settings given with the plan are used then, also for a plan added with `optimize: false`. A plan added without settings gets the defaults.
+
+A distributed stream gives the settings of its plan to every substream. Where you are handed a builder that already has its plan, as in `ConfigureSubstream` or the Orleans `ConfigureBuilder` callback, set them on it:
+
+```csharp
+flowtideBuilder.SetOptimizerSettings(new PlanOptimizerSettings()
+{
+    LateMaterialization = LateMaterializationMode.Off
+});
+```
+
+Only the late materialization settings are read at that point; the plan itself was optimized when it was added. In a distributed stream each substream needs Reservoir storage and cache only for the row stores it builds itself.
 
 ## Settings
 
@@ -104,16 +125,16 @@ flowtideBuilder.SetLateMaterialization(LateMaterializationMode.Off);
 | `ForceOn` | Places a row store wherever the plan allows it, whatever it saves. For testing. |
 | `Placebo` | Makes the decision and writes it to the log, and leaves the plan as it is. |
 
-`Auto` places a row store when the estimate says it saves at least 128 bytes for each row. That bar is the default and can be set for a stream, on `FlowtideBuilder` or on the stream in dependency injection:
+`Auto` places a row store when the estimate says it saves at least 128 bytes for each row. That bar is the default and can be set in the optimizer settings:
 
 ```csharp
-flowtideBuilder.SetLateMaterializationMinimumSaving(40);
-
-services.AddFlowtideStream("stream")
-    .SetLateMaterializationMinimumSaving(40);
+new PlanOptimizerSettings()
+{
+    LateMaterializationMinimumSaving = 40
+};
 ```
 
-The value is in bytes for each row and is 1 or more; 1 places every store the estimate says saves anything. A lower value lets stores in that save less, a higher value only those that save more. Every row store costs a read when its values are needed again, so a very low bar trades time at the readers for the bytes. When the stores of a bar under 128 cannot be placed, for one because they do not fit the cache, the stream is decided again at 128 before it runs without stores.
+The value is in bytes for each row and is 1 or more; 1 places every store the estimate says saves anything. A lower value lets stores in that save less, a higher value only those that save more. Every row store costs a read when its values are needed again, so a very low bar trades time at the readers for the bytes. When the plan with its stores turns out not to be valid, or cannot be written for its version, the stream runs without row stores and its log line says why.
 
 The log line of a stream gives the net saving of each candidate, at a source or in the middle of the plan (there, each whose saving before costs reaches the bar), and whether it was admitted; that is the number to look at before changing the bar, and the `Placebo` mode writes it without changing the plan. A view with `ROW_STORE` gets its store whatever the bar, and the `ForceOn` mode does not use the bar. Changing the bar can change where stores are placed, which changes the plan's version as changing the mode does.
 
@@ -144,7 +165,7 @@ The estimate has no row counts. For a `UNION ALL` it takes the rows with null in
 
 ## What to watch
 
-When a stream in `Auto` or `Placebo` on Reservoir storage has a place for a row store, it writes one line to the log when it starts, under `FlowtideDotNet.Core.LateMaterialization`, with what it decided: how many row stores it placed, and per source table the number of columns, the estimated saving and, when a store was declined, the reason. Each row store of its own is in the line too, with its number of columns, its net saving and whether it was admitted. When a bar under 128 was set, its stores were not placed and the stores at 128 were, the line says the stream was decided at 128 and why.
+When a stream in `Auto` or `Placebo` has a place for a row store, on any state storage, it writes one line to the log when it starts, under `FlowtideDotNet.Core.LateMaterialization`, with what it decided: how many row stores it placed, and per source table the number of columns, the estimated saving and, when a store was declined, the reason. Each row store of its own is in the line too, with its number of columns, its net saving and whether it was admitted. When the stream placed no store for another reason than the estimate, for example a plan it could not analyse, the line gives that reason.
 
 In the stream graph a row store of its own shows as `Store data columns` and a read in front of an operator as `Fetch required columns`. A source or a sink that holds a store looks as before.
 

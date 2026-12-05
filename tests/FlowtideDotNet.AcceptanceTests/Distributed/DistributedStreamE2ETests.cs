@@ -10,6 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using FlowtideDotNet.Core.Engine;
 using FlowtideDotNet.AcceptanceTests.Internal;
 using FlowtideDotNet.Base;
 using FlowtideDotNet.Base.Engine;
@@ -687,7 +688,7 @@ namespace FlowtideDotNet.AcceptanceTests.Distributed
                 configureSubstream: (substreamName, substreamBuilder) =>
                 {
                     substreamBuilder.WithCheckpointListener(new CountingCheckpointListener(() => Interlocked.Increment(ref checkpoints)));
-                    substreamBuilder.SetLateMaterialization(Core.Engine.LateMaterializationMode.Off);
+                    substreamBuilder.SetOptimizerSettings(new Core.Optimizer.PlanOptimizerSettings() { LateMaterialization = Core.Engine.LateMaterializationMode.Off });
                 });
 
             await _stream.StartAsync();
@@ -784,7 +785,15 @@ namespace FlowtideDotNet.AcceptanceTests.Distributed
                 stateOptions: substreamName => substreamName == "substream_1"
                     ? new Storage.StateManager.StateManagerOptions() { PersistentStorage = new UninitializableStorage() }
                     : CreateStateOptions("e2e_tickloop_failed_start", substreamName),
-                stopDrainTimeout: TimeSpan.FromSeconds(2));
+                stopDrainTimeout: TimeSpan.FromSeconds(2),
+                configureSubstream: (substreamName, builder) =>
+                {
+                    if (substreamName == "substream_1")
+                    {
+                        // Its storage is no Reservoir, it holds no row store
+                        builder.SetLateMaterialization(LateMaterializationMode.Off);
+                    }
+                });
 
             await Assert.ThrowsAnyAsync<Exception>(() => _stream.StartAsync());
 
@@ -2424,7 +2433,7 @@ namespace FlowtideDotNet.AcceptanceTests.Distributed
                 };
             }
 
-            _stream = BuildHost("e2e_spill_stop", NormalJoinSql, latestData, failures, stateOptions: CreateSmallCacheOptions, configureSubstream: (_, substreamBuilder) => substreamBuilder.SetLateMaterialization(Core.Engine.LateMaterializationMode.Off));
+            _stream = BuildHost("e2e_spill_stop", NormalJoinSql, latestData, failures, stateOptions: CreateSmallCacheOptions, configureSubstream: (_, substreamBuilder) => substreamBuilder.SetOptimizerSettings(new Core.Optimizer.PlanOptimizerSettings() { LateMaterialization = Core.Engine.LateMaterializationMode.Off }));
             await _stream.StartAsync();
 
             await WaitForSinkData(latestData, failures, "substream_0", GetExpectedJoinResult());
@@ -2439,7 +2448,7 @@ namespace FlowtideDotNet.AcceptanceTests.Distributed
             await stopTask;
             await _stream.DisposeAsync();
 
-            _stream = BuildHost("e2e_spill_stop", NormalJoinSql, latestData, failures, stateOptions: CreateSmallCacheOptions, configureSubstream: (_, substreamBuilder) => substreamBuilder.SetLateMaterialization(Core.Engine.LateMaterializationMode.Off));
+            _stream = BuildHost("e2e_spill_stop", NormalJoinSql, latestData, failures, stateOptions: CreateSmallCacheOptions, configureSubstream: (_, substreamBuilder) => substreamBuilder.SetOptimizerSettings(new Core.Optimizer.PlanOptimizerSettings() { LateMaterialization = Core.Engine.LateMaterializationMode.Off }));
             await _stream.StartAsync();
 
             await WaitForSinkData(latestData, failures, "substream_0", GetExpectedJoinResult(), allowFailures: true);
@@ -2740,7 +2749,7 @@ namespace FlowtideDotNet.AcceptanceTests.Distributed
                 };
             }
 
-            _stream = BuildHost("e2e_spill", NormalJoinSql, latestData, failures, stateOptions: CreateSmallCacheOptions, configureSubstream: (_, substreamBuilder) => substreamBuilder.SetLateMaterialization(Core.Engine.LateMaterializationMode.Off));
+            _stream = BuildHost("e2e_spill", NormalJoinSql, latestData, failures, stateOptions: CreateSmallCacheOptions, configureSubstream: (_, substreamBuilder) => substreamBuilder.SetOptimizerSettings(new Core.Optimizer.PlanOptimizerSettings() { LateMaterialization = Core.Engine.LateMaterializationMode.Off }));
 
             await _stream.StartAsync();
 
@@ -3051,7 +3060,7 @@ namespace FlowtideDotNet.AcceptanceTests.Distributed
 
             _stream = BuildHost("e2e_spill_crash", NormalJoinSql, latestData, failures,
                 crashConfig: substreamName => substreamName == "substream_0" ? (1, 1) : (0, 0),
-                stateOptions: CreateSpillOptions, configureSubstream: (_, substreamBuilder) => substreamBuilder.SetLateMaterialization(Core.Engine.LateMaterializationMode.Off));
+                stateOptions: CreateSpillOptions, configureSubstream: (_, substreamBuilder) => substreamBuilder.SetOptimizerSettings(new Core.Optimizer.PlanOptimizerSettings() { LateMaterialization = Core.Engine.LateMaterializationMode.Off }));
             await _stream.StartAsync();
 
             await WaitForSinkData(latestData, failures, "substream_0", GetExpectedJoinResult(), allowFailures: true);

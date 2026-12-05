@@ -23,30 +23,6 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization;
 
 public partial class LateMaterializationCostTests
 {
-    [Theory]
-    [InlineData(140, LateMaterializationMode.Auto)]
-    [InlineData(240, LateMaterializationMode.Auto)]
-    [InlineData(140, LateMaterializationMode.Placebo)]
-    [InlineData(240, LateMaterializationMode.Placebo)]
-    public async Task TheLogNamesTheBarUsedByACacheFallback(int cachePages, LateMaterializationMode mode)
-    {
-        var report = await ChainDecidedAt(1, cachePages, mode);
-        Assert.Empty(report.Skipped);
-        Assert.Contains("decided at 128", report.Note);
-        Assert.Contains("stores at 1 were not placed", report.Note);
-        Assert.Contains($"cache of {cachePages} pages", report.Note);
-        Assert.EndsWith(report.Note, report.ToString());
-    }
-
-    [Fact]
-    public async Task APlainFallbackAtTheConfiguredBarDoesNotClaim128()
-    {
-        var report = await ChainDecidedAt(1, 400);
-        Assert.Empty(report.Skipped);
-        Assert.Empty(report.Proposed);
-        Assert.True(Of(report, "d").Admitted, report.ToString());
-        Assert.Empty(report.Note);
-    }
 
     [Theory]
     [InlineData(1)]

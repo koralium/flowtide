@@ -122,7 +122,7 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
             };
         }
 
-        private static FlowtideBuilder Builder(Plan plan, bool hostingSource, string directoryName)
+        private static FlowtideBuilder Builder(Plan plan, bool hostingSource)
         {
             var connectorManager = new ConnectorManager();
             if (hostingSource)
@@ -139,9 +139,10 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
                 .AddConnectorManager(connectorManager)
                 .WithStateOptions(new FlowtideDotNet.Storage.StateManager.StateManagerOptions()
                 {
-                    PersistentStorage = new FileCachePersistentStorage(new FlowtideDotNet.Storage.FileCacheOptions()
+                    // Row stores need Reservoir storage
+                    PersistentStorage = new FlowtideDotNet.Storage.Persistence.Reservoir.Internal.ReservoirPersistentStorage(new FlowtideDotNet.Storage.Persistence.Reservoir.ReservoirStorageOptions()
                     {
-                        DirectoryPath = $"./data/tempFiles/{directoryName}"
+                        FileProvider = new FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider()
                     })
                 });
         }
@@ -149,28 +150,40 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
         [Fact]
         public void APlanWithAStoreAndAFetchBuilds()
         {
-            var stream = Builder(Plan(Fetch(Read("rows"), "rows")), true, "rowStoreBuilds").Build();
+            var stream = Builder(Plan(Fetch(Read("rows"), "rows")), true).Build();
             Assert.NotNull(stream);
+        }
+
+        [Fact]
+        public void AHandWrittenStoreOnAStorageThatIsNotReservoirIsRefusedAlsoInOff()
+        {
+            var builder = Builder(Plan(Fetch(Read("rows"), "rows")), true)
+                .SetLateMaterialization(FlowtideDotNet.Core.Engine.LateMaterializationMode.Off)
+                .WithStateOptions(new FlowtideDotNet.Storage.StateManager.StateManagerOptions());
+
+            // Off places nothing, it does not take a written store out
+            var exception = Assert.Throws<InvalidOperationException>(() => builder.Build());
+            Assert.Contains("they need Reservoir storage", exception.Message);
         }
 
         [Fact]
         public void AStoreOnASourceThatCannotHostOneIsRefused()
         {
-            var exception = Assert.Throws<NotSupportedException>(() => Builder(Plan(Fetch(Read("rows"), "rows")), false, "rowStoreNoHost").Build());
+            var exception = Assert.Throws<NotSupportedException>(() => Builder(Plan(Fetch(Read("rows"), "rows")), false).Build());
             Assert.Equal("The read of 't' asks for row store 'rows', its operator 'FailureIngress' cannot keep columns in a row store.", exception.Message);
         }
 
         [Fact]
         public void AReferenceThatReachesTheSinkIsRefusedAtBuild()
         {
-            var exception = Assert.Throws<InvalidOperationException>(() => Builder(Plan(Read("rows")), true, "rowStoreToSink").Build());
+            var exception = Assert.Throws<InvalidOperationException>(() => Builder(Plan(Read("rows")), true).Build());
             Assert.Equal("A Write relation gets row references of row store 'rows' in column 2 of an input, it cannot take them. Read the stored columns with a fetch before it.", exception.Message);
         }
 
         [Fact]
         public void AFetchFromAStoreNobodyHostsIsRefusedAtBuild()
         {
-            var exception = Assert.Throws<InvalidOperationException>(() => Builder(Plan(Fetch(Read("rows"), "other")), true, "rowStoreUnknown").Build());
+            var exception = Assert.Throws<InvalidOperationException>(() => Builder(Plan(Fetch(Read("rows"), "other")), true).Build());
             Assert.Equal("A fetch reads from row store 'other', no relation of the plan hosts it.", exception.Message);
         }
     }
