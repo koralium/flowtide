@@ -53,8 +53,7 @@ namespace FlowtideDotNet.Core.Operators
         public bool LastFlushHitByteCeiling { get; private set; }
 
         /// <summary>
-        /// True when even a byte-ceiling flush still scattered below EnterDensityThreshold,
-        /// signaling callers that support a larger staged tree to escalate.
+        /// True when flushes scatter too widely for the flat buffer and callers should escalate to a staged tree.
         /// </summary>
         public bool ShouldEscalate { get; private set; }
 
@@ -125,15 +124,14 @@ namespace FlowtideDotNet.Core.Operators
                 return;
             }
 
+            bool wasBuffering = Buffering;
             if (rowCount < leafHits * EnterDensityThreshold)
             {
                 Buffering = true;
             }
 
-            // Escalate to Tier 3 when a buffered flush is missing most of the leaves it touches
-            // (L1 has spilled past the page cache), or when even a full 16 MB flush still scatters
-            // below EnterDensityThreshold (huge tree, even while still in RAM).
-            bool heavyCacheMiss = Buffering && cacheMisses >= 1000 && cacheMisses * 2 >= leafHits;
+            // Escalate when buffered flushes miss most touched leaves or hit the byte ceiling at low density
+            bool heavyCacheMiss = wasBuffering && cacheMisses >= 1000 && cacheMisses * 2 >= leafHits;
             if (heavyCacheMiss || (LastFlushHitByteCeiling && rowCount < leafHits * EnterDensityThreshold))
             {
                 ShouldEscalate = true;

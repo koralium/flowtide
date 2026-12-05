@@ -113,18 +113,39 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             return Join(JoinType.Inner, Join(JoinType.Inner, Read("a", 3), Read("b", 2), (0, 3)), Read("c", 2), (1, 5));
         }
 
-        private async Task<MultiJoinOperator> Start(MergeJoinRelation root)
+        private async Task<MultiJoinOperator> Start(MergeJoinRelation root, TaskScheduler? scheduler = null)
         {
             var plan = MultiJoinPlanBuilder.Discover(root, 9)!;
-            var op = new MultiJoinOperator(plan, FunctionsRegister, new ExecutionDataflowBlockOptions()
+            var options = new ExecutionDataflowBlockOptions()
             {
                 BoundedCapacity = 100,
                 MaxDegreeOfParallelism = 1
-            });
+            };
+            if (scheduler != null)
+            {
+                options.TaskScheduler = scheduler;
+            }
+            var op = new MultiJoinOperator(plan, FunctionsRegister, options);
             _operators.Add(op);
             op.LinkTo(_outputBlock, new DataflowLinkOptions());
             await InitializeOperator(op);
             return op;
+        }
+
+        // Stages a batch directly on the operator without going through the async dataflow queue
+        private static async Task StageDirect(MultiJoinOperator op, int targetId, IReadOnlyList<(object?[] row, int weight)> rows, int columnCount, uint iteration = 0)
+        {
+            var message = CreateMessage(rows, columnCount, iteration);
+            try
+            {
+                await foreach (var _ in op.OnRecieve(targetId, message.Data, 0))
+                {
+                }
+            }
+            finally
+            {
+                message.Data.Data.Return();
+            }
         }
 
         private static StreamMessage<StreamEventBatch> CreateMessage(IReadOnlyList<(object?[] row, int weight)> rows, int columnCount, uint iteration = 0)
@@ -526,12 +547,10 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 await SendWatermarkInitialize(op.Targets[i], new HashSet<string>() { "t" + i });
             }
 
-            await op.Targets[0].SendAsync(CreateMessage(new[] { (new object?[] { 1L, "a1" }, 1) }, 2));
-            await op.Targets[1].SendAsync(CreateMessage(new[] { (new object?[] { 1L, 2L, "b1" }, 1) }, 3));
-            await op.Targets[2].SendAsync(CreateMessage(new[] { (new object?[] { 2L, "c1" }, 1) }, 2));
-
-            // Wait briefly for batches to land in staged trees (below minSwapBytes, so still buffered)
-            await SpinUntil(() => op.HasDeferredRows);
+            await StageDirect(op, 0, new[] { (new object?[] { 1L, "a1" }, 1) }, 2);
+            await StageDirect(op, 1, new[] { (new object?[] { 1L, 2L, "b1" }, 1) }, 3);
+            await StageDirect(op, 2, new[] { (new object?[] { 2L, "c1" }, 1) }, 2);
+            Assert.True(op.HasDeferredRows);
 
             // Watermark must flush staged rows without a checkpoint
             await SendWatermark(op.Targets[0], "t0", 1);
@@ -544,10 +563,10 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             Assert.True(actual.ContainsKey("1|a1|1|2|b1|2|c1"));
 
             // Now stage another set and verify LockingEventPrepare flushes it too
-            await op.Targets[0].SendAsync(CreateMessage(new[] { (new object?[] { 10L, "a10" }, 1) }, 2));
-            await op.Targets[1].SendAsync(CreateMessage(new[] { (new object?[] { 10L, 20L, "b10" }, 1) }, 3));
-            await op.Targets[2].SendAsync(CreateMessage(new[] { (new object?[] { 20L, "c20" }, 1) }, 2));
-            await SpinUntil(() => op.HasDeferredRows);
+            await StageDirect(op, 0, new[] { (new object?[] { 10L, "a10" }, 1) }, 2);
+            await StageDirect(op, 1, new[] { (new object?[] { 10L, 20L, "b10" }, 1) }, 3);
+            await StageDirect(op, 2, new[] { (new object?[] { 20L, "c20" }, 1) }, 2);
+            Assert.True(op.HasDeferredRows);
 
             var prepare = new LockingEventPrepare(new Checkpoint(1, 2, 1), false);
             foreach (var target in op.Targets)
@@ -566,15 +585,15 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 1024 * 1024);
             var op = await Start(Chain());
 
-            // Stage rows into input 0 without flushing/checkpointing
-            await op.Targets[0].SendAsync(CreateMessage(new[] { (new object?[] { 7L, "stale_a" }, 1) }, 2));
-            await SpinUntil(() => op.HasDeferredRows);
+            // Stage rows into input 0 without flushing or checkpointing
+            await StageDirect(op, 0, new[] { (new object?[] { 7L, "stale_a" }, 1) }, 2);
+            Assert.True(op.HasDeferredRows);
 
             // Simulate crash + restore
             await ReinitializeOperator(op);
             Assert.False(op.HasDeferredRows);
 
-            // Send matching rows on inputs 1 and 2; if stale ephemeral staged rows survived restore, they would join!
+            // Send matching rows on inputs 1 and 2; if stale ephemeral staged rows survived restore, they would join
             await op.Targets[1].SendAsync(CreateMessage(new[] { (new object?[] { 7L, 8L, "b7" }, 1) }, 3));
             await op.Targets[2].SendAsync(CreateMessage(new[] { (new object?[] { 8L, "c8" }, 1) }, 2));
 
@@ -589,10 +608,10 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 1024 * 1024);
             var op = await Start(Chain());
 
-            await op.Targets[1].SendAsync(CreateMessage(new[] { (new object?[] { 1L, 2L, "b1" }, 1) }, 3));
-            await op.Targets[2].SendAsync(CreateMessage(new[] { (new object?[] { 2L, "c1" }, 1) }, 2));
-            await op.Targets[0].SendAsync(CreateMessage(new[] { (new object?[] { 1L, "a_iter0" }, 1) }, 2, iteration: 0));
-            await SpinUntil(() => op.HasDeferredRows);
+            await StageDirect(op, 1, new[] { (new object?[] { 1L, 2L, "b1" }, 1) }, 3);
+            await StageDirect(op, 2, new[] { (new object?[] { 2L, "c1" }, 1) }, 2);
+            await StageDirect(op, 0, new[] { (new object?[] { 1L, "a_iter0" }, 1) }, 2, iteration: 0);
+            Assert.True(op.HasDeferredRows);
 
             // Non-zero iteration batch on input 0 must flush input 0's staged tree first, then process with iteration preserved
             await op.Targets[0].SendAsync(CreateMessage(new[] { (new object?[] { 1L, "a_iter5" }, 1) }, 2, iteration: 5));
@@ -679,17 +698,18 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             MultiJoinOperator.StageEveryBatch = false;
             var prevBudget = MultiJoinOperator.RowBudget;
             MultiJoinOperator.RowBudget = 8; // Small output parts to exercise DrainChannel backpressure
-            var drainerEntered = new ManualResetEventSlim(false);
-            var releaseDrainer = new ManualResetEventSlim(false);
+            var drainerEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var releaseDrainer = new ManualResetEventSlim(false);
             int hookCalls = 0;
             MultiJoinOperator.JoinHookForTests = () =>
             {
                 if (Interlocked.Increment(ref hookCalls) == 1)
                 {
-                    drainerEntered.Set();
-                    releaseDrainer.Wait(TimeSpan.FromSeconds(5));
+                    drainerEntered.TrySetResult();
+                    releaseDrainer.Wait(TimeSpan.FromSeconds(10));
                 }
             };
+            MultiJoinOperator.L1LockContendedHookForTests = () => releaseDrainer.Set();
             try
             {
                 // Stage enough data on input 0 to trigger a background drain
@@ -697,13 +717,11 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 var rowsA = Enumerable.Range(0, 200).Select(i => (new object?[] { (long)(i % 10), $"a_{i}_" + new string('x', 40) }, 1)).ToList();
                 await op.Targets[0].SendAsync(CreateMessage(rowsA, 2));
 
-                Assert.True(drainerEntered.Wait(TimeSpan.FromSeconds(5)), "Background drainer did not start");
+                await drainerEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
-                // Switch off StageEveryBatch so input 2 takes the direct Tier-1 path and must preempt on _l1Lock!
+                // Switch off StageEveryBatch so input 2 takes the direct Tier-1 path and contends on _l1Lock
                 MultiJoinOperator.StageEveryBatch = false;
-                var sendDirect = op.Targets[2].SendAsync(CreateMessage(new[] { (new object?[] { 0L, "c_extra" }, 1) }, 2));
-                releaseDrainer.Set();
-                await sendDirect;
+                await op.Targets[2].SendAsync(CreateMessage(new[] { (new object?[] { 0L, "c_extra" }, 1) }, 2));
 
                 await DrainUntilCheckpoint(op, actual, 2);
             }
@@ -711,12 +729,101 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             {
                 releaseDrainer.Set();
                 MultiJoinOperator.JoinHookForTests = null;
+                MultiJoinOperator.L1LockContendedHookForTests = null;
                 MultiJoinOperator.RowBudget = prevBudget;
             }
 
+            Assert.True(op.L1LockContentionsForTests >= 1, "Expected direct Tier-1 input to contend on _l1Lock while drainer held it");
             // Expected: 200 A rows * 20 B rows * 1 original C row = 4000, plus 20 A rows (k=0) * 20 B rows * 1 c_extra = 400 -> 4400 distinct joined rows
             Assert.Equal(4400, actual.Count);
             Assert.All(actual.Values, w => Assert.Equal(1L, w));
+        }
+
+        [Fact]
+        public async Task StartStagedDrainSchedulerFailureLeavesCleanStateAndRecovers()
+        {
+            using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 512, drainPages: 2);
+            var scheduler = new FailingTaskScheduler();
+            var op = await Start(Chain(), scheduler);
+
+            await StageDirect(op, 1, new[] { (new object?[] { 1L, 2L, "b1" }, 1) }, 3);
+            await StageDirect(op, 2, new[] { (new object?[] { 2L, "c1" }, 1) }, 2);
+
+            var rowsA = Enumerable.Range(0, 30).Select(i => (new object?[] { 1L, $"a_{i}_" + new string('k', 32) }, 1)).ToList();
+            scheduler.FailNext = true;
+            var msgA = CreateMessage(rowsA, 2);
+            try
+            {
+                var ex = await Assert.ThrowsAsync<TaskSchedulerException>(async () =>
+                {
+                    await foreach (var __ in op.OnRecieve(0, msgA.Data, 0))
+                    {
+                    }
+                });
+                Assert.IsType<InvalidOperationException>(ex.InnerException);
+                Assert.Contains("Scheduler rejected task", ex.InnerException.Message);
+            }
+            finally
+            {
+                msgA.Data.Data.Return();
+                scheduler.FailNext = false;
+            }
+
+            // Failed swap must revert cleanly so staged rows stay intact and flush normally once scheduler recovers
+            Assert.True(op.HasDeferredRows);
+            var actual = new Dictionary<string, long>();
+            await DrainUntilCheckpoint(op, actual, 1);
+            Assert.False(op.HasDeferredRows);
+            Assert.Equal(30, actual.Count);
+            Assert.All(actual.Values, w => Assert.Equal(1L, w));
+        }
+
+        [Fact]
+        public async Task EarlyConsumerStopDuringFullDrainChannelDoesNotHangOrLeakLock()
+        {
+            using var _ = WithStagedSettings(stageEveryBatch: false, minSwapBytes: 1024, maxBytes: 1024, drainPages: 1);
+            var op = await Start(Chain());
+
+            var rowsB = Enumerable.Range(0, 10).SelectMany(k => Enumerable.Range(0, 20).Select(j => (new object?[] { (long)k, (long)k, $"b_{k}_{j}" }, 1))).ToList();
+            var rowsC = Enumerable.Range(0, 10).Select(k => (new object?[] { (long)k, $"c_{k}" }, 1)).ToList();
+            await op.Targets[1].SendAsync(CreateMessage(rowsB, 3));
+            await op.Targets[2].SendAsync(CreateMessage(rowsC, 2));
+            var init = new Dictionary<string, long>();
+            await DrainUntilCheckpoint(op, init, 1);
+
+            var prevBudget = MultiJoinOperator.RowBudget;
+            MultiJoinOperator.RowBudget = 8;
+            MultiJoinOperator.StageEveryBatch = true;
+            try
+            {
+                // First batch starts a background drainer that fills the bounded 64-slot output channel
+                var rowsA1 = Enumerable.Range(0, 200).Select(i => (new object?[] { (long)(i % 10), $"a1_{i}_" + new string('x', 40) }, 1)).ToList();
+                await StageDirect(op, 0, rowsA1, 2);
+
+                // Second batch exceeds maxBytes so StageBatch enters FinishStagedDrain; stop enumerating after first part
+                var rowsA2 = Enumerable.Range(0, 40).Select(i => (new object?[] { (long)(i % 10), $"a2_{i}_" + new string('y', 40) }, 1)).ToList();
+                var msgA2 = CreateMessage(rowsA2, 2);
+                int receivedParts = 0;
+                try
+                {
+                    await foreach (var __ in op.OnRecieve(0, msgA2.Data, 0))
+                    {
+                        receivedParts++;
+                        break;
+                    }
+                }
+                finally
+                {
+                    msgA2.Data.Data.Return();
+                }
+
+                Assert.Equal(1, receivedParts);
+                await op.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            finally
+            {
+                MultiJoinOperator.RowBudget = prevBudget;
+            }
         }
 
         [Fact]
@@ -779,17 +886,26 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             if (next == 0) dict.Remove(key); else dict[key] = next;
         }
 
-        private static async Task SpinUntil(Func<bool> predicate, int timeoutMs = 5000)
+        private sealed class FailingTaskScheduler : TaskScheduler
         {
-            var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
-            while (!predicate())
+            public volatile bool FailNext;
+
+            protected override IEnumerable<Task>? GetScheduledTasks() => null;
+
+            protected override void QueueTask(Task task)
             {
-                if (DateTime.UtcNow > deadline)
+                if (FailNext)
                 {
-                    throw new TimeoutException("Timed out waiting for condition.");
+                    throw new InvalidOperationException("Scheduler rejected task");
                 }
-                await Task.Delay(5);
+                ThreadPool.UnsafeQueueUserWorkItem(static state =>
+                {
+                    var (scheduler, t) = ((FailingTaskScheduler, Task))state!;
+                    scheduler.TryExecuteTask(t);
+                }, (this, task));
             }
+
+            protected override bool TryExecuteTaskInline(Task task, bool taskWasPreviouslyQueued) => false;
         }
     }
 }

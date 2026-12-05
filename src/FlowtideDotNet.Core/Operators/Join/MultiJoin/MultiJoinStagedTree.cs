@@ -22,10 +22,7 @@ using System.Threading.Channels;
 namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
 {
     /// <summary>
-    /// Tier-3 double-buffered temporary B+ trees for an input whose main tree is too large for
-    /// flat in-memory deferred buffering. No reader ever probes these trees; incoming batches
-    /// accumulate in the active tree in primary-key order while a background task drains the
-    /// swapped tree page-by-page (already sorted) into the join and main L1 tree.
+    /// Double-buffered ephemeral B+ trees that sort scattered input batches off the main tree.
     /// </summary>
     internal sealed class MultiJoinStagedTree
     {
@@ -141,6 +138,22 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             return (_trees[drainIdx]!, rows);
         }
 
+        /// <summary>
+        /// Restores the active tree state when starting the background drain task throws before running.
+        /// </summary>
+        public void RevertSwap(long previousBytes)
+        {
+            if (DrainingIndex < 0)
+            {
+                return;
+            }
+            _active = DrainingIndex;
+            _activeRows = DrainingRows;
+            _activeBytes = previousBytes;
+            DrainingIndex = -1;
+            DrainingRows = 0;
+        }
+
         public async Task ClearDraining()
         {
             int idx = DrainingIndex;
@@ -170,9 +183,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         }
 
         /// <summary>
-        /// Copies up to <paramref name="maxPages"/> consecutive leaf pages from an open iterator
-        /// into one cleanly owned, already-sorted <see cref="EventBatchWeighted"/> (caller owns 1 rent).
-        /// Returns null when the iterator is exhausted.
+        /// Copies up to <paramref name="maxPages"/> consecutive leaf pages into a rented sorted batch, or null when done.
         /// </summary>
         public static async ValueTask<EventBatchWeighted?> ReadSortedChunk(
             IAsyncEnumerator<IBPlusTreePageIterator<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>> enumerator,

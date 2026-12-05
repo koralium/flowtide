@@ -48,9 +48,7 @@ using EngineStream = FlowtideDotNet.Base.Engine.DataflowStream;
 namespace FlowtideDotNet.Benchmarks.MultiJoin
 {
     /// <summary>
-    /// Reproduces the MultiJoin out-of-cache slowdown when a growing fact table arrives ordered by
-    /// (tx_date, tx_id) while the MultiJoin B+ tree stores it ordered by a random join key (account_id).
-    /// Started with: --multi-join-scale [options]
+    /// CLI benchmark reproducing the MultiJoin out-of-cache slowdown (--multi-join-scale).
     /// </summary>
     internal static class MultiJoinScaleBench
     {
@@ -59,7 +57,7 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
             "[--rows 5000000] [--accounts 100000] [--dim2 20000] " +
             "[--cache-pages 15000] [--payload-bytes 180] [--batch-size 4096] " +
             "[--window 250000] [--shape chain|star] [--lookup-updates 5000] " +
-            "[--checkpoint-every 0] [--staged on|off] [--staged-mb 128] [--drain-pages 16] [--state-dir path] [--memory-state] [--seed 42]";
+            "[--checkpoint-every 0] [--staged on|off] [--staged-mb 0] [--min-swap-mb 32] [--drain-pages 32] [--state-dir path] [--memory-state] [--seed 42]";
 
         private sealed class Options
         {

@@ -1116,8 +1116,9 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
             Array.Clear(_changes, 0, count);
 
-            long missesBefore = updateDeferSignal ? primary.Tree.CacheMisses : 0;
-            if (updateDeferSignal)
+            bool trackMisses = updateDeferSignal && Defer.Buffering;
+            long missesBefore = trackMisses ? primary.Tree.CacheMisses : 0;
+            if (trackMisses)
             {
                 for (int s = 0; s < _secondaries.Length; s++)
                 {
@@ -1241,12 +1242,17 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
 
             if (updateDeferSignal)
             {
-                long missesAfter = primary.Tree.CacheMisses;
-                for (int s = 0; s < _secondaries.Length; s++)
+                long missesDelta = 0;
+                if (trackMisses)
                 {
-                    missesAfter += _secondaries[s].Writer.Tree.CacheMisses;
+                    long missesAfter = primary.Tree.CacheMisses;
+                    for (int s = 0; s < _secondaries.Length; s++)
+                    {
+                        missesAfter += _secondaries[s].Writer.Tree.CacheMisses;
+                    }
+                    missesDelta = missesAfter - missesBefore;
                 }
-                Defer.OnBatchApplied(signalRows, signalHits, missesAfter - missesBefore);
+                Defer.OnBatchApplied(signalRows, signalHits, missesDelta);
             }
         }
 

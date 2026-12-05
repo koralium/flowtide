@@ -100,8 +100,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         internal static long StagedTreeMinSwapBytes = 32L * 1024 * 1024;
 
         /// <summary>
-        /// Optional hard byte ceiling per active staged tree while the drainer is still busy.
-        /// 0 means unbounded: keep inserting into the active tree until the drainer finishes and swaps.
+        /// Optional active staged tree byte ceiling while draining; 0 lets it grow until the drainer finishes.
         /// </summary>
         internal static long StagedTreeMaxBytes = 0;
 
@@ -111,16 +110,32 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         internal static int StagedTreeDrainPages = 32;
 
         private readonly SemaphoreSlim _l1Lock = new SemaphoreSlim(1, 1);
+        private readonly L1LockToken _l1LockToken = new L1LockToken();
+        private readonly List<Task> _drainWaits = new List<Task>();
         private CancellationTokenSource? _drainCts = new CancellationTokenSource();
         private bool _disposed;
+        private int _stagedActiveCount;
+        private int _drainingCount;
+        private bool _hasStagedData;
         private ICounter<long>? _stagedSwaps;
         private IHistogram<float>? _stagedInsertMs;
         private long _stagedSwapsCount;
+        private long _l1LockContentions;
 
         /// <summary>
         /// Number of staged temporary tree swaps performed, for tests.
         /// </summary>
         internal long StagedSwapsCount => Volatile.Read(ref _stagedSwapsCount);
+
+        /// <summary>
+        /// Number of times direct processing contended on the main-tree lock with a staged drainer, for tests.
+        /// </summary>
+        internal long L1LockContentionsForTests => Volatile.Read(ref _l1LockContentions);
+
+        /// <summary>
+        /// Called when direct processing contends on the main-tree lock with a staged drainer, for tests.
+        /// </summary>
+        internal static Action? L1LockContendedHookForTests;
 
         /// <summary>
         /// Called when a batch taken on its own is about to be joined, for tests.
@@ -208,7 +223,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         /// <summary>
         /// Whether a batch is held back for a later flush, for tests.
         /// </summary>
-        internal bool HasDeferredRows => _inputs.Any(x => x.Defer.HasPending || x.Staged.HasActiveData || x.Staged.IsDraining);
+        internal bool HasDeferredRows => _inputs.Any(x => x.Defer.HasPending || x.Staged.HasActiveData || x.Staged.IsDraining || x.Staged.DrainingIndex >= 0);
 
         /// <summary>
         /// The most rows one lookup part has given in any cursor, for tests.
@@ -256,10 +271,9 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 _deferredRowsGauge = true;
                 Metrics.CreateObservableGauge<long>("deferred_rows", () => Volatile.Read(ref _deferredRows));
             }
-            Volatile.Write(ref _deferredRows, 0);
-
             // A message cut short by the failure may have left lookups or staged drains open
             await AbandonStagedDrainsAsync();
+            Volatile.Write(ref _deferredRows, 0);
             _drainCts?.Dispose();
             _drainCts = new CancellationTokenSource();
             AbandonLookups();
@@ -308,7 +322,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         {
             foreach (var input in _inputs)
             {
-                if (input.Defer.HasPending || input.Staged.HasActiveData || input.Staged.IsDraining)
+                if (input.Defer.HasPending || input.Staged.HasActiveData || input.Staged.IsDraining || input.Staged.DrainingIndex >= 0)
                 {
                     throw new InvalidOperationException("Deferred join data pending at checkpoint, OnCheckpointFlush should have flushed it.");
                 }
@@ -336,7 +350,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
 
         public override IAsyncEnumerable<StreamEventBatch> OnRecieveRound(IReadOnlyList<RoundMessage<StreamEventBatch>> messages, long time)
         {
-            if (HasAnyStagedOrDraining())
+            if ((_stagedActiveCount | _drainingCount) != 0 || (StageEveryBatch && StagedTreeBuffering))
             {
                 return base.OnRecieveRound(messages, time);
             }
@@ -678,7 +692,11 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         public override IAsyncEnumerable<StreamEventBatch> OnRecieve(int targetId, StreamEventBatch msg, long time)
         {
             _eventsProcessed!.Add(msg.Data.Weights.Count);
-            if (StagedTreeBuffering && (_inputs[targetId].Staged.Active || StageEveryBatch))
+            if (_stagedActiveCount > 0 && _inputs[targetId].Staged.Active)
+            {
+                return StageBatch(targetId, msg);
+            }
+            if (StageEveryBatch && StagedTreeBuffering)
             {
                 return StageBatch(targetId, msg);
             }
@@ -686,7 +704,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             {
                 return BufferBatch(targetId, msg);
             }
-            return HasAnyDraining() ? ProcessWithL1Lock(targetId, msg) : Process(targetId, msg);
+            return _drainingCount > 0 ? ProcessWithL1Lock(targetId, msg) : Process(targetId, msg);
         }
 
         private async IAsyncEnumerable<StreamEventBatch> BufferBatch(int targetId, StreamEventBatch msg)
@@ -727,18 +745,25 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
             if (StagedTreeBuffering && !DeferEveryBatch && buffer.ShouldEscalate)
             {
-                _inputs[targetId].Staged.Active = true;
+                ActivateStaged(targetId);
             }
         }
 
         private async IAsyncEnumerable<StreamEventBatch> FlushAll()
         {
+            if (_hasStagedData || _drainingCount > 0)
+            {
+                for (int i = 0; i < _inputs.Length; i++)
+                {
+                    await foreach (var batch in FlushStaged(i))
+                    {
+                        yield return batch;
+                    }
+                }
+                _hasStagedData = false;
+            }
             for (int i = 0; i < _inputs.Length; i++)
             {
-                await foreach (var batch in FlushStaged(i))
-                {
-                    yield return batch;
-                }
                 await foreach (var batch in FlushPending(i))
                 {
                     yield return batch;
@@ -757,6 +782,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 input.Defer.ExitBuffering();
                 input.Staged.Active = false;
             }
+            _stagedActiveCount = 0;
         }
 
         // Checkpoints arrive independently of watermarks
@@ -776,32 +802,14 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             public bool Held;
         }
 
-        private bool HasAnyStagedOrDraining()
+        private void ActivateStaged(int targetId)
         {
-            if (StageEveryBatch && StagedTreeBuffering)
+            var staged = _inputs[targetId].Staged;
+            if (!staged.Active)
             {
-                return true;
+                staged.Active = true;
+                _stagedActiveCount++;
             }
-            for (int i = 0; i < _inputs.Length; i++)
-            {
-                if (_inputs[i].Staged.Active || _inputs[i].Staged.IsDraining)
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        private bool HasAnyDraining()
-        {
-            for (int i = 0; i < _inputs.Length; i++)
-            {
-                if (_inputs[i].Staged.IsDraining)
-                {
-                    return true;
-                }
-            }
-            return false;
         }
 
         private static bool HasNonZeroIterations(PrimitiveList<uint> iterations)
@@ -840,13 +848,14 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             var staged = _inputs[targetId].Staged;
             long started = Stopwatch.GetTimestamp();
             await staged.AddBatch(msg.Data.EventBatchData, msg.Data.Weights, count, MemoryAllocator);
+            _hasStagedData = true;
             _stagedInsertMs!.Record((float)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
             Interlocked.Add(ref _deferredRows, count);
 
             // Drain any joined outputs already produced by background drainers without blocking
-            foreach (var ready in DrainAvailableOutputs())
+            while (TryTakeAvailableOutput(out var ready))
             {
-                _eventsCounter!.Add(ready.Data.Weights.Count);
+                _eventsCounter!.Add(ready!.Data.Weights.Count);
                 try
                 {
                     yield return ready;
@@ -887,38 +896,47 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
         }
 
-        private IEnumerable<StreamEventBatch> DrainAvailableOutputs()
+        private bool TryTakeAvailableOutput(out StreamEventBatch? ready)
         {
+            if (_drainingCount == 0)
+            {
+                ready = null;
+                return false;
+            }
             for (int i = 0; i < _inputs.Length; i++)
             {
                 var channel = _inputs[i].Staged.DrainChannel;
-                if (channel == null)
+                if (channel != null && channel.Reader.TryRead(out ready))
                 {
-                    continue;
-                }
-                while (channel.Reader.TryRead(out var ready))
-                {
-                    yield return ready;
+                    return true;
                 }
             }
+            ready = null;
+            return false;
         }
 
         private Task WaitAnyDrainChannelOrTask(Task primary)
         {
-            List<Task>? waits = null;
+            _drainWaits.Clear();
             for (int i = 0; i < _inputs.Length; i++)
             {
                 var channel = _inputs[i].Staged.DrainChannel;
                 if (channel != null && !channel.Reader.Completion.IsCompleted)
                 {
-                    if (waits == null)
+                    if (_drainWaits.Count == 0)
                     {
-                        waits = new List<Task>(_inputs.Length + 1) { primary };
+                        _drainWaits.Add(primary);
                     }
-                    waits.Add(channel.Reader.WaitToReadAsync().AsTask());
+                    _drainWaits.Add(channel.Reader.WaitToReadAsync().AsTask());
                 }
             }
-            return waits == null ? primary : Task.WhenAny(waits);
+            if (_drainWaits.Count == 0)
+            {
+                return primary;
+            }
+            var wait = Task.WhenAny(_drainWaits);
+            _drainWaits.Clear();
+            return wait;
         }
 
         private async IAsyncEnumerable<StreamEventBatch> AcquireL1LockAndDrain(L1LockToken token)
@@ -929,35 +947,38 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 yield break;
             }
 
+            Interlocked.Increment(ref _l1LockContentions);
+            L1LockContendedHookForTests?.Invoke();
+
             using var waitCts = new CancellationTokenSource();
             var waitTask = _l1Lock.WaitAsync(waitCts.Token);
             try
             {
-            while (!waitTask.IsCompleted)
-            {
-                bool drainedAny = false;
-                foreach (var ready in DrainAvailableOutputs())
+                while (!waitTask.IsCompleted)
                 {
-                    drainedAny = true;
-                    _eventsCounter!.Add(ready.Data.Weights.Count);
-                    try
+                    bool drainedAny = false;
+                    while (TryTakeAvailableOutput(out var ready))
                     {
-                        yield return ready;
+                        drainedAny = true;
+                        _eventsCounter!.Add(ready!.Data.Weights.Count);
+                        try
+                        {
+                            yield return ready;
+                        }
+                        finally
+                        {
+                            ready.Return();
+                        }
                     }
-                    finally
+                    if (waitTask.IsCompleted)
                     {
-                        ready.Return();
+                        break;
+                    }
+                    if (!drainedAny)
+                    {
+                        await WaitAnyDrainChannelOrTask(waitTask);
                     }
                 }
-                if (waitTask.IsCompleted)
-                {
-                    break;
-                }
-                if (!drainedAny)
-                {
-                    await WaitAnyDrainChannelOrTask(waitTask);
-                }
-            }
                 await waitTask;
                 token.Held = true;
             }
@@ -986,7 +1007,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
 
         private async IAsyncEnumerable<StreamEventBatch> ProcessWithL1Lock(int targetId, StreamEventBatch msg)
         {
-            if (!HasAnyDraining())
+            if (_drainingCount == 0)
             {
                 await foreach (var part in Process(targetId, msg))
                 {
@@ -995,10 +1016,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 yield break;
             }
 
-            var token = new L1LockToken();
+            _l1LockToken.Held = false;
             try
             {
-                await foreach (var ready in AcquireL1LockAndDrain(token))
+                await foreach (var ready in AcquireL1LockAndDrain(_l1LockToken))
                 {
                     yield return ready;
                 }
@@ -1009,8 +1030,9 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
             finally
             {
-                if (token.Held)
+                if (_l1LockToken.Held)
                 {
+                    _l1LockToken.Held = false;
                     _l1Lock.Release();
                 }
             }
@@ -1019,17 +1041,29 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         private void StartStagedDrain(int targetId)
         {
             var staged = _inputs[targetId].Staged;
+            long prevBytes = staged.ActiveBytes;
             var (drainingTree, rows) = staged.SwapForDrain();
-            Interlocked.Increment(ref _stagedSwapsCount);
-            _stagedSwaps!.Add(1);
             var channel = Channel.CreateBounded<StreamEventBatch>(new BoundedChannelOptions(64) { SingleReader = true, SingleWriter = true });
             var ct = (_drainCts ??= new CancellationTokenSource()).Token;
+            Task task;
+            try
+            {
+                task = Task.Factory.StartNew(
+                    () => DrainStagedTreeAsync(targetId, drainingTree, rows, channel.Writer, ct),
+                    CancellationToken.None,
+                    TaskCreationOptions.None,
+                    _scheduler).Unwrap();
+            }
+            catch
+            {
+                staged.RevertSwap(prevBytes);
+                throw;
+            }
             staged.DrainChannel = channel;
-            staged.DrainTask = Task.Factory.StartNew(
-                () => DrainStagedTreeAsync(targetId, drainingTree, rows, channel.Writer, ct),
-                CancellationToken.None,
-                TaskCreationOptions.None,
-                _scheduler).Unwrap();
+            staged.DrainTask = task;
+            _drainingCount++;
+            Interlocked.Increment(ref _stagedSwapsCount);
+            _stagedSwaps!.Add(1);
         }
 
         private async Task DrainStagedTreeAsync(int targetId, MultiJoinTreeWriter draining, long stagedRows, ChannelWriter<StreamEventBatch> output, CancellationToken ct)
@@ -1214,10 +1248,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 while (!task.IsCompleted)
                 {
                     bool drainedAny = false;
-                    foreach (var ready in DrainAvailableOutputs())
+                    while (TryTakeAvailableOutput(out var ready))
                     {
                         drainedAny = true;
-                        _eventsCounter!.Add(ready.Data.Weights.Count);
+                        _eventsCounter!.Add(ready!.Data.Weights.Count);
                         handedOut = true;
                         try
                         {
@@ -1258,8 +1292,12 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
             finally
             {
-                staged.DrainTask = null;
-                staged.DrainChannel = null;
+                if (staged.DrainTask != null)
+                {
+                    staged.DrainTask = null;
+                    staged.DrainChannel = null;
+                    _drainingCount--;
+                }
                 if (!finished)
                 {
                     // Consumer stopped early or threw while holding a batch: cancel so no drainer blocks on a full channel
@@ -1324,6 +1362,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                     (pending ??= new List<Task>()).Add(task.ContinueWith(static x => _ = x.Exception, TaskScheduler.Default));
                 }
             }
+            _drainingCount = 0;
             if (pending != null)
             {
                 await Task.WhenAll(pending);
@@ -1334,6 +1373,8 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 {
                     await _inputs[i].Staged.ClearAll();
                 }
+                _stagedActiveCount = 0;
+                _hasStagedData = false;
             }
         }
 
