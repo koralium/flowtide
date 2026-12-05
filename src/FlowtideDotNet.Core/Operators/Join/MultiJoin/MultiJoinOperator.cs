@@ -144,6 +144,11 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         internal static Action? L1LockContendedHookForTests;
 
         /// <summary>
+        /// Called when waiting on active staged drain channels, for tests.
+        /// </summary>
+        internal static Action? WaitDrainChannelHookForTests;
+
+        /// <summary>
         /// Called when a batch taken on its own is about to be joined, for tests.
         /// </summary>
         internal static Action? JoinHookForTests;
@@ -966,6 +971,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
             var wait = Task.WhenAny(_drainWaits);
             _drainWaits.Clear();
+            WaitDrainChannelHookForTests?.Invoke();
             return wait;
         }
 

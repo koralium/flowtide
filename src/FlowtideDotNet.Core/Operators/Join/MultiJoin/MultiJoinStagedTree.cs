@@ -160,21 +160,16 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         public async Task ClearDraining()
         {
             int idx = DrainingIndex;
-            DrainingIndex = -1;
-            DrainingRows = 0;
             if (idx >= 0 && _trees[idx] != null)
             {
                 await _trees[idx]!.Tree.Clear();
             }
+            DrainingIndex = -1;
+            DrainingRows = 0;
         }
 
         public async Task ClearAll()
         {
-            _activeRows = 0;
-            _activeBytes = 0;
-            DrainingIndex = -1;
-            DrainingRows = 0;
-            Active = false;
             if (_trees[0] != null)
             {
                 await _trees[0]!.Tree.Clear();
@@ -183,6 +178,11 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             {
                 await _trees[1]!.Tree.Clear();
             }
+            _activeRows = 0;
+            _activeBytes = 0;
+            DrainingIndex = -1;
+            DrainingRows = 0;
+            Active = false;
         }
 
         /// <summary>

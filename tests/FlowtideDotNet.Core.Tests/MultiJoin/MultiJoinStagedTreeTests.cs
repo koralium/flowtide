@@ -861,6 +861,20 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                     releaseSecondChunk.Wait(TimeSpan.FromSeconds(10));
                 }
             };
+            int waitHookCalls = 0;
+            MultiJoinOperator.WaitDrainChannelHookForTests = () =>
+            {
+                int w = Interlocked.Increment(ref waitHookCalls);
+                if (w == 1)
+                {
+                    // Both channels now have PendingWaitToRead registered while empty; release chunk 1
+                    releaseFirstChunk.Set();
+                }
+                else if (w >= 2 && op.StagedChannelWaitReusesForTests >= 1)
+                {
+                    releaseSecondChunk.Set();
+                }
+            };
             try
             {
                 // Start drainer on input 0 with enough rows to span multiple leaf pages
@@ -872,17 +886,20 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 var rowsB = Enumerable.Range(0, 40).Select(i => (new object?[] { (long)(i % 10), (long)(i % 10), $"b2_{i}_" + new string('b', 64) }, 1)).ToList();
                 await StageDirect(op, 1, rowsB, 3);
 
-                // Checkpoint enters FinishStagedDrain(0) -> WaitAnyDrainChannelOrTask registers waiters on BOTH channels
+                // Checkpoint enters FinishStagedDrain(0) -> WaitDrainChannelHookForTests drives both gates deterministically
                 var cpTask = DrainUntilCheckpoint(op, actual, 2);
-                releaseFirstChunk.Set();
                 await secondChunkEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
-                releaseSecondChunk.Set();
+                if (op.StagedChannelWaitReusesForTests >= 1)
+                {
+                    releaseSecondChunk.Set();
+                }
                 await cpTask.WaitAsync(TimeSpan.FromSeconds(15));
             }
             finally
             {
                 releaseFirstChunk.Set();
                 releaseSecondChunk.Set();
+                MultiJoinOperator.WaitDrainChannelHookForTests = null;
                 MultiJoinOperator.JoinHookForTests = null;
                 MultiJoinOperator.RowBudget = prevBudget;
             }
@@ -932,6 +949,15 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                     throw new InvalidOperationException("Second concurrent drainer failed");
                 }
             };
+            int faultWaitCalls = 0;
+            MultiJoinOperator.WaitDrainChannelHookForTests = () =>
+            {
+                if (Interlocked.Increment(ref faultWaitCalls) == 1)
+                {
+                    // Release input 0 only after PendingWaitToRead is registered on both channels
+                    releaseFirst.Set();
+                }
+            };
             try
             {
                 var rowsA = Enumerable.Range(0, 40).Select(i => (new object?[] { (long)(i % 5), $"a_{i}_" + new string('a', 48) }, 1)).ToList();
@@ -946,14 +972,15 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 {
                     await op.Targets[i].SendAsync(cp);
                 }
-                releaseFirst.Set();
 
                 var error = await Assert.ThrowsAnyAsync<Exception>(() => op.Completion.WaitAsync(TimeSpan.FromSeconds(10)));
                 Assert.Contains("Second concurrent drainer failed", error.ToString());
+                Assert.True(Volatile.Read(ref faultWaitCalls) >= 1);
             }
             finally
             {
                 releaseFirst.Set();
+                MultiJoinOperator.WaitDrainChannelHookForTests = null;
                 MultiJoinOperator.JoinHookForTests = null;
                 await op.DisposeAsync();
                 GC.Collect();
