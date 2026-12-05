@@ -153,9 +153,10 @@
 <h2 id="what-it-needs">What it needs</h2>
 <ul>
 <li>The column store, which is on by default.</li>
-<li>Reservoir storage. On another state storage a stream in <code>Auto</code> runs without row stores.</li>
-<li>Enough cache. A row store holds two pages and a write queue, and every place that reads values back holds one page per store it reads from. The stream places row stores only when 20 times three pages per store plus one per reader fit in the cache, which is 400 pages for five stores and five readers. With a smaller cache it runs without row stores and says so in its log.</li>
+<li>Reservoir storage. A stream that gets row stores on another state storage fails when it is built, with a message that says so. Use Reservoir storage or turn late materialization off.</li>
+<li>Enough cache. A row store holds two pages and a write queue, and every place that reads values back holds one page per store it reads from. The cache must hold 20 times three pages per store plus one per reader, which is 400 pages for five stores and five readers. With a smaller cache the stream fails when it is built, and the message gives the <code>CachePageCount</code> it needs.</li>
 </ul>
+<p>Where the stores go is decided from the query, the settings below and the connectors' key columns. The cache size and the other state options do not change it, so changing them never changes the plan or its version.</p>
 <h3 id="where-the-store-sits">Where the store sits</h3>
 <p>The best place for a row store is the source, because the source already stores the rows it has read. A source can hold the store when its connector tells the stream which columns are its key. These do: SQL Server, MongoDB, SharePoint and the generic source. Sources whose rows pass a normalization step first, such as Kafka (unless it is read as immutable), SpiceDB, OpenFGA and Permify, hold the store in that step.</p>
 <p>The best place to read the values back is the sink. A sink does that itself when its connector tells the stream its key columns. These do: SQL Server, MongoDB, Elasticsearch, Kafka, Qdrant and StarRocks. In front of any other sink an operator reads the values back before the rows reach it.</p>
@@ -177,15 +178,29 @@ LEFT JOIN accounts a ON a.AccountId = t.AccountId
 <li>With the option a store is placed as soon as it saves anything per joined row. The default bar of 128 bytes is for a single copy and is passed many times over here.</li>
 </ul>
 <h2 id="how-to-turn-it-off">How to turn it off</h2>
-<p>It is on by default. Turn it off on the stream:</p>
+<p>It is on by default. Turn it off in the optimizer settings of the stream:</p>
 <pre><code class="lang-csharp">builder.Services.AddFlowtideStream(&quot;stream&quot;)
     .AddSqlFileAsPlan(&quot;query.sql&quot;)
-    .SetLateMaterialization(LateMaterializationMode.Off)
+    .SetOptimizerSettings(new PlanOptimizerSettings()
+    {
+        LateMaterialization = LateMaterializationMode.Off
+    })
     // connectors, storage and the rest as before
 </code></pre>
-<p>Or on the builder, when you build the stream yourself:</p>
-<pre><code class="lang-csharp">flowtideBuilder.SetLateMaterialization(LateMaterializationMode.Off);
+<p>Or with the plan, when you build the stream yourself:</p>
+<pre><code class="lang-csharp">flowtideBuilder.AddPlan(plan, planOptimizerSettings: new PlanOptimizerSettings()
+{
+    LateMaterialization = LateMaterializationMode.Off
+});
 </code></pre>
+<p>The stores are placed when the stream is built, after the connectors have had their say about the plan. The settings given with the plan are used then, also for a plan added with <code>optimize: false</code>. A plan added without settings gets the defaults.</p>
+<p>A distributed stream gives the settings of its plan to every substream. Where you are handed a builder that already has its plan, as in <code>ConfigureSubstream</code> or the Orleans <code>ConfigureBuilder</code> callback, set them on it:</p>
+<pre><code class="lang-csharp">flowtideBuilder.SetOptimizerSettings(new PlanOptimizerSettings()
+{
+    LateMaterialization = LateMaterializationMode.Off
+});
+</code></pre>
+<p>Only the late materialization settings are read at that point; the plan itself was optimized when it was added. In a distributed stream each substream needs Reservoir storage and cache only for the row stores it builds itself.</p>
 <h2 id="settings">Settings</h2>
 <table>
 <thead>
@@ -213,13 +228,13 @@ LEFT JOIN accounts a ON a.AccountId = t.AccountId
 </tr>
 </tbody>
 </table>
-<p><code>Auto</code> places a row store when the estimate says it saves at least 128 bytes for each row. That bar is the default and can be set for a stream, on <code>FlowtideBuilder</code> or on the stream in dependency injection:</p>
-<pre><code class="lang-csharp">flowtideBuilder.SetLateMaterializationMinimumSaving(40);
-
-services.AddFlowtideStream(&quot;stream&quot;)
-    .SetLateMaterializationMinimumSaving(40);
+<p><code>Auto</code> places a row store when the estimate says it saves at least 128 bytes for each row. That bar is the default and can be set in the optimizer settings:</p>
+<pre><code class="lang-csharp">new PlanOptimizerSettings()
+{
+    LateMaterializationMinimumSaving = 40
+};
 </code></pre>
-<p>The value is in bytes for each row and is 1 or more; 1 places every store the estimate says saves anything. A lower value lets stores in that save less, a higher value only those that save more. Every row store costs a read when its values are needed again, so a very low bar trades time at the readers for the bytes. When the stores of a bar under 128 cannot be placed, for one because they do not fit the cache, the stream is decided again at 128 before it runs without stores.</p>
+<p>The value is in bytes for each row and is 1 or more; 1 places every store the estimate says saves anything. A lower value lets stores in that save less, a higher value only those that save more. Every row store costs a read when its values are needed again, so a very low bar trades time at the readers for the bytes. When the plan with its stores turns out not to be valid, or cannot be written for its version, the stream runs without row stores and its log line says why.</p>
 <p>The log line of a stream gives the net saving of each candidate, at a source or in the middle of the plan (there, each whose saving before costs reaches the bar), and whether it was admitted; that is the number to look at before changing the bar, and the <code>Placebo</code> mode writes it without changing the plan. A view with <code>ROW_STORE</code> gets its store whatever the bar, and the <code>ForceOn</code> mode does not use the bar. Changing the bar can change where stores are placed, which changes the plan's version as changing the mode does.</p>
 <h2 id="changing-the-setting-on-an-existing-stream">Changing the setting on an existing stream</h2>
 <p>A plan with row stores stores its rows differently from the same plan without them. A stream cannot continue on the state it had before, in either direction.</p>
@@ -241,7 +256,7 @@ services.AddFlowtideStream(&quot;stream&quot;)
 <p>A <code>UNION ALL</code> passes a reference on when every input carries the same stored columns. An input that has null in those columns, such as helper rows added to a wide table, also passes: it gives a null reference, which reads back as null in every stored column. A column that has other values in another input is read back before the union. This holds for every row store: one at a source, one of the stream's own, such as a view with <code>ROW_STORE</code>, and one that keeps other stores' references.</p>
 <p>The estimate has no row counts. For a <code>UNION ALL</code> it takes the rows with null in a column to be few beside the rows with a value, as helper rows beside a wide table are, unless the plan itself says otherwise: an input that is one partition of a scattered stream counts for its part of the rows. A value is counted only for the rows that hold one, also after the union: a column joined on a key that is null in the helper rows is null there too, and a column computed from such a column is counted as if it were, which is the careful guess where the expression is not followed. When the null inputs are in fact as large as the wide one, a store of a narrow column behind the union can cost slightly more than it saves.</p>
 <h2 id="what-to-watch">What to watch</h2>
-<p>When a stream in <code>Auto</code> or <code>Placebo</code> on Reservoir storage has a place for a row store, it writes one line to the log when it starts, under <code>FlowtideDotNet.Core.LateMaterialization</code>, with what it decided: how many row stores it placed, and per source table the number of columns, the estimated saving and, when a store was declined, the reason. Each row store of its own is in the line too, with its number of columns, its net saving and whether it was admitted. When a bar under 128 was set, its stores were not placed and the stores at 128 were, the line says the stream was decided at 128 and why.</p>
+<p>When a stream in <code>Auto</code> or <code>Placebo</code> has a place for a row store, on any state storage, it writes one line to the log when it starts, under <code>FlowtideDotNet.Core.LateMaterialization</code>, with what it decided: how many row stores it placed, and per source table the number of columns, the estimated saving and, when a store was declined, the reason. Each row store of its own is in the line too, with its number of columns, its net saving and whether it was admitted. When the stream placed no store for another reason than the estimate, for example a plan it could not analyse, the line gives that reason.</p>
 <p>In the stream graph a row store of its own shows as <code>Store data columns</code> and a read in front of an operator as <code>Fetch required columns</code>. A source or a sink that holds a store looks as before.</p>
 <p>A sink that reads values back reports two gauges next to the ones every operator has:</p>
 <table>
