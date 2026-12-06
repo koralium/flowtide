@@ -12,6 +12,7 @@
 
 using FlowtideDotNet.Base;
 using FlowtideDotNet.Base.Metrics;
+using FlowtideDotNet.Base.Utils;
 using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.ColumnStore;
 using FlowtideDotNet.Core.ColumnStore.Comparers;
@@ -20,6 +21,7 @@ using FlowtideDotNet.Core.ColumnStore.TreeStorage;
 using FlowtideDotNet.Core.Compute;
 using FlowtideDotNet.Core.Compute.Columnar;
 using FlowtideDotNet.Core.Compute.Columnar.Functions.WindowFunctions.Bulk;
+using FlowtideDotNet.Core.Operators;
 using FlowtideDotNet.Core.Operators.Aggregate.Bulk;
 using FlowtideDotNet.Storage.Serializers;
 using FlowtideDotNet.Storage.StateManager;
@@ -114,6 +116,139 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
         private ICounter<long>? _eventsInCounter;
         private bool _initialComputeSawData;
 
+        internal const string DisableStagedTreeSwitchName = "FlowtideDotNet.DisableBulkWindowStagedTree";
+
+        internal static readonly StagedTreeDefaults StagedDefaults = new StagedTreeDefaults(DisableStagedTreeSwitchName);
+
+        internal static bool StagedTreeBuffering
+        {
+            get => StagedDefaults.Buffering;
+            set => StagedDefaults.Buffering = value;
+        }
+
+        internal static long StagedTreeMaxBytes
+        {
+            get => StagedDefaults.MaxBytes;
+            set => StagedDefaults.MaxBytes = value;
+        }
+
+        internal static long StagedTreeMinSwapBytes
+        {
+            get => StagedDefaults.MinSwapBytes;
+            set => StagedDefaults.MinSwapBytes = value;
+        }
+
+        internal static int StagedTreeDrainPages
+        {
+            get => StagedDefaults.DrainPages;
+            set => StagedDefaults.DrainPages = value;
+        }
+
+        private readonly StagedTreeCoordinator _stagedCoordinator;
+        private readonly bool _canUseStagedTree;
+        private readonly bool _stagedMatchesTreeOrder;
+        private bool _currentBatchPreSorted;
+        private long _preSortedSkipCount;
+        private bool _primaryTrackWasBuffering;
+        private bool _primaryTrackHitByteCeiling;
+        private long _primaryTrackMissesBefore;
+
+        internal bool? StagedTreeBufferingOverride
+        {
+            get => _stagedCoordinator.StagedTreeBufferingOverride;
+            set => _stagedCoordinator.StagedTreeBufferingOverride = value;
+        }
+
+        internal bool StageEveryBatchForTests
+        {
+            get => _stagedCoordinator.StageEveryBatchOverride ?? false;
+            set => _stagedCoordinator.StageEveryBatchOverride = value;
+        }
+
+        internal bool DeferEveryBatchForTests
+        {
+            get => _stagedCoordinator.DeferEveryBatchOverride ?? false;
+            set => _stagedCoordinator.DeferEveryBatchOverride = value;
+        }
+
+        internal long? StagedTreeMaxBytesOverride
+        {
+            get => _stagedCoordinator.StagedTreeMaxBytesOverride;
+            set => _stagedCoordinator.StagedTreeMaxBytesOverride = value;
+        }
+
+        internal long? StagedTreeMinSwapBytesOverride
+        {
+            get => _stagedCoordinator.StagedTreeMinSwapBytesOverride;
+            set => _stagedCoordinator.StagedTreeMinSwapBytesOverride = value;
+        }
+
+        internal int? StagedTreeDrainPagesOverride
+        {
+            get => _stagedCoordinator.StagedTreeDrainPagesOverride;
+            set => _stagedCoordinator.StagedTreeDrainPagesOverride = value;
+        }
+
+        internal StagedTreeDefaults CoordinatorDefaultsForTests => _stagedCoordinator.Defaults;
+
+        internal bool IsStagedSupportedForTests => _canUseStagedTree;
+
+        internal bool StagedMatchesTreeOrderForTests => _stagedMatchesTreeOrder;
+
+        internal long PreSortedSkipCountForTests => _preSortedSkipCount;
+
+        internal long StagedSwapsCount => _stagedCoordinator.StagedSwapsCount;
+
+        internal long L1LockContentionsForTests => _stagedCoordinator.L1LockContentionsForTests;
+
+        internal long StagedChannelWaitReusesForTests => _stagedCoordinator.StagedChannelWaitReusesForTests;
+
+        internal long FinishStagedDrainEntriesForTests => _stagedCoordinator.FinishStagedDrainEntriesForTests;
+
+        internal long ChannelWritesBlockedForTests => _stagedCoordinator.ChannelWritesBlockedForTests;
+
+        internal bool L1LockAvailableForTests => _stagedCoordinator.L1LockAvailableForTests;
+
+        internal bool IsAbortedForTests => _stagedCoordinator.IsAbortedForTests;
+
+        internal Task? DrainTaskForTests => _stagedCoordinator.GetDrainTaskForTests();
+
+        internal bool IsBufferingForTests => _stagedCoordinator.IsBuffering(0);
+
+        internal bool IsStagedActiveForTests => _stagedCoordinator.IsStagedActive(0);
+
+        internal bool ShouldEscalateForTests => _stagedCoordinator.ShouldEscalate(0);
+
+        internal bool IsStagedDrainingForTests => _stagedCoordinator.IsStagedDraining(0);
+
+        internal bool HasDeferredRows => _stagedCoordinator.HasDeferredRows;
+
+        internal long PrimaryCacheMissesForTests => _persistentTree?.CacheMisses ?? 0;
+
+        internal Action? L1LockContendedHookForTests
+        {
+            get => _stagedCoordinator.L1LockContendedHookForTests;
+            set => _stagedCoordinator.L1LockContendedHookForTests = value;
+        }
+
+        internal Action? WaitDrainChannelHookForTests
+        {
+            get => _stagedCoordinator.WaitDrainChannelHookForTests;
+            set => _stagedCoordinator.WaitDrainChannelHookForTests = value;
+        }
+
+        internal Action? ChannelWriteBlockedHookForTests
+        {
+            get => _stagedCoordinator.ChannelWriteBlockedHookForTests;
+            set => _stagedCoordinator.ChannelWriteBlockedHookForTests = value;
+        }
+
+        internal Action<int>? StagedDrainChunkHookForTests
+        {
+            get => _stagedCoordinator.StagedDrainChunkHookForTests;
+            set => _stagedCoordinator.StagedDrainChunkHookForTests = value;
+        }
+
         /// <summary>
         /// False when the relation has no window functions, or one has no bulk implementation.
         /// </summary>
@@ -155,6 +290,7 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
 
             if (relation.OrderBy.Count > 0)
             {
+                // Compiled comparer embeds one DataValueContainer and is serialized by StagedTreeCoordinator's _l1Lock and flush boundaries.
                 _orderCompareFunction = SortFieldCompareCompiler.CreateComparerFunction(relation.OrderBy, functionsRegister);
             }
             CreatePartitionColumnExpressions(functionsRegister);
@@ -211,6 +347,97 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
                 _batchSorter = new ColumnStore.Sort.BatchSorter(_sortLayoutColumns.Length, _sortLayoutDirections);
                 _sortLayoutScratch = new IColumn[_sortLayoutColumns.Length];
             }
+
+            var stagedKeyOrder = BuildStagedKeyOrder(out _canUseStagedTree, out _stagedMatchesTreeOrder);
+            _stagedCoordinator = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(stagedKeyOrder, _inputColumnCount, "win_stg")
+                },
+                StagedDefaults,
+                executionDataflowBlockOptions.TaskScheduler,
+                (_, msg, time) => ProcessBatch(msg, time),
+                ProcessPreSortedChunkToChannel,
+                AbandonLookups,
+                stagedSupported: _canUseStagedTree,
+                separateTier2Iterations: true);
+        }
+
+        private List<int> BuildStagedKeyOrder(out bool canUseStagedTree, out bool stagedMatchesTreeOrder)
+        {
+            var keyOrder = new List<int>();
+            canUseStagedTree = false;
+            stagedMatchesTreeOrder = false;
+
+            if (_inputColumnCount <= 0 || _partitionCalculateExpressions.Count > 0)
+            {
+                return keyOrder;
+            }
+
+            foreach (var partitionExpr in _relation.PartitionBy)
+            {
+                if (partitionExpr is DirectFieldReference directField &&
+                    directField.ReferenceSegment is StructReferenceSegment structSeg &&
+                    structSeg.Child == null &&
+                    structSeg.Field >= 0 &&
+                    structSeg.Field < _inputColumnCount)
+                {
+                    if (!keyOrder.Contains(structSeg.Field))
+                    {
+                        keyOrder.Add(structSeg.Field);
+                    }
+                }
+                else
+                {
+                    keyOrder.Clear();
+                    return keyOrder;
+                }
+            }
+
+            bool allOrderByAscNullsFirst = true;
+            bool sawComputedOrderBy = false;
+            foreach (var sortField in _relation.OrderBy)
+            {
+                if (sortField.Expression is DirectFieldReference directField &&
+                    directField.ReferenceSegment is StructReferenceSegment structSeg &&
+                    structSeg.Child == null &&
+                    structSeg.Field >= 0 &&
+                    structSeg.Field < _inputColumnCount)
+                {
+                    if (!sawComputedOrderBy && !keyOrder.Contains(structSeg.Field))
+                    {
+                        keyOrder.Add(structSeg.Field);
+                    }
+                    if (sortField.SortDirection != SortDirection.SortDirectionAscNullsFirst &&
+                        sortField.SortDirection != SortDirection.SortDirectionUnspecified)
+                    {
+                        allOrderByAscNullsFirst = false;
+                    }
+                }
+                else
+                {
+                    sawComputedOrderBy = true;
+                    allOrderByAscNullsFirst = false;
+                }
+            }
+
+            // Z-set consolidation in StagedTree/DeferredInsertBuffer uses DataValueComparer value equivalence.
+            if (keyOrder.Count == 0)
+            {
+                if (_relation.OrderBy.Count == 0)
+                {
+                    keyOrder.Add(0);
+                }
+                else
+                {
+                    // Unpartitioned computed ORDER BY has no raw column prefix correlated with tree order; stay on Tier-2.
+                    return keyOrder;
+                }
+            }
+
+            canUseStagedTree = true;
+            stagedMatchesTreeOrder = allOrderByAscNullsFirst && !sawComputedOrderBy;
+            return keyOrder;
         }
 
         private BulkWindowInsertComparer CreateTreeComparer()
@@ -338,8 +565,22 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
             return Task.CompletedTask;
         }
 
-        public override ValueTask DisposeAsync()
+        public override async ValueTask DisposeAsync()
         {
+            try
+            {
+                await _stagedCoordinator.DisposeAsync();
+            }
+            finally
+            {
+                ReleaseOwnedResources();
+            }
+            await base.DisposeAsync();
+        }
+
+        private void ReleaseOwnedResources()
+        {
+            _currentBatchPreSorted = false;
             // The batches own the scratch columns, _sortLayoutScratch only borrows from the input
             _markerBatch?.Dispose();
             _partitionScratchBatch?.Dispose();
@@ -366,8 +607,6 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
             {
                 _functions[i].Dispose();
             }
-
-            return base.DisposeAsync();
         }
 
         public override async Task OnCheckpoint()
@@ -375,6 +614,8 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
             Debug.Assert(_persistentTree != null);
             Debug.Assert(_temporaryTree != null);
             Debug.Assert(_hasSentInitialData != null);
+
+            _stagedCoordinator.EnsureFlushedForCheckpoint("Deferred window data pending at checkpoint, OnCheckpointFlush should have flushed it.");
 
             await _persistentTree.Commit();
             await _temporaryTree.Commit();
@@ -386,17 +627,123 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
             await _stateLayout!.Commit();
         }
 
+        protected override IAsyncEnumerable<StreamEventBatch> OnCheckpointFlush()
+        {
+            return _stagedCoordinator.FlushAll();
+        }
+
         protected override IAsyncEnumerable<StreamEventBatch> OnLockingEventPrepare()
         {
-            return SendData();
+            var flush = _stagedCoordinator.FlushAll();
+            if (ReferenceEquals(flush, EmptyAsyncEnumerable<StreamEventBatch>.Instance))
+            {
+                return SendData();
+            }
+            return FlushThenSendData(flush);
         }
 
         protected override IAsyncEnumerable<StreamEventBatch> OnWatermark(Watermark watermark)
         {
-            return SendData();
+            var flush = _stagedCoordinator.OnWatermark();
+            if (ReferenceEquals(flush, EmptyAsyncEnumerable<StreamEventBatch>.Instance))
+            {
+                return SendData();
+            }
+            return FlushThenSendData(flush);
         }
 
-        public override async IAsyncEnumerable<StreamEventBatch> OnRecieve(StreamEventBatch msg, long time)
+        private async IAsyncEnumerable<StreamEventBatch> FlushThenSendData(IAsyncEnumerable<StreamEventBatch> flush)
+        {
+            CancellationToken.ThrowIfCancellationRequested();
+            await foreach (var batch in flush)
+            {
+                yield return batch;
+                CancellationToken.ThrowIfCancellationRequested();
+            }
+            CancellationToken.ThrowIfCancellationRequested();
+            await foreach (var batch in SendData())
+            {
+                yield return batch;
+            }
+        }
+
+        public override IAsyncEnumerable<StreamEventBatch> OnRecieve(StreamEventBatch msg, long time)
+        {
+            if (_stagedCoordinator.TryRoute(0, msg, time, out var routed))
+            {
+                return routed;
+            }
+            return ProcessBatch(msg, time);
+        }
+
+        private async Task ProcessPreSortedChunkToChannel(int targetId, EventBatchWeighted chunk, StagedDrainWriter writer)
+        {
+            if (chunk.Weights.Count == 0)
+            {
+                return;
+            }
+            _currentBatchPreSorted = true;
+            try
+            {
+                var msg = new StreamEventBatch(chunk);
+                await foreach (var part in ProcessBatch(msg, 0))
+                {
+                    await writer.WriteAsync(part);
+                }
+            }
+            finally
+            {
+                _currentBatchPreSorted = false;
+            }
+        }
+
+        private void BeginPrimaryBatch()
+        {
+            if (!_currentBatchPreSorted && _stagedCoordinator.IsStagedEnabled)
+            {
+                _primaryTrackWasBuffering = _stagedCoordinator.IsBuffering(0);
+                _primaryTrackHitByteCeiling = _stagedCoordinator.TakeNextFlushHitByteCeiling(0);
+                _primaryTrackMissesBefore = _primaryTrackWasBuffering ? _persistentTree!.CacheMisses : 0;
+            }
+            else
+            {
+                _primaryTrackWasBuffering = false;
+                _primaryTrackHitByteCeiling = false;
+                _primaryTrackMissesBefore = 0;
+            }
+        }
+
+        private void EndPrimaryBatch(int rowCount, int leafHits)
+        {
+            if (_currentBatchPreSorted)
+            {
+                return;
+            }
+            long missesDelta = (_primaryTrackWasBuffering && _stagedCoordinator.IsStagedEnabled)
+                ? _persistentTree!.CacheMisses - _primaryTrackMissesBefore
+                : 0;
+            _stagedCoordinator.RecordPrimaryBatch(0, rowCount, leafHits, missesDelta, _primaryTrackWasBuffering, _primaryTrackHitByteCeiling);
+        }
+
+        private void AbandonLookups()
+        {
+            _currentBatchPreSorted = false;
+            _emitter?.DiscardPending();
+            if (_keyScratch.Length > 0)
+            {
+                Array.Clear(_keyScratch);
+            }
+            if (_valueScratch.Length > 0)
+            {
+                Array.Clear(_valueScratch);
+            }
+            if (_sortLayoutScratch != null && _sortLayoutScratch.Length > 0)
+            {
+                Array.Clear(_sortLayoutScratch);
+            }
+        }
+
+        private async IAsyncEnumerable<StreamEventBatch> ProcessBatch(StreamEventBatch msg, long time)
         {
             Debug.Assert(_persistentBulkInserter != null);
             Debug.Assert(_temporaryBulkInserter != null);
@@ -412,148 +759,188 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
             }
             _eventsInCounter.Add(dataCount);
 
-            // Partition expressions that are not direct column references.
-            ColumnStore.Column[] extraPartitionColumns = new ColumnStore.Column[_partitionCalculateExpressions.Count];
-            for (int i = 0; i < extraPartitionColumns.Length; i++)
-            {
-                extraPartitionColumns[i] = new ColumnStore.Column(MemoryAllocator);
-            }
-
-            IColumn[] columns = new IColumn[_totalKeyColumns];
-            for (int i = 0; i < msg.Data.EventBatchData.Columns.Count; i++)
-            {
-                columns[i] = msg.Data.EventBatchData.Columns[i];
-            }
-            for (int i = 0; i < extraPartitionColumns.Length; i++)
-            {
-                columns[msg.Data.EventBatchData.Columns.Count + i] = extraPartitionColumns[i];
-            }
-            var extendedBatch = new EventBatchData(columns);
-
+            bool completed = false;
             try
             {
-                for (int k = 0; k < _partitionCalculateExpressions.Count; k++)
+                // Partition expressions that are not direct column references.
+                ColumnStore.Column[] extraPartitionColumns = _partitionCalculateExpressions.Count > 0
+                    ? new ColumnStore.Column[_partitionCalculateExpressions.Count]
+                    : Array.Empty<ColumnStore.Column>();
+                try
                 {
-                    var expression = _partitionCalculateExpressions[k];
-                    var targetColumn = extraPartitionColumns[k];
+                    for (int i = 0; i < extraPartitionColumns.Length; i++)
+                    {
+                        extraPartitionColumns[i] = new ColumnStore.Column(MemoryAllocator);
+                    }
+
+                    IColumn[] columns = new IColumn[_totalKeyColumns];
+                    for (int i = 0; i < msg.Data.EventBatchData.Columns.Count; i++)
+                    {
+                        columns[i] = msg.Data.EventBatchData.Columns[i];
+                    }
+                    for (int i = 0; i < extraPartitionColumns.Length; i++)
+                    {
+                        columns[msg.Data.EventBatchData.Columns.Count + i] = extraPartitionColumns[i];
+                    }
+                    var extendedBatch = new EventBatchData(columns);
+
+                    for (int k = 0; k < _partitionCalculateExpressions.Count; k++)
+                    {
+                        var expression = _partitionCalculateExpressions[k];
+                        var targetColumn = extraPartitionColumns[k];
+                        for (int i = 0; i < dataCount; i++)
+                        {
+                            expression(msg.Data.EventBatchData, i, targetColumn);
+                        }
+                    }
+
+                    var scratchSize = dataCount;
+                    if (_keyScratch.Length < scratchSize)
+                    {
+                        _keyScratch = new ColumnRowReference[scratchSize];
+                        _valueScratch = new BulkWindowValue[scratchSize];
+                        _tempValueScratch = new int[scratchSize];
+                        _duplicateTagScratch = new int[scratchSize];
+                        _sortIndicesScratch = new int[scratchSize];
+                    }
+
+                    Debug.Assert(_markerComparer != null);
+                    var totalByteSize = extendedBatch.GetByteSize();
+                    var mutator = new BulkWindowMutator(_emitter, _functions.Length, _totalStateColumns, _mutatorScratch, _emitRequiredFunctions);
+
+                    // Bulk inserter requires row index to equal array index.
                     for (int i = 0; i < dataCount; i++)
                     {
-                        expression(msg.Data.EventBatchData, i, targetColumn);
-                    }
-                }
-
-                var scratchSize = dataCount;
-                if (_keyScratch.Length < scratchSize)
-                {
-                    _keyScratch = new ColumnRowReference[scratchSize];
-                    _valueScratch = new BulkWindowValue[scratchSize];
-                    _tempValueScratch = new int[scratchSize];
-                    _duplicateTagScratch = new int[scratchSize];
-                    _sortIndicesScratch = new int[scratchSize];
-                }
-
-                Debug.Assert(_markerComparer != null);
-                var totalByteSize = extendedBatch.GetByteSize();
-                var mutator = new BulkWindowMutator(_emitter, _functions.Length, _totalStateColumns, _mutatorScratch, _emitRequiredFunctions);
-
-                // Bulk inserter requires row index to equal array index.
-                for (int i = 0; i < dataCount; i++)
-                {
-                    _keyScratch[i] = new ColumnRowReference()
-                    {
-                        referenceBatch = extendedBatch,
-                        RowIndex = i
-                    };
-                    _valueScratch[i] = new BulkWindowValue()
-                    {
-                        weight = msg.Data.Weights[i]
-                    };
-                    _tempValueScratch[i] = 1;
-                }
-
-                int[] sortedIndices;
-                if (_batchSorter != null)
-                {
-                    sortedIndices = SortBatchWithRadix(extendedBatch, dataCount);
-                }
-                else
-                {
-                    sortedIndices = _persistentBulkInserter.SortAndGetIndices(_keyScratch, dataCount);
-
-                    int currentTag = 0;
-                    _duplicateTagScratch[0] = 0;
-                    for (int i = 1; i < dataCount; i++)
-                    {
-                        var previous = _keyScratch[sortedIndices[i - 1]];
-                        var current = _keyScratch[sortedIndices[i]];
-                        if (_markerComparer.CompareTo(in previous, in current) != 0)
+                        _keyScratch[i] = new ColumnRowReference()
                         {
-                            currentTag++;
-                        }
-                        _duplicateTagScratch[i] = currentTag;
-                    }
-                }
-
-                // Chunked so retractions do not all accumulate before emission.
-                // Chunks end on a duplicate boundary so equal rows share one apply.
-                for (int chunkStart = 0; chunkStart < dataCount;)
-                {
-                    var chunkEnd = Math.Min(chunkStart + ReceiveChunkSize, dataCount);
-                    while (chunkEnd < dataCount && _duplicateTagScratch[chunkEnd] == _duplicateTagScratch[chunkEnd - 1])
-                    {
-                        chunkEnd++;
-                    }
-                    var chunkLength = chunkEnd - chunkStart;
-
-                    var chunkSortedIndices = sortedIndices;
-                    var chunkTags = _duplicateTagScratch;
-                    if (chunkStart > 0 || chunkEnd < dataCount)
-                    {
-                        if (_chunkSortedIndices.Length < chunkLength)
+                            referenceBatch = extendedBatch,
+                            RowIndex = i
+                        };
+                        _valueScratch[i] = new BulkWindowValue()
                         {
-                            _chunkSortedIndices = new int[chunkLength];
-                            _chunkTagScratch = new int[chunkLength];
+                            weight = msg.Data.Weights[i]
+                        };
+                        _tempValueScratch[i] = 1;
+                    }
+
+                    int[] sortedIndices;
+                    if (_currentBatchPreSorted && _stagedMatchesTreeOrder)
+                    {
+                        _preSortedSkipCount++;
+                        for (int i = 0; i < dataCount; i++)
+                        {
+                            _sortIndicesScratch[i] = i;
+                            _duplicateTagScratch[i] = i;
                         }
-                        Array.Copy(sortedIndices, chunkStart, _chunkSortedIndices, 0, chunkLength);
-                        Array.Copy(_duplicateTagScratch, chunkStart, _chunkTagScratch, 0, chunkLength);
-                        chunkSortedIndices = _chunkSortedIndices;
-                        chunkTags = _chunkTagScratch;
+#if DEBUG
+                        for (int i = 1; i < dataCount; i++)
+                        {
+                            var prev = _keyScratch[i - 1];
+                            var curr = _keyScratch[i];
+                            Debug.Assert(_markerComparer.CompareTo(in prev, in curr) < 0,
+                                "Pre-sorted staged chunk violated strict ascending persistent tree order.");
+                        }
+#endif
+                        sortedIndices = _sortIndicesScratch;
                     }
-
-                    var chunkByteSize = (int)((long)totalByteSize * chunkLength / dataCount) + (chunkLength * 8);
-                    await _persistentBulkInserter.ApplyBatch(_keyScratch, _valueScratch, chunkLength, chunkSortedIndices, chunkTags, mutator, chunkByteSize);
-
-                    if (_hasSentInitialData.Value)
+                    else if (_batchSorter != null)
                     {
-                        await _temporaryBulkInserter.ApplyBatch(_keyScratch, _tempValueScratch, chunkLength, chunkSortedIndices, chunkTags, new BulkTemporaryMutator(), chunkByteSize);
+                        sortedIndices = SortBatchWithRadix(extendedBatch, dataCount);
                     }
-
-                    // Retractions reference the extended batch, copy before disposal.
-                    _emitter.FlushPending();
-
-                    if (_emitter.Count >= OutputBatchSize)
+                    else
                     {
-                        var chunkBatch = _emitter.GetCurrentBatch();
-                        _eventsOutCounter.Add(chunkBatch.Weights.Count);
-                        yield return new StreamEventBatch(chunkBatch);
+                        sortedIndices = _persistentBulkInserter.SortAndGetIndices(_keyScratch, dataCount);
+
+                        int currentTag = 0;
+                        _duplicateTagScratch[0] = 0;
+                        for (int i = 1; i < dataCount; i++)
+                        {
+                            var previous = _keyScratch[sortedIndices[i - 1]];
+                            var current = _keyScratch[sortedIndices[i]];
+                            if (_markerComparer.CompareTo(in previous, in current) != 0)
+                            {
+                                currentTag++;
+                            }
+                            _duplicateTagScratch[i] = currentTag;
+                        }
                     }
 
-                    chunkStart = chunkEnd;
+                    BeginPrimaryBatch();
+                    int totalLeafHits = 0;
+
+                    // Chunked so retractions do not all accumulate before emission.
+                    // Chunks end on a duplicate boundary so equal rows share one apply.
+                    for (int chunkStart = 0; chunkStart < dataCount;)
+                    {
+                        var chunkEnd = Math.Min(chunkStart + ReceiveChunkSize, dataCount);
+                        while (chunkEnd < dataCount && _duplicateTagScratch[chunkEnd] == _duplicateTagScratch[chunkEnd - 1])
+                        {
+                            chunkEnd++;
+                        }
+                        var chunkLength = chunkEnd - chunkStart;
+
+                        var chunkSortedIndices = sortedIndices;
+                        var chunkTags = _duplicateTagScratch;
+                        if (chunkStart > 0 || chunkEnd < dataCount)
+                        {
+                            if (_chunkSortedIndices.Length < chunkLength)
+                            {
+                                _chunkSortedIndices = new int[chunkLength];
+                                _chunkTagScratch = new int[chunkLength];
+                            }
+                            Array.Copy(sortedIndices, chunkStart, _chunkSortedIndices, 0, chunkLength);
+                            Array.Copy(_duplicateTagScratch, chunkStart, _chunkTagScratch, 0, chunkLength);
+                            chunkSortedIndices = _chunkSortedIndices;
+                            chunkTags = _chunkTagScratch;
+                        }
+
+                        var chunkByteSize = (int)((long)totalByteSize * chunkLength / dataCount) + (chunkLength * 8);
+                        await _persistentBulkInserter.ApplyBatch(_keyScratch, _valueScratch, chunkLength, chunkSortedIndices, chunkTags, mutator, chunkByteSize);
+                        totalLeafHits += _persistentBulkInserter.LeafHitCount;
+
+                        if (_hasSentInitialData.Value)
+                        {
+                            await _temporaryBulkInserter.ApplyBatch(_keyScratch, _tempValueScratch, chunkLength, chunkSortedIndices, chunkTags, new BulkTemporaryMutator(), chunkByteSize);
+                        }
+
+                        // Retractions reference the extended batch, copy before disposal.
+                        _emitter.FlushPending();
+
+                        if (_emitter.Count >= OutputBatchSize)
+                        {
+                            var chunkBatch = _emitter.GetCurrentBatch();
+                            _eventsOutCounter.Add(chunkBatch.Weights.Count);
+                            yield return new StreamEventBatch(chunkBatch);
+                        }
+
+                        chunkStart = chunkEnd;
+                    }
+
+                    EndPrimaryBatch(dataCount, totalLeafHits);
                 }
+                finally
+                {
+                    for (int i = 0; i < extraPartitionColumns.Length; i++)
+                    {
+                        extraPartitionColumns[i]?.Dispose();
+                    }
+                }
+
+                if (_emitter.Count > 0)
+                {
+                    var batch = _emitter.GetCurrentBatch();
+                    _eventsOutCounter.Add(batch.Weights.Count);
+                    yield return new StreamEventBatch(batch);
+                }
+
+                completed = true;
             }
             finally
             {
-                for (int i = 0; i < extraPartitionColumns.Length; i++)
+                if (!completed)
                 {
-                    extraPartitionColumns[i].Dispose();
+                    AbandonLookups();
                 }
-            }
-
-            if (_emitter.Count > 0)
-            {
-                var batch = _emitter.GetCurrentBatch();
-                _eventsOutCounter.Add(batch.Weights.Count);
-                yield return new StreamEventBatch(batch);
             }
         }
 
@@ -1202,6 +1589,10 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
             {
                 _eventsInCounter = Metrics.CreateCounter<long>("events_processed");
             }
+
+            // Abandon any previous-generation drains and release owned native resources before mutating state fields.
+            await _stagedCoordinator.InitializeOrRestore(stateManagerClient, MemoryAllocator, Metrics, CancellationToken);
+            ReleaseOwnedResources();
 
             // Old operator state has an incompatible layout, restoring it silently would be wrong.
             if (stateManagerClient.StateExists("persistent"))
