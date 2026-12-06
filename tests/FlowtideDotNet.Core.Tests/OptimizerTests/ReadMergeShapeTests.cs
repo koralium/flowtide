@@ -64,7 +64,7 @@ namespace FlowtideDotNet.Core.Tests.OptimizerTests
                 FilterRelation r => $" cond={r.Condition}",
                 _ => ""
             };
-            sb.AppendLine($"{pad}{relation.GetType().Name}{extra}{emit}{hint} out={SafeLength(relation)}");
+            sb.AppendLine($"{pad}{relation.GetType().Name}{extra}{emit}{hint} out={relation.OutputLength}");
             foreach (var prop in relation.GetType().GetProperties())
             {
                 if (prop.GetIndexParameters().Length > 0)
@@ -78,28 +78,13 @@ namespace FlowtideDotNet.Core.Tests.OptimizerTests
                         Print(child, sb, depth + 1);
                     }
                 }
-                else if (typeof(IEnumerable<Relation>).IsAssignableFrom(prop.PropertyType))
+                else if (typeof(IEnumerable<Relation>).IsAssignableFrom(prop.PropertyType) && prop.GetValue(relation) is IEnumerable<Relation> children)
                 {
-                    if (prop.GetValue(relation) is IEnumerable<Relation> children)
+                    foreach (var child in children)
                     {
-                        foreach (var child in children)
-                        {
-                            Print(child, sb, depth + 1);
-                        }
+                        Print(child, sb, depth + 1);
                     }
                 }
-            }
-        }
-
-        private static string SafeLength(Relation relation)
-        {
-            try
-            {
-                return relation.OutputLength.ToString();
-            }
-            catch (Exception e)
-            {
-                return "ERR:" + e.GetType().Name;
             }
         }
 

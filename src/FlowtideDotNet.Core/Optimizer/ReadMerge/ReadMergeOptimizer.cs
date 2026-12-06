@@ -163,12 +163,9 @@ namespace FlowtideDotNet.Core.Optimizer.ReadMerge
         private static Hint SharedHint(List<ReadRelation> group)
         {
             var hint = new Hint();
-            foreach (var property in group[0].Hint.Optimizations.Properties)
+            foreach (var property in group[0].Hint.Optimizations.Properties.Where(x => !IsWatermarkOutputMode(x.Key)))
             {
-                if (!IsWatermarkOutputMode(property.Key))
-                {
-                    hint.Optimizations.Properties.Add(property.Key, property.Value);
-                }
+                hint.Optimizations.Properties.Add(property.Key, property.Value);
             }
             // A place without the mode waits for the watermark
             if (group[0].Hint.Optimizations.Properties.TryGetValue(WatermarkOutputMode, out var mode))
@@ -450,12 +447,9 @@ namespace FlowtideDotNet.Core.Optimizer.ReadMerge
             public ReadReplacer(Dictionary<ReadRelation, Relation> replacements)
             {
                 _replacements = replacements;
-                foreach (var replacement in replacements.Values)
+                foreach (var replacement in replacements.Values.OfType<ProjectRelation>())
                 {
-                    if (replacement is ProjectRelation)
-                    {
-                        _placed.Add(replacement);
-                    }
+                    _placed.Add(replacement);
                 }
             }
 

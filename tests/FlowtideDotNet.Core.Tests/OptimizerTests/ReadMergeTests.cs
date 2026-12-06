@@ -219,6 +219,45 @@ namespace FlowtideDotNet.Core.Tests.OptimizerTests
         }
 
         [Fact]
+        public void PlacesWithDifferentWatermarkOutputModesLeaveTheModeOut()
+        {
+            ReadRelation Each(string mode)
+            {
+                var read = Read("t", null, "a");
+                read.Hint.Optimizations.Properties.Add("WATERMARK_OUTPUT_MODE", mode);
+                return read;
+            }
+            var plan = Union(Each("ON_EACH_BATCH"), Each("ON_WATERMARK"));
+
+            ReadMergeOptimizer.Optimize(plan);
+
+            Assert.Equal(2, plan.Relations.Count);
+            Assert.Empty(plan.Relations[1].Hint.Optimizations.Properties);
+        }
+
+        [Fact]
+        public void TheOneReadKeepsTheHintsThePlacesShare()
+        {
+            ReadRelation Each(bool mode)
+            {
+                var read = Read("t", null, "a");
+                read.Hint.Optimizations.Properties.Add("FAST_GROWING", "true");
+                if (mode)
+                {
+                    read.Hint.Optimizations.Properties.Add("WATERMARK_OUTPUT_MODE", "ON_EACH_BATCH");
+                }
+                return read;
+            }
+            var plan = Union(Each(true), Each(false));
+
+            ReadMergeOptimizer.Optimize(plan);
+
+            var hints = plan.Relations[1].Hint.Optimizations.Properties;
+            Assert.Equal("true", Assert.Single(hints, x => x.Key == "FAST_GROWING").Value);
+            Assert.Single(hints);
+        }
+
+        [Fact]
         public void AReadInsideALoopKeepsItsOwnRead()
         {
             var loop = new IterationRelation()

@@ -40,6 +40,23 @@ namespace FlowtideDotNet.Connector.OpenFGA.Tests
             }
         }
 
+        [Theory]
+        [InlineData("object_type = 'document' OR relation = 'viewer'")]
+        [InlineData("relation = 'viewer' OR object_type = 'document'")]
+        public void AnOrWithASideThatNamesNoTypeGivesNoType(string filter)
+        {
+            var builder = new SqlPlanBuilder();
+            builder.Sql($@"
+                CREATE TABLE tuples (object_type any, relation any, object_id any);
+                INSERT INTO output
+                SELECT object_id FROM tuples WHERE {filter};");
+            var plan = SharedReadPlans.Optimize(builder.GetPlan(), new PlanOptimizerSettings());
+            var read = Assert.Single(plan.Relations.SelectMany(Reads));
+
+            Assert.NotNull(read.Filter);
+            Assert.Null(new OpenFgaFilterVisitor(read).Visit(read.Filter!, null));
+        }
+
         private static void AssertTypePushdown(bool oneReadPerTable)
         {
             var builder = new SqlPlanBuilder();
@@ -57,6 +74,11 @@ namespace FlowtideDotNet.Connector.OpenFGA.Tests
             });
             var reads = plan.Relations.SelectMany(Reads).ToList();
             Assert.NotEmpty(reads);
+            if (oneReadPerTable)
+            {
+                // Both places ask for document, so they share
+                Assert.Single(reads);
+            }
             foreach (var read in reads)
             {
                 Assert.NotNull(read.Filter);

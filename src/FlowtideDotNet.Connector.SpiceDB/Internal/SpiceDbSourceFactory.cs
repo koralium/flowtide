@@ -50,9 +50,8 @@ namespace FlowtideDotNet.Connector.SpiceDB.Internal
         public override bool CanShareRead(ReadRelation shared, IReadOnlyList<ReadRelation> places)
         {
             var whole = Pushed(shared);
-            foreach (var place in places)
+            foreach (var own in places.Select(Pushed))
             {
-                var own = Pushed(place);
                 if (own.ResourceType != whole.ResourceType || own.Relation != whole.Relation || own.SubjectType != whole.SubjectType)
                 {
                     return false;

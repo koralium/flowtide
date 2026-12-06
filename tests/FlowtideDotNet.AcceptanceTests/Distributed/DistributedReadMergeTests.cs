@@ -115,6 +115,27 @@ namespace FlowtideDotNet.AcceptanceTests.Distributed
         }
 
 
+        [Fact]
+        public async Task ABatchTheSinkDisposedIsReadAgain()
+        {
+            var expected = new List<UserKeyRow> { new(1), new(2) };
+            var stale = BatchConverter.ConvertToBatchSorted(new List<UserKeyRow> { new(1) }, GlobalMemoryManager.Instance);
+            var replacement = BatchConverter.ConvertToBatchSorted(expected, GlobalMemoryManager.Instance);
+            var latestData = new ConcurrentDictionary<string, EventBatchData>();
+            var failures = new ConcurrentBag<(string Substream, Exception? Exception)>();
+
+            // The mock sink disposes its last batch before the next
+            latestData["o1"] = stale;
+            stale.Dispose();
+
+            // The first read meets the disposed batch before the next arrives
+            var wait = WaitForSinkData(latestData, failures, "o1", expected);
+            Assert.False(wait.IsCompleted, wait.Exception?.ToString());
+            latestData["o1"] = replacement;
+
+            await wait;
+        }
+
         private record UserKeyRow(long UserKey);
 
         private static async Task WaitForSinkData(
@@ -141,6 +162,7 @@ namespace FlowtideDotNet.AcceptanceTests.Distributed
                     }
                     catch when (stopwatch.Elapsed < TimeSpan.FromSeconds(60))
                     {
+                        // Other rows, or a batch the sink disposed: it writes again
                     }
                 }
                 else if (stopwatch.Elapsed >= TimeSpan.FromSeconds(60))
