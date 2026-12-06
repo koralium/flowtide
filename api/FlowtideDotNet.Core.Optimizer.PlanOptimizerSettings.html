@@ -191,7 +191,7 @@
 
   <h3 id="FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_DistributedPlanOptions" data-uid="FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.DistributedPlanOptions">
     <span dir="auto">DistributedPlanOptions</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Optimizer/PlanOptimizerSettings.cs/#L80"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Optimizer/PlanOptimizerSettings.cs/#L88"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>If set, the plan is split into substreams for distributed mode as the last
@@ -324,7 +324,7 @@ each usage references the shared result.</p>
 
   <h3 id="FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_LateMaterialization" data-uid="FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.LateMaterialization">
     <span dir="auto">LateMaterialization</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Optimizer/PlanOptimizerSettings.cs/#L87"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Optimizer/PlanOptimizerSettings.cs/#L95"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>How the stream places row stores, Auto by default.</p>
@@ -356,7 +356,7 @@ each usage references the shared result.</p>
 
   <h3 id="FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_LateMaterializationMinimumSaving" data-uid="FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.LateMaterializationMinimumSaving">
     <span dir="auto">LateMaterializationMinimumSaving</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Optimizer/PlanOptimizerSettings.cs/#L105"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Optimizer/PlanOptimizerSettings.cs/#L113"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Bytes per row a store must save in Auto, default 128.</p>
@@ -388,7 +388,7 @@ each usage references the shared result.</p>
 
   <h3 id="FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_MultiJoin" data-uid="FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.MultiJoin">
     <span dir="auto">MultiJoin</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Optimizer/PlanOptimizerSettings.cs/#L60"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Optimizer/PlanOptimizerSettings.cs/#L68"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Runs chains of merge joins as multi joins, on by default and not used in a distributed plan. Changing it changes the state of the stream.</p>
@@ -420,7 +420,7 @@ each usage references the shared result.</p>
 
   <h3 id="FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_MultiJoinMaxInputs" data-uid="FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.MultiJoinMaxInputs">
     <span dir="auto">MultiJoinMaxInputs</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Optimizer/PlanOptimizerSettings.cs/#L65"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Optimizer/PlanOptimizerSettings.cs/#L73"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>The most inputs one multi join takes when <a class="xref" href="FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.html#FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_MultiJoin">MultiJoin</a> is set, at least 3.</p>
@@ -452,7 +452,7 @@ each usage references the shared result.</p>
 
   <h3 id="FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_MultiJoinPairConditions" data-uid="FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.MultiJoinPairConditions">
     <span dir="auto">MultiJoinPairConditions</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Optimizer/PlanOptimizerSettings.cs/#L70"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Optimizer/PlanOptimizerSettings.cs/#L78"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Takes joins with a condition on both sides next to their key into multi joins when <a class="xref" href="FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.html#FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_MultiJoin">MultiJoin</a> is set, on by default. Changing it changes the state of the stream.</p>
@@ -511,11 +511,46 @@ each usage references the shared result.</p>
 
 
 
+  <a id="FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_OneReadPerTable_" data-uid="FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.OneReadPerTable*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_OneReadPerTable" data-uid="FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.OneReadPerTable">
+    <span dir="auto">OneReadPerTable</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Optimizer/PlanOptimizerSettings.cs/#L52"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>Reads a table once for all its places, on by default.
+Each place applies its own filter after the one read.
+Done when the stream is built, where the sources are known.
+Changing it changes the state of the stream.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public bool OneReadPerTable { get; set; }</code></pre>
+  </div>
+
+
+
+
+
+  <h4 class="section">Property Value</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
   <a id="FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_Parallelization_" data-uid="FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.Parallelization*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_Parallelization" data-uid="FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.Parallelization">
     <span dir="auto">Parallelization</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Optimizer/PlanOptimizerSettings.cs/#L46"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Optimizer/PlanOptimizerSettings.cs/#L54"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -579,7 +614,7 @@ Disabled by default, since its not well tested yet.</p>
 
   <h3 id="FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_TryAddWatermarkOutputMode" data-uid="FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.TryAddWatermarkOutputMode">
     <span dir="auto">TryAddWatermarkOutputMode</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Optimizer/PlanOptimizerSettings.cs/#L48"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Optimizer/PlanOptimizerSettings.cs/#L56"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -610,7 +645,7 @@ Disabled by default, since its not well tested yet.</p>
 
   <h3 id="FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_WindowJoinKeyOptimization" data-uid="FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.WindowJoinKeyOptimization">
     <span dir="auto">WindowJoinKeyOptimization</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Optimizer/PlanOptimizerSettings.cs/#L55"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Optimizer/PlanOptimizerSettings.cs/#L63"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Rewrites merge joins with a tumbling window band condition to lead with

@@ -31475,6 +31475,22 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Core.Connectors.AbstractConnectorSourceFactory.CanHandle
   nameWithType: AbstractConnectorSourceFactory.CanHandle
+- uid: FlowtideDotNet.Core.Connectors.AbstractConnectorSourceFactory.CanShareRead(FlowtideDotNet.Substrait.Relations.ReadRelation,System.Collections.Generic.IReadOnlyList{FlowtideDotNet.Substrait.Relations.ReadRelation})
+  name: CanShareRead(ReadRelation, IReadOnlyList<ReadRelation>)
+  href: api/FlowtideDotNet.Core.Connectors.AbstractConnectorSourceFactory.html#FlowtideDotNet_Core_Connectors_AbstractConnectorSourceFactory_CanShareRead_FlowtideDotNet_Substrait_Relations_ReadRelation_System_Collections_Generic_IReadOnlyList_FlowtideDotNet_Substrait_Relations_ReadRelation__
+  commentId: M:FlowtideDotNet.Core.Connectors.AbstractConnectorSourceFactory.CanShareRead(FlowtideDotNet.Substrait.Relations.ReadRelation,System.Collections.Generic.IReadOnlyList{FlowtideDotNet.Substrait.Relations.ReadRelation})
+  name.vb: CanShareRead(ReadRelation, IReadOnlyList(Of ReadRelation))
+  fullName: FlowtideDotNet.Core.Connectors.AbstractConnectorSourceFactory.CanShareRead(FlowtideDotNet.Substrait.Relations.ReadRelation, System.Collections.Generic.IReadOnlyList<FlowtideDotNet.Substrait.Relations.ReadRelation>)
+  fullName.vb: FlowtideDotNet.Core.Connectors.AbstractConnectorSourceFactory.CanShareRead(FlowtideDotNet.Substrait.Relations.ReadRelation, System.Collections.Generic.IReadOnlyList(Of FlowtideDotNet.Substrait.Relations.ReadRelation))
+  nameWithType: AbstractConnectorSourceFactory.CanShareRead(ReadRelation, IReadOnlyList<ReadRelation>)
+  nameWithType.vb: AbstractConnectorSourceFactory.CanShareRead(ReadRelation, IReadOnlyList(Of ReadRelation))
+- uid: FlowtideDotNet.Core.Connectors.AbstractConnectorSourceFactory.CanShareRead*
+  name: CanShareRead
+  href: api/FlowtideDotNet.Core.Connectors.AbstractConnectorSourceFactory.html#FlowtideDotNet_Core_Connectors_AbstractConnectorSourceFactory_CanShareRead_
+  commentId: Overload:FlowtideDotNet.Core.Connectors.AbstractConnectorSourceFactory.CanShareRead
+  isSpec: "True"
+  fullName: FlowtideDotNet.Core.Connectors.AbstractConnectorSourceFactory.CanShareRead
+  nameWithType: AbstractConnectorSourceFactory.CanShareRead
 - uid: FlowtideDotNet.Core.Connectors.AbstractConnectorSourceFactory.CreateSource(FlowtideDotNet.Substrait.Relations.ReadRelation,FlowtideDotNet.Core.Compute.IFunctionsRegister,System.Threading.Tasks.Dataflow.DataflowBlockOptions)
   name: CreateSource(ReadRelation, IFunctionsRegister, DataflowBlockOptions)
   href: api/FlowtideDotNet.Core.Connectors.AbstractConnectorSourceFactory.html#FlowtideDotNet_Core_Connectors_AbstractConnectorSourceFactory_CreateSource_FlowtideDotNet_Substrait_Relations_ReadRelation_FlowtideDotNet_Core_Compute_IFunctionsRegister_System_Threading_Tasks_Dataflow_DataflowBlockOptions_
@@ -31658,6 +31674,22 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Core.Connectors.IConnectorSourceFactory.CanHandle
   nameWithType: IConnectorSourceFactory.CanHandle
+- uid: FlowtideDotNet.Core.Connectors.IConnectorSourceFactory.CanShareRead(FlowtideDotNet.Substrait.Relations.ReadRelation,System.Collections.Generic.IReadOnlyList{FlowtideDotNet.Substrait.Relations.ReadRelation})
+  name: CanShareRead(ReadRelation, IReadOnlyList<ReadRelation>)
+  href: api/FlowtideDotNet.Core.Connectors.IConnectorSourceFactory.html#FlowtideDotNet_Core_Connectors_IConnectorSourceFactory_CanShareRead_FlowtideDotNet_Substrait_Relations_ReadRelation_System_Collections_Generic_IReadOnlyList_FlowtideDotNet_Substrait_Relations_ReadRelation__
+  commentId: M:FlowtideDotNet.Core.Connectors.IConnectorSourceFactory.CanShareRead(FlowtideDotNet.Substrait.Relations.ReadRelation,System.Collections.Generic.IReadOnlyList{FlowtideDotNet.Substrait.Relations.ReadRelation})
+  name.vb: CanShareRead(ReadRelation, IReadOnlyList(Of ReadRelation))
+  fullName: FlowtideDotNet.Core.Connectors.IConnectorSourceFactory.CanShareRead(FlowtideDotNet.Substrait.Relations.ReadRelation, System.Collections.Generic.IReadOnlyList<FlowtideDotNet.Substrait.Relations.ReadRelation>)
+  fullName.vb: FlowtideDotNet.Core.Connectors.IConnectorSourceFactory.CanShareRead(FlowtideDotNet.Substrait.Relations.ReadRelation, System.Collections.Generic.IReadOnlyList(Of FlowtideDotNet.Substrait.Relations.ReadRelation))
+  nameWithType: IConnectorSourceFactory.CanShareRead(ReadRelation, IReadOnlyList<ReadRelation>)
+  nameWithType.vb: IConnectorSourceFactory.CanShareRead(ReadRelation, IReadOnlyList(Of ReadRelation))
+- uid: FlowtideDotNet.Core.Connectors.IConnectorSourceFactory.CanShareRead*
+  name: CanShareRead
+  href: api/FlowtideDotNet.Core.Connectors.IConnectorSourceFactory.html#FlowtideDotNet_Core_Connectors_IConnectorSourceFactory_CanShareRead_
+  commentId: Overload:FlowtideDotNet.Core.Connectors.IConnectorSourceFactory.CanShareRead
+  isSpec: "True"
+  fullName: FlowtideDotNet.Core.Connectors.IConnectorSourceFactory.CanShareRead
+  nameWithType: IConnectorSourceFactory.CanShareRead
 - uid: FlowtideDotNet.Core.Connectors.IConnectorSourceFactory.CreateSource(FlowtideDotNet.Substrait.Relations.ReadRelation,FlowtideDotNet.Core.Compute.IFunctionsRegister,System.Threading.Tasks.Dataflow.DataflowBlockOptions)
   name: CreateSource(ReadRelation, IFunctionsRegister, DataflowBlockOptions)
   href: api/FlowtideDotNet.Core.Connectors.IConnectorSourceFactory.html#FlowtideDotNet_Core_Connectors_IConnectorSourceFactory_CreateSource_FlowtideDotNet_Substrait_Relations_ReadRelation_FlowtideDotNet_Core_Compute_IFunctionsRegister_System_Threading_Tasks_Dataflow_DataflowBlockOptions_
@@ -37339,6 +37371,19 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.NoMergeJoin
   nameWithType: PlanOptimizerSettings.NoMergeJoin
+- uid: FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.OneReadPerTable
+  name: OneReadPerTable
+  href: api/FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.html#FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_OneReadPerTable
+  commentId: P:FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.OneReadPerTable
+  fullName: FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.OneReadPerTable
+  nameWithType: PlanOptimizerSettings.OneReadPerTable
+- uid: FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.OneReadPerTable*
+  name: OneReadPerTable
+  href: api/FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.html#FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_OneReadPerTable_
+  commentId: Overload:FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.OneReadPerTable
+  isSpec: "True"
+  fullName: FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.OneReadPerTable
+  nameWithType: PlanOptimizerSettings.OneReadPerTable
 - uid: FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.Parallelization
   name: Parallelization
   href: api/FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.html#FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_Parallelization

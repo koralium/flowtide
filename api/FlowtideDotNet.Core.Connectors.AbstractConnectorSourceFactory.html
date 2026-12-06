@@ -205,6 +205,49 @@
 
 
 
+  <a id="FlowtideDotNet_Core_Connectors_AbstractConnectorSourceFactory_CanShareRead_" data-uid="FlowtideDotNet.Core.Connectors.AbstractConnectorSourceFactory.CanShareRead*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Core_Connectors_AbstractConnectorSourceFactory_CanShareRead_FlowtideDotNet_Substrait_Relations_ReadRelation_System_Collections_Generic_IReadOnlyList_FlowtideDotNet_Substrait_Relations_ReadRelation__" data-uid="FlowtideDotNet.Core.Connectors.AbstractConnectorSourceFactory.CanShareRead(FlowtideDotNet.Substrait.Relations.ReadRelation,System.Collections.Generic.IReadOnlyList{FlowtideDotNet.Substrait.Relations.ReadRelation})">
+    <span dir="auto">CanShareRead(ReadRelation, IReadOnlyList&lt;ReadRelation&gt;)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Connectors/AbstractConnectorSourceFactory.cs/#L43"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>Asked before several reads of one table become one read.
+It has the places' columns, their filters joined with OR.
+False when it would fetch more than the places did.
+True, the default, fits a source that can use an OR.
+The reads are copies, a change to them is not used.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public virtual bool CanShareRead(ReadRelation shared, IReadOnlyList&lt;ReadRelation&gt; places)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>shared</code> <a class="xref" href="FlowtideDotNet.Substrait.Relations.ReadRelation.html">ReadRelation</a></dt>
+    <dd></dd>
+    <dt><code>places</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.collections.generic.ireadonlylist-1">IReadOnlyList</a>&lt;<a class="xref" href="FlowtideDotNet.Substrait.Relations.ReadRelation.html">ReadRelation</a>&gt;</dt>
+    <dd></dd>
+  </dl>
+
+  <h4 class="section">Returns</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
   <a id="FlowtideDotNet_Core_Connectors_AbstractConnectorSourceFactory_CreateSource_" data-uid="FlowtideDotNet.Core.Connectors.AbstractConnectorSourceFactory.CreateSource*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Core_Connectors_AbstractConnectorSourceFactory_CreateSource_FlowtideDotNet_Substrait_Relations_ReadRelation_FlowtideDotNet_Core_Compute_IFunctionsRegister_System_Threading_Tasks_Dataflow_DataflowBlockOptions_" data-uid="FlowtideDotNet.Core.Connectors.AbstractConnectorSourceFactory.CreateSource(FlowtideDotNet.Substrait.Relations.ReadRelation,FlowtideDotNet.Core.Compute.IFunctionsRegister,System.Threading.Tasks.Dataflow.DataflowBlockOptions)">
@@ -288,7 +331,7 @@
 
   <h3 id="FlowtideDotNet_Core_Connectors_AbstractConnectorSourceFactory_GetRowStoreKeyColumns_FlowtideDotNet_Substrait_Relations_ReadRelation_" data-uid="FlowtideDotNet.Core.Connectors.AbstractConnectorSourceFactory.GetRowStoreKeyColumns(FlowtideDotNet.Substrait.Relations.ReadRelation)">
     <span dir="auto">GetRowStoreKeyColumns(ReadRelation)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Connectors/AbstractConnectorSourceFactory.cs/#L45"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Connectors/AbstractConnectorSourceFactory.cs/#L51"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>The names of the read's key columns, which are never stored.
