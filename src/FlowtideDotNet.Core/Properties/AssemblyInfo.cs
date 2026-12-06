@@ -18,6 +18,8 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("FlowtideDotNet.Lineage.DataHub.Tests")]
 [assembly: InternalsVisibleTo("FlowtideDotNet.Connector.OpenFGA")]
 [assembly: InternalsVisibleTo("FlowtideDotNet.Connector.SpiceDB")]
+[assembly: InternalsVisibleTo("FlowtideDotNet.Connector.SpiceDB.Tests")]
+[assembly: InternalsVisibleTo("FlowtideDotNet.Connector.OpenFGA.Tests")]
 [assembly: InternalsVisibleTo("FlowtideDotNet.Connector.Permify")]
 [assembly: InternalsVisibleTo("FlowtideDotNet.Connector.Sharepoint")]
 [assembly: InternalsVisibleTo("FlowtideDotNet.Connector.DeltaLake")]

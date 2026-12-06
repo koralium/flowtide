@@ -239,7 +239,8 @@ namespace FlowtideDotNet.SqlServer.SqlServer
                 }
 
             }
-            return new(string.Join(" OR ", resolved), true);
+            // In brackets: an AND around it binds tighter than the OR
+            return new($"({string.Join(" OR ", resolved)})", true);
         }
 
         public override FilterResult? VisitNullLiteral(NullLiteral nullLiteral, object? state)

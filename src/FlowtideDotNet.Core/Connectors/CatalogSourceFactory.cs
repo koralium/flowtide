@@ -49,6 +49,18 @@ namespace FlowtideDotNet.Core.Connectors
             return _inner.GetLineageMetadata(copy, includeSchema);
         }
 
+        public bool CanShareRead(ReadRelation shared, IReadOnlyList<ReadRelation> places)
+        {
+            return _inner.CanShareRead(WithoutCatalog(shared), places.Select(WithoutCatalog).ToList());
+        }
+
+        private static ReadRelation WithoutCatalog(ReadRelation readRelation)
+        {
+            var copy = readRelation.Copy();
+            copy.NamedTable.Names = readRelation.NamedTable.Names.Skip(1).ToList();
+            return copy;
+        }
+
         public IReadOnlyList<string>? GetRowStoreKeyColumns(ReadRelation readRelation)
         {
             var copy = readRelation.Copy();

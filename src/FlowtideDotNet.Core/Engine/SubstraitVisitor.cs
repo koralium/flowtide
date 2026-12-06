@@ -519,6 +519,7 @@ namespace FlowtideDotNet.Core.Engine
             }
             IStreamIngressVertex? op;
             ITargetBlock<IStreamEvent>? previousState;
+            IStreamVertex? normalized = null;
             // TODO: Remove this if statement after readwritefactory is removed
             if (connectorManager != null)
             {
@@ -550,6 +551,8 @@ namespace FlowtideDotNet.Core.Engine
                         normOp.LinkTo(state);
                     }
                     previousState = normOp;
+                    // A read that is referenced is read behind its normalization
+                    normalized = normOp;
                     dataflowStreamBuilder.AddPropagatorBlock(normId.ToString(), normOp);
                 }
                 op = info.IngressVertex;
@@ -578,7 +581,7 @@ namespace FlowtideDotNet.Core.Engine
                 AttachRowStore(op, readRelation.RowStore, $"The read of '{readRelation.NamedTable.DotSeperated}'");
             }
             dataflowStreamBuilder.AddIngressBlock(id.ToString(), op);
-            return op;
+            return normalized ?? op;
         }
 
         public override IStreamVertex VisitWriteRelation(WriteRelation writeRelation, ITargetBlock<IStreamEvent>? state)

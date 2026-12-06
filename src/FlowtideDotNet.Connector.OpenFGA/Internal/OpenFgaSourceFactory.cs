@@ -29,6 +29,29 @@ namespace FlowtideDotNet.Connector.OpenFGA.Internal
             this.options = options;
         }
 
+        // Shared only when the one read keeps the places' type
+        public override bool CanShareRead(ReadRelation shared, IReadOnlyList<ReadRelation> places)
+        {
+            if (Type(shared) != null)
+            {
+                return true;
+            }
+            foreach (var place in places)
+            {
+                if (Type(place) == null)
+                {
+                    // A place reads every type already, nothing is lost
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static string? Type(ReadRelation readRelation)
+        {
+            return readRelation.Filter == null ? null : new OpenFgaFilterVisitor(readRelation).Visit(readRelation.Filter, default);
+        }
+
         public override Relation ModifyPlan(ReadRelation readRelation)
         {
             // Make sure that all primary key columns are in the query, if not add them.

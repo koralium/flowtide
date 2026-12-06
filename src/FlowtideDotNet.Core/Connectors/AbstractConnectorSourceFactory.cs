@@ -39,6 +39,12 @@ namespace FlowtideDotNet.Core.Connectors
 
         public abstract TableLineageMetadata GetLineageMetadata(ReadRelation readRelation, bool includeSchema);
 
+        /// <inheritdoc cref="IConnectorSourceFactory.CanShareRead"/>
+        public virtual bool CanShareRead(ReadRelation shared, IReadOnlyList<ReadRelation> places)
+        {
+            return true;
+        }
+
         /// <summary>
         /// <inheritdoc cref="IConnectorSourceFactory.GetRowStoreKeyColumns"/>
         /// </summary>

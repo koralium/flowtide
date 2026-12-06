@@ -10,7 +10,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using FlowtideDotNet.Connector.SqlServer.SqlServer;
 using FlowtideDotNet.SqlServer.SqlServer;
+using FlowtideDotNet.Substrait.Tests.SqlServer;
 using FlowtideDotNet.Substrait.Expressions;
 using FlowtideDotNet.Substrait.Expressions.Literals;
 using FlowtideDotNet.Substrait.FunctionExtensions;
@@ -93,6 +95,51 @@ namespace FlowtideDotNet.SqlServer.Tests
 
             var result = visitor.Visit(expr, default!)!;
             Assert.Equal("[c1] > CAST('2024-02-03' AS DATETIME)", result.Content);
+        }
+
+        [Fact]
+        public void PartitionedInitialSelectWrapsOrFilterInParentheses()
+        {
+            var read = new Substrait.Relations.ReadRelation()
+            {
+                NamedTable = new Substrait.Type.NamedTable() { Names = ["dbo", "orders"] },
+                BaseSchema = new Substrait.Type.NamedStruct() { Names = ["id", "status"] }
+            };
+            var orFilter = new ScalarFunction()
+            {
+                ExtensionUrn = FunctionsBoolean.Urn,
+                ExtensionName = FunctionsBoolean.Or,
+                Arguments =
+                [
+                    new ScalarFunction()
+                    {
+                        ExtensionUrn = FunctionsComparison.Urn,
+                        ExtensionName = FunctionsComparison.Equal,
+                        Arguments =
+                        [
+                            new DirectFieldReference() { ReferenceSegment = new StructReferenceSegment() { Field = 1 } },
+                            new NumericLiteral() { Value = 1 }
+                        ]
+                    },
+                    new ScalarFunction()
+                    {
+                        ExtensionUrn = FunctionsComparison.Urn,
+                        ExtensionName = FunctionsComparison.Equal,
+                        Arguments =
+                        [
+                            new DirectFieldReference() { ReferenceSegment = new StructReferenceSegment() { Field = 1 } },
+                            new NumericLiteral() { Value = 2 }
+                        ]
+                    }
+                ]
+            };
+
+            var filterSql = new SqlServerFilterVisitor(read).Visit(orFilter, default!)!.Content;
+            var meta = new PartitionMetadata("ps", "pf", "part_col", "orders", "dbo", 1);
+            var sql = SqlServerUtils.CreateInitialPartitionedSelectStatement(read, meta, ["id"], 10000, includePkParameters: false, filterSql);
+
+            // In brackets, or AND binds to its first side only
+            Assert.Contains("WHERE $PARTITION.pf(part_col) = @PartitionId AND (", sql);
         }
     }
 }

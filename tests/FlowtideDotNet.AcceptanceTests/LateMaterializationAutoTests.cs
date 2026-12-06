@@ -56,7 +56,8 @@ namespace FlowtideDotNet.AcceptanceTests
             var report = LateMaterializationReport!;
             var users = Assert.Single(report.Hosts, x => x.Admitted);
             Assert.Equal("users", users.Table);
-            Assert.Equal(3, users.Copies);
+            // Both places reading users share one read and store
+            Assert.Equal(4, users.Copies);
             Assert.Contains(GetDiagnosticsGraph().Nodes.Values, x => x.DisplayName == "Fetch required columns");
         }
 
@@ -73,7 +74,9 @@ namespace FlowtideDotNet.AcceptanceTests
             var report = LateMaterializationReport!;
             Assert.NotEmpty(report.Hosts);
             Assert.Equal(0, report.Admitted);
-            Assert.All(report.Hosts, x => Assert.True(x.Copies <= 1));
+            // users is read once, two multi join inputs hold it
+            Assert.Equal(2, Assert.Single(report.Hosts, x => x.Table == "users").Copies);
+            Assert.All(report.Hosts.Where(x => x.Table != "users"), x => Assert.True(x.Copies <= 1));
             Assert.DoesNotContain(GetDiagnosticsGraph().Nodes.Values, x => x.DisplayName == "Fetch required columns");
         }
 
