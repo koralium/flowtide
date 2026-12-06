@@ -67,11 +67,11 @@ namespace FlowtideDotNet.Core.Compute.Columnar.Functions.BulkAggregations.Statef
         public void OnValueMutated(BulkGroupValueRowReference key, bool exists, int oldWeight, int newWeight, int sortedIndex)
         {
             var groupIndex = _groupSortLookup != null ? _groupSortLookup[key.index] : 0;
-            if (oldWeight == 0 && newWeight > 0)
+            if (oldWeight <= 0 && newWeight > 0)
             {
                 _batchDeltas![groupIndex]++;
             }
-            else if (oldWeight > 0 && newWeight == 0)
+            else if (oldWeight > 0 && newWeight <= 0)
             {
                 _batchDeltas![groupIndex]--;
             }

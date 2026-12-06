@@ -59,19 +59,22 @@ namespace FlowtideDotNet.Core.Operators
         public string TreeNamePrefix { get; }
         public DeferredInsertBuffer? Defer { get; }
         public StagedTree? Staged { get; }
+        public bool AlignChunksToKeyOrder { get; }
 
         public StagedTreeInputSpec(
             List<int> keyOrder,
             int columnCount,
             string treeNamePrefix,
             DeferredInsertBuffer? defer = null,
-            StagedTree? staged = null)
+            StagedTree? staged = null,
+            bool alignChunksToKeyOrder = false)
         {
             KeyOrder = keyOrder;
             ColumnCount = columnCount;
             TreeNamePrefix = treeNamePrefix;
             Defer = defer;
             Staged = staged;
+            AlignChunksToKeyOrder = alignChunksToKeyOrder;
         }
     }
 
@@ -85,11 +88,14 @@ namespace FlowtideDotNet.Core.Operators
 
         public CancellationToken CancellationToken { get; }
 
-        internal StagedDrainWriter(ChannelWriter<StreamEventBatch> writer, StagedTreeCoordinator coordinator, CancellationToken ct)
+        public bool LastGroupContinues { get; }
+
+        internal StagedDrainWriter(ChannelWriter<StreamEventBatch> writer, StagedTreeCoordinator coordinator, CancellationToken ct, bool lastGroupContinues = false)
         {
             _writer = writer;
             _coordinator = coordinator;
             CancellationToken = ct;
+            LastGroupContinues = lastGroupContinues;
         }
 
         public ValueTask WriteAsync(StreamEventBatch part)
@@ -144,8 +150,12 @@ namespace FlowtideDotNet.Core.Operators
 
         private readonly StagedTreeDefaults _defaults;
         private readonly TaskScheduler _scheduler;
+        private readonly bool _stagedSupported;
+        private readonly bool _separateTier2Iterations;
+        private readonly uint[]? _pendingIterations;
         private readonly DeferredInsertBuffer[] _defers;
         private readonly StagedTree[] _staged;
+        private readonly bool[] _alignChunksToKeyOrder;
         private readonly long[] _countedDeferRows;
         private readonly StagedProcessDirectDelegate _processDirect;
         private readonly StagedProcessChunkDelegate _processChunk;
@@ -187,7 +197,7 @@ namespace FlowtideDotNet.Core.Operators
         internal Action? ChannelWriteBlockedHookForTests;
         internal Action<int>? StagedDrainChunkHookForTests;
 
-        public bool IsStagedEnabled => StagedTreeBufferingOverride ?? _defaults.Buffering;
+        public bool IsStagedEnabled => _stagedSupported && (StagedTreeBufferingOverride ?? _defaults.Buffering);
 
         private bool EffectiveStageEveryBatch => StageEveryBatchOverride ?? _defaults.StageEveryBatch;
 
@@ -238,6 +248,10 @@ namespace FlowtideDotNet.Core.Operators
 
         public bool L1LockAvailableForTests => _l1Lock != null && _l1Lock.CurrentCount == 1;
 
+        internal bool IsAbortedForTests => _aborted;
+
+        internal Task? GetDrainTaskForTests(int targetId = 0) => _staged[targetId].DrainTask;
+
         public bool HasDeferredRows
         {
             get
@@ -267,10 +281,15 @@ namespace FlowtideDotNet.Core.Operators
             StagedProcessDirectDelegate processDirect,
             StagedProcessChunkDelegate processChunk,
             Action? abandonLookups = null,
-            Action<int>? onChannelOutputYielded = null)
+            Action<int>? onChannelOutputYielded = null,
+            bool stagedSupported = true,
+            bool separateTier2Iterations = false)
         {
             _defaults = defaults;
             _scheduler = scheduler;
+            _stagedSupported = stagedSupported;
+            _separateTier2Iterations = separateTier2Iterations;
+            _pendingIterations = separateTier2Iterations ? new uint[inputs.Count] : null;
             _processDirect = processDirect;
             _processChunk = processChunk;
             _abandonLookups = abandonLookups;
@@ -278,16 +297,20 @@ namespace FlowtideDotNet.Core.Operators
 
             _defers = new DeferredInsertBuffer[inputs.Count];
             _staged = new StagedTree[inputs.Count];
+            _alignChunksToKeyOrder = new bool[inputs.Count];
             _countedDeferRows = new long[inputs.Count];
             for (int i = 0; i < inputs.Count; i++)
             {
                 var spec = inputs[i];
                 _defers[i] = spec.Defer ?? new DeferredInsertBuffer();
                 _staged[i] = spec.Staged ?? new StagedTree(spec.KeyOrder, spec.ColumnCount, spec.TreeNamePrefix);
+                _alignChunksToKeyOrder[i] = spec.AlignChunksToKeyOrder;
             }
         }
 
-        public async Task InitializeOrRestore(IStateManagerClient stateManagerClient, IMemoryAllocator allocator, IMeter metrics)
+        internal StagedTreeDefaults Defaults => _defaults;
+
+        public async Task InitializeOrRestore(IStateManagerClient stateManagerClient, IMemoryAllocator allocator, IMeter metrics, CancellationToken vertexCancellation = default)
         {
             _allocator = allocator;
             _metrics = metrics;
@@ -305,10 +328,16 @@ namespace FlowtideDotNet.Core.Operators
             // Release previous-generation drainers and lookups before recreating per-generation resources
             await AbandonStagedDrainsAsync();
             Array.Clear(_countedDeferRows);
+            if (_pendingIterations != null)
+            {
+                Array.Clear(_pendingIterations);
+            }
             Volatile.Write(ref _deferredRows, 0);
             _aborted = false;
             _abandonCts?.Dispose();
-            _abandonCts = new CancellationTokenSource();
+            _abandonCts = vertexCancellation.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(vertexCancellation)
+                : new CancellationTokenSource();
             _l1Lock?.Dispose();
             _l1Lock = new SemaphoreSlim(1, 1);
             _abandonLookups?.Invoke();
@@ -317,7 +346,10 @@ namespace FlowtideDotNet.Core.Operators
             {
                 _defers[i].ReturnPending();
                 _defers[i].ExitBuffering();
-                await _staged[i].InitializeAsync(stateManagerClient, allocator);
+                if (_stagedSupported)
+                {
+                    await _staged[i].InitializeAsync(stateManagerClient, allocator);
+                }
             }
         }
 
@@ -396,7 +428,7 @@ namespace FlowtideDotNet.Core.Operators
         public void RecordPrimaryBatch(int targetId, int deferRows, int deferLeafHits, int primaryRows, int primaryLeafHits, long primaryCacheMissesDelta, bool wasBuffering, bool hitByteCeiling)
         {
             _defers[targetId].OnBatchApplied(deferRows, deferLeafHits);
-            if (wasBuffering || hitByteCeiling)
+            if (_stagedSupported && (wasBuffering || hitByteCeiling))
             {
                 _staged[targetId].RecordPrimaryFlush(primaryRows, primaryLeafHits, primaryCacheMissesDelta, wasBuffering, hitByteCeiling);
             }
@@ -431,16 +463,28 @@ namespace FlowtideDotNet.Core.Operators
 
         private async IAsyncEnumerable<StreamEventBatch> OnWatermarkSlow()
         {
-            await foreach (var batch in FlushAllSlow())
+            bool completed = false;
+            try
             {
-                yield return batch;
+                await foreach (var batch in FlushAllSlow())
+                {
+                    yield return batch;
+                }
+                for (int i = 0; i < _defers.Length; i++)
+                {
+                    _defers[i].ExitBuffering();
+                    _staged[i].ClearEscalation();
+                }
+                _stagedActiveCount = 0;
+                completed = true;
             }
-            for (int i = 0; i < _defers.Length; i++)
+            finally
             {
-                _defers[i].ExitBuffering();
-                _staged[i].ClearEscalation();
+                if (!completed)
+                {
+                    _aborted = true;
+                }
             }
-            _stagedActiveCount = 0;
         }
 
         public IAsyncEnumerable<StreamEventBatch> FlushAll()
@@ -454,25 +498,37 @@ namespace FlowtideDotNet.Core.Operators
 
         private async IAsyncEnumerable<StreamEventBatch> FlushAllSlow()
         {
-            if (_hasStagedData || _drainingCount > 0)
+            bool completed = false;
+            try
             {
-                for (int i = 0; i < _staged.Length; i++)
+                if (_hasStagedData || _drainingCount > 0)
                 {
-                    await foreach (var batch in FlushStaged(i))
+                    for (int i = 0; i < _staged.Length; i++)
                     {
-                        yield return batch;
+                        await foreach (var batch in FlushStaged(i))
+                        {
+                            yield return batch;
+                        }
+                    }
+                    _hasStagedData = false;
+                }
+                for (int i = 0; i < _defers.Length; i++)
+                {
+                    if (_defers[i].HasPending)
+                    {
+                        await foreach (var batch in FlushPendingSide(i))
+                        {
+                            yield return batch;
+                        }
                     }
                 }
-                _hasStagedData = false;
+                completed = true;
             }
-            for (int i = 0; i < _defers.Length; i++)
+            finally
             {
-                if (_defers[i].HasPending)
+                if (!completed)
                 {
-                    await foreach (var batch in FlushPendingSide(i))
-                    {
-                        yield return batch;
-                    }
+                    _aborted = true;
                 }
             }
         }
@@ -509,15 +565,27 @@ namespace FlowtideDotNet.Core.Operators
 
         private async IAsyncEnumerable<StreamEventBatch> FlushAllAndProcess(int targetId, StreamEventBatch msg, long time)
         {
-            await foreach (var part in FlushAll())
+            bool completed = false;
+            try
             {
-                yield return part;
+                await foreach (var part in FlushAll())
+                {
+                    yield return part;
+                }
+                // Pause Tier-3 escalation for feedback loop iterations
+                ClearStagedEscalation();
+                await foreach (var part in _processDirect(targetId, msg, time))
+                {
+                    yield return part;
+                }
+                completed = true;
             }
-            // Pause Tier-3 escalation for feedback loop iterations
-            ClearStagedEscalation();
-            await foreach (var part in _processDirect(targetId, msg, time))
+            finally
             {
-                yield return part;
+                if (!completed)
+                {
+                    _aborted = true;
+                }
             }
         }
 
@@ -528,34 +596,67 @@ namespace FlowtideDotNet.Core.Operators
             {
                 yield break;
             }
-            if (_drainingCount > 0)
+            bool completed = false;
+            try
             {
-                await ThrowIfAnyDrainerFaulted();
-                while (TryTakeAvailableOutput(out var preReady))
+                if (_drainingCount > 0)
                 {
-                    _onChannelOutputYielded?.Invoke(preReady!.Data.Weights.Count);
-                    try
+                    await ThrowIfAnyDrainerFaulted();
+                    while (TryTakeAvailableOutput(out var preReady))
                     {
-                        yield return preReady!;
-                    }
-                    finally
-                    {
-                        preReady!.Return();
+                        _onChannelOutputYielded?.Invoke(preReady!.Data.Weights.Count);
+                        try
+                        {
+                            yield return preReady!;
+                        }
+                        finally
+                        {
+                            preReady!.Return();
+                        }
                     }
                 }
-            }
-            var buffer = _defers[targetId];
-            bool shouldFlush = buffer.Add(msg.Data);
-            if (IsStagedEnabled)
-            {
-                _countedDeferRows[targetId] += count;
-                Interlocked.Add(ref _deferredRows, count);
-            }
-            if (shouldFlush)
-            {
-                await foreach (var batch in FlushPendingSide(targetId))
+                var buffer = _defers[targetId];
+                if (_separateTier2Iterations)
                 {
-                    yield return batch;
+                    uint incomingIteration = msg.Data.Iterations[0];
+                    if (buffer.HasPending && incomingIteration != _pendingIterations![targetId])
+                    {
+                        await foreach (var batch in FlushPendingSide(targetId))
+                        {
+                            yield return batch;
+                        }
+                        if (_stagedActiveCount > 0 && _staged[targetId].Active)
+                        {
+                            await foreach (var batch in StageBatch(targetId, msg, _lastReceiveTime, iterationsChecked: false))
+                            {
+                                yield return batch;
+                            }
+                            completed = true;
+                            yield break;
+                        }
+                    }
+                    _pendingIterations![targetId] = incomingIteration;
+                }
+                bool shouldFlush = buffer.Add(msg.Data);
+                if (IsStagedEnabled)
+                {
+                    _countedDeferRows[targetId] += count;
+                    Interlocked.Add(ref _deferredRows, count);
+                }
+                if (shouldFlush)
+                {
+                    await foreach (var batch in FlushPendingSide(targetId))
+                    {
+                        yield return batch;
+                    }
+                }
+                completed = true;
+            }
+            finally
+            {
+                if (!completed)
+                {
+                    _aborted = true;
                 }
             }
         }
@@ -583,6 +684,7 @@ namespace FlowtideDotNet.Core.Operators
                 _countedDeferRows[targetId] = 0;
                 Interlocked.Add(ref _deferredRows, -counted);
             }
+            bool completed = false;
             try
             {
                 var combinedMsg = new StreamEventBatch(combined);
@@ -593,9 +695,14 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     yield return batch;
                 }
+                completed = true;
             }
             finally
             {
+                if (!completed)
+                {
+                    _aborted = true;
+                }
                 if (stagedEnabled)
                 {
                     staged.NextFlushHitByteCeiling = false;
@@ -615,96 +722,114 @@ namespace FlowtideDotNet.Core.Operators
             {
                 yield break;
             }
-            if (!iterationsChecked && HasNonZeroIterations(msg.Data.Iterations))
+            bool completed = false;
+            try
             {
-                if (!_hasStagedData && _drainingCount == 0 && !HasAnyPendingTier2())
+                if (!iterationsChecked && HasNonZeroIterations(msg.Data.Iterations))
                 {
-                    // Nothing is staged, draining, or pending in Tier-2; preserve iteration directly and pause escalation
-                    ClearStagedEscalation();
-                    await foreach (var part in _processDirect(targetId, msg, time))
+                    if (!_hasStagedData && _drainingCount == 0 && !HasAnyPendingTier2())
+                    {
+                        // Nothing is staged, draining, or pending in Tier-2; preserve iteration directly and pause escalation
+                        ClearStagedEscalation();
+                        await foreach (var part in _processDirect(targetId, msg, time))
+                        {
+                            yield return part;
+                        }
+                        completed = true;
+                        yield break;
+                    }
+                    await foreach (var part in FlushAllAndProcess(targetId, msg, time))
                     {
                         yield return part;
                     }
+                    completed = true;
                     yield break;
                 }
-                await foreach (var part in FlushAllAndProcess(targetId, msg, time))
-                {
-                    yield return part;
-                }
-                yield break;
-            }
 
-            // Pump ready outputs before adding
-            if (_drainingCount > 0)
-            {
-                await ThrowIfAnyDrainerFaulted();
-                while (TryTakeAvailableOutput(out var preReady))
+                // Pump ready outputs before adding
+                if (_drainingCount > 0)
                 {
-                    _onChannelOutputYielded?.Invoke(preReady!.Data.Weights.Count);
-                    try
+                    await ThrowIfAnyDrainerFaulted();
+                    while (TryTakeAvailableOutput(out var preReady))
                     {
-                        yield return preReady!;
-                    }
-                    finally
-                    {
-                        preReady!.Return();
+                        _onChannelOutputYielded?.Invoke(preReady!.Data.Weights.Count);
+                        try
+                        {
+                            yield return preReady!;
+                        }
+                        finally
+                        {
+                            preReady!.Return();
+                        }
                     }
                 }
-            }
 
-            var staged = _staged[targetId];
-            _stagedInsertMs ??= _metrics!.CreateHistogram<float>("staged_insert_ms");
-            long started = Stopwatch.GetTimestamp();
-            await staged.AddBatch(msg.Data.EventBatchData, msg.Data.Weights, count, _allocator!);
-            _hasStagedData = true;
-            _stagedInsertMs.Record((float)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
-            Interlocked.Add(ref _deferredRows, count);
+                var staged = _staged[targetId];
+                _stagedInsertMs ??= _metrics!.CreateHistogram<float>("staged_insert_ms");
+                long started = Stopwatch.GetTimestamp();
+                await staged.AddBatch(msg.Data.EventBatchData, msg.Data.Weights, count, _allocator!);
+                _hasStagedData = true;
+                _stagedInsertMs.Record((float)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                Interlocked.Add(ref _deferredRows, count);
 
-            // Drain any outputs already produced by background drainers
-            if (_drainingCount > 0)
-            {
-                await ThrowIfAnyDrainerFaulted();
-                while (TryTakeAvailableOutput(out var ready))
+                // Drain any outputs already produced by background drainers
+                if (_drainingCount > 0)
                 {
-                    _onChannelOutputYielded?.Invoke(ready!.Data.Weights.Count);
-                    try
+                    await ThrowIfAnyDrainerFaulted();
+                    while (TryTakeAvailableOutput(out var ready))
                     {
-                        yield return ready!;
-                    }
-                    finally
-                    {
-                        ready!.Return();
+                        _onChannelOutputYielded?.Invoke(ready!.Data.Weights.Count);
+                        try
+                        {
+                            yield return ready!;
+                        }
+                        finally
+                        {
+                            ready!.Return();
+                        }
                     }
                 }
-            }
 
-            long minSwapBytes = EffectiveMinSwapBytes;
-            long maxBytes = EffectiveMaxBytes;
-            if (staged.IsDraining)
-            {
-                if (staged.DrainTask!.IsCompleted)
+                // Incoming batch is now safely accepted and all pre/post-pump outputs were delivered;
+                // a scheduler failure in StartStagedDrain reverts the swap cleanly without losing data,
+                // while an early stop inside FinishStagedDrain latches _aborted directly.
+                completed = true;
+
+                long minSwapBytes = EffectiveMinSwapBytes;
+                long maxBytes = EffectiveMaxBytes;
+                if (staged.IsDraining)
                 {
-                    await foreach (var part in FinishStagedDrain(targetId))
+                    if (staged.DrainTask!.IsCompleted)
                     {
-                        yield return part;
+                        await foreach (var part in FinishStagedDrain(targetId))
+                        {
+                            yield return part;
+                        }
+                        if (staged.ActiveBytes >= minSwapBytes)
+                        {
+                            StartStagedDrain(targetId);
+                        }
                     }
-                    if (staged.ActiveBytes >= minSwapBytes)
+                    else if (maxBytes > 0 && staged.ActiveBytes >= maxBytes)
                     {
+                        await foreach (var part in FinishStagedDrain(targetId))
+                        {
+                            yield return part;
+                        }
                         StartStagedDrain(targetId);
                     }
                 }
-                else if (maxBytes > 0 && staged.ActiveBytes >= maxBytes)
+                else if (staged.ActiveBytes >= minSwapBytes)
                 {
-                    await foreach (var part in FinishStagedDrain(targetId))
-                    {
-                        yield return part;
-                    }
                     StartStagedDrain(targetId);
                 }
             }
-            else if (staged.ActiveBytes >= minSwapBytes)
+            finally
             {
-                StartStagedDrain(targetId);
+                if (!completed)
+                {
+                    _aborted = true;
+                }
             }
         }
 
@@ -935,22 +1060,33 @@ namespace FlowtideDotNet.Core.Operators
 
         private async IAsyncEnumerable<StreamEventBatch> ProcessWithL1Lock(int targetId, StreamEventBatch msg, long time)
         {
+            bool completed = false;
             if (_drainingCount == 0)
             {
-                await foreach (var part in _processDirect(targetId, msg, time))
+                try
                 {
-                    yield return part;
+                    await foreach (var part in _processDirect(targetId, msg, time))
+                    {
+                        yield return part;
+                    }
+                    completed = true;
+                }
+                finally
+                {
+                    if (!completed)
+                    {
+                        _aborted = true;
+                    }
                 }
                 yield break;
             }
 
-            await ThrowIfAnyDrainerFaulted();
             var l1Lock = _l1Lock!;
             var token = _l1LockToken;
             token.Held = false;
-            bool completed = false;
             try
             {
+                await ThrowIfAnyDrainerFaulted();
                 if (l1Lock.Wait(0))
                 {
                     token.Held = true;
@@ -971,6 +1107,10 @@ namespace FlowtideDotNet.Core.Operators
             }
             finally
             {
+                if (!completed)
+                {
+                    _aborted = true;
+                }
                 if (token.Held)
                 {
                     if (!completed)
@@ -1041,21 +1181,32 @@ namespace FlowtideDotNet.Core.Operators
                     await using var enumerator = iter.GetAsyncEnumerator(ct);
                     int columnCount = _staged[targetId].ColumnCount;
                     int drainPages = EffectiveDrainPages;
-                    var writer = new StagedDrainWriter(output, this, ct);
+                    bool alignToKeyOrder = _alignChunksToKeyOrder[targetId];
+                    var keyOrder = _staged[targetId].KeyOrder;
+                    var keyAlignedCursor = alignToKeyOrder ? new StagedTree.KeyAlignedCursor() : null;
+                    bool holdingLock = false;
 
-                    while (true)
+                    try
                     {
-                        ct.ThrowIfCancellationRequested();
-                        var chunk = await StagedTree.ReadSortedChunk(enumerator, columnCount, drainPages, _allocator!);
-                        if (chunk == null)
+                        while (true)
                         {
-                            break;
-                        }
-                        try
-                        {
-                            await l1Lock.WaitAsync(ct);
+                            ct.ThrowIfCancellationRequested();
+                            var chunk = alignToKeyOrder
+                                ? await StagedTree.ReadKeyAlignedSortedChunk(enumerator, keyOrder, columnCount, drainPages, _allocator!, keyAlignedCursor!, ct)
+                                : await StagedTree.ReadSortedChunk(enumerator, columnCount, drainPages, _allocator!);
+                            if (chunk == null)
+                            {
+                                break;
+                            }
+                            bool lastGroupContinues = alignToKeyOrder && keyAlignedCursor!.LastGroupContinues;
+                            var writer = new StagedDrainWriter(output, this, ct, lastGroupContinues);
                             try
                             {
+                                if (!holdingLock)
+                                {
+                                    await l1Lock.WaitAsync(ct);
+                                    holdingLock = true;
+                                }
                                 bool chunkCompleted = false;
                                 try
                                 {
@@ -1075,12 +1226,24 @@ namespace FlowtideDotNet.Core.Operators
                             }
                             finally
                             {
-                                l1Lock.Release();
+                                chunk.Return();
+                                // Defense-in-depth safety net: keep l1Lock held while a split hot group continues into the
+                                // next chunk so even test-override paths toggling staging mid-drain cannot interleave a
+                                // foreground batch against transient weight-0 state.
+                                if (!lastGroupContinues && holdingLock)
+                                {
+                                    holdingLock = false;
+                                    l1Lock.Release();
+                                }
                             }
                         }
-                        finally
+                    }
+                    finally
+                    {
+                        if (holdingLock)
                         {
-                            chunk.Return();
+                            holdingLock = false;
+                            l1Lock.Release();
                         }
                     }
                 }
@@ -1220,6 +1383,7 @@ namespace FlowtideDotNet.Core.Operators
                         await DrainAndClearChannel(channel, pendingWait);
                         if (task.IsFaulted || task.IsCanceled)
                         {
+                            _aborted = true;
                             _abandonCts?.Cancel();
                         }
                         await task;
@@ -1319,6 +1483,10 @@ namespace FlowtideDotNet.Core.Operators
                 _defers[i].ExitBuffering();
             }
             Array.Clear(_countedDeferRows);
+            if (_pendingIterations != null)
+            {
+                Array.Clear(_pendingIterations);
+            }
             Volatile.Write(ref _deferredRows, 0);
             _l1Lock?.Dispose();
             _l1Lock = null;

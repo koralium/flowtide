@@ -30,6 +30,8 @@ namespace FlowtideDotNet.Core.Compute.Columnar.Functions.BulkAggregations.Statef
         public IBPlusTree<BulkGroupValueRowReference, int, BulkGroupValueKeyContainer, PrimitiveListValueContainer<int>> Tree { get; }
         public IBPlusTreeBulkInserter<BulkGroupValueRowReference, int, BulkGroupValueKeyContainer, PrimitiveListValueContainer<int>> BulkInserter { get; }
 
+        public int LastAppliedRowCount { get; private set; }
+
         public Func<EventBatchData, int, bool>? Filter { get; }
         private Column? _projectedDataColumn;
         private readonly List<ISharedTreeColumnAggregation> _boundMeasures = new();
@@ -161,6 +163,7 @@ namespace FlowtideDotNet.Core.Compute.Columnar.Functions.BulkAggregations.Statef
             }
             totalBatchSize += _projectedDataColumn.GetByteSize();
 
+            LastAppliedRowCount = actualLength;
             var mutator = new SharedRowMutator(_boundMeasures);
             return BulkInserter.ApplyBatch(rowReferences, weightArray, actualLength, _indirectBuffer, _duplicateTags,  mutator, totalBatchSize);
         }
