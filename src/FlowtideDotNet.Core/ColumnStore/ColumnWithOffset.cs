@@ -115,6 +115,160 @@ namespace FlowtideDotNet.Core.ColumnStore
             return size;
         }
 
+        internal static bool IsFixedWidthType(ArrowTypeId type) =>
+            type == ArrowTypeId.Null ||
+            type == ArrowTypeId.Boolean ||
+            type == ArrowTypeId.Int64 ||
+            type == ArrowTypeId.Double ||
+            type == ArrowTypeId.Decimal128 ||
+            type == ArrowTypeId.Timestamp ||
+            type == ArrowTypeId.RowRef;
+
+        /// <summary>
+        /// Computes exact or conservative selected-row bytes in O(1) for fixed-width inners and batched runs for variable-width inners.
+        /// </summary>
+        internal long GetSelectedByteSize(int count, long innerBytes)
+        {
+            if (count <= 0)
+            {
+                return 0;
+            }
+            var inner = innerColumn;
+            var type = inner.Type;
+            if (type == ArrowTypeId.Null)
+            {
+                return 0;
+            }
+            if (IsFixedWidthType(type))
+            {
+                long bitmapBytes = ((count + 31L) / 32) * 4;
+                if (type == ArrowTypeId.Boolean)
+                {
+                    // BoolColumn data and validity are both packed bitmaps
+                    return bitmapBytes * 2;
+                }
+                int innerCount = inner.Count;
+                long dataBytes = innerCount > 0 ? (innerBytes * count + innerCount - 1) / innerCount : 0;
+                return dataBytes + bitmapBytes;
+            }
+
+            long size = 0;
+            int nullCount = 0;
+            int runStart = -1;
+            int runEnd = -1;
+            int lastSingleOffset = -2;
+            int lastSingleSize = 0;
+            var span = offsets.Span;
+            int len = Math.Min(count, span.Length);
+            for (int i = 0; i < len; i++)
+            {
+                int offset = span[i];
+                if (offset == NullValueIndex)
+                {
+                    if (runStart >= 0)
+                    {
+                        size += MeasureRange(inner, runStart, runEnd, ref lastSingleOffset, ref lastSingleSize);
+                        runStart = -1;
+                    }
+                    nullCount++;
+                }
+                else if (runStart < 0)
+                {
+                    runStart = offset;
+                    runEnd = offset;
+                }
+                else if (offset == runEnd + 1)
+                {
+                    runEnd = offset;
+                }
+                else
+                {
+                    size += MeasureRange(inner, runStart, runEnd, ref lastSingleOffset, ref lastSingleSize);
+                    runStart = offset;
+                    runEnd = offset;
+                }
+            }
+            if (runStart >= 0)
+            {
+                size += MeasureRange(inner, runStart, runEnd, ref lastSingleOffset, ref lastSingleSize);
+            }
+            if (nullCount > 0)
+            {
+                size += GetNullRowsByteSize(inner, nullCount);
+            }
+            size += GetValidityBitmapBytes(inner, len);
+            return size;
+        }
+
+        private static long MeasureRange(IColumn inner, int start, int end, ref int lastSingleOffset, ref int lastSingleSize)
+        {
+            if (start == end)
+            {
+                if (start != lastSingleOffset)
+                {
+                    lastSingleOffset = start;
+                    lastSingleSize = inner.GetByteSize(start, start);
+                }
+                return lastSingleSize;
+            }
+            return inner.GetByteSize(start, end);
+        }
+
+        private static long GetNullRowsByteSize(IColumn column, int nullCount)
+        {
+            var type = column.Type;
+            if (type == ArrowTypeId.Null)
+            {
+                return 0;
+            }
+            if (IsFixedWidthType(type))
+            {
+                if (type == ArrowTypeId.Boolean)
+                {
+                    // Boolean data and validity bitmaps are charged together in GetValidityBitmapBytes
+                    return 0;
+                }
+                int c = column.Count;
+                return c > 0 ? ((long)column.GetByteSize() * nullCount + c - 1) / c : 0;
+            }
+            if (type == ArrowTypeId.Struct && column.DataColumn is DataColumns.StructColumn structCol)
+            {
+                long total = 0;
+                var children = structCol._columns;
+                for (int i = 0; i < children.Length; i++)
+                {
+                    total += GetNullRowsByteSize(children[i], nullCount);
+                }
+                return total;
+            }
+            // String, Binary, List, Map, Union each store a 4-byte offset slot per null row in a mixed column
+            return (long)nullCount * sizeof(int);
+        }
+
+        private static long GetValidityBitmapBytes(IColumn column, int rowCount)
+        {
+            var type = column.Type;
+            if (type == ArrowTypeId.Null)
+            {
+                return 0;
+            }
+            long total = ((rowCount + 31L) / 32) * 4;
+            if (type == ArrowTypeId.Boolean)
+            {
+                // BoolColumn data and validity are both packed bitmaps
+                total *= 2;
+            }
+            else if (type == ArrowTypeId.Struct && column.DataColumn is DataColumns.StructColumn structCol)
+            {
+                var children = structCol._columns;
+                for (int i = 0; i < children.Length; i++)
+                {
+                    total += GetValidityBitmapBytes(children[i], rowCount);
+                }
+            }
+            return total;
+        }
+
         public void GetPrefixSumByteSizes(ReadOnlySpan<int> indices, Span<int> sizes)
         {
             int length = indices.Length;

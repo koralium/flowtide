@@ -49,6 +49,17 @@ namespace FlowtideDotNet.Core.Operators
 
         public long PendingBytes => _pendingBytes;
 
+        private static long GetBatchByteSize(EventBatchData batch)
+        {
+            long size = 0;
+            var columns = batch.Columns;
+            for (int c = 0; c < columns.Count; c++)
+            {
+                size += columns[c].GetByteSize();
+            }
+            return size;
+        }
+
         /// <summary>
         /// Buffers a batch, returns true when the cap is reached.
         /// </summary>
@@ -59,7 +70,7 @@ namespace FlowtideDotNet.Core.Operators
             _pending.Add(data);
             _pendingRows += data.Count;
             // Data size plus weights and iterations
-            _pendingBytes += data.EventBatchData.GetByteSize() + (long)data.Count * 8;
+            _pendingBytes += GetBatchByteSize(data.EventBatchData) + (long)data.Count * 8;
             return _pendingRows >= _flushRowCap || _pendingBytes >= MaxPendingBytes;
         }
 

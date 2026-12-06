@@ -706,7 +706,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         public void EscalationTriggerActivatesOnHeavyCacheMissesAndLowDensityByteCeiling()
         {
             var plan = MultiJoinPlanBuilder.Discover(Chain(), 9)!;
-            var staged = new MultiJoinStagedTree(plan.Inputs[0], 0);
+            var staged = new StagedTree(plan.Inputs[0].PrimaryOrder, plan.Inputs[0].ColumnCount, "stg0");
 
             // 1. High-density in-RAM flush (0 misses, density 10 >= 4) never escalates
             staged.RecordPrimaryFlush(rowCount: 10_000, primaryLeafHits: 1_000, primaryCacheMisses: 0, wasBuffering: false, hitByteCeiling: false);
@@ -1456,11 +1456,11 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         {
             await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
             {
-                await MultiJoinStagedTree.ReadSortedChunk(null!, columnCount: 2, maxPages: 0, GlobalMemoryManager.Instance);
+                await StagedTree.ReadSortedChunk(null!, columnCount: 2, maxPages: 0, GlobalMemoryManager.Instance);
             });
             await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
             {
-                await MultiJoinStagedTree.ReadSortedChunk(null!, columnCount: 2, maxPages: -1, GlobalMemoryManager.Instance);
+                await StagedTree.ReadSortedChunk(null!, columnCount: 2, maxPages: -1, GlobalMemoryManager.Instance);
             });
         }
 
@@ -1555,12 +1555,26 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             var op = await Start(Chain());
             await DisposeAndRestart(op);
 
+            var tracker = new TrackingMemoryAllocator(GlobalMemoryManager.Instance);
             bool prevDefer = MultiJoinOperator.DeferEveryBatch;
             MultiJoinOperator.DeferEveryBatch = true;
             try
             {
-                await StageDirect(op, 0, new[] { (new object?[] { 1L, "a1" }, 1) }, 2);
+                var msg = CreateMessageWithAllocator(new[] { (new object?[] { 1L, "a1_" + new string('m', 64) }, 1) }, 2, tracker);
+                try
+                {
+                    await foreach (var part in op.OnRecieve(0, msg.Data, 0))
+                    {
+                        part.Rent(1);
+                        part.Return();
+                    }
+                }
+                finally
+                {
+                    msg.Data.Data.Return();
+                }
                 Assert.True(op.HasDeferredRows);
+                Assert.True(tracker.ActiveBytes > 0, "Expected buffered batch memory to remain allocated while pending");
             }
             finally
             {
@@ -1569,6 +1583,48 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
 
             await op.DisposeAsync();
             Assert.False(op.HasDeferredRows);
+            Assert.Equal(0L, tracker.ActiveBytes);
+        }
+
+        private static StreamMessage<StreamEventBatch> CreateMessageWithAllocator(IReadOnlyList<(object?[] row, int weight)> rows, int columnCount, IMemoryAllocator allocator)
+        {
+            var cols = new IColumn[columnCount];
+            for (int c = 0; c < columnCount; c++)
+            {
+                cols[c] = Column.Create(allocator);
+            }
+            var weights = new PrimitiveList<int>(allocator, rows.Count);
+            var iterations = new PrimitiveList<uint>(allocator, rows.Count);
+            for (int i = 0; i < rows.Count; i++)
+            {
+                weights.Add(rows[i].weight);
+                iterations.Add(0);
+                for (int c = 0; c < columnCount; c++)
+                {
+                    object? val = rows[i].row[c];
+                    if (val is long l) cols[c].Add(new Int64Value(l));
+                    else if (val is string s) cols[c].Add(new StringValue(s));
+                    else cols[c].Add(NullValue.Instance);
+                }
+            }
+            var batch = new StreamEventBatch(new EventBatchWeighted(weights, iterations, new EventBatchData(cols)));
+            batch.Data.Rent(1);
+            return new StreamMessage<StreamEventBatch>(batch, 1);
+        }
+
+        private sealed class TrackingMemoryAllocator : IMemoryAllocator
+        {
+            private readonly IMemoryAllocator _inner;
+            private long _activeBytes;
+
+            public long ActiveBytes => Volatile.Read(ref _activeBytes);
+
+            public TrackingMemoryAllocator(IMemoryAllocator inner) => _inner = inner;
+
+            public System.Buffers.IMemoryOwner<byte> Allocate(int size, int alignment) => _inner.Allocate(size, alignment);
+            public System.Buffers.IMemoryOwner<byte> Realloc(System.Buffers.IMemoryOwner<byte> memory, int size, int alignment) => _inner.Realloc(memory, size, alignment);
+            public void RegisterAllocationToMetrics(int size) => Interlocked.Add(ref _activeBytes, size);
+            public void RegisterFreeToMetrics(int size) => Interlocked.Add(ref _activeBytes, -size);
         }
 
         [Theory]
