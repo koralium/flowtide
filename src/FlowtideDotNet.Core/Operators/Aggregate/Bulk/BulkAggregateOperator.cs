@@ -13,6 +13,7 @@
 using FlowtideDotNet.Base;
 using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.ColumnStore;
+using FlowtideDotNet.Core.ColumnStore.Comparers;
 using FlowtideDotNet.Core.ColumnStore.DataValues;
 using FlowtideDotNet.Core.ColumnStore.Sort;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
@@ -109,10 +110,149 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
         private PrimitiveList<uint>? _retractIterations;
         private uint m_currentIteration;
 
-        // Deferred insert buffering for random group keys
-        private readonly DeferredInsertBuffer _defer = new DeferredInsertBuffer();
-        private long _lastReceiveTime;
-        private uint _pendingIteration;
+        internal const string DisableStagedTreeSwitchName = "FlowtideDotNet.DisableBulkAggregateStagedTree";
+
+        internal static readonly StagedTreeDefaults StagedDefaults = new StagedTreeDefaults(DisableStagedTreeSwitchName);
+
+        /// <summary>
+        /// Enables Tier-3 double-buffered ephemeral B+ tree staging for scattered group keys.
+        /// </summary>
+        internal static bool StagedTreeBuffering
+        {
+            get => StagedDefaults.Buffering;
+            set => StagedDefaults.Buffering = value;
+        }
+
+        /// <summary>
+        /// Maximum active staged bytes before applying backpressure (0 = unbounded, spills to temp disk).
+        /// </summary>
+        internal static long StagedTreeMaxBytes
+        {
+            get => StagedDefaults.MaxBytes;
+            set => StagedDefaults.MaxBytes = value;
+        }
+
+        /// <summary>
+        /// Minimum active staged bytes before swapping into background drain.
+        /// </summary>
+        internal static long StagedTreeMinSwapBytes
+        {
+            get => StagedDefaults.MinSwapBytes;
+            set => StagedDefaults.MinSwapBytes = value;
+        }
+
+        /// <summary>
+        /// Maximum sorted leaf pages read per background drain chunk.
+        /// </summary>
+        internal static int StagedTreeDrainPages
+        {
+            get => StagedDefaults.DrainPages;
+            set => StagedDefaults.DrainPages = value;
+        }
+
+        private readonly StagedTreeCoordinator _stagedCoordinator;
+        private readonly bool _canUseStagedTree;
+        private bool _currentBatchPreSorted;
+        private bool _currentBatchDeferLastGroupDelete;
+        private bool _primaryTrackWasBuffering;
+        private bool _primaryTrackHitByteCeiling;
+        private long _primaryTrackMissesBefore;
+        private long[] _sharedTreeMissesBefore = Array.Empty<long>();
+        private readonly DataValueContainer _preSortPrevContainer = new DataValueContainer();
+        private readonly DataValueContainer _preSortCurrContainer = new DataValueContainer();
+
+        // Per-instance test overrides (null falls back to the static defaults above)
+        internal bool? StagedTreeBufferingOverride
+        {
+            get => _stagedCoordinator.StagedTreeBufferingOverride;
+            set => _stagedCoordinator.StagedTreeBufferingOverride = value;
+        }
+
+        internal bool StageEveryBatchForTests
+        {
+            get => _stagedCoordinator.StageEveryBatchOverride ?? false;
+            set => _stagedCoordinator.StageEveryBatchOverride = value;
+        }
+
+        internal bool DeferEveryBatchForTests
+        {
+            get => _stagedCoordinator.DeferEveryBatchOverride ?? false;
+            set => _stagedCoordinator.DeferEveryBatchOverride = value;
+        }
+
+        internal long? StagedTreeMaxBytesOverride
+        {
+            get => _stagedCoordinator.StagedTreeMaxBytesOverride;
+            set => _stagedCoordinator.StagedTreeMaxBytesOverride = value;
+        }
+
+        internal long? StagedTreeMinSwapBytesOverride
+        {
+            get => _stagedCoordinator.StagedTreeMinSwapBytesOverride;
+            set => _stagedCoordinator.StagedTreeMinSwapBytesOverride = value;
+        }
+
+        internal int? StagedTreeDrainPagesOverride
+        {
+            get => _stagedCoordinator.StagedTreeDrainPagesOverride;
+            set => _stagedCoordinator.StagedTreeDrainPagesOverride = value;
+        }
+
+        internal StagedTreeDefaults CoordinatorDefaultsForTests => _stagedCoordinator.Defaults;
+
+        internal bool IsStagedSupportedForTests => _canUseStagedTree;
+
+        internal long StagedSwapsCount => _stagedCoordinator.StagedSwapsCount;
+
+        internal long L1LockContentionsForTests => _stagedCoordinator.L1LockContentionsForTests;
+
+        internal long StagedChannelWaitReusesForTests => _stagedCoordinator.StagedChannelWaitReusesForTests;
+
+        internal long FinishStagedDrainEntriesForTests => _stagedCoordinator.FinishStagedDrainEntriesForTests;
+
+        internal long ChannelWritesBlockedForTests => _stagedCoordinator.ChannelWritesBlockedForTests;
+
+        internal bool L1LockAvailableForTests => _stagedCoordinator.L1LockAvailableForTests;
+
+        internal bool IsAbortedForTests => _stagedCoordinator.IsAbortedForTests;
+
+        internal Task? DrainTaskForTests => _stagedCoordinator.GetDrainTaskForTests();
+
+        internal bool HasDeferredRows => _stagedCoordinator.HasDeferredRows;
+
+        internal bool IsStagedActiveForTests => _stagedCoordinator.IsStagedActive(0);
+
+        internal bool ShouldEscalateForTests => _stagedCoordinator.ShouldEscalate(0);
+
+        internal bool IsStagedDrainingForTests => _stagedCoordinator.IsStagedDraining(0);
+
+        internal bool IsBufferingForTests => _stagedCoordinator.IsBuffering(0);
+
+        internal long PrimaryCacheMissesForTests => _tree?.CacheMisses ?? 0;
+
+        internal Action? L1LockContendedHookForTests
+        {
+            get => _stagedCoordinator.L1LockContendedHookForTests;
+            set => _stagedCoordinator.L1LockContendedHookForTests = value;
+        }
+
+        internal Action? WaitDrainChannelHookForTests
+        {
+            get => _stagedCoordinator.WaitDrainChannelHookForTests;
+            set => _stagedCoordinator.WaitDrainChannelHookForTests = value;
+        }
+
+        internal Action? ChannelWriteBlockedHookForTests
+        {
+            get => _stagedCoordinator.ChannelWriteBlockedHookForTests;
+            set => _stagedCoordinator.ChannelWriteBlockedHookForTests = value;
+        }
+
+        internal Action<int>? StagedDrainChunkHookForTests
+        {
+            get => _stagedCoordinator.StagedDrainChunkHookForTests;
+            set => _stagedCoordinator.StagedDrainChunkHookForTests = value;
+        }
 
         public BulkAggregateOperator(AggregateRelation aggregateRelation, FunctionsRegister functionsRegister, ExecutionDataflowBlockOptions executionDataflowBlockOptions) : base(executionDataflowBlockOptions)
         {
@@ -141,6 +281,21 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
             _nonEmittedColumnIndices = BuildNonEmittedColumnIndices(aggregateRelation, outputColumns.Length);
 
             _batchSorter = new BatchSorter(groupLength);
+
+            int inputColumnCount = aggregateRelation.Input.OutputLength;
+            var stagedKeyOrder = BuildStagedKeyOrder(aggregateRelation, inputColumnCount, out _canUseStagedTree);
+            _stagedCoordinator = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(stagedKeyOrder, inputColumnCount, "agg_stg", alignChunksToKeyOrder: true)
+                },
+                StagedDefaults,
+                executionDataflowBlockOptions.TaskScheduler,
+                (_, msg, time) => ProcessBatch(msg, time),
+                ProcessPreSortedChunkToChannel,
+                AbandonLookups,
+                stagedSupported: _canUseStagedTree,
+                separateTier2Iterations: true);
 
             if (aggregateRelation.Measures != null)
             {
@@ -183,11 +338,7 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
             Debug.Assert(m_temporaryStateValues != null);
             Debug.Assert(m_hasSentInitialData != null);
 
-            if (_defer.HasPending)
-            {
-                // OnCheckpointFlush always runs before OnCheckpoint
-                throw new InvalidOperationException("Deferred aggregate data pending at checkpoint, OnCheckpointFlush should have flushed it.");
-            }
+            _stagedCoordinator.EnsureFlushedForCheckpoint("Deferred aggregate data pending at checkpoint, OnCheckpointFlush should have flushed it.");
 
             await _tree.Commit();
 
@@ -230,13 +381,13 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
         // Checkpoints arrive independently of watermarks, keep buffering latched
         protected override IAsyncEnumerable<StreamEventBatch> OnCheckpointFlush()
         {
-            return FlushPending();
+            return _stagedCoordinator.FlushAll();
         }
 
         // Buffered data must be visible to the loop before it can settle
         protected override IAsyncEnumerable<StreamEventBatch> OnLockingEventPrepare()
         {
-            return FlushPending();
+            return _stagedCoordinator.FlushAll();
         }
 
         protected override async IAsyncEnumerable<StreamEventBatch> OnWatermark(Watermark watermark)
@@ -248,13 +399,13 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
             Debug.Assert(weights != null);
             Debug.Assert(iterations != null);
 
-            // Buffered batches must be in state before emitting results
-            await foreach (var batch in FlushPending())
+            // Buffered and staged batches must be in state before emitting results
+            CancellationToken.ThrowIfCancellationRequested();
+            await foreach (var batch in _stagedCoordinator.OnWatermark())
             {
-                CancellationToken.ThrowIfCancellationRequested();
                 yield return batch;
+                CancellationToken.ThrowIfCancellationRequested();
             }
-            _defer.ExitBuffering();
 
             int groupLength = m_groupValues.Length;
 
@@ -373,15 +524,13 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
 
                     if (weights.Count >= 100)
                     {
-                        yield return new StreamEventBatch(new EventBatchWeighted(weights, iterations, GetEmitBatchData()));
-                        InitForwardColumns();
+                        yield return TakeForwardBatch();
                     }
                 }
 
                 if (weights.Count > 0)
                 {
-                    yield return new StreamEventBatch(new EventBatchWeighted(weights, iterations, GetEmitBatchData()));
-                    InitForwardColumns();
+                    yield return TakeForwardBatch();
                 }
 
                 m_hasSentInitialData.Value = true;
@@ -544,26 +693,22 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
                     {
                         if (weights.Count > 0)
                         {
-                            yield return new StreamEventBatch(new EventBatchWeighted(weights, iterations, GetEmitBatchData(outputColumns)));
-                            InitForwardColumns();
+                            yield return TakeForwardBatch();
                         }
                         if (_retractWeights.Count > 0)
                         {
-                            yield return new StreamEventBatch(new EventBatchWeighted(_retractWeights, _retractIterations!, GetEmitBatchData(_retractColumns)));
-                            InitRetractColumns();
+                            yield return TakeRetractBatch();
                         }
                     }
                 }
 
                 if (weights.Count > 0)
                 {
-                    yield return new StreamEventBatch(new EventBatchWeighted(weights, iterations, GetEmitBatchData(outputColumns)));
-                    InitForwardColumns();
+                    yield return TakeForwardBatch();
                 }
                 if (_retractWeights!.Count > 0)
                 {
-                    yield return new StreamEventBatch(new EventBatchWeighted(_retractWeights, _retractIterations!, GetEmitBatchData(_retractColumns)));
-                    InitRetractColumns();
+                    yield return TakeRetractBatch();
                 }
             }
 
@@ -676,61 +821,256 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
             _retractIterations = new PrimitiveList<uint>(MemoryAllocator);
         }
 
+        private StreamEventBatch TakeForwardBatch()
+        {
+            var emitData = GetEmitBatchData(outputColumns);
+            var emitWeights = weights!;
+            var emitIterations = iterations!;
+            weights = null;
+            iterations = null;
+            outputColumns = Array.Empty<ColumnStore.Column>();
+            var emitBatch = new StreamEventBatch(new EventBatchWeighted(emitWeights, emitIterations, emitData));
+            try
+            {
+                InitForwardColumns();
+            }
+            catch
+            {
+                emitBatch.Return();
+                throw;
+            }
+            return emitBatch;
+        }
+
+        private StreamEventBatch TakeRetractBatch()
+        {
+            var emitData = GetEmitBatchData(_retractColumns);
+            var emitWeights = _retractWeights!;
+            var emitIterations = _retractIterations!;
+            _retractWeights = null;
+            _retractIterations = null;
+            _retractColumns = Array.Empty<ColumnStore.Column>();
+            var emitBatch = new StreamEventBatch(new EventBatchWeighted(emitWeights, emitIterations, emitData));
+            try
+            {
+                InitRetractColumns();
+            }
+            catch
+            {
+                emitBatch.Return();
+                throw;
+            }
+            return emitBatch;
+        }
+
+        private static List<int> BuildStagedKeyOrder(AggregateRelation aggregateRelation, int inputColumnCount, out bool canUseStagedTree)
+        {
+            var keyOrder = new List<int>();
+            if (inputColumnCount <= 0 || aggregateRelation.Groupings == null || aggregateRelation.Groupings.Count != 1)
+            {
+                canUseStagedTree = false;
+                return keyOrder;
+            }
+
+            var expressions = aggregateRelation.Groupings[0].GroupingExpressions;
+            if (expressions.Count == 0)
+            {
+                canUseStagedTree = false;
+                return keyOrder;
+            }
+
+            for (int i = 0; i < expressions.Count; i++)
+            {
+                if (expressions[i] is DirectFieldReference directField &&
+                    directField.ReferenceSegment is StructReferenceSegment structSeg &&
+                    structSeg.Child == null &&
+                    structSeg.Field >= 0 &&
+                    structSeg.Field < inputColumnCount)
+                {
+                    if (!keyOrder.Contains(structSeg.Field))
+                    {
+                        keyOrder.Add(structSeg.Field);
+                    }
+                }
+                else
+                {
+                    keyOrder.Clear();
+                    canUseStagedTree = false;
+                    return keyOrder;
+                }
+            }
+
+            canUseStagedTree = keyOrder.Count > 0;
+            return keyOrder;
+        }
+
         public override IAsyncEnumerable<StreamEventBatch> OnRecieve(StreamEventBatch msg, long time)
         {
-            _lastReceiveTime = time;
-            if (_defer.Buffering)
+            if (_stagedCoordinator.TryRoute(0, msg, time, out var routed))
             {
-                return BufferBatch(msg);
+                return routed;
             }
             return ProcessBatch(msg, time);
         }
 
-        private async IAsyncEnumerable<StreamEventBatch> BufferBatch(StreamEventBatch msg)
+        private async Task ProcessPreSortedChunkToChannel(int targetId, EventBatchWeighted chunk, StagedDrainWriter writer)
         {
-            if (msg.Data.Weights.Count == 0)
+            if (chunk.Weights.Count == 0)
             {
-                yield break;
+                return;
             }
-            // Batches from different loop iterations must not merge
-            if (_defer.HasPending && msg.Data.Iterations[0] != _pendingIteration)
-            {
-                await foreach (var batch in FlushPending())
-                {
-                    yield return batch;
-                }
-            }
-            _pendingIteration = msg.Data.Iterations[0];
-            if (_defer.Add(msg.Data))
-            {
-                await foreach (var batch in FlushPending())
-                {
-                    yield return batch;
-                }
-            }
-        }
-
-        private async IAsyncEnumerable<StreamEventBatch> FlushPending()
-        {
-            if (!_defer.HasPending)
-            {
-                yield break;
-            }
-
-            // One sort and insert amortized over all pending rows
-            var combined = _defer.TakePending(MemoryAllocator);
+            _currentBatchPreSorted = true;
+            _currentBatchDeferLastGroupDelete = writer.LastGroupContinues;
             try
             {
-                var combinedMsg = new StreamEventBatch(combined);
-                await foreach (var batch in ProcessBatch(combinedMsg, _lastReceiveTime))
+                var msg = new StreamEventBatch(chunk);
+                await foreach (var part in ProcessBatch(msg, 0))
                 {
-                    yield return batch;
+                    await writer.WriteAsync(part);
                 }
             }
             finally
             {
-                combined.Return();
+                _currentBatchPreSorted = false;
+                _currentBatchDeferLastGroupDelete = false;
             }
+        }
+
+        private void BeginPrimaryBatch()
+        {
+            if (!_currentBatchPreSorted && _stagedCoordinator.IsStagedEnabled)
+            {
+                _primaryTrackWasBuffering = _stagedCoordinator.IsBuffering(0);
+                _primaryTrackHitByteCeiling = _stagedCoordinator.TakeNextFlushHitByteCeiling(0);
+                if (_primaryTrackWasBuffering)
+                {
+                    _primaryTrackMissesBefore = _tree!.CacheMisses;
+                    if (_sharedTrees.Count > 0)
+                    {
+                        int idx = 0;
+                        foreach (var sharedTree in _sharedTrees.Values)
+                        {
+                            _sharedTreeMissesBefore[idx++] = sharedTree.Tree.CacheMisses;
+                        }
+                    }
+                }
+                else
+                {
+                    _primaryTrackMissesBefore = 0;
+                }
+            }
+            else
+            {
+                _primaryTrackWasBuffering = false;
+                _primaryTrackHitByteCeiling = false;
+                _primaryTrackMissesBefore = 0;
+            }
+        }
+
+        private void EndPrimaryBatch(int uniqueCounter, int leafHits)
+        {
+            if (_currentBatchPreSorted)
+            {
+                return;
+            }
+
+            if (!_stagedCoordinator.IsStagedEnabled)
+            {
+                // Preserve exact pre-change Tier-2 primary-tree signal when Tier-3 staging is disabled or unsupported
+                _stagedCoordinator.RecordPrimaryBatch(0, uniqueCounter, leafHits, 0, false, false);
+                return;
+            }
+
+            int deferRows = uniqueCounter;
+            int deferLeafHits = leafHits;
+            long treeMisses = _primaryTrackWasBuffering ? _tree!.CacheMisses - _primaryTrackMissesBefore : 0;
+
+            int primaryRows = uniqueCounter;
+            int primaryLeafHits = leafHits;
+            long primaryMisses = treeMisses;
+            bool primaryHeavyMiss = _primaryTrackWasBuffering
+                && uniqueCounter >= DeferredInsertBuffer.MinRowsForSignal
+                && leafHits > 0
+                && treeMisses >= 1000
+                && treeMisses * 2 >= leafHits;
+
+            if (_sharedTrees.Count > 0)
+            {
+                bool trackMisses = _primaryTrackWasBuffering;
+                bool trackEscalation = _primaryTrackWasBuffering || _primaryTrackHitByteCeiling;
+                int idx = 0;
+                foreach (var sharedTree in _sharedTrees.Values)
+                {
+                    int stRows = sharedTree.LastAppliedRowCount;
+                    int stHits = stRows > 0 ? sharedTree.BulkInserter.LeafHitCount : 0;
+                    long stMisses = trackMisses ? sharedTree.Tree.CacheMisses - _sharedTreeMissesBefore[idx] : 0;
+                    idx++;
+
+                    if (stRows >= DeferredInsertBuffer.MinRowsForSignal && stHits > 0)
+                    {
+                        bool moreScattered = deferRows < DeferredInsertBuffer.MinRowsForSignal
+                            || deferLeafHits <= 0
+                            || (long)stRows * deferLeafHits < (long)deferRows * stHits;
+                        if (moreScattered)
+                        {
+                            deferRows = stRows;
+                            deferLeafHits = stHits;
+                            if (trackEscalation && !primaryHeavyMiss)
+                            {
+                                primaryRows = stRows;
+                                primaryLeafHits = stHits;
+                                primaryMisses = stMisses;
+                            }
+                        }
+
+                        if (trackMisses && stMisses >= 1000 && stMisses * 2 >= stHits && (!primaryHeavyMiss || stMisses > primaryMisses))
+                        {
+                            primaryHeavyMiss = true;
+                            primaryRows = stRows;
+                            primaryLeafHits = stHits;
+                            primaryMisses = stMisses;
+                        }
+                    }
+                }
+            }
+
+            _stagedCoordinator.RecordPrimaryBatch(0, deferRows, deferLeafHits, primaryRows, primaryLeafHits, primaryMisses, _primaryTrackWasBuffering, _primaryTrackHitByteCeiling);
+        }
+
+        private void AbandonLookups()
+        {
+            _currentBatchPreSorted = false;
+            _currentBatchDeferLastGroupDelete = false;
+            BatchDone();
+            _treeBulkSearch?.Dispose();
+            if (_rowReferenceBuffer.Length > 0)
+            {
+                Array.Clear(_rowReferenceBuffer);
+            }
+            if (_rowValuesBuffer.Length > 0)
+            {
+                Array.Clear(_rowValuesBuffer);
+            }
+            if (_watermarkRowReferences.Length > 0)
+            {
+                Array.Clear(_watermarkRowReferences);
+            }
+            if (_watermarkColumnReferences.Length > 0)
+            {
+                Array.Clear(_watermarkColumnReferences);
+            }
+            for (int i = 0; i < outputColumns.Length; i++)
+            {
+                outputColumns[i]?.Clear();
+            }
+            weights?.Clear();
+            iterations?.Clear();
+            for (int i = 0; i < _retractColumns.Length; i++)
+            {
+                _retractColumns[i]?.Clear();
+            }
+            _retractWeights?.Clear();
+            _retractIterations?.Clear();
         }
 
         private async IAsyncEnumerable<StreamEventBatch> ProcessBatch(StreamEventBatch msg, long time)
@@ -763,6 +1103,16 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
             foreach (var sharedTree in _sharedTrees.Values)
             {
                 sharedTree.BatchDone();
+            }
+            if (m_groupValues != null && m_groupDirectFields != null)
+            {
+                for (int i = 0; i < m_groupValues.Length; i++)
+                {
+                    if (m_groupDirectFields[i] != -1)
+                    {
+                        m_groupValues[i] = null!;
+                    }
+                }
             }
         }
 
@@ -850,9 +1200,16 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
                 _groupedSortIndices[i] = i;
             }
 
-            // Do sorting based on group columns
+            // Do sorting based on group columns (pre-sorted staged chunks only need adjacent duplicate tagging)
             // Create indirection lookup from original value to sorted value, so filters can run in sequential order but adding the sorted index
-            SortData(dataCount);
+            if (_currentBatchPreSorted && m_groupValues.Length > 0)
+            {
+                TagPreSortedData(dataCount);
+            }
+            else
+            {
+                SortData(dataCount);
+            }
 
             for (int i = 0; i < dataCount; i++)
             {
@@ -896,6 +1253,7 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
                 }
             }
 
+            BeginPrimaryBatch();
             foreach (var sharedTree in _sharedTrees.Values)
             {
                 await sharedTree.StoreAsync(data.Weights, m_groupValues, _groupedSortIndices.AsSpan(0, dataCount), data.EventBatchData);
@@ -1038,10 +1396,18 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
                 _isDeleted);
 
             // Apply the batch, mutator handles calling compute on measures for a group of values
-            await _treeBulkInserter.ApplyBatch(_rowReferenceBuffer, _rowValuesBuffer, uniqueCounter, _noDuplicateIndices, _duplicateTags, mutator, totalBatchSize);
+            if (_currentBatchDeferLastGroupDelete)
+            {
+                var continuingMutator = new BulkAggregateContinuingMutator(mutator, uniqueCounter - 1);
+                await _treeBulkInserter.ApplyBatch(_rowReferenceBuffer, _rowValuesBuffer, uniqueCounter, _noDuplicateIndices, _duplicateTags, continuingMutator, totalBatchSize);
+            }
+            else
+            {
+                await _treeBulkInserter.ApplyBatch(_rowReferenceBuffer, _rowValuesBuffer, uniqueCounter, _noDuplicateIndices, _duplicateTags, mutator, totalBatchSize);
+            }
 
-            // Unique group count and leaf hits drive the buffering
-            _defer.OnBatchApplied(uniqueCounter, _treeBulkInserter.LeafHitCount);
+            // Unique group count, leaf hits, and cache misses drive Tier-2/Tier-3 buffering
+            EndPrimaryBatch(uniqueCounter, _treeBulkInserter.LeafHitCount);
 
             // Temporary should be moved
             if (_tempIndices.Length < uniqueCounter)
@@ -1089,17 +1455,22 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
             {
                 Debug.Assert(iterations != null);
                 iterations.InsertStaticRange(iterations.Count, m_currentIteration, weights.Count);
-                yield return new StreamEventBatch(new EventBatchWeighted(weights, iterations, GetEmitBatchData()));
-                InitForwardColumns();
+                yield return TakeForwardBatch();
             }
         }
 
-        public override ValueTask DisposeAsync()
+        public override async ValueTask DisposeAsync()
         {
-            _defer.ReturnPending();
-            ReleaseOwnedColumns();
+            try
+            {
+                await _stagedCoordinator.DisposeAsync();
+            }
+            finally
+            {
+                ReleaseOwnedColumns();
+            }
 
-            return base.DisposeAsync();
+            await base.DisposeAsync();
         }
 
         /// <summary>
@@ -1132,7 +1503,7 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
 
             for (int i = 0; i < _retractColumns.Length; i++)
             {
-                _retractColumns[i].Dispose();
+                _retractColumns[i]?.Dispose();
             }
             _retractColumns = Array.Empty<ColumnStore.Column>();
 
@@ -1184,12 +1555,15 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
 
         protected override async Task InitializeOrRestore(IStateManagerClient stateManagerClient)
         {
+            // Release previous-generation drainers and lookups before freeing owned columns
+            await _stagedCoordinator.InitializeOrRestore(stateManagerClient, MemoryAllocator, Metrics, CancellationToken);
+
             // A restore reuses this instance and replaces every column field below. Released here
             // while m_groupDirectFields still describes the old set, that is what says which
             // m_groupValues slots are owned rather than borrowed.
             ReleaseOwnedColumns();
 
-            _sharedTrees.Clear();
+            m_currentIteration = 0;
             InitOutputColumns();
 
             m_hasSentInitialData = await stateManagerClient.GetOrCreateObjectStateAsync<bool>("initialDataSent");
@@ -1286,6 +1660,8 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
                 }
             }
 
+            _sharedTreeMissesBefore = _sharedTrees.Count > 0 ? new long[_sharedTrees.Count] : Array.Empty<long>();
+
             for (int i = 0; i < _measures.Length; i++)
             {
                 // Initialize all mesures
@@ -1315,6 +1691,57 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
             _treeBulkInserter = _tree.CreateBulkInserter();
             _temporaryTreeBulkInserter = _temporaryTree.CreateBulkInserter();
             _treeBulkSearch = _tree.CreateBulkSearcher(new AggregateSearchComparer(m_groupValues.Length));
+        }
+
+        private void TagPreSortedData(int dataCount)
+        {
+            Debug.Assert(m_groupValues != null);
+            if (dataCount == 0)
+            {
+                return;
+            }
+            int groupLen = m_groupValues.Length;
+            _duplicateTags[0] = 0;
+            int currentTag = 0;
+            var prev = _preSortPrevContainer;
+            var curr = _preSortCurrContainer;
+            if (groupLen == 1)
+            {
+                var col = m_groupValues[0];
+                col.GetValueAt(0, prev, default);
+                for (int i = 1; i < dataCount; i++)
+                {
+                    col.GetValueAt(i, curr, default);
+                    if (DataValueComparer.CompareTo(prev, curr) != 0)
+                    {
+                        currentTag++;
+                    }
+                    _duplicateTags[i] = currentTag;
+                    var tmp = prev;
+                    prev = curr;
+                    curr = tmp;
+                }
+                return;
+            }
+            for (int i = 1; i < dataCount; i++)
+            {
+                bool same = true;
+                for (int c = 0; c < groupLen; c++)
+                {
+                    m_groupValues[c].GetValueAt(i - 1, prev, default);
+                    m_groupValues[c].GetValueAt(i, curr, default);
+                    if (DataValueComparer.CompareTo(prev, curr) != 0)
+                    {
+                        same = false;
+                        break;
+                    }
+                }
+                if (!same)
+                {
+                    currentTag++;
+                }
+                _duplicateTags[i] = currentTag;
+            }
         }
 
         private void SortData(int dataCount)

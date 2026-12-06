@@ -2384,6 +2384,250 @@ namespace FlowtideDotNet.Core.Tests.Operators
             Assert.Equal(0L, tracker.ActiveBytes);
         }
 
+        [Fact]
+        public async Task StagedSupportedFalseRefusesTier3EvenWithOverrides()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_unsupported_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_unsupported_{Guid.NewGuid():N}", () => "");
+            var observed = new List<int>();
+            await using var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int>(), 0, "unused_stg") },
+                new StagedTreeDefaults(),
+                TaskScheduler.Default,
+                (id, msg, _) =>
+                {
+                    observed.Add(msg.Data.Count);
+                    return PassThroughDirect(id, msg, 0);
+                },
+                (_, _, _) => throw new InvalidOperationException("Chunk drain must not run when stagedSupported is false."),
+                stagedSupported: false);
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.DeferEveryBatchOverride = true;
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+
+            Assert.False(coordinator.IsStagedEnabled);
+            coordinator.RecordPrimaryBatch(0, 200, 180, 2000, wasBuffering: true, hitByteCeiling: true);
+            Assert.False(coordinator.ShouldEscalate(0));
+
+            var batch = CreateBatch(new[] { (1L, "v1", 1) });
+            try
+            {
+                Assert.True(coordinator.TryRoute(0, batch, 0, out var routed));
+                await Drain(routed!, new Dictionary<(long, string, uint), long>());
+            }
+            finally
+            {
+                batch.Return();
+            }
+
+            Assert.True(coordinator.HasDeferredRows);
+            Assert.False(coordinator.IsStagedActive(0));
+            Assert.Equal(0, coordinator.StagedSwapsCount);
+
+            var outRows = new Dictionary<(long, string, uint), long>();
+            await Drain(coordinator.FlushAll(), outRows);
+            Assert.Single(observed);
+            Assert.Equal(1, observed[0]);
+            Assert.False(coordinator.IsStagedActive(0));
+            Assert.False(client.StateExists("unused_stg_0"));
+        }
+
+        [Fact]
+        public async Task SeparateTier2IterationsFlushesOnIterationChangeWithoutMerging()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_sep_iter_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_sep_iter_{Guid.NewGuid():N}", () => "");
+            var seenBatchIterations = new List<uint[]>();
+            await using var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int>() { 0 }, 2, "sep_stg") },
+                new StagedTreeDefaults(),
+                TaskScheduler.Default,
+                (id, msg, _) =>
+                {
+                    seenBatchIterations.Add(msg.Data.Iterations.Span.ToArray());
+                    return PassThroughDirect(id, msg, 0);
+                },
+                async (_, chunk, writer) => await writer.WriteAsync(new StreamEventBatch(chunk)),
+                separateTier2Iterations: true);
+            coordinator.StagedTreeBufferingOverride = false;
+            coordinator.DeferEveryBatchOverride = true;
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+
+            var b0a = CreateBatch(new[] { (1L, "a", 1) }, iteration: 0);
+            var b0b = CreateBatch(new[] { (2L, "b", 1) }, iteration: 0);
+            var b1 = CreateBatch(new[] { (3L, "c", 1) }, iteration: 1);
+            var b2 = CreateBatch(new[] { (4L, "d", 1) }, iteration: 2);
+            var output = new Dictionary<(long, string, uint), long>();
+            try
+            {
+                Assert.True(coordinator.TryRoute(0, b0a, 0, out var r0a));
+                await Drain(r0a!, output);
+                Assert.True(coordinator.TryRoute(0, b0b, 0, out var r0b));
+                await Drain(r0b!, output);
+                Assert.Empty(seenBatchIterations); // Both iter=0 batches coalesced in Tier-2
+
+                Assert.True(coordinator.TryRoute(0, b1, 0, out var r1));
+                await Drain(r1!, output);
+                Assert.Single(seenBatchIterations);
+                Assert.Equal(new uint[] { 0u, 0u }, seenBatchIterations[0]);
+
+                Assert.True(coordinator.TryRoute(0, b2, 0, out var r2));
+                await Drain(r2!, output);
+                Assert.Equal(2, seenBatchIterations.Count);
+                Assert.Equal(new uint[] { 1u }, seenBatchIterations[1]);
+
+                await Drain(coordinator.FlushAll(), output);
+                Assert.Equal(3, seenBatchIterations.Count);
+                Assert.Equal(new uint[] { 2u }, seenBatchIterations[2]);
+            }
+            finally
+            {
+                b0a.Return();
+                b0b.Return();
+                b1.Return();
+                b2.Return();
+            }
+        }
+
+        [Fact]
+        public async Task SeparateTier2IterationsEscalatingOnFlushRoutesIncomingCorrectly()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_sep_iter_esc_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_sep_iter_esc_{Guid.NewGuid():N}", () => "");
+            StagedTreeCoordinator? coordinator = null;
+            bool escalateOnNextDirect = false;
+            var directIterations = new List<uint>();
+            var stagedChunkKeys = new List<long>();
+            coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int>() { 0 }, 2, "sepesc_stg") },
+                new StagedTreeDefaults(),
+                TaskScheduler.Default,
+                (id, msg, _) =>
+                {
+                    directIterations.Add(msg.Data.Iterations[0]);
+                    if (escalateOnNextDirect)
+                    {
+                        escalateOnNextDirect = false;
+                        coordinator!.RecordPrimaryBatch(0, 200, 180, 1500, wasBuffering: true, hitByteCeiling: true);
+                    }
+                    return PassThroughDirect(id, msg, 0);
+                },
+                async (_, chunk, writer) =>
+                {
+                    var c0 = chunk.EventBatchData.Columns[0];
+                    for (int i = 0; i < chunk.Count; i++)
+                    {
+                        stagedChunkKeys.Add(c0.GetValueAt(i, default).AsLong);
+                    }
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                },
+                separateTier2Iterations: true);
+            await using var _ = coordinator;
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 1024 * 1024;
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+
+            // Latch Tier-2 buffering via low density signal
+            coordinator.RecordPrimaryBatch(0, 100, 90, 0, wasBuffering: false, hitByteCeiling: false);
+            Assert.True(coordinator.IsBuffering(0));
+
+            // Subcase A: Tier-2 has iter=0; iter=1 arrives and triggers flush that escalates -> iter=1 must NOT stage, clears escalation and runs direct
+            var b0 = CreateBatch(new[] { (1L, "a", 1) }, iteration: 0);
+            var b1 = CreateBatch(new[] { (2L, "b", 1) }, iteration: 1);
+            var output = new Dictionary<(long, string, uint), long>();
+            try
+            {
+                Assert.True(coordinator.TryRoute(0, b0, 0, out var r0));
+                await Drain(r0!, output);
+                escalateOnNextDirect = true;
+                Assert.True(coordinator.TryRoute(0, b1, 0, out var r1));
+                await Drain(r1!, output);
+                Assert.Equal(new uint[] { 0u, 1u }, directIterations);
+                Assert.False(coordinator.IsStagedActive(0));
+                Assert.False(coordinator.HasDeferredRows);
+
+                // Subcase B: Tier-2 has iter=1; iter=0 arrives and triggers flush that escalates -> iter=0 must stage cleanly (Tier-2 stays empty)
+                directIterations.Clear();
+                var b1b = CreateBatch(new[] { (3L, "c", 1) }, iteration: 1);
+                var b0b = CreateBatch(new[] { (4L, "d", 1) }, iteration: 0);
+                try
+                {
+                    Assert.True(coordinator.TryRoute(0, b1b, 0, out var r1b));
+                    await Drain(r1b!, output);
+                    escalateOnNextDirect = true;
+                    Assert.True(coordinator.TryRoute(0, b0b, 0, out var r0b));
+                    await Drain(r0b!, output);
+                    Assert.Single(directIterations);
+                    Assert.Equal(1u, directIterations[0]);
+                    Assert.True(coordinator.IsStagedActive(0));
+                    Assert.False(coordinator.GetDefer(0).HasPending);
+                    Assert.True(coordinator.GetStaged(0).HasActiveData);
+
+                    await Drain(coordinator.FlushAll(), output);
+                    Assert.Single(stagedChunkKeys);
+                    Assert.Equal(4L, stagedChunkKeys[0]);
+                }
+                finally
+                {
+                    b1b.Return();
+                    b0b.Return();
+                }
+            }
+            finally
+            {
+                b0.Return();
+                b1.Return();
+            }
+        }
+
+        [Fact]
+        public async Task EarlyStopDuringRoutedBufferBatchOrFlushAllAndProcessBlocksCheckpoint()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_early_routed_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_early_routed_{Guid.NewGuid():N}", () => "");
+            await using var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int>() { 0 }, 2, "er_stg") },
+                new StagedTreeDefaults(),
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (_, chunk, writer) => await writer.WriteAsync(new StreamEventBatch(chunk)),
+                separateTier2Iterations: true);
+            coordinator.StagedTreeBufferingOverride = false;
+            coordinator.DeferEveryBatchOverride = true;
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+
+            // Buffer two batches with iter=0, then receive iter=1 which triggers FlushPendingSide before adding iter=1;
+            // breaking out after the first yielded batch must latch _aborted and reject checkpointing.
+            var b0 = CreateBatch(new[] { (1L, "a", 1) }, iteration: 0);
+            var b1 = CreateBatch(new[] { (2L, "b", 1) }, iteration: 1);
+            try
+            {
+                Assert.True(coordinator.TryRoute(0, b0, 0, out var r0));
+                await Drain(r0!, new Dictionary<(long, string, uint), long>());
+
+                Assert.True(coordinator.TryRoute(0, b1, 0, out var r1));
+                int seen = 0;
+                await foreach (var part in r1!)
+                {
+                    part.Rent(1);
+                    part.Return();
+                    seen++;
+                    break;
+                }
+                Assert.Equal(1, seen);
+            }
+            finally
+            {
+                b0.Return();
+                b1.Return();
+            }
+
+            await Drain(coordinator.FlushAll(), new Dictionary<(long, string, uint), long>());
+            var ex = Assert.Throws<InvalidOperationException>(() => coordinator.EnsureFlushedForCheckpoint());
+            Assert.Contains("aborted", ex.Message, StringComparison.OrdinalIgnoreCase);
+        }
+
         private sealed class FaultingClearStateManagerClient : IStateManagerClient
         {
             private readonly IStateManagerClient _inner;

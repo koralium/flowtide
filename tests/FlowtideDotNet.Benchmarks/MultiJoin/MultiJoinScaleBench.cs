@@ -20,6 +20,7 @@ using FlowtideDotNet.Core.Compute;
 using FlowtideDotNet.Core.Connectors;
 using FlowtideDotNet.Core.Engine;
 using FlowtideDotNet.Core.Lineage;
+using FlowtideDotNet.Core.Operators.Aggregate.Bulk;
 using FlowtideDotNet.Core.Operators.Join.MergeJoin;
 using FlowtideDotNet.Core.Operators.Join.MultiJoin;
 using FlowtideDotNet.Core.Operators.Read;
@@ -57,7 +58,7 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
             "Usage: --multi-join-scale " +
             "[--rows 5000000] [--accounts 100000] [--dim2 20000] " +
             "[--cache-pages 15000] [--payload-bytes 180] [--batch-size 4096] " +
-            "[--window 250000] [--shape chain|star|merge] [--lookup-updates 5000] " +
+            "[--window 250000] [--shape chain|star|merge|agg|agg-minmax] [--lookup-updates 5000] " +
             "[--checkpoint-every 0] [--staged on|off] [--staged-mb 0] [--min-swap-mb 32] [--drain-pages 32] [--state-dir path] [--memory-state] [--seed 42]";
 
         private sealed class Options
@@ -127,9 +128,9 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                             break;
                         case "--shape":
                             opt.Shape = val.ToLowerInvariant();
-                            if (opt.Shape != "chain" && opt.Shape != "star" && opt.Shape != "merge")
+                            if (opt.Shape != "chain" && opt.Shape != "star" && opt.Shape != "merge" && opt.Shape != "agg" && opt.Shape != "agg-minmax")
                             {
-                                throw new ArgumentException($"Unknown shape '{val}', expected 'chain', 'star', or 'merge'.");
+                                throw new ArgumentException($"Unknown shape '{val}', expected 'chain', 'star', 'merge', 'agg', or 'agg-minmax'.");
                             }
                             break;
                         case "--lookup-updates":
@@ -478,6 +479,18 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
             public void OnSinkWatermark(Watermark watermark)
             {
                 long txWm = GetWatermarkValue(watermark, "transactions");
+                if (_options.Shape == "agg" || _options.Shape == "agg-minmax")
+                {
+                    if (txWm >= 1)
+                    {
+                        DimensionsReady.TrySetResult();
+                    }
+                    if (txWm >= 2)
+                    {
+                        LoadDone.TrySetResult();
+                    }
+                    return;
+                }
                 long accWm = GetWatermarkValue(watermark, "accounts");
                 bool dim2Ready = _options.Shape == "merge" || GetWatermarkValue(watermark, _dim2Name) >= 1;
 
@@ -955,6 +968,10 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
             long prevMergeMinSwap = ColumnBulkMergeJoin.StagedTreeMinSwapBytes;
             long prevMergeMaxBytes = ColumnBulkMergeJoin.StagedTreeMaxBytes;
             int prevMergeDrainPages = ColumnBulkMergeJoin.StagedTreeDrainPages;
+            bool prevAggBuffering = BulkAggregateOperator.StagedTreeBuffering;
+            long prevAggMinSwap = BulkAggregateOperator.StagedTreeMinSwapBytes;
+            long prevAggMaxBytes = BulkAggregateOperator.StagedTreeMaxBytes;
+            int prevAggDrainPages = BulkAggregateOperator.StagedTreeDrainPages;
 
             string stagedDesc = !options.Staged
                 ? "off"
@@ -979,6 +996,10 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                 ColumnBulkMergeJoin.StagedTreeMinSwapBytes = (long)options.MinSwapMb * 1024L * 1024L;
                 ColumnBulkMergeJoin.StagedTreeMaxBytes = (long)options.StagedMb * 1024L * 1024L;
                 ColumnBulkMergeJoin.StagedTreeDrainPages = options.DrainPages;
+                BulkAggregateOperator.StagedTreeBuffering = options.Staged;
+                BulkAggregateOperator.StagedTreeMinSwapBytes = (long)options.MinSwapMb * 1024L * 1024L;
+                BulkAggregateOperator.StagedTreeMaxBytes = (long)options.StagedMb * 1024L * 1024L;
+                BulkAggregateOperator.StagedTreeDrainPages = options.DrainPages;
 
                 var plan = BuildPlan(options);
                 using var metrics = new MetricsTracker(streamName);
@@ -1017,7 +1038,8 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                 try
                 {
                     var graph = stream.GetDiagnosticsGraph();
-                    string expectedOp = options.Shape == "merge" ? "Merge Join Bulk" : "Multi Join";
+                    bool isAggShape = options.Shape == "agg" || options.Shape == "agg-minmax";
+                    string expectedOp = isAggShape ? "Aggregation" : options.Shape == "merge" ? "Merge Join Bulk" : "Multi Join";
                     bool hasExpectedOp = graph.Nodes.Values.Any(n => n.DisplayName == expectedOp);
                     Console.WriteLine("Operators: " + string.Join(", ", graph.Nodes.Values.Select(n => n.DisplayName)));
                     if (!hasExpectedOp)
@@ -1041,7 +1063,14 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                     var loadEndSnap = metrics.Snapshot(control.LoadSinkRows);
                     double loadSec = Stopwatch.GetElapsedTime(loadStartTs).TotalSeconds;
 
-                    if (control.LoadSinkRows != options.Rows)
+                    if (isAggShape)
+                    {
+                        if (control.LoadSinkRows <= 0 || control.LoadSinkRows > options.Accounts)
+                        {
+                            throw new InvalidOperationException($"Expected 1..{options.Accounts:N0} aggregated groups in Phase 1, got {control.LoadSinkRows:N0}.");
+                        }
+                    }
+                    else if (control.LoadSinkRows != options.Rows)
                     {
                         throw new InvalidOperationException($"Expected {options.Rows:N0} joined rows in Phase 1, got {control.LoadSinkRows:N0}.");
                     }
@@ -1050,12 +1079,13 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                     long totalHits = loadEndSnap.CacheHits - startSnap.CacheHits;
                     long totalMiss = loadEndSnap.CacheMisses - startSnap.CacheMisses;
                     double totalHitPct = (totalHits + totalMiss) > 0 ? 100.0 * totalHits / (totalHits + totalMiss) : 100.0;
+                    long throughputRows = isAggShape ? options.Rows : control.LoadSinkRows;
                     Console.WriteLine(string.Format(
                         CultureInfo.InvariantCulture,
-                        "Phase 1 (Load)   : {0:N0} rows in {1:F2}s ({2:N0} rows/s) | ins={3:F0}ms ({4:N0} calls) stgIns={11:F0}ms ({12:N0} swaps) lkp={5:F0}ms tmpR={6:F0}ms tmpW={7:F0}ms | hit={8:F1}% misses={9:N0} | peakRSS={10:F0} MB",
-                        control.LoadSinkRows,
+                        "Phase 1 (Load)   : {0:N0} rows (out={13:N0}) in {1:F2}s ({2:N0} rows/s) | ins={3:F0}ms ({4:N0} calls) stgIns={11:F0}ms ({12:N0} swaps) lkp={5:F0}ms tmpR={6:F0}ms tmpW={7:F0}ms | hit={8:F1}% misses={9:N0} | peakRSS={10:F0} MB",
+                        throughputRows,
                         loadSec,
-                        control.LoadSinkRows / Math.Max(1e-6, loadSec),
+                        throughputRows / Math.Max(1e-6, loadSec),
                         loadEndSnap.InsertMs - startSnap.InsertMs,
                         loadEndSnap.InsertCalls - startSnap.InsertCalls,
                         loadEndSnap.LookupMs - startSnap.LookupMs,
@@ -1065,7 +1095,8 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                         totalMiss,
                         proc.PeakWorkingSet64 / (1024.0 * 1024.0),
                         loadEndSnap.StagedInsertMs - startSnap.StagedInsertMs,
-                        loadEndSnap.StagedSwaps - startSnap.StagedSwaps));
+                        loadEndSnap.StagedSwaps - startSnap.StagedSwaps,
+                        control.LoadSinkRows));
 
                     if (control.Windows.Count >= 4)
                     {
@@ -1081,7 +1112,7 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                             ratio));
                     }
 
-                    if (options.LookupUpdates > 0)
+                    if (!isAggShape && options.LookupUpdates > 0)
                     {
                         var lkpStartSnap = metrics.Snapshot(0);
                         long lkpStartTs = Stopwatch.GetTimestamp();
@@ -1125,6 +1156,10 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                 ColumnBulkMergeJoin.StagedTreeMinSwapBytes = prevMergeMinSwap;
                 ColumnBulkMergeJoin.StagedTreeMaxBytes = prevMergeMaxBytes;
                 ColumnBulkMergeJoin.StagedTreeDrainPages = prevMergeDrainPages;
+                BulkAggregateOperator.StagedTreeBuffering = prevAggBuffering;
+                BulkAggregateOperator.StagedTreeMinSwapBytes = prevAggMinSwap;
+                BulkAggregateOperator.StagedTreeMaxBytes = prevAggMaxBytes;
+                BulkAggregateOperator.StagedTreeDrainPages = prevAggDrainPages;
                 if (Directory.Exists(runDir))
                 {
                     try
@@ -1200,6 +1235,36 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                     FROM transactions t
                     INNER JOIN accounts a ON t.account_id = a.account_id
                     INNER JOIN customers c ON a.customer_id = c.customer_id");
+            }
+            else if (options.Shape == "agg" || options.Shape == "agg-minmax")
+            {
+                builder.AddTableDefinition("transactions", new NamedStruct()
+                {
+                    Names = new List<string>() { "tx_id", "tx_date", "account_id", "amount", "payload" },
+                    Struct = new Struct()
+                    {
+                        Types = new List<SubstraitBaseType>()
+                        {
+                            new Int64Type(), new Int64Type(), new Int64Type(), new Int64Type(), new StringType()
+                        }
+                    }
+                });
+                if (options.Shape == "agg-minmax")
+                {
+                    builder.Sql(@"
+                        INSERT INTO output
+                        SELECT t.account_id, COUNT(*), SUM(t.amount), MIN(t.amount), MAX(t.amount)
+                        FROM transactions t
+                        GROUP BY t.account_id");
+                }
+                else
+                {
+                    builder.Sql(@"
+                        INSERT INTO output
+                        SELECT t.account_id, COUNT(*), SUM(t.amount)
+                        FROM transactions t
+                        GROUP BY t.account_id");
+                }
             }
             else if (options.Shape == "merge")
             {

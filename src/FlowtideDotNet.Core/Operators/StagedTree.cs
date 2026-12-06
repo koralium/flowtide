@@ -11,6 +11,7 @@
 // limitations under the License.
 
 using FlowtideDotNet.Core.ColumnStore;
+using FlowtideDotNet.Core.ColumnStore.Comparers;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
 using FlowtideDotNet.Core.Operators.Join.MultiJoin;
 using FlowtideDotNet.Storage.DataStructures;
@@ -51,6 +52,8 @@ namespace FlowtideDotNet.Core.Operators
         public long ActiveBytes => _activeBytes;
 
         public int ColumnCount => _columnCount;
+
+        public IReadOnlyList<int> KeyOrder => _keyOrder;
 
         public int DrainingIndex => _drainingIndex;
 
@@ -313,6 +316,187 @@ namespace FlowtideDotNet.Core.Operators
 
                     totalRows += count;
                     pagesTaken++;
+                }
+
+                if (totalRows == 0)
+                {
+                    return null;
+                }
+
+                var result = new EventBatchWeighted(weights!, iterations!, new EventBatchData(columns!));
+                result.Rent(1);
+                return result;
+            }
+            catch
+            {
+                if (columns != null)
+                {
+                    for (int c = 0; c < columns.Length; c++)
+                    {
+                        columns[c]?.Dispose();
+                    }
+                }
+                weights?.Dispose();
+                iterations?.Dispose();
+                throw;
+            }
+        }
+
+        private static bool KeysEqual(
+            IColumn[] leftCols,
+            int leftRow,
+            EventBatchData rightBatch,
+            int rightRow,
+            IReadOnlyList<int> keyOrder,
+            DataValueContainer leftVal,
+            DataValueContainer rightVal)
+        {
+            for (int i = 0; i < keyOrder.Count; i++)
+            {
+                int col = keyOrder[i];
+                leftCols[col].GetValueAt(leftRow, leftVal, default);
+                rightBatch.Columns[col].GetValueAt(rightRow, rightVal, default);
+                if (DataValueComparer.CompareTo(leftVal, rightVal) != 0)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        internal sealed class KeyAlignedCursor
+        {
+            public bool HasPage;
+            public int PageOffset;
+            public bool LastGroupContinues;
+            public readonly DataValueContainer LeftValue = new DataValueContainer();
+            public readonly DataValueContainer RightValue = new DataValueContainer();
+        }
+
+        /// <summary>
+        /// Copies up to <paramref name="maxPages"/> consecutive leaf pages into a rented sorted batch,
+        /// extending by at most one extra leaf page to complete a boundary-straddling <paramref name="keyOrder"/>
+        /// group. If the final group still continues onto the next page after the bounded extension, sets
+        /// <see cref="KeyAlignedCursor.LastGroupContinues"/> to <see langword="true"/> so the caller can
+        /// preserve mid-group state across bounded chunks without unbounded memory growth.
+        /// </summary>
+        public static async ValueTask<EventBatchWeighted?> ReadKeyAlignedSortedChunk(
+            IAsyncEnumerator<IBPlusTreePageIterator<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>> enumerator,
+            IReadOnlyList<int> keyOrder,
+            int columnCount,
+            int maxPages,
+            IMemoryAllocator allocator,
+            KeyAlignedCursor cursor,
+            CancellationToken ct)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(maxPages, 0);
+
+            cursor.LastGroupContinues = false;
+            int maxTotalPages = maxPages < int.MaxValue ? maxPages + 1 : int.MaxValue;
+
+            IColumn[]? columns = null;
+            PrimitiveList<int>? weights = null;
+            PrimitiveList<uint>? iterations = null;
+            int pagesTaken = 0;
+            int totalRows = 0;
+
+            try
+            {
+                while (true)
+                {
+                    if (!cursor.HasPage)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (!await enumerator.MoveNextAsync())
+                        {
+                            break;
+                        }
+                        cursor.HasPage = true;
+                        cursor.PageOffset = 0;
+                    }
+
+                    var page = enumerator.Current;
+                    var keys = page.Keys;
+                    int count = keys.Count;
+                    if (cursor.PageOffset >= count)
+                    {
+                        cursor.HasPage = false;
+                        cursor.PageOffset = 0;
+                        continue;
+                    }
+
+                    int takeStart = cursor.PageOffset;
+                    int takeEnd;
+                    bool finishChunk = false;
+
+                    if (pagesTaken < maxPages)
+                    {
+                        takeEnd = count;
+                    }
+                    else
+                    {
+                        // Already reached maxPages; check whether the next row continues the last group
+                        var pageBatchCheck = keys._data;
+                        int lastRow = totalRows - 1;
+                        if (!KeysEqual(columns!, lastRow, pageBatchCheck, takeStart, keyOrder, cursor.LeftValue, cursor.RightValue))
+                        {
+                            break;
+                        }
+                        if (pagesTaken >= maxTotalPages)
+                        {
+                            cursor.LastGroupContinues = true;
+                            break;
+                        }
+                        int cut = takeStart + 1;
+                        while (cut < count && KeysEqual(columns!, lastRow, pageBatchCheck, cut, keyOrder, cursor.LeftValue, cursor.RightValue))
+                        {
+                            cut++;
+                        }
+                        takeEnd = cut;
+                        finishChunk = cut < count;
+                    }
+
+                    int takeCount = takeEnd - takeStart;
+                    if (columns == null)
+                    {
+                        columns = new IColumn[columnCount];
+                        for (int c = 0; c < columnCount; c++)
+                        {
+                            columns[c] = Column.Create(allocator);
+                        }
+                        int initialCapacity = (int)Math.Min((long)Math.Max(takeCount, count) * maxPages, 1_048_576);
+                        weights = new PrimitiveList<int>(allocator, initialCapacity);
+                        iterations = new PrimitiveList<uint>(allocator, initialCapacity);
+                    }
+
+                    var pageBatch = keys._data;
+                    for (int c = 0; c < columnCount; c++)
+                    {
+                        columns[c].InsertRangeFrom(columns[c].Count, pageBatch.Columns[c], takeStart, takeCount);
+                    }
+
+                    int offset = weights!.Count;
+                    weights.MoveAtIndex(offset, takeCount);
+                    MemoryMarshal.Cast<byte, int>(page.Values.SlicedSpan.Slice(takeStart * sizeof(int), takeCount * sizeof(int)))
+                        .CopyTo(weights.Span.Slice(offset, takeCount));
+                    iterations!.InsertStaticRange(offset, 0u, takeCount);
+
+                    totalRows += takeCount;
+
+                    if (takeEnd < count)
+                    {
+                        cursor.PageOffset = takeEnd;
+                        if (finishChunk)
+                        {
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        cursor.HasPage = false;
+                        cursor.PageOffset = 0;
+                        pagesTaken++;
+                    }
                 }
 
                 if (totalRows == 0)

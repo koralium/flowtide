@@ -1185,10 +1185,18 @@ namespace FlowtideDotNet.Core.Tests.MergeJoin
                 Assert.True(sawPumped, "Expected AcquireL1LockAndDrain to yield pumped drainer output before break");
                 Assert.True(op.L1LockContentionsForTests >= 1);
 
-                // Drain remaining outputs to checkpoint; _l1Lock must have exactly one permit available afterward
-                await DrainUntilCheckpoint(op, actual, 2);
+                // Drain remaining outputs via flush; _l1Lock must have exactly one permit available afterward,
+                // and checkpointing must fail closed because the early-stopped direct message was not applied.
+                var flushMethod = typeof(ColumnBulkMergeJoin).GetMethod("OnCheckpointFlush", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                await foreach (var part in (IAsyncEnumerable<StreamEventBatch>)flushMethod.Invoke(op, null)!)
+                {
+                    part.Rent(1);
+                    part.Return();
+                }
                 Assert.True(op.L1LockAvailableForTests);
                 Assert.False(op.HasDeferredRows);
+                var abortEx = await Assert.ThrowsAsync<InvalidOperationException>(() => op.OnCheckpoint());
+                Assert.Contains("aborted", abortEx.Message, StringComparison.OrdinalIgnoreCase);
             }
             finally
             {
