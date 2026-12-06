@@ -59,19 +59,19 @@ namespace FlowtideDotNet.Connector.SpiceDB.Internal
                 var filterVisitor = new SpiceDbFilterVisitor(readRelation);
                 if (filterVisitor.Visit(readRelation.Filter, default))
                 {
-                    if (filterVisitor.ResourceType != null)
+                    if (filterVisitor.ResourceTypes != null)
                     {
-                        readTypes = new List<string> { filterVisitor.ResourceType };
+                        readTypes = filterVisitor.ResourceTypes.ToList();
                         readAllTypes = false;
-                        watermarkNames = new HashSet<string> { $"spicedb_{filterVisitor.ResourceType}" };
+                        watermarkNames = readTypes.Select(x => $"spicedb_{x}").ToHashSet();
                     }
                     _relationFilter = filterVisitor.Relation;
                     _subjectTypeFilter = filterVisitor.SubjectType;
 
                     StringBuilder displayBuilder = new StringBuilder("SpiceDB(");
-                    if (filterVisitor.ResourceType != null)
+                    if (filterVisitor.ResourceTypes != null)
                     {
-                        displayBuilder.Append(filterVisitor.ResourceType);
+                        displayBuilder.Append(string.Join("|", filterVisitor.ResourceTypes));
                     }
                     else
                     {
@@ -137,7 +137,8 @@ namespace FlowtideDotNet.Connector.SpiceDB.Internal
 
             // Fetch the schema and parse it to get out the available types
             // This is required since spicedb does not have a way to list all available types
-            if (readTypes == null)
+            // No type in the filter: every schema type is read
+            if (readAllTypes)
             {
                 var schemaResponse = await schemaService.ReadSchemaAsync(new ReadSchemaRequest(), metadata);
                 var schema = SpiceDbParser.ParseSchema(schemaResponse.SchemaText);
@@ -342,6 +343,9 @@ namespace FlowtideDotNet.Connector.SpiceDB.Internal
                 int retries = 0;
                 foreach (var readType in readTypes)
                 {
+                    // A cursor belongs to the type it was read in
+                    cursor = default;
+                    retries = 0;
                     while (true)
                     {
                         try

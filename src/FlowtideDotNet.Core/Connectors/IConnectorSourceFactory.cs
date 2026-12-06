@@ -58,5 +58,14 @@ namespace FlowtideDotNet.Core.Connectors
         /// Null, the default, never gets a row store.
         /// </summary>
         IReadOnlyList<string>? GetRowStoreKeyColumns(ReadRelation readRelation) => null;
+
+        /// <summary>
+        /// Asked before several reads of one table become one read.
+        /// It has the places' columns, their filters joined with OR.
+        /// False when it would fetch more than the places did.
+        /// True, the default, fits a source that can use an OR.
+        /// The reads are copies, a change to them is not used.
+        /// </summary>
+        bool CanShareRead(ReadRelation shared, IReadOnlyList<ReadRelation> places) => true;
     }
 }

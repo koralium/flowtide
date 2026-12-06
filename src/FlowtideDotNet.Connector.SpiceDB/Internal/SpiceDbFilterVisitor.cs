@@ -28,6 +28,9 @@ namespace FlowtideDotNet.Connector.SpiceDB.Internal
         private string? _subjectTypeFilter = default;
 
         public string? ResourceType => _resourceTypeFilter;
+
+        // The filter's type as a list, null when it names none
+        public IReadOnlyList<string>? ResourceTypes => _resourceTypeFilter != null ? [_resourceTypeFilter] : null;
         public string? Relation => _relationFilter;
         public string? SubjectType => _subjectTypeFilter;
 
@@ -58,6 +61,12 @@ namespace FlowtideDotNet.Connector.SpiceDB.Internal
                 }
             }
             return false;
+        }
+
+        // Only comparisons every row must pass, nothing nested
+        public override bool Visit(Expression expression, object? state)
+        {
+            return expression is ScalarFunction scalarFunction && VisitScalarFunction(scalarFunction, state);
         }
 
         private bool TryGetColumn(string column, Expression arg1, Expression arg2, [NotNullWhen(true)] out string? output)

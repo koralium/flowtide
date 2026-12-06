@@ -455,6 +455,12 @@ namespace FlowtideDotNet.Core.Engine
             // Safety net for plans added without optimization
             _plan = CheckExtractor.Extract(_plan);
 
+            // Before the version is taken: it is another plan
+            if (_planOptimizerSettings.OneReadPerTable && _connectorManager != null)
+            {
+                _plan = Optimizer.ReadMerge.ReadMergeOptimizer.Optimize(_plan, _connectorManager);
+            }
+
             _planSerializes = true;
             var hash = ComputePlanHash();
             // A place that gets no store must not change the version

@@ -45,7 +45,18 @@ namespace FlowtideDotNet.Connector.OpenFGA.Internal
                 }
                 if (scalarFunction.ExtensionName == FunctionsBoolean.Or)
                 {
-                    return null;
+                    // One type only when every side asks for that type
+                    string? type = null;
+                    foreach (var side in scalarFunction.Arguments)
+                    {
+                        var sideType = Visit(side, state);
+                        if (sideType == null || (type != null && type != sideType))
+                        {
+                            return null;
+                        }
+                        type = sideType;
+                    }
+                    return type;
                 }
             }
             return null;

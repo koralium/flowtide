@@ -46,6 +46,32 @@ namespace FlowtideDotNet.Connector.SpiceDB.Internal
             return false;
         }
 
+        // Shared only when the source is asked what each place asked
+        public override bool CanShareRead(ReadRelation shared, IReadOnlyList<ReadRelation> places)
+        {
+            var whole = Pushed(shared);
+            foreach (var place in places)
+            {
+                var own = Pushed(place);
+                if (own.ResourceType != whole.ResourceType || own.Relation != whole.Relation || own.SubjectType != whole.SubjectType)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static SpiceDbFilterVisitor Pushed(ReadRelation readRelation)
+        {
+            var visitor = new SpiceDbFilterVisitor(readRelation);
+            if (readRelation.Filter != null && !visitor.Visit(readRelation.Filter, default))
+            {
+                // Nothing of the filter is read by the source
+                return new SpiceDbFilterVisitor(readRelation);
+            }
+            return visitor;
+        }
+
         public override Relation ModifyPlan(ReadRelation readRelation)
         {
             // Make sure that all primary key columns are in the query, if not add them.

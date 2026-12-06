@@ -51,6 +51,9 @@ namespace FlowtideDotNet.Connector.OpenFGA.Internal
             {
                 var filterVisitor = new OpenFgaFilterVisitor(readRelation);
                 m_objectTypeFilter = filterVisitor.Visit(readRelation.Filter, default);
+            }
+            if (m_objectTypeFilter != null)
+            {
                 m_displayName = $"OpenFGA(type={m_objectTypeFilter})";
                 m_watermarkName = $"openfga_{m_objectTypeFilter}";
             }

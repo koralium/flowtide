@@ -43,6 +43,14 @@ namespace FlowtideDotNet.Core.Optimizer
         /// </summary>
         public bool GroupByToDistinct { get; set; } = true;
 
+        /// <summary>
+        /// Reads a table once for all its places, on by default.
+        /// Each place applies its own filter after the one read.
+        /// Done when the stream is built, where the sources are known.
+        /// Changing it changes the state of the stream.
+        /// </summary>
+        public bool OneReadPerTable { get; set; } = true;
+
         public int Parallelization { get; set; } = 1;
 
         public bool TryAddWatermarkOutputMode { get; set; } = true;
