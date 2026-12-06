@@ -20,6 +20,7 @@ using FlowtideDotNet.Core.Compute;
 using FlowtideDotNet.Core.Connectors;
 using FlowtideDotNet.Core.Engine;
 using FlowtideDotNet.Core.Lineage;
+using FlowtideDotNet.Core.Operators.Join.MergeJoin;
 using FlowtideDotNet.Core.Operators.Join.MultiJoin;
 using FlowtideDotNet.Core.Operators.Read;
 using FlowtideDotNet.Core.Operators.Write;
@@ -56,7 +57,7 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
             "Usage: --multi-join-scale " +
             "[--rows 5000000] [--accounts 100000] [--dim2 20000] " +
             "[--cache-pages 15000] [--payload-bytes 180] [--batch-size 4096] " +
-            "[--window 250000] [--shape chain|star] [--lookup-updates 5000] " +
+            "[--window 250000] [--shape chain|star|merge] [--lookup-updates 5000] " +
             "[--checkpoint-every 0] [--staged on|off] [--staged-mb 0] [--min-swap-mb 32] [--drain-pages 32] [--state-dir path] [--memory-state] [--seed 42]";
 
         private sealed class Options
@@ -126,9 +127,9 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                             break;
                         case "--shape":
                             opt.Shape = val.ToLowerInvariant();
-                            if (opt.Shape != "chain" && opt.Shape != "star")
+                            if (opt.Shape != "chain" && opt.Shape != "star" && opt.Shape != "merge")
                             {
-                                throw new ArgumentException($"Unknown shape '{val}', expected 'chain' or 'star'.");
+                                throw new ArgumentException($"Unknown shape '{val}', expected 'chain', 'star', or 'merge'.");
                             }
                             break;
                         case "--lookup-updates":
@@ -478,9 +479,9 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
             {
                 long txWm = GetWatermarkValue(watermark, "transactions");
                 long accWm = GetWatermarkValue(watermark, "accounts");
-                long dim2Wm = GetWatermarkValue(watermark, _dim2Name);
+                bool dim2Ready = _options.Shape == "merge" || GetWatermarkValue(watermark, _dim2Name) >= 1;
 
-                if (txWm >= 1 && accWm >= 1 && dim2Wm >= 1)
+                if (txWm >= 1 && accWm >= 1 && dim2Ready)
                 {
                     DimensionsReady.TrySetResult();
                 }
@@ -950,11 +951,10 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
             long prevMinSwap = MultiJoinOperator.StagedTreeMinSwapBytes;
             long prevMaxBytes = MultiJoinOperator.StagedTreeMaxBytes;
             int prevDrainPages = MultiJoinOperator.StagedTreeDrainPages;
-
-            MultiJoinOperator.StagedTreeBuffering = options.Staged;
-            MultiJoinOperator.StagedTreeMinSwapBytes = (long)options.MinSwapMb * 1024L * 1024L;
-            MultiJoinOperator.StagedTreeMaxBytes = (long)options.StagedMb * 1024L * 1024L;
-            MultiJoinOperator.StagedTreeDrainPages = options.DrainPages;
+            bool prevMergeBuffering = ColumnBulkMergeJoin.StagedTreeBuffering;
+            long prevMergeMinSwap = ColumnBulkMergeJoin.StagedTreeMinSwapBytes;
+            long prevMergeMaxBytes = ColumnBulkMergeJoin.StagedTreeMaxBytes;
+            int prevMergeDrainPages = ColumnBulkMergeJoin.StagedTreeDrainPages;
 
             string stagedDesc = !options.Staged
                 ? "off"
@@ -967,11 +967,20 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
             Console.WriteLine($"  stateDir={runDir}  persistent={(options.MemoryState ? "memory" : "disk")}  tempFileCache=disk");
             Console.WriteLine();
 
-            var plan = BuildPlan(options);
             var failures = new ConcurrentQueue<string>();
 
             try
             {
+                MultiJoinOperator.StagedTreeBuffering = options.Staged;
+                MultiJoinOperator.StagedTreeMinSwapBytes = (long)options.MinSwapMb * 1024L * 1024L;
+                MultiJoinOperator.StagedTreeMaxBytes = (long)options.StagedMb * 1024L * 1024L;
+                MultiJoinOperator.StagedTreeDrainPages = options.DrainPages;
+                ColumnBulkMergeJoin.StagedTreeBuffering = options.Staged;
+                ColumnBulkMergeJoin.StagedTreeMinSwapBytes = (long)options.MinSwapMb * 1024L * 1024L;
+                ColumnBulkMergeJoin.StagedTreeMaxBytes = (long)options.StagedMb * 1024L * 1024L;
+                ColumnBulkMergeJoin.StagedTreeDrainPages = options.DrainPages;
+
+                var plan = BuildPlan(options);
                 using var metrics = new MetricsTracker(streamName);
                 var control = new BenchControl(options, metrics, dim2Name);
 
@@ -1008,11 +1017,12 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                 try
                 {
                     var graph = stream.GetDiagnosticsGraph();
-                    bool hasMultiJoin = graph.Nodes.Values.Any(n => n.DisplayName == "Multi Join");
+                    string expectedOp = options.Shape == "merge" ? "Merge Join Bulk" : "Multi Join";
+                    bool hasExpectedOp = graph.Nodes.Values.Any(n => n.DisplayName == expectedOp);
                     Console.WriteLine("Operators: " + string.Join(", ", graph.Nodes.Values.Select(n => n.DisplayName)));
-                    if (!hasMultiJoin)
+                    if (!hasExpectedOp)
                     {
-                        throw new InvalidOperationException("Plan did not produce a Multi Join operator.");
+                        throw new InvalidOperationException($"Plan did not produce a {expectedOp} operator.");
                     }
                     Console.WriteLine();
 
@@ -1111,6 +1121,10 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                 MultiJoinOperator.StagedTreeMinSwapBytes = prevMinSwap;
                 MultiJoinOperator.StagedTreeMaxBytes = prevMaxBytes;
                 MultiJoinOperator.StagedTreeDrainPages = prevDrainPages;
+                ColumnBulkMergeJoin.StagedTreeBuffering = prevMergeBuffering;
+                ColumnBulkMergeJoin.StagedTreeMinSwapBytes = prevMergeMinSwap;
+                ColumnBulkMergeJoin.StagedTreeMaxBytes = prevMergeMaxBytes;
+                ColumnBulkMergeJoin.StagedTreeDrainPages = prevMergeDrainPages;
                 if (Directory.Exists(runDir))
                 {
                     try
@@ -1186,6 +1200,36 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                     FROM transactions t
                     INNER JOIN accounts a ON t.account_id = a.account_id
                     INNER JOIN customers c ON a.customer_id = c.customer_id");
+            }
+            else if (options.Shape == "merge")
+            {
+                builder.AddTableDefinition("transactions", new NamedStruct()
+                {
+                    Names = new List<string>() { "tx_id", "tx_date", "account_id", "amount", "payload" },
+                    Struct = new Struct()
+                    {
+                        Types = new List<SubstraitBaseType>()
+                        {
+                            new Int64Type(), new Int64Type(), new Int64Type(), new Int64Type(), new StringType()
+                        }
+                    }
+                });
+                builder.AddTableDefinition("accounts", new NamedStruct()
+                {
+                    Names = new List<string>() { "account_id", "account_name" },
+                    Struct = new Struct()
+                    {
+                        Types = new List<SubstraitBaseType>()
+                        {
+                            new Int64Type(), new StringType()
+                        }
+                    }
+                });
+                builder.Sql(@"
+                    INSERT INTO output
+                    SELECT t.tx_id, t.tx_date, t.amount, t.payload, a.account_name
+                    FROM transactions t
+                    INNER JOIN accounts a ON t.account_id = a.account_id");
             }
             else
             {

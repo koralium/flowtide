@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -109,10 +109,180 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
         private ICounter<long>? _eventsCounter;
         private ICounter<long>? _eventsProcessed;
 
-        // Deferred insert buffering for random join keys
-        private readonly DeferredInsertBuffer _leftDefer = new DeferredInsertBuffer();
-        private readonly DeferredInsertBuffer _rightDefer = new DeferredInsertBuffer();
-        private long _lastReceiveTime;
+        internal const string DisableStagedTreeSwitchName = "FlowtideDotNet.DisableMergeJoinStagedTree";
+
+        internal static readonly StagedTreeDefaults StagedDefaults = new StagedTreeDefaults(DisableStagedTreeSwitchName);
+
+        /// <summary>
+        /// Enables Tier-3 double-buffered ephemeral B+ tree staging for scattered inputs.
+        /// </summary>
+        internal static bool StagedTreeBuffering
+        {
+            get => StagedDefaults.Buffering;
+            set => StagedDefaults.Buffering = value;
+        }
+
+        /// <summary>
+        /// Maximum active staged bytes before applying backpressure (0 = unbounded, spills to temp disk).
+        /// </summary>
+        internal static long StagedTreeMaxBytes
+        {
+            get => StagedDefaults.MaxBytes;
+            set => StagedDefaults.MaxBytes = value;
+        }
+
+        /// <summary>
+        /// Minimum active staged bytes before swapping into background drain.
+        /// </summary>
+        internal static long StagedTreeMinSwapBytes
+        {
+            get => StagedDefaults.MinSwapBytes;
+            set => StagedDefaults.MinSwapBytes = value;
+        }
+
+        /// <summary>
+        /// Maximum sorted leaf pages read per background drain chunk.
+        /// </summary>
+        internal static int StagedTreeDrainPages
+        {
+            get => StagedDefaults.DrainPages;
+            set => StagedDefaults.DrainPages = value;
+        }
+
+        private readonly StagedTreeCoordinator _stagedCoordinator;
+
+        // Per-instance test overrides (null falls back to the static defaults above)
+        internal bool? StagedTreeBufferingOverride
+        {
+            get => _stagedCoordinator.StagedTreeBufferingOverride;
+            set => _stagedCoordinator.StagedTreeBufferingOverride = value;
+        }
+
+        internal bool StageEveryBatchForTests
+        {
+            get => _stagedCoordinator.StageEveryBatchOverride ?? false;
+            set => _stagedCoordinator.StageEveryBatchOverride = value;
+        }
+
+        internal bool DeferEveryBatchForTests
+        {
+            get => _stagedCoordinator.DeferEveryBatchOverride ?? false;
+            set => _stagedCoordinator.DeferEveryBatchOverride = value;
+        }
+
+        internal long? StagedTreeMaxBytesOverride
+        {
+            get => _stagedCoordinator.StagedTreeMaxBytesOverride;
+            set => _stagedCoordinator.StagedTreeMaxBytesOverride = value;
+        }
+
+        internal long? StagedTreeMinSwapBytesOverride
+        {
+            get => _stagedCoordinator.StagedTreeMinSwapBytesOverride;
+            set => _stagedCoordinator.StagedTreeMinSwapBytesOverride = value;
+        }
+
+        internal int? StagedTreeDrainPagesOverride
+        {
+            get => _stagedCoordinator.StagedTreeDrainPagesOverride;
+            set => _stagedCoordinator.StagedTreeDrainPagesOverride = value;
+        }
+
+        /// <summary>
+        /// Number of staged temporary tree swaps performed, for tests.
+        /// </summary>
+        internal long StagedSwapsCount => _stagedCoordinator.StagedSwapsCount;
+
+        /// <summary>
+        /// Number of times direct processing contended on the main-tree lock with a staged drainer, for tests.
+        /// </summary>
+        internal long L1LockContentionsForTests => _stagedCoordinator.L1LockContentionsForTests;
+
+        /// <summary>
+        /// Number of times a still-pending drain channel wait was reused instead of registering a duplicate reader, for tests.
+        /// </summary>
+        internal long StagedChannelWaitReusesForTests => _stagedCoordinator.StagedChannelWaitReusesForTests;
+
+        /// <summary>
+        /// Number of times FinishStagedDrain entered its active drain wait loop, for tests.
+        /// </summary>
+        internal long FinishStagedDrainEntriesForTests => _stagedCoordinator.FinishStagedDrainEntriesForTests;
+
+        /// <summary>
+        /// Number of times a staged drainer hit full channel backpressure on output write, for tests.
+        /// </summary>
+        internal long ChannelWritesBlockedForTests => _stagedCoordinator.ChannelWritesBlockedForTests;
+
+        /// <summary>
+        /// True when the main-tree lock is currently unlocked and available, for tests.
+        /// </summary>
+        internal bool L1LockAvailableForTests => _stagedCoordinator.L1LockAvailableForTests;
+
+        /// <summary>
+        /// Whether any deferred or staged rows remain pending, for tests.
+        /// </summary>
+        internal bool HasDeferredRows => _stagedCoordinator.HasDeferredRows;
+
+        /// <summary>
+        /// Whether the given side is currently escalated to Tier-3 staging, for tests.
+        /// </summary>
+        internal bool IsStagedActiveForTests(int side) => _stagedCoordinator.IsStagedActive(side);
+
+        /// <summary>
+        /// Whether the given side's primary flush heuristic has signaled escalation, for tests.
+        /// </summary>
+        internal bool ShouldEscalateForTests(int side) => _stagedCoordinator.ShouldEscalate(side);
+
+        /// <summary>
+        /// Whether the given side currently has an active staged background drain, for tests.
+        /// </summary>
+        internal bool IsStagedDrainingForTests(int side) => _stagedCoordinator.IsStagedDraining(side);
+
+        /// <summary>
+        /// Whether the given side is currently in Tier-2 deferred buffering mode, for tests.
+        /// </summary>
+        internal bool IsBufferingForTests(int side) => _stagedCoordinator.IsBuffering(side);
+
+        /// <summary>
+        /// Total primary tree cache misses recorded for the given side, for tests.
+        /// </summary>
+        internal long PrimaryCacheMissesForTests(int side) => (side == 0 ? _leftTree?.CacheMisses : _rightTree?.CacheMisses) ?? 0;
+
+        /// <summary>
+        /// Called when direct processing contends on the main-tree lock with a staged drainer, for tests.
+        /// </summary>
+        internal Action? L1LockContendedHookForTests
+        {
+            get => _stagedCoordinator.L1LockContendedHookForTests;
+            set => _stagedCoordinator.L1LockContendedHookForTests = value;
+        }
+
+        /// <summary>
+        /// Called when waiting on active staged drain channels, for tests.
+        /// </summary>
+        internal Action? WaitDrainChannelHookForTests
+        {
+            get => _stagedCoordinator.WaitDrainChannelHookForTests;
+            set => _stagedCoordinator.WaitDrainChannelHookForTests = value;
+        }
+
+        /// <summary>
+        /// Called when a staged drainer hits full channel backpressure before awaiting WriteAsync, for tests.
+        /// </summary>
+        internal Action? ChannelWriteBlockedHookForTests
+        {
+            get => _stagedCoordinator.ChannelWriteBlockedHookForTests;
+            set => _stagedCoordinator.ChannelWriteBlockedHookForTests = value;
+        }
+
+        /// <summary>
+        /// Called at the start of processing a pre-sorted staged chunk in the background drainer, for tests.
+        /// </summary>
+        internal Action<int>? StagedDrainChunkHookForTests
+        {
+            get => _stagedCoordinator.StagedDrainChunkHookForTests;
+            set => _stagedCoordinator.StagedDrainChunkHookForTests = value;
+        }
 
         protected readonly Func<EventBatchData, int, EventBatchData, int, bool>? _postCondition;
         private readonly DataValueContainer _dataValueContainer;
@@ -127,6 +297,12 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
         private readonly List<Column> _rightColumnScratch = new List<Column>();
         private PrimitiveList<int>? _leafIndicesToCopy;
         private PrimitiveList<int>? _targetPositions;
+        private bool _currentBatchPreSorted;
+        private bool _primaryTrackWasBuffering;
+        private bool _primaryTrackHitByteCeiling;
+        private long _primaryTrackMissesBefore;
+        private bool _leftScratchOwned;
+        private bool _rightScratchOwned;
 
 #if DEBUG_WRITE
         // Debug data
@@ -146,6 +322,18 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             var rightColumns = GetCompareColumns(mergeJoinRelation.RightKeys, mergeJoinRelation.Left.OutputLength);
             _leftInsertComparer = new MergeJoinInsertComparer(leftColumns, mergeJoinRelation.Left.OutputLength);
             _rightInsertComparer = new MergeJoinInsertComparer(rightColumns, mergeJoinRelation.Right.OutputLength);
+            _stagedCoordinator = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(leftColumns, _leftInputColumnCount, "left_stg"),
+                    new StagedTreeInputSpec(rightColumns, _rightInputColumnCount, "right_stg")
+                },
+                StagedDefaults,
+                executionDataflowBlockOptions.TaskScheduler,
+                (targetId, msg, time) => targetId == 0 ? OnRecieveLeft(msg, time) : OnRecieveRight(msg, time),
+                ProcessPreSortedChunkToChannel,
+                AbandonLookups,
+                count => _eventsCounter!.Add(count));
 
             List<JoinComparisonType>? flippedComparisonTypes = null;
             if (mergeJoinRelation.ComparisonTypes != null)
@@ -256,11 +444,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             Debug.Assert(_leftTree != null);
             Debug.Assert(_rightTree != null);
 
-            if (_leftDefer.HasPending || _rightDefer.HasPending)
-            {
-                // OnCheckpointFlush always runs before OnCheckpoint
-                throw new InvalidOperationException("Deferred join data pending at checkpoint, OnCheckpointFlush should have flushed it.");
-            }
+            _stagedCoordinator.EnsureFlushedForCheckpoint("Deferred join data pending at checkpoint, OnCheckpointFlush should have flushed it.");
 
             ReleaseNativeScratch();
 
@@ -308,96 +492,116 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
 #endif
 
             _eventsProcessed.Add(msg.Data.Weights.Count);
-            _lastReceiveTime = time;
-            if (targetId == 0 ? _leftDefer.Buffering : _rightDefer.Buffering)
+            if (_stagedCoordinator.TryRoute(targetId, msg, time, out var routed))
             {
-                return BufferBatch(targetId, msg);
+                return routed;
             }
             return targetId == 0 ? OnRecieveLeft(msg, time) : OnRecieveRight(msg, time);
         }
 
-        private async IAsyncEnumerable<StreamEventBatch> BufferBatch(int targetId, StreamEventBatch msg)
+        protected override IAsyncEnumerable<StreamEventBatch> OnWatermark(Watermark watermark)
         {
-            if (msg.Data.Weights.Count == 0)
-            {
-                yield break;
-            }
-            var buffer = targetId == 0 ? _leftDefer : _rightDefer;
-            if (buffer.Add(msg.Data))
-            {
-                await foreach (var batch in FlushPendingSide(targetId))
-                {
-                    yield return batch;
-                }
-            }
-        }
-
-        private async IAsyncEnumerable<StreamEventBatch> FlushPendingSide(int targetId)
-        {
-            var buffer = targetId == 0 ? _leftDefer : _rightDefer;
-            if (!buffer.HasPending)
-            {
-                yield break;
-            }
-
-            // One sort, probe and insert amortized over all pending rows
-            var combined = buffer.TakePending(MemoryAllocator);
-            try
-            {
-                var combinedMsg = new StreamEventBatch(combined);
-                var enumerable = targetId == 0
-                    ? OnRecieveLeft(combinedMsg, _lastReceiveTime)
-                    : OnRecieveRight(combinedMsg, _lastReceiveTime);
-                await foreach (var batch in enumerable)
-                {
-                    yield return batch;
-                }
-            }
-            finally
-            {
-                combined.Return();
-            }
-        }
-
-        protected override async IAsyncEnumerable<StreamEventBatch> OnWatermark(Watermark watermark)
-        {
-            await foreach (var batch in FlushPendingSide(0))
-            {
-                yield return batch;
-            }
-            await foreach (var batch in FlushPendingSide(1))
-            {
-                yield return batch;
-            }
-            _leftDefer.ExitBuffering();
-            _rightDefer.ExitBuffering();
+            return _stagedCoordinator.OnWatermark();
         }
 
         // Checkpoints arrive independently of watermarks, keep buffering latched
-        protected override async IAsyncEnumerable<StreamEventBatch> OnCheckpointFlush()
+        protected override IAsyncEnumerable<StreamEventBatch> OnCheckpointFlush()
         {
-            await foreach (var batch in FlushPendingSide(0))
-            {
-                yield return batch;
-            }
-            await foreach (var batch in FlushPendingSide(1))
-            {
-                yield return batch;
-            }
+            return _stagedCoordinator.FlushAll();
         }
 
         // Buffered data must be visible to the loop before it can settle
         protected override IAsyncEnumerable<StreamEventBatch> OnLockingEventPrepare()
         {
-            return OnCheckpointFlush();
+            return _stagedCoordinator.FlushAll();
         }
 
-        public override ValueTask DisposeAsync()
+        private async Task ProcessPreSortedChunkToChannel(int targetId, EventBatchWeighted chunk, StagedDrainWriter writer)
         {
-            _leftDefer.ReturnPending();
-            _rightDefer.ReturnPending();
+            if (chunk.Weights.Count == 0)
+            {
+                return;
+            }
+            _currentBatchPreSorted = true;
+            try
+            {
+                var msg = new StreamEventBatch(chunk);
+                var stream = targetId == 0
+                    ? OnRecieveLeft(msg, 0)
+                    : OnRecieveRight(msg, 0);
+                await foreach (var part in stream)
+                {
+                    await writer.WriteAsync(part);
+                }
+            }
+            finally
+            {
+                _currentBatchPreSorted = false;
+            }
+        }
+
+        private void BeginPrimaryBatch(int side)
+        {
+            if (!_currentBatchPreSorted && _stagedCoordinator.IsStagedEnabled)
+            {
+                _primaryTrackWasBuffering = _stagedCoordinator.IsBuffering(side);
+                _primaryTrackHitByteCeiling = _stagedCoordinator.TakeNextFlushHitByteCeiling(side);
+                _primaryTrackMissesBefore = _primaryTrackWasBuffering
+                    ? (side == 0 ? _leftTree!.CacheMisses : _rightTree!.CacheMisses)
+                    : 0;
+            }
+            else
+            {
+                _primaryTrackWasBuffering = false;
+                _primaryTrackHitByteCeiling = false;
+                _primaryTrackMissesBefore = 0;
+            }
+        }
+
+        private void EndPrimaryBatch(int side, int keyLength, int leafHits)
+        {
+            if (!_currentBatchPreSorted)
+            {
+                long missesDelta = _primaryTrackWasBuffering
+                    ? (side == 0 ? _leftTree!.CacheMisses : _rightTree!.CacheMisses) - _primaryTrackMissesBefore
+                    : 0;
+                _stagedCoordinator.RecordPrimaryBatch(side, keyLength, leafHits, missesDelta, _primaryTrackWasBuffering, _primaryTrackHitByteCeiling);
+            }
+        }
+
+        private void AbandonLookups()
+        {
+            _leftSearcher?.Dispose();
+            _rightSearcher?.Dispose();
+            if (_columnRowReferences.Length > 0)
+            {
+                Array.Clear(_columnRowReferences);
+            }
+            if (_leftScratchOwned)
+            {
+                for (int i = 0; i < _leftColumnScratch.Count; i++)
+                {
+                    _leftColumnScratch[i].Dispose();
+                }
+                _leftScratchOwned = false;
+            }
+            _leftColumnScratch.Clear();
+            if (_rightScratchOwned)
+            {
+                for (int i = 0; i < _rightColumnScratch.Count; i++)
+                {
+                    _rightColumnScratch[i].Dispose();
+                }
+                _rightScratchOwned = false;
+            }
+            _rightColumnScratch.Clear();
+        }
+
+        public override async ValueTask DisposeAsync()
+        {
+            await _stagedCoordinator.DisposeAsync();
             ReleaseNativeScratch();
-            return base.DisposeAsync();
+            await base.DisposeAsync();
         }
 
         // Frees the native scratch, the next batch recreates it
@@ -451,6 +655,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
 
         private async IAsyncEnumerable<StreamEventBatch> OnRecieveLeft(StreamEventBatch msg, long time)
         {
+            Debug.Assert(_leftTree != null);
             Debug.Assert(_rightTree != null);
             Debug.Assert(_eventsCounter != null);
             Debug.Assert(_leftInserter != null);
@@ -465,6 +670,8 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                 yield break;
             }
 
+            BeginPrimaryBatch(0);
+
             List<Column> rightColumns = _rightColumnScratch;
             rightColumns.Clear();
             PrimitiveList<int> foundOffsets = new PrimitiveList<int>(memoryManager, keyLength);
@@ -475,6 +682,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             PrimitiveList<int> targetPositions = _targetPositions ??= new PrimitiveList<int>(memoryManager, keyLength);
             leafIndicesToCopy.Clear();
 
+            _rightScratchOwned = true;
             for (int i = 0; i < _rightOutputColumns.Count; i++)
             {
                 rightColumns.Add(Column.Create(memoryManager));
@@ -506,7 +714,9 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                 };
             }
 
-            var sortedIndices = SortBatch(msg.Data.EventBatchData, keyLength, _leftInsertComparer, _leftBatchSorter, _leftSortColumns);
+            var sortedIndices = _currentBatchPreSorted
+                ? PreparePreSorted(keyLength)
+                : SortBatch(msg.Data.EventBatchData, keyLength, _leftInsertComparer, _leftBatchSorter, _leftSortColumns);
 
             await _rightSearcher.Start(_columnRowReferences, keyLength, sortedIndices);
 
@@ -516,83 +726,90 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             {
                 leafTransitionsCount++;
                 var leafNode = _rightSearcher.CurrentLeaf;
-                leafNode.EnterWriteLock();
-                var pageKeyStorage = leafNode.keys;
-                var pageValues = leafNode.values;
                 bool pageUpdated = false;
-
-                var results = _rightSearcher.CurrentResults;
-                for (int r = 0; r < results.Count; r++)
+                leafNode.EnterWriteLock();
+                try
                 {
-                    var result = results[r];
-                    var keyIndex = result.KeyIndex;
-                    int weight = msg.Data.Weights[keyIndex];
+                    var pageKeyStorage = leafNode.keys;
+                    var pageValues = leafNode.values;
 
-                    int lowerBound = result.LowerBound < 0 ? ~result.LowerBound : result.LowerBound;
-                    int upperBound = result.UpperBound;
-
-                    for (int k = lowerBound; k <= upperBound; k++)
+                    var results = _rightSearcher.CurrentResults;
+                    for (int r = 0; r < results.Count; r++)
                     {
-                        if (_postCondition != null && !_postCondition(_columnRowReferences[keyIndex].referenceBatch, _columnRowReferences[keyIndex].RowIndex, pageKeyStorage._data, k))
+                        var result = results[r];
+                        var keyIndex = result.KeyIndex;
+                        int weight = msg.Data.Weights[keyIndex];
+
+                        int lowerBound = result.LowerBound < 0 ? ~result.LowerBound : result.LowerBound;
+                        int upperBound = result.UpperBound;
+
+                        for (int k = lowerBound; k <= upperBound; k++)
                         {
-                            continue;
-                        }
-
-                        var joinStorageValue = pageValues.Get(k);
-                        int outWeight = joinStorageValue.weight * weight;
-                        _insertValues[keyIndex].joinWeight += outWeight;
-
-                        if (_mergeJoinRelation.Type != JoinType.LeftMark)
-                        {
-                            leafIndicesToCopy.Add(k);
-                            foundOffsets.Add(keyIndex);
-                            iterations.Add(msg.Data.Iterations[keyIndex]);
-                            weights.Add(outWeight);
-
-                            if (_mergeJoinRelation.Type == JoinType.Right || _mergeJoinRelation.Type == JoinType.Outer)
+                            if (_postCondition != null && !_postCondition(_columnRowReferences[keyIndex].referenceBatch, _columnRowReferences[keyIndex].RowIndex, pageKeyStorage._data, k))
                             {
-                                pageUpdated = true;
-                                if (joinStorageValue.joinWeight == 0)
+                                continue;
+                            }
+
+                            var joinStorageValue = pageValues.Get(k);
+                            int outWeight = joinStorageValue.weight * weight;
+                            _insertValues[keyIndex].joinWeight += outWeight;
+
+                            if (_mergeJoinRelation.Type != JoinType.LeftMark)
+                            {
+                                leafIndicesToCopy.Add(k);
+                                foundOffsets.Add(keyIndex);
+                                iterations.Add(msg.Data.Iterations[keyIndex]);
+                                weights.Add(outWeight);
+
+                                if (_mergeJoinRelation.Type == JoinType.Right || _mergeJoinRelation.Type == JoinType.Outer)
                                 {
-                                    leafIndicesToCopy.Add(k);
-                                    foundOffsets.Add(ColumnWithOffset.NullValueIndex);
-                                    weights.Add(-joinStorageValue.weight);
-                                    iterations.Add(msg.Data.Iterations[keyIndex]);
+                                    pageUpdated = true;
+                                    if (joinStorageValue.joinWeight == 0)
+                                    {
+                                        leafIndicesToCopy.Add(k);
+                                        foundOffsets.Add(ColumnWithOffset.NullValueIndex);
+                                        weights.Add(-joinStorageValue.weight);
+                                        iterations.Add(msg.Data.Iterations[keyIndex]);
+                                    }
+
+                                    joinStorageValue.joinWeight += outWeight;
+
+                                    if (joinStorageValue.joinWeight == 0)
+                                    {
+                                        leafIndicesToCopy.Add(k);
+                                        foundOffsets.Add(ColumnWithOffset.NullValueIndex);
+                                        weights.Add(joinStorageValue.weight);
+                                        iterations.Add(msg.Data.Iterations[keyIndex]);
+                                    }
+
+                                    pageValues.Update(k, joinStorageValue);
                                 }
-
-                                joinStorageValue.joinWeight += outWeight;
-
-                                if (joinStorageValue.joinWeight == 0)
-                                {
-                                    leafIndicesToCopy.Add(k);
-                                    foundOffsets.Add(ColumnWithOffset.NullValueIndex);
-                                    weights.Add(joinStorageValue.weight);
-                                    iterations.Add(msg.Data.Iterations[keyIndex]);
-                                }
-
-                                pageValues.Update(k, joinStorageValue);
                             }
                         }
                     }
-                }
 
-                if (_mergeJoinRelation.Type != JoinType.LeftMark)
-                {
-                    CopyCollectedIndices(rightColumns, _rightOutputColumns, pageKeyStorage._data, leafIndicesToCopy, targetPositions);
-
-                    // We output when a leaf is done
-                    if (foundOffsets.Count >= MaxRowSize)
+                    if (_mergeJoinRelation.Type != JoinType.LeftMark)
                     {
-                        leafNode.ExitWriteLock();
-                        var outputBatch = BuildOutputBatch(msg, foundOffsets, weights, iterations, null, rightColumns, true);
-                        _eventsCounter.Add(outputBatch.Data.Weights.Count);
-                        yield return outputBatch;
-                        ResetOutputLists(ref foundOffsets, ref weights, ref iterations, null, rightColumns);
-                        leafNode.EnterWriteLock();
+                        CopyCollectedIndices(rightColumns, _rightOutputColumns, pageKeyStorage._data, leafIndicesToCopy, targetPositions);
                     }
                 }
+                finally
+                {
+                    leafNode.ExitWriteLock();
+                }
 
-                leafNode.ExitWriteLock();
+                // We output when a leaf is done
+                if (_mergeJoinRelation.Type != JoinType.LeftMark && foundOffsets.Count >= MaxRowSize)
+                {
+                    var outputBatch = BuildOutputBatch(msg, foundOffsets, weights, iterations, null, rightColumns, true);
+                    if (!_currentBatchPreSorted)
+                    {
+                        _eventsCounter.Add(outputBatch.Data.Weights.Count);
+                    }
+                    yield return outputBatch;
+                    ResetOutputLists(ref foundOffsets, ref weights, ref iterations, null, rightColumns);
+                }
+
                 if (pageUpdated)
                 {
                     var bTree = (BPlusTree<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer>)_rightTree;
@@ -618,7 +835,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                 if (foundOffsets.Count > 0)
                 {
                     var outputBatch = BuildOutputBatch(msg, foundOffsets, weights, iterations, null, rightColumns, true);
-                    _eventsCounter.Add(outputBatch.Data.Weights.Count);
+                    if (!_currentBatchPreSorted)
+                    {
+                        _eventsCounter.Add(outputBatch.Data.Weights.Count);
+                    }
                     yield return outputBatch;
                 }
                 else
@@ -627,6 +847,8 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                     {
                         rightColumns[z].Dispose();
                     }
+                    _rightScratchOwned = false;
+                    rightColumns.Clear();
                     foundOffsets.Dispose();
                     weights.Dispose();
                     iterations.Dispose();
@@ -651,7 +873,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                             if (foundOffsets.Count >= MaxRowSize)
                             {
                                 var outputBatch = BuildOutputBatch(msg, foundOffsets, weights, iterations, null, rightColumns, true);
-                                _eventsCounter.Add(outputBatch.Data.Weights.Count);
+                                if (!_currentBatchPreSorted)
+                                {
+                                    _eventsCounter.Add(outputBatch.Data.Weights.Count);
+                                }
                                 yield return outputBatch;
                                 ResetOutputLists(ref foundOffsets, ref weights, ref iterations, null, rightColumns);
                             }
@@ -662,7 +887,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                 if (foundOffsets.Count > 0)
                 {
                     var outputBatch = BuildOutputBatch(msg, foundOffsets, weights, iterations, null, rightColumns, true);
-                    _eventsCounter.Add(outputBatch.Data.Weights.Count);
+                    if (!_currentBatchPreSorted)
+                    {
+                        _eventsCounter.Add(outputBatch.Data.Weights.Count);
+                    }
                     yield return outputBatch;
                 }
                 else
@@ -671,6 +899,8 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                     {
                         rightColumns[z].Dispose();
                     }
+                    _rightScratchOwned = false;
+                    rightColumns.Clear();
                     foundOffsets.Dispose();
                     weights.Dispose();
                     iterations.Dispose();
@@ -682,12 +912,13 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             // Drop the batch references so the pooled array does not keep old batches alive
             Array.Clear(_columnRowReferences, 0, keyLength);
 
-            _leftDefer.OnBatchApplied(keyLength, _leftInserter.LeafHitCount);
+            EndPrimaryBatch(0, keyLength, _leftInserter.LeafHitCount);
         }
 
         private async IAsyncEnumerable<StreamEventBatch> OnRecieveRight(StreamEventBatch msg, long time)
         {
             Debug.Assert(_leftTree != null);
+            Debug.Assert(_rightTree != null);
             Debug.Assert(_eventsCounter != null);
             Debug.Assert(_rightInserter != null);
             Debug.Assert(_leftSearcher != null);
@@ -701,6 +932,8 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                 yield break;
             }
 
+            BeginPrimaryBatch(1);
+
             List<Column> leftColumns = _leftColumnScratch;
             leftColumns.Clear();
             PrimitiveList<int> foundOffsets = new PrimitiveList<int>(memoryManager, keyLength);
@@ -711,6 +944,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             PrimitiveList<int> targetPositions = _targetPositions ??= new PrimitiveList<int>(memoryManager, keyLength);
             leafIndicesToCopy.Clear();
 
+            _leftScratchOwned = true;
             for (int i = 0; i < _leftOutputColumns.Count; i++)
             {
                 leftColumns.Add(Column.Create(memoryManager));
@@ -721,6 +955,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             rightColumns.Clear();
             if (isLeftMark)
             {
+                _rightScratchOwned = true;
                 for (int i = 0; i < _rightOutputColumns.Count; i++)
                 {
                     rightColumns.Add(Column.Create(memoryManager));
@@ -753,7 +988,9 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                 };
             }
 
-            var sortedIndices = SortBatch(msg.Data.EventBatchData, keyLength, _rightInsertComparer, _rightBatchSorter, _rightSortColumns);
+            var sortedIndices = _currentBatchPreSorted
+                ? PreparePreSorted(keyLength)
+                : SortBatch(msg.Data.EventBatchData, keyLength, _rightInsertComparer, _rightBatchSorter, _rightSortColumns);
 
             await _leftSearcher.Start(_columnRowReferences, keyLength, sortedIndices);
 
@@ -761,124 +998,127 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             while (await _leftSearcher.MoveNextLeaf())
             {
                 var leafNode = _leftSearcher.CurrentLeaf;
-                leafNode.EnterWriteLock();
-                var pageKeyStorage = leafNode.keys;
-                var pageValues = leafNode.values;
                 bool pageUpdated = false;
-
-                var results = _leftSearcher.CurrentResults;
-                for (int r = 0; r < results.Count; r++)
+                leafNode.EnterWriteLock();
+                try
                 {
-                    var result = results[r];
-                    var keyIndex = result.KeyIndex;
-                    int weight = msg.Data.Weights[keyIndex];
+                    var pageKeyStorage = leafNode.keys;
+                    var pageValues = leafNode.values;
 
-                    int lowerBound = result.LowerBound < 0 ? ~result.LowerBound : result.LowerBound;
-                    int upperBound = result.UpperBound;
-
-                    for (int k = lowerBound; k <= upperBound; k++)
+                    var results = _leftSearcher.CurrentResults;
+                    for (int r = 0; r < results.Count; r++)
                     {
-                        if (_postCondition != null && !_postCondition(pageKeyStorage._data, k, _columnRowReferences[keyIndex].referenceBatch, _columnRowReferences[keyIndex].RowIndex))
+                        var result = results[r];
+                        var keyIndex = result.KeyIndex;
+                        int weight = msg.Data.Weights[keyIndex];
+
+                        int lowerBound = result.LowerBound < 0 ? ~result.LowerBound : result.LowerBound;
+                        int upperBound = result.UpperBound;
+
+                        for (int k = lowerBound; k <= upperBound; k++)
                         {
-                            continue;
-                        }
-
-                        var joinStorageValue = pageValues.Get(k);
-                        int outWeight = joinStorageValue.weight * weight;
-                        _insertValues[keyIndex].joinWeight += outWeight;
-
-                        if (isLeftMark)
-                        {
-                            pageUpdated = true;
-                            var oldJoinWeight = joinStorageValue.joinWeight;
-                            var newJoinWeight = oldJoinWeight + outWeight;
-
-                            if (oldJoinWeight == 0 && newJoinWeight != 0)
+                            if (_postCondition != null && !_postCondition(pageKeyStorage._data, k, _columnRowReferences[keyIndex].referenceBatch, _columnRowReferences[keyIndex].RowIndex))
                             {
-                                // Transition 0 -> non-zero: false -> true
-                                // Retract false: -joinStorageValue.weight
-                                leafIndicesToCopy.Add(k);
-                                foundOffsets.Add(keyIndex);
-                                weights.Add(-joinStorageValue.weight);
-                                iterations.Add(msg.Data.Iterations[keyIndex]);
-                                rightColumns[0].Add(BoolValue.False);
-
-                                // Emit true: joinStorageValue.weight
-                                leafIndicesToCopy.Add(k);
-                                foundOffsets.Add(keyIndex);
-                                weights.Add(joinStorageValue.weight);
-                                iterations.Add(msg.Data.Iterations[keyIndex]);
-                                rightColumns[0].Add(BoolValue.True);
-                            }
-                            else if (oldJoinWeight != 0 && newJoinWeight == 0)
-                            {
-                                // Transition non-zero -> 0: true -> false
-                                // Retract true: -joinStorageValue.weight
-                                leafIndicesToCopy.Add(k);
-                                foundOffsets.Add(keyIndex);
-                                weights.Add(-joinStorageValue.weight);
-                                iterations.Add(msg.Data.Iterations[keyIndex]);
-                                rightColumns[0].Add(BoolValue.True);
-
-                                // Emit false: joinStorageValue.weight
-                                leafIndicesToCopy.Add(k);
-                                foundOffsets.Add(keyIndex);
-                                weights.Add(joinStorageValue.weight);
-                                iterations.Add(msg.Data.Iterations[keyIndex]);
-                                rightColumns[0].Add(BoolValue.False);
+                                continue;
                             }
 
-                            joinStorageValue.joinWeight = newJoinWeight;
-                            pageValues.Update(k, joinStorageValue);
-                        }
-                        else
-                        {
-                            leafIndicesToCopy.Add(k);
-                            foundOffsets.Add(keyIndex);
-                            iterations.Add(msg.Data.Iterations[keyIndex]);
-                            weights.Add(outWeight);
+                            var joinStorageValue = pageValues.Get(k);
+                            int outWeight = joinStorageValue.weight * weight;
+                            _insertValues[keyIndex].joinWeight += outWeight;
 
-                            if (_mergeJoinRelation.Type == JoinType.Left || _mergeJoinRelation.Type == JoinType.Outer)
+                            if (isLeftMark)
                             {
                                 pageUpdated = true;
-                                if (joinStorageValue.joinWeight == 0)
+                                var oldJoinWeight = joinStorageValue.joinWeight;
+                                var newJoinWeight = oldJoinWeight + outWeight;
+
+                                if (oldJoinWeight == 0 && newJoinWeight != 0)
                                 {
+                                    // Transition 0 -> non-zero: false -> true
                                     leafIndicesToCopy.Add(k);
-                                    foundOffsets.Add(ColumnWithOffset.NullValueIndex);
+                                    foundOffsets.Add(keyIndex);
                                     weights.Add(-joinStorageValue.weight);
                                     iterations.Add(msg.Data.Iterations[keyIndex]);
-                                }
+                                    rightColumns[0].Add(BoolValue.False);
 
-                                joinStorageValue.joinWeight += outWeight;
-
-                                if (joinStorageValue.joinWeight == 0)
-                                {
                                     leafIndicesToCopy.Add(k);
-                                    foundOffsets.Add(ColumnWithOffset.NullValueIndex);
+                                    foundOffsets.Add(keyIndex);
                                     weights.Add(joinStorageValue.weight);
                                     iterations.Add(msg.Data.Iterations[keyIndex]);
+                                    rightColumns[0].Add(BoolValue.True);
+                                }
+                                else if (oldJoinWeight != 0 && newJoinWeight == 0)
+                                {
+                                    // Transition non-zero -> 0: true -> false
+                                    leafIndicesToCopy.Add(k);
+                                    foundOffsets.Add(keyIndex);
+                                    weights.Add(-joinStorageValue.weight);
+                                    iterations.Add(msg.Data.Iterations[keyIndex]);
+                                    rightColumns[0].Add(BoolValue.True);
+
+                                    leafIndicesToCopy.Add(k);
+                                    foundOffsets.Add(keyIndex);
+                                    weights.Add(joinStorageValue.weight);
+                                    iterations.Add(msg.Data.Iterations[keyIndex]);
+                                    rightColumns[0].Add(BoolValue.False);
                                 }
 
+                                joinStorageValue.joinWeight = newJoinWeight;
                                 pageValues.Update(k, joinStorageValue);
+                            }
+                            else
+                            {
+                                leafIndicesToCopy.Add(k);
+                                foundOffsets.Add(keyIndex);
+                                iterations.Add(msg.Data.Iterations[keyIndex]);
+                                weights.Add(outWeight);
+
+                                if (_mergeJoinRelation.Type == JoinType.Left || _mergeJoinRelation.Type == JoinType.Outer)
+                                {
+                                    pageUpdated = true;
+                                    if (joinStorageValue.joinWeight == 0)
+                                    {
+                                        leafIndicesToCopy.Add(k);
+                                        foundOffsets.Add(ColumnWithOffset.NullValueIndex);
+                                        weights.Add(-joinStorageValue.weight);
+                                        iterations.Add(msg.Data.Iterations[keyIndex]);
+                                    }
+
+                                    joinStorageValue.joinWeight += outWeight;
+
+                                    if (joinStorageValue.joinWeight == 0)
+                                    {
+                                        leafIndicesToCopy.Add(k);
+                                        foundOffsets.Add(ColumnWithOffset.NullValueIndex);
+                                        weights.Add(joinStorageValue.weight);
+                                        iterations.Add(msg.Data.Iterations[keyIndex]);
+                                    }
+
+                                    pageValues.Update(k, joinStorageValue);
+                                }
                             }
                         }
                     }
-                }
 
-                CopyCollectedIndices(leftColumns, _leftOutputColumns, pageKeyStorage._data, leafIndicesToCopy, targetPositions);
+                    CopyCollectedIndices(leftColumns, _leftOutputColumns, pageKeyStorage._data, leafIndicesToCopy, targetPositions);
+                }
+                finally
+                {
+                    leafNode.ExitWriteLock();
+                }
 
                 // We output when a leaf is done, matching OnRecieveLeft
                 if (foundOffsets.Count >= MaxRowSize)
                 {
-                    leafNode.ExitWriteLock();
                     var outputBatch = BuildOutputBatch(msg, foundOffsets, weights, iterations, leftColumns, isLeftMark ? rightColumns : null, false);
-                    _eventsCounter.Add(outputBatch.Data.Weights.Count);
+                    if (!_currentBatchPreSorted)
+                    {
+                        _eventsCounter.Add(outputBatch.Data.Weights.Count);
+                    }
                     yield return outputBatch;
                     ResetOutputLists(ref foundOffsets, ref weights, ref iterations, leftColumns, isLeftMark ? rightColumns : null);
-                    leafNode.EnterWriteLock();
                 }
 
-                leafNode.ExitWriteLock();
                 if (pageUpdated)
                 {
                     var bTree = (BPlusTree<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer>)_leftTree;
@@ -907,7 +1147,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                         if (foundOffsets.Count >= MaxRowSize)
                         {
                             var outputBatch = BuildOutputBatch(msg, foundOffsets, weights, iterations, leftColumns, null, false);
-                            _eventsCounter.Add(outputBatch.Data.Weights.Count);
+                            if (!_currentBatchPreSorted)
+                            {
+                                _eventsCounter.Add(outputBatch.Data.Weights.Count);
+                            }
                             yield return outputBatch;
                             ResetOutputLists(ref foundOffsets, ref weights, ref iterations, leftColumns, null);
                         }
@@ -918,7 +1161,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             if (foundOffsets.Count > 0)
             {
                 var outputBatch = BuildOutputBatch(msg, foundOffsets, weights, iterations, leftColumns, isLeftMark ? rightColumns : null, false);
-                _eventsCounter.Add(outputBatch.Data.Weights.Count);
+                if (!_currentBatchPreSorted)
+                {
+                    _eventsCounter.Add(outputBatch.Data.Weights.Count);
+                }
                 yield return outputBatch;
             }
             else
@@ -927,12 +1173,16 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                 {
                     leftColumns[z].Dispose();
                 }
+                _leftScratchOwned = false;
+                leftColumns.Clear();
                 if (isLeftMark)
                 {
                     for (int z = 0; z < rightColumns.Count; z++)
                     {
                         rightColumns[z].Dispose();
                     }
+                    _rightScratchOwned = false;
+                    rightColumns.Clear();
                 }
                 foundOffsets.Dispose();
                 weights.Dispose();
@@ -944,7 +1194,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             // Drop the batch references so the pooled array does not keep old batches alive
             Array.Clear(_columnRowReferences, 0, keyLength);
 
-            _rightDefer.OnBatchApplied(keyLength, _rightInserter.LeafHitCount);
+            EndPrimaryBatch(1, keyLength, _rightInserter.LeafHitCount);
         }
 
         private StreamEventBatch BuildOutputBatch(StreamEventBatch msg, PrimitiveList<int> foundOffsets, PrimitiveList<int> weights, PrimitiveList<uint> iterations, List<Column>? leftColumns, List<Column>? rightColumns, bool isLeft)
@@ -1002,6 +1252,18 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                 foundOffsets.Dispose();
             }
             var batch = new StreamEventBatch(new EventBatchWeighted(weights, iterations, new EventBatchData(outputColumns)));
+            if (isLeft)
+            {
+                _rightScratchOwned = false;
+            }
+            else
+            {
+                _leftScratchOwned = false;
+                if (_mergeJoinRelation.Type == JoinType.LeftMark)
+                {
+                    _rightScratchOwned = false;
+                }
+            }
 
 #if DEBUG_WRITE
             allOutput!.WriteLine("Start batch");
@@ -1026,16 +1288,22 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
 
             if (leftColumns != null)
             {
-                for (int l = 0; l < leftColumns.Count; l++)
+                int count = leftColumns.Count;
+                leftColumns.Clear();
+                _leftScratchOwned = true;
+                for (int l = 0; l < count; l++)
                 {
-                    leftColumns[l] = Column.Create(memoryManager);
+                    leftColumns.Add(Column.Create(memoryManager));
                 }
             }
             if (rightColumns != null)
             {
-                for (int l = 0; l < rightColumns.Count; l++)
+                int count = rightColumns.Count;
+                rightColumns.Clear();
+                _rightScratchOwned = true;
+                for (int l = 0; l < count; l++)
                 {
-                    rightColumns[l] = Column.Create(memoryManager);
+                    rightColumns.Add(Column.Create(memoryManager));
                 }
             }
         }
@@ -1070,6 +1338,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             {
                 _eventsProcessed = Metrics.CreateCounter<long>("events_processed");
             }
+
+            // Release previous-generation drainers, searchers, and scratch before recreating per-generation resources
+            await _stagedCoordinator.InitializeOrRestore(stateManagerClient, MemoryAllocator, Metrics);
+            ReleaseNativeScratch();
 
             _leftTree = await stateManagerClient.GetOrCreateTree("left",
                 new BPlusTreeOptions<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer>()
@@ -1116,6 +1388,24 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             var indirectSpan = _sortedIndicesBuffer.AsSpan(0, keyLength);
             var tagsSpan = _duplicatesTagBuffer.AsSpan(0, keyLength);
             batchSorter.SortDataWithTags(sortColumns, ref indirectSpan, ref tagsSpan);
+            return _sortedIndicesBuffer;
+        }
+
+        private int[] PreparePreSorted(int keyLength)
+        {
+            if (keyLength > _sortedIndicesBuffer.Length)
+            {
+                _sortedIndicesBuffer = new int[Math.Max(keyLength, _sortedIndicesBuffer.Length * 2)];
+            }
+            if (keyLength > _duplicatesTagBuffer.Length)
+            {
+                _duplicatesTagBuffer = new int[Math.Max(keyLength, _duplicatesTagBuffer.Length * 2)];
+            }
+            for (int i = 0; i < keyLength; i++)
+            {
+                _sortedIndicesBuffer[i] = i;
+                _duplicatesTagBuffer[i] = i;
+            }
             return _sortedIndicesBuffer;
         }
     }

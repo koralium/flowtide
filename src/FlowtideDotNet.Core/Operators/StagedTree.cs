@@ -12,6 +12,7 @@
 
 using FlowtideDotNet.Core.ColumnStore;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
+using FlowtideDotNet.Core.Operators.Join.MultiJoin;
 using FlowtideDotNet.Storage.DataStructures;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.StateManager;
@@ -19,15 +20,16 @@ using FlowtideDotNet.Storage.Tree;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
 
-namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
+namespace FlowtideDotNet.Core.Operators
 {
     /// <summary>
-    /// Double-buffered ephemeral B+ trees that sort scattered input batches off the main tree.
+    /// Double-buffered ephemeral B+ trees that sort scattered input batches off an operator's main tree.
     /// </summary>
-    internal sealed class MultiJoinStagedTree
+    internal sealed class StagedTree
     {
-        private readonly MultiJoinInput _plan;
-        private readonly int _index;
+        private readonly List<int> _keyOrder;
+        private readonly int _columnCount;
+        private readonly string _namePrefix;
         private IStateManagerClient? _client;
         private readonly MultiJoinTreeWriter?[] _trees = new MultiJoinTreeWriter?[2];
         private int _active;
@@ -48,6 +50,8 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
 
         public long ActiveBytes => _activeBytes;
 
+        public int ColumnCount => _columnCount;
+
         public int DrainingIndex => _drainingIndex;
 
         public long DrainingRows => Volatile.Read(ref _drainingRows);
@@ -62,16 +66,30 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
 
         public bool IsDraining => DrainTask != null;
 
-        public MultiJoinStagedTree(MultiJoinInput plan, int index)
+        public StagedTree(List<int> keyOrder, int columnCount, string namePrefix)
         {
-            _plan = plan;
-            _index = index;
+            _keyOrder = keyOrder;
+            _columnCount = columnCount;
+            _namePrefix = namePrefix;
         }
 
-        public void Initialize(IStateManagerClient client)
+        public async ValueTask InitializeAsync(IStateManagerClient client, IMemoryAllocator allocator)
         {
             ResetInMemory();
             _client = client;
+            // Clear surviving ephemeral trees from a previous generation even if Tier-3 does not re-escalate
+            string name0 = $"{_namePrefix}_0";
+            string name1 = $"{_namePrefix}_1";
+            if (client.StateExists(name0))
+            {
+                var first = await MultiJoinInputState.CreateWriter(client, name0, _keyOrder, _columnCount, allocator, ephemeral: true);
+                await first.Tree.Clear();
+            }
+            if (client.StateExists(name1))
+            {
+                var second = await MultiJoinInputState.CreateWriter(client, name1, _keyOrder, _columnCount, allocator, ephemeral: true);
+                await second.Tree.Clear();
+            }
         }
 
         /// <summary>
@@ -125,14 +143,43 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             {
                 return;
             }
-            var client = _client ?? throw new InvalidOperationException("MultiJoinStagedTree used before Initialize.");
-            var first = await MultiJoinInputState.CreateWriter(client, $"stg{_index}_0", _plan.PrimaryOrder, _plan.ColumnCount, allocator, ephemeral: true);
-            var second = await MultiJoinInputState.CreateWriter(client, $"stg{_index}_1", _plan.PrimaryOrder, _plan.ColumnCount, allocator, ephemeral: true);
+            var client = _client ?? throw new InvalidOperationException("StagedTree used before Initialize.");
+            var first = await MultiJoinInputState.CreateWriter(client, $"{_namePrefix}_0", _keyOrder, _columnCount, allocator, ephemeral: true);
+            var second = await MultiJoinInputState.CreateWriter(client, $"{_namePrefix}_1", _keyOrder, _columnCount, allocator, ephemeral: true);
             // Ephemeral clients survive across rollback/restore under the same name, start empty
             await first.Tree.Clear();
             await second.Tree.Clear();
             _trees[0] = first;
             _trees[1] = second;
+        }
+
+        private static long GetCopiedBatchByteSize(EventBatchData batch, int count)
+        {
+            if (count <= 0)
+            {
+                return 0;
+            }
+            long size = 0;
+            var columns = batch.Columns;
+            for (int c = 0; c < columns.Count; c++)
+            {
+                var col = columns[c];
+                if (col is ColumnWithOffset view)
+                {
+                    var innerType = view.InnerColumn.Type;
+                    long innerBytes = innerType != ArrowTypeId.Null &&
+                        innerType != ArrowTypeId.Boolean &&
+                        ColumnWithOffset.IsFixedWidthType(innerType)
+                        ? view.InnerColumn.GetByteSize()
+                        : 0;
+                    size += view.GetSelectedByteSize(count, innerBytes);
+                }
+                else
+                {
+                    size += col.GetByteSize();
+                }
+            }
+            return size;
         }
 
         /// <summary>
@@ -142,7 +189,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         {
             await EnsureTrees(allocator);
             var writer = _trees[_active]!;
-            int batchBytes = batch.GetByteSize() + count * sizeof(int);
+            long batchBytes = GetCopiedBatchByteSize(batch, count) + (long)count * sizeof(int);
             try
             {
                 writer.Prepare(batch, count);
@@ -154,7 +201,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                     writer.Sorted,
                     writer.Tags,
                     new MultiJoinSecondaryMutator(writer.ColumnCount),
-                    batchBytes);
+                    (int)Math.Min(batchBytes, int.MaxValue));
             }
             finally
             {

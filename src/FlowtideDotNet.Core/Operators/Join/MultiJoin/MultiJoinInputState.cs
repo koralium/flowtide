@@ -920,7 +920,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
     {
         public MultiJoinInput Plan { get; }
         public DeferredInsertBuffer Defer { get; } = new DeferredInsertBuffer();
-        public MultiJoinStagedTree Staged { get; }
+        public StagedTree Staged { get; }
 
         private readonly int _index;
         private MultiJoinTreeWriter? _primary;
@@ -943,7 +943,9 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         {
             Plan = plan;
             _index = index;
-            Staged = new MultiJoinStagedTree(plan, index);
+            Staged = plan != null
+                ? new StagedTree(plan.PrimaryOrder, plan.ColumnCount, $"stg{index}")
+                : new StagedTree(new List<int>(), 0, $"stg{index}");
         }
 
         internal static async Task<MultiJoinTreeWriter> CreateWriter(IStateManagerClient client, string name, List<int> order, int columnCount, IMemoryAllocator allocator, bool ephemeral = false, bool orderIsUnique = false)
@@ -975,7 +977,6 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         public async Task Initialize(IStateManagerClient client, IMemoryAllocator allocator)
         {
             ReleaseScratch();
-            Staged.Initialize(client);
             _primary = await CreateWriter(client, $"p{_index}", Plan.PrimaryOrder, Plan.ColumnCount, allocator);
 
             _secondaries = new MultiJoinSecondaryIndex[Plan.SecondaryLayouts.Count];
@@ -1107,7 +1108,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         /// <summary>
         /// Applies a batch to the stored rows and then to the secondary indexes.
         /// </summary>
-        public async ValueTask Insert(EventBatchData batch, PrimitiveList<int> weights, int count, IMemoryAllocator allocator, TaskScheduler? scheduler = null, bool preSorted = false, bool updateDeferSignal = true)
+        public async ValueTask Insert(EventBatchData batch, PrimitiveList<int> weights, int count, IMemoryAllocator allocator, TaskScheduler? scheduler = null, bool preSorted = false, bool updateDeferSignal = true, bool stagedEnabled = true)
         {
             var primary = _primary!;
             if (_changes.Length < count)
@@ -1118,8 +1119,9 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
             Array.Clear(_changes, 0, count);
 
-            bool wasBuffering = updateDeferSignal && Defer.Buffering;
-            bool hitByteCeiling = updateDeferSignal && Staged.NextFlushHitByteCeiling;
+            bool trackEscalation = updateDeferSignal && stagedEnabled;
+            bool wasBuffering = trackEscalation && Defer.Buffering;
+            bool hitByteCeiling = trackEscalation && Staged.NextFlushHitByteCeiling;
             if (hitByteCeiling)
             {
                 Staged.NextFlushHitByteCeiling = false;
