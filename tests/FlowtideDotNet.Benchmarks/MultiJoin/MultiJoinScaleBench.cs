@@ -23,6 +23,7 @@ using FlowtideDotNet.Core.Lineage;
 using FlowtideDotNet.Core.Operators.Aggregate.Bulk;
 using FlowtideDotNet.Core.Operators.Join.MergeJoin;
 using FlowtideDotNet.Core.Operators.Join.MultiJoin;
+using FlowtideDotNet.Core.Operators.Window.Bulk;
 using FlowtideDotNet.Core.Operators.Read;
 using FlowtideDotNet.Core.Operators.Write;
 using FlowtideDotNet.Core.Optimizer;
@@ -58,7 +59,7 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
             "Usage: --multi-join-scale " +
             "[--rows 5000000] [--accounts 100000] [--dim2 20000] " +
             "[--cache-pages 15000] [--payload-bytes 180] [--batch-size 4096] " +
-            "[--window 250000] [--shape chain|star|merge|agg|agg-minmax] [--lookup-updates 5000] " +
+            "[--window 250000] [--shape chain|star|merge|agg|agg-minmax|win|win-desc] [--lookup-updates 5000] " +
             "[--checkpoint-every 0] [--staged on|off] [--staged-mb 0] [--min-swap-mb 32] [--drain-pages 32] [--state-dir path] [--memory-state] [--seed 42]";
 
         private sealed class Options
@@ -128,9 +129,9 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                             break;
                         case "--shape":
                             opt.Shape = val.ToLowerInvariant();
-                            if (opt.Shape != "chain" && opt.Shape != "star" && opt.Shape != "merge" && opt.Shape != "agg" && opt.Shape != "agg-minmax")
+                            if (opt.Shape != "chain" && opt.Shape != "star" && opt.Shape != "merge" && opt.Shape != "agg" && opt.Shape != "agg-minmax" && opt.Shape != "win" && opt.Shape != "win-desc")
                             {
-                                throw new ArgumentException($"Unknown shape '{val}', expected 'chain', 'star', 'merge', 'agg', or 'agg-minmax'.");
+                                throw new ArgumentException($"Unknown shape '{val}', expected 'chain', 'star', 'merge', 'agg', 'agg-minmax', 'win', or 'win-desc'.");
                             }
                             break;
                         case "--lookup-updates":
@@ -479,7 +480,7 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
             public void OnSinkWatermark(Watermark watermark)
             {
                 long txWm = GetWatermarkValue(watermark, "transactions");
-                if (_options.Shape == "agg" || _options.Shape == "agg-minmax")
+                if (_options.Shape == "agg" || _options.Shape == "agg-minmax" || _options.Shape == "win" || _options.Shape == "win-desc")
                 {
                     if (txWm >= 1)
                     {
@@ -972,6 +973,10 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
             long prevAggMinSwap = BulkAggregateOperator.StagedTreeMinSwapBytes;
             long prevAggMaxBytes = BulkAggregateOperator.StagedTreeMaxBytes;
             int prevAggDrainPages = BulkAggregateOperator.StagedTreeDrainPages;
+            bool prevWinBuffering = BulkWindowOperator.StagedTreeBuffering;
+            long prevWinMinSwap = BulkWindowOperator.StagedTreeMinSwapBytes;
+            long prevWinMaxBytes = BulkWindowOperator.StagedTreeMaxBytes;
+            int prevWinDrainPages = BulkWindowOperator.StagedTreeDrainPages;
 
             string stagedDesc = !options.Staged
                 ? "off"
@@ -1000,6 +1005,10 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                 BulkAggregateOperator.StagedTreeMinSwapBytes = (long)options.MinSwapMb * 1024L * 1024L;
                 BulkAggregateOperator.StagedTreeMaxBytes = (long)options.StagedMb * 1024L * 1024L;
                 BulkAggregateOperator.StagedTreeDrainPages = options.DrainPages;
+                BulkWindowOperator.StagedTreeBuffering = options.Staged;
+                BulkWindowOperator.StagedTreeMinSwapBytes = (long)options.MinSwapMb * 1024L * 1024L;
+                BulkWindowOperator.StagedTreeMaxBytes = (long)options.StagedMb * 1024L * 1024L;
+                BulkWindowOperator.StagedTreeDrainPages = options.DrainPages;
 
                 var plan = BuildPlan(options);
                 using var metrics = new MetricsTracker(streamName);
@@ -1039,7 +1048,9 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                 {
                     var graph = stream.GetDiagnosticsGraph();
                     bool isAggShape = options.Shape == "agg" || options.Shape == "agg-minmax";
-                    string expectedOp = isAggShape ? "Aggregation" : options.Shape == "merge" ? "Merge Join Bulk" : "Multi Join";
+                    bool isWinShape = options.Shape == "win" || options.Shape == "win-desc";
+                    bool isSingleInputShape = isAggShape || isWinShape;
+                    string expectedOp = isAggShape ? "Aggregation" : isWinShape ? "BulkWindowOperator" : options.Shape == "merge" ? "Merge Join Bulk" : "Multi Join";
                     bool hasExpectedOp = graph.Nodes.Values.Any(n => n.DisplayName == expectedOp);
                     Console.WriteLine("Operators: " + string.Join(", ", graph.Nodes.Values.Select(n => n.DisplayName)));
                     if (!hasExpectedOp)
@@ -1063,23 +1074,23 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                     var loadEndSnap = metrics.Snapshot(control.LoadSinkRows);
                     double loadSec = Stopwatch.GetElapsedTime(loadStartTs).TotalSeconds;
 
-                    if (isAggShape)
+                    if (isAggShape || options.Shape == "win-desc")
                     {
                         if (control.LoadSinkRows <= 0 || control.LoadSinkRows > options.Accounts)
                         {
-                            throw new InvalidOperationException($"Expected 1..{options.Accounts:N0} aggregated groups in Phase 1, got {control.LoadSinkRows:N0}.");
+                            throw new InvalidOperationException($"Expected 1..{options.Accounts:N0} output rows in Phase 1, got {control.LoadSinkRows:N0}.");
                         }
                     }
                     else if (control.LoadSinkRows != options.Rows)
                     {
-                        throw new InvalidOperationException($"Expected {options.Rows:N0} joined rows in Phase 1, got {control.LoadSinkRows:N0}.");
+                        throw new InvalidOperationException($"Expected {options.Rows:N0} output rows in Phase 1, got {control.LoadSinkRows:N0}.");
                     }
                     using var proc = Process.GetCurrentProcess();
                     Console.WriteLine(new string('-', 132));
                     long totalHits = loadEndSnap.CacheHits - startSnap.CacheHits;
                     long totalMiss = loadEndSnap.CacheMisses - startSnap.CacheMisses;
                     double totalHitPct = (totalHits + totalMiss) > 0 ? 100.0 * totalHits / (totalHits + totalMiss) : 100.0;
-                    long throughputRows = isAggShape ? options.Rows : control.LoadSinkRows;
+                    long throughputRows = isSingleInputShape ? options.Rows : control.LoadSinkRows;
                     Console.WriteLine(string.Format(
                         CultureInfo.InvariantCulture,
                         "Phase 1 (Load)   : {0:N0} rows (out={13:N0}) in {1:F2}s ({2:N0} rows/s) | ins={3:F0}ms ({4:N0} calls) stgIns={11:F0}ms ({12:N0} swaps) lkp={5:F0}ms tmpR={6:F0}ms tmpW={7:F0}ms | hit={8:F1}% misses={9:N0} | peakRSS={10:F0} MB",
@@ -1112,7 +1123,7 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                             ratio));
                     }
 
-                    if (!isAggShape && options.LookupUpdates > 0)
+                    if (!isSingleInputShape && options.LookupUpdates > 0)
                     {
                         var lkpStartSnap = metrics.Snapshot(0);
                         long lkpStartTs = Stopwatch.GetTimestamp();
@@ -1160,6 +1171,10 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                 BulkAggregateOperator.StagedTreeMinSwapBytes = prevAggMinSwap;
                 BulkAggregateOperator.StagedTreeMaxBytes = prevAggMaxBytes;
                 BulkAggregateOperator.StagedTreeDrainPages = prevAggDrainPages;
+                BulkWindowOperator.StagedTreeBuffering = prevWinBuffering;
+                BulkWindowOperator.StagedTreeMinSwapBytes = prevWinMinSwap;
+                BulkWindowOperator.StagedTreeMaxBytes = prevWinMaxBytes;
+                BulkWindowOperator.StagedTreeDrainPages = prevWinDrainPages;
                 if (Directory.Exists(runDir))
                 {
                     try
@@ -1264,6 +1279,37 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                         SELECT t.account_id, COUNT(*), SUM(t.amount)
                         FROM transactions t
                         GROUP BY t.account_id");
+                }
+            }
+            else if (options.Shape == "win" || options.Shape == "win-desc")
+            {
+                builder.AddTableDefinition("transactions", new NamedStruct()
+                {
+                    Names = new List<string>() { "tx_id", "tx_date", "account_id", "amount", "payload" },
+                    Struct = new Struct()
+                    {
+                        Types = new List<SubstraitBaseType>()
+                        {
+                            new Int64Type(), new Int64Type(), new Int64Type(), new Int64Type(), new StringType()
+                        }
+                    }
+                });
+                if (options.Shape == "win-desc")
+                {
+                    builder.Sql(@"
+                        INSERT INTO output
+                        SELECT t.account_id, t.tx_id, t.amount
+                        FROM transactions t
+                        WHERE ROW_NUMBER() OVER (PARTITION BY t.account_id ORDER BY t.tx_id DESC) = 1");
+                }
+                else
+                {
+                    builder.Sql(@"
+                        INSERT INTO output
+                        SELECT t.account_id, t.tx_id,
+                               ROW_NUMBER() OVER (PARTITION BY t.account_id ORDER BY t.tx_id) AS rn,
+                               SUM(t.amount) OVER (PARTITION BY t.account_id ORDER BY t.tx_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_sum
+                        FROM transactions t");
                 }
             }
             else if (options.Shape == "merge")

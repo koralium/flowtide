@@ -167,6 +167,34 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
             _pendingSourceBatch = null;
         }
 
+        public void DiscardPending()
+        {
+            _pendingOffsets.Clear();
+            _pendingSourceBatch = null;
+            bool hasBufferedColumns = _weights.Count > 0;
+            if (!hasBufferedColumns)
+            {
+                for (int i = 0; i < _columns.Length; i++)
+                {
+                    if (_columns[i].Count > 0)
+                    {
+                        hasBufferedColumns = true;
+                        break;
+                    }
+                }
+            }
+            if (hasBufferedColumns)
+            {
+                for (int i = 0; i < _columns.Length; i++)
+                {
+                    _columns[i].Dispose();
+                }
+                _columns = CreateColumns();
+                _weights.Clear();
+                _iterations.Clear();
+            }
+        }
+
         public void Dispose()
         {
             // Only the batch under construction, GetCurrentBatch hands ownership downstream
