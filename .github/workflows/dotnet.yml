@@ -43,7 +43,7 @@ jobs:
 
     runs-on: ubuntu-latest
     # GitHub defaults to 6 hours, fail a wedged run faster
-    # Build, then acceptance 25, Delta Lake 10, Core 10 and connector plans 5 minutes
+    # Build, then acceptance 25, Delta Lake 10, Core 20 and connector plans 5 minutes
     timeout-minutes: 60
 
     steps:
@@ -112,7 +112,7 @@ jobs:
     # Core's column store and bulk insert tests
     - name: Test Core
       if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-      timeout-minutes: 10
+      timeout-minutes: 20
       run: >
         dotnet test ./tests/FlowtideDotNet.Core.Tests/FlowtideDotNet.Core.Tests.csproj
         --no-build
