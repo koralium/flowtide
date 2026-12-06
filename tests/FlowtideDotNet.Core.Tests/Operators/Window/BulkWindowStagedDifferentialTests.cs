@@ -98,7 +98,10 @@ namespace FlowtideDotNet.Core.Tests.Operators.Window
                     Directory.Delete(_directory, true);
                 }
             }
-            catch
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
             {
             }
         }
@@ -323,21 +326,16 @@ namespace FlowtideDotNet.Core.Tests.Operators.Window
             for (int c = 0; c < data.Columns.Count; c++)
             {
                 data.Columns[c].GetValueAt(rowIndex, container, default);
-                if (container.IsNull)
-                {
-                    parts[c] = "N";
-                }
-                else
-                {
-                    parts[c] = container.Type switch
+                parts[c] = container.IsNull
+                    ? "N"
+                    : container.Type switch
                     {
                         ArrowTypeId.Int64 => "I:" + container.AsLong.ToString(CultureInfo.InvariantCulture),
                         ArrowTypeId.Double => "D:" + FormatExactDouble(container.AsDouble),
                         ArrowTypeId.String => FormatLengthPrefixed("S", container.AsString.ToString()),
                         ArrowTypeId.Timestamp => $"T:{container.AsTimestamp.ticks}:{container.AsTimestamp.offset}",
-                        _ => FormatLengthPrefixed("O:" + (int)container.Type, container.ToString() ?? string.Empty)
+                        _ => throw new NotSupportedException($"Unsupported column type {container.Type}")
                     };
-                }
             }
             return string.Join(";", parts);
         }
@@ -485,7 +483,7 @@ namespace FlowtideDotNet.Core.Tests.Operators.Window
                             object? o0 = ord == 0
                                 ? null
                                 : useTimestampOrder
-                                    ? new TimestampTzValue(baseTime.AddSeconds(ord * 15))
+                                    ? new TimestampTzValue(baseTime.AddSeconds(ord * 15d))
                                     : (long)ord;
                             object val = useFloatingPointValues
                                 ? (rng.Next(-200, 400) / 8.0) + (rng.Next(0, 1000) * 1e-9)
