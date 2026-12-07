@@ -25,6 +25,7 @@ using FlowtideDotNet.Substrait.Expressions;
 using FlowtideDotNet.Substrait.Relations;
 using System.Collections.Immutable;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks.Dataflow;
 
 namespace FlowtideDotNet.Core.Operators.Write.Column
@@ -80,11 +81,191 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
         private bool m_hasDeferredWatermark;
         private bool m_hasRowsSinceWatermark;
 
+        internal const string DisableStagedTreeSwitchName = "FlowtideDotNet.DisableColumnGroupedWriteStagedTree";
+
+        internal static readonly StagedTreeDefaults StagedDefaults = new StagedTreeDefaults(DisableStagedTreeSwitchName);
+
+        internal static bool StagedTreeBuffering
+        {
+            get => StagedDefaults.Buffering;
+            set => StagedDefaults.Buffering = value;
+        }
+
+        internal static long StagedTreeMaxBytes
+        {
+            get => StagedDefaults.MaxBytes;
+            set => StagedDefaults.MaxBytes = value;
+        }
+
+        internal static long StagedTreeMinSwapBytes
+        {
+            get => StagedDefaults.MinSwapBytes;
+            set => StagedDefaults.MinSwapBytes = value;
+        }
+
+        internal static int StagedTreeDrainPages
+        {
+            get => StagedDefaults.DrainPages;
+            set => StagedDefaults.DrainPages = value;
+        }
+
+        private readonly TaskScheduler _stagedTaskScheduler;
+        private StagedTreeCoordinator? _stagedCoordinator;
+        private int _stagedCoordinatorColumnCount;
+        private List<int>? _stagedCoordinatorKeyColumns;
+        private bool _stagedCoordinatorSupported;
+        private bool _currentBatchPreSorted;
+        private long _preSortedSkipCount;
+        private bool _stagingFaulted;
+        private bool _primaryTrackWasBuffering;
+        private bool _primaryTrackHitByteCeiling;
+        private long _primaryTrackMissesBefore;
+
+        private bool? _stagedTreeBufferingOverride;
+        private bool? _stageEveryBatchOverride;
+        private bool? _deferEveryBatchOverride;
+        private long? _stagedTreeMaxBytesOverride;
+        private long? _stagedTreeMinSwapBytesOverride;
+        private int? _stagedTreeDrainPagesOverride;
+        private Action? _waitDrainChannelHookForTests;
+        private Action<int>? _stagedDrainChunkHookForTests;
+
+        internal bool? StagedTreeBufferingOverride
+        {
+            get => _stagedTreeBufferingOverride;
+            set
+            {
+                _stagedTreeBufferingOverride = value;
+                if (_stagedCoordinator != null)
+                {
+                    _stagedCoordinator.StagedTreeBufferingOverride = value;
+                }
+            }
+        }
+
+        internal bool StageEveryBatchForTests
+        {
+            get => _stageEveryBatchOverride ?? false;
+            set
+            {
+                _stageEveryBatchOverride = value;
+                if (_stagedCoordinator != null)
+                {
+                    _stagedCoordinator.StageEveryBatchOverride = value;
+                }
+            }
+        }
+
+        internal bool DeferEveryBatchForTests
+        {
+            get => _deferEveryBatchOverride ?? false;
+            set
+            {
+                _deferEveryBatchOverride = value;
+                if (_stagedCoordinator != null)
+                {
+                    _stagedCoordinator.DeferEveryBatchOverride = value;
+                }
+            }
+        }
+
+        internal long? StagedTreeMaxBytesOverride
+        {
+            get => _stagedTreeMaxBytesOverride;
+            set
+            {
+                _stagedTreeMaxBytesOverride = value;
+                if (_stagedCoordinator != null)
+                {
+                    _stagedCoordinator.StagedTreeMaxBytesOverride = value;
+                }
+            }
+        }
+
+        internal long? StagedTreeMinSwapBytesOverride
+        {
+            get => _stagedTreeMinSwapBytesOverride;
+            set
+            {
+                _stagedTreeMinSwapBytesOverride = value;
+                if (_stagedCoordinator != null)
+                {
+                    _stagedCoordinator.StagedTreeMinSwapBytesOverride = value;
+                }
+            }
+        }
+
+        internal int? StagedTreeDrainPagesOverride
+        {
+            get => _stagedTreeDrainPagesOverride;
+            set
+            {
+                _stagedTreeDrainPagesOverride = value;
+                if (_stagedCoordinator != null)
+                {
+                    _stagedCoordinator.StagedTreeDrainPagesOverride = value;
+                }
+            }
+        }
+
+        internal StagedTreeDefaults CoordinatorDefaultsForTests => _stagedCoordinator?.Defaults ?? StagedDefaults;
+
+        internal bool IsStagedSupportedForTests => _stagedCoordinatorSupported;
+
+        internal long PreSortedSkipCountForTests => Volatile.Read(ref _preSortedSkipCount);
+
+        internal long StagedSwapsCount => _stagedCoordinator?.StagedSwapsCount ?? 0;
+
+        internal long FinishStagedDrainEntriesForTests => _stagedCoordinator?.FinishStagedDrainEntriesForTests ?? 0;
+
+        internal bool IsAbortedForTests => _stagingFaulted || (_stagedCoordinator?.IsAbortedForTests ?? false);
+
+        internal bool IsBufferingForTests => _stagedCoordinator?.IsBuffering(0) ?? false;
+
+        internal bool IsStagedActiveForTests => _stagedCoordinator?.IsStagedActive(0) ?? false;
+
+        internal bool ShouldEscalateForTests => _stagedCoordinator?.ShouldEscalate(0) ?? false;
+
+        internal bool IsStagedDrainingForTests => _stagedCoordinator?.IsStagedDraining(0) ?? false;
+
+        internal bool HasDeferredRows => _stagedCoordinator?.HasDeferredRows ?? false;
+
+        internal long DeferredRowsForTests => _stagedCoordinator?.DeferredRowsForTests ?? 0;
+
+        internal long PrimaryCacheMissesForTests => m_tree?.CacheMisses ?? 0;
+
+        internal Action? WaitDrainChannelHookForTests
+        {
+            get => _waitDrainChannelHookForTests;
+            set
+            {
+                _waitDrainChannelHookForTests = value;
+                if (_stagedCoordinator != null)
+                {
+                    _stagedCoordinator.WaitDrainChannelHookForTests = value;
+                }
+            }
+        }
+
+        internal Action<int>? StagedDrainChunkHookForTests
+        {
+            get => _stagedDrainChunkHookForTests;
+            set
+            {
+                _stagedDrainChunkHookForTests = value;
+                if (_stagedCoordinator != null)
+                {
+                    _stagedCoordinator.StagedDrainChunkHookForTests = value;
+                }
+            }
+        }
+
         public ColumnGroupedWriteOperator(ExecutionMode executionMode, WriteRelation writeRelation, ExecutionDataflowBlockOptions executionDataflowBlockOptions) : base(executionDataflowBlockOptions)
         {
             this.m_executionMode = executionMode;
             this.m_writeRelation = writeRelation;
             _treeColumnCount = writeRelation.OutputLength;
+            _stagedTaskScheduler = executionDataflowBlockOptions.TaskScheduler;
             
             // Create the event batch used for delete, this is used to give the user the same amount of columns
             // if it is an upsert or a delete
@@ -122,6 +303,11 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
         protected override async Task InitializeOrRestore(long restoreTime, IStateManagerClient stateManagerClient)
         {
             await DrainBackgroundSendFromLastRun();
+            if (_stagedCoordinator != null)
+            {
+                await _stagedCoordinator.DisposeAsync();
+            }
+            _stagingFaulted = false;
             m_hasSentInitialData = await stateManagerClient.GetOrCreateObjectStateAsync<bool>("initialDataSent");
 
             m_primaryKeyColumns = await GetPrimaryKeyColumns();
@@ -183,6 +369,43 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
                 await UpsertExistingData();
             }
 
+            bool stagedSupported = _treeColumnCount > 0 && treeKeyColumns.Count > 0;
+            if (_stagedCoordinator == null ||
+                _stagedCoordinatorColumnCount != _treeColumnCount ||
+                _stagedCoordinatorSupported != stagedSupported ||
+                _stagedCoordinatorKeyColumns == null ||
+                !_stagedCoordinatorKeyColumns.SequenceEqual(treeKeyColumns))
+            {
+                _stagedCoordinatorColumnCount = _treeColumnCount;
+                _stagedCoordinatorKeyColumns = treeKeyColumns.ToList();
+                _stagedCoordinatorSupported = stagedSupported;
+                _stagedCoordinator = new StagedTreeCoordinator(
+                    new[]
+                    {
+                        new StagedTreeInputSpec(_stagedCoordinatorKeyColumns, _treeColumnCount, "wrt_stg", keepZeroWeightTombstones: true)
+                    },
+                    StagedDefaults,
+                    _stagedTaskScheduler,
+                    ProcessDirectFromCoordinator,
+                    ProcessPreSortedChunk,
+                    AbandonStagedState,
+                    stagedSupported: stagedSupported,
+                    separateTier2Iterations: false);
+                ApplyCoordinatorOverrides(_stagedCoordinator);
+            }
+            await _stagedCoordinator.InitializeOrRestore(stateManagerClient, MemoryAllocator, Metrics, CancellationToken);
+        }
+
+        private void ApplyCoordinatorOverrides(StagedTreeCoordinator coordinator)
+        {
+            coordinator.StagedTreeBufferingOverride = _stagedTreeBufferingOverride;
+            coordinator.StageEveryBatchOverride = _stageEveryBatchOverride;
+            coordinator.DeferEveryBatchOverride = _deferEveryBatchOverride;
+            coordinator.StagedTreeMaxBytesOverride = _stagedTreeMaxBytesOverride;
+            coordinator.StagedTreeMinSwapBytesOverride = _stagedTreeMinSwapBytesOverride;
+            coordinator.StagedTreeDrainPagesOverride = _stagedTreeDrainPagesOverride;
+            coordinator.WaitDrainChannelHookForTests = _waitDrainChannelHookForTests;
+            coordinator.StagedDrainChunkHookForTests = _stagedDrainChunkHookForTests;
         }
 
         private async Task UpsertExistingData()
@@ -217,6 +440,7 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
                     m_hasDeferredWatermark = true;
                     return;
                 }
+                await FlushAndResetStagedAsync();
                 await SendData();
                 return;
             }
@@ -262,9 +486,25 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
 
         public override async ValueTask DisposeAsync()
         {
-            await DrainBackgroundSendFromLastRun();
-            DisposeFetchers();
-            await base.DisposeAsync();
+            try
+            {
+                if (_stagedCoordinator != null)
+                {
+                    await _stagedCoordinator.DisposeAsync();
+                }
+            }
+            finally
+            {
+                try
+                {
+                    await DrainBackgroundSendFromLastRun();
+                    DisposeFetchers();
+                }
+                finally
+                {
+                    await base.DisposeAsync();
+                }
+            }
         }
 
         // Old load lands before a restart sends newer rows
@@ -313,6 +553,7 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             // Only flush on a watermark boundary, newer rows wait for theirs
             if (TryCompleteBackgroundSend() && m_hasDeferredWatermark && !m_hasRowsSinceWatermark)
             {
+                await FlushAndResetStagedAsync();
                 await SendData();
             }
         }
@@ -325,6 +566,9 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             {
                 await WaitForBackgroundSend();
             }
+            ThrowIfStagingFaulted();
+            await FlushAndResetStagedAsync();
+            EnsureStagingNotFailed("ColumnGroupedWriteOperator has deferred data pending at checkpoint.");
             // Background senders flush everything pending before the checkpoint
             if (m_executionMode == ExecutionMode.OnCheckpoint || (!m_hasSentInitialData.Value) || (UsesBackgroundSend && m_hasModified))
             {
@@ -580,6 +824,9 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
         {
             Debug.Assert(m_modified != null);
             Debug.Assert(m_hasSentInitialData != null);
+            ThrowIfStagingFaulted();
+            await FlushStagedAllAsync();
+            EnsureStagingNotFailed("ColumnGroupedWriteOperator has deferred data pending before send.");
             m_hasDeferredWatermark = false;
             if (m_hasModified || !m_hasSentInitialData.Value)
             {
@@ -620,7 +867,188 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             sorter.SortDataWithTags(columns, ref sorted, ref equal);
         }
 
-        protected override async Task OnRecieve(StreamEventBatch msg, long time)
+        private static bool HasNonZeroWeight(FlowtideDotNet.Storage.DataStructures.PrimitiveList<int> weights, int count)
+        {
+            return weights.Span.Slice(0, count).IndexOfAnyExcept(0) >= 0;
+        }
+
+        private static bool HasAlwaysNullColumn(EventBatchData batch)
+        {
+            var columns = batch.Columns;
+            for (int i = 0; i < columns.Count; i++)
+            {
+                var column = columns[i];
+                if (column is AlwaysNullColumn || (column is ColumnWithOffset view && view.InnerColumn is AlwaysNullColumn))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool WillCoordinatorRoute(StagedTreeCoordinator coordinator)
+        {
+            return coordinator.IsBuffering(0)
+                || coordinator.IsStagedActive(0)
+                || coordinator.IsStagedDraining(0)
+                || coordinator.HasDeferredRows
+                || (coordinator.IsStagedEnabled && (_stageEveryBatchOverride ?? StagedDefaults.StageEveryBatch))
+                || (_deferEveryBatchOverride ?? StagedDefaults.DeferEveryBatch);
+        }
+
+        private void ThrowIfStagingFaulted()
+        {
+            if (_stagingFaulted)
+            {
+                throw new InvalidOperationException("Staged operation failed before completion; operator must be restored before sending or checkpointing.");
+            }
+        }
+
+        private void EnsureStagingNotFailed(string message)
+        {
+            ThrowIfStagingFaulted();
+            _stagedCoordinator?.EnsureFlushedForCheckpoint(message);
+        }
+
+        private async Task DrainRoutedAsync(IAsyncEnumerable<StreamEventBatch> routed)
+        {
+            try
+            {
+                await foreach (var _ in routed)
+                {
+                }
+            }
+            catch
+            {
+                _stagingFaulted = true;
+                throw;
+            }
+        }
+
+        private async Task DrainRoutedWithCancellationAsync(IAsyncEnumerable<StreamEventBatch> routed)
+        {
+            try
+            {
+                CancellationToken.ThrowIfCancellationRequested();
+                await foreach (var _ in routed)
+                {
+                    CancellationToken.ThrowIfCancellationRequested();
+                }
+                CancellationToken.ThrowIfCancellationRequested();
+            }
+            catch
+            {
+                _stagingFaulted = true;
+                throw;
+            }
+        }
+
+        private Task FlushAndResetStagedAsync()
+        {
+            var coordinator = _stagedCoordinator;
+            if (coordinator == null)
+            {
+                return Task.CompletedTask;
+            }
+            var flush = coordinator.OnWatermark();
+            if (ReferenceEquals(flush, EmptyAsyncEnumerable<StreamEventBatch>.Instance))
+            {
+                return Task.CompletedTask;
+            }
+            return DrainRoutedWithCancellationAsync(flush);
+        }
+
+        private Task FlushStagedAllAsync()
+        {
+            var coordinator = _stagedCoordinator;
+            if (coordinator == null)
+            {
+                return Task.CompletedTask;
+            }
+            var flush = coordinator.FlushAll();
+            if (ReferenceEquals(flush, EmptyAsyncEnumerable<StreamEventBatch>.Instance))
+            {
+                return Task.CompletedTask;
+            }
+            return DrainRoutedWithCancellationAsync(flush);
+        }
+
+        private async IAsyncEnumerable<StreamEventBatch> ProcessDirectFromCoordinator(int targetId, StreamEventBatch msg, long time)
+        {
+            await ProcessBatchAsync(msg, time);
+            yield break;
+        }
+
+        private async Task ProcessPreSortedChunk(int targetId, EventBatchWeighted chunk, StagedDrainWriter writer)
+        {
+            if (chunk.Weights.Count == 0)
+            {
+                return;
+            }
+            _currentBatchPreSorted = true;
+            try
+            {
+                await ProcessBatchAsync(new StreamEventBatch(chunk), 0, nullsMaterialized: true);
+            }
+            finally
+            {
+                _currentBatchPreSorted = false;
+            }
+        }
+
+        private void BeginPrimaryBatch()
+        {
+            var coordinator = _stagedCoordinator;
+            if (!_currentBatchPreSorted && coordinator != null && coordinator.IsStagedEnabled)
+            {
+                _primaryTrackWasBuffering = coordinator.IsBuffering(0);
+                _primaryTrackHitByteCeiling = coordinator.TakeNextFlushHitByteCeiling(0);
+                _primaryTrackMissesBefore = _primaryTrackWasBuffering ? m_tree!.CacheMisses : 0;
+            }
+            else
+            {
+                _primaryTrackWasBuffering = false;
+                _primaryTrackHitByteCeiling = false;
+                _primaryTrackMissesBefore = 0;
+            }
+        }
+
+        private void EndPrimaryBatch(int rowCount, int leafHits, long treeMissesAfter)
+        {
+            var coordinator = _stagedCoordinator;
+            if (_currentBatchPreSorted || coordinator == null || !coordinator.IsStagedEnabled)
+            {
+                return;
+            }
+            long missesDelta = _primaryTrackWasBuffering
+                ? treeMissesAfter - _primaryTrackMissesBefore
+                : 0;
+            coordinator.RecordPrimaryBatch(0, rowCount, leafHits, missesDelta, _primaryTrackWasBuffering, _primaryTrackHitByteCeiling);
+        }
+
+        private void AbandonStagedState()
+        {
+            _currentBatchPreSorted = false;
+            if (_batchKeys.Length > 0)
+            {
+                Array.Clear(_batchKeys);
+            }
+            if (_modifiedKeys.Length > 0)
+            {
+                Array.Clear(_modifiedKeys);
+            }
+            if (_treeSortColumns.Length > 0)
+            {
+                Array.Fill<IColumn>(_treeSortColumns, AlwaysNullColumn.Instance);
+            }
+            if (_keyColumns.Length > 0)
+            {
+                Array.Fill<IColumn>(_keyColumns, AlwaysNullColumn.Instance);
+            }
+        }
+
+        protected override Task OnRecieve(StreamEventBatch msg, long time)
         {
             Debug.Assert(m_tree != null);
             Debug.Assert(m_modified != null);
@@ -631,7 +1059,63 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
                 RowRefGuard.ThrowIfPresent(received, this);
             }
             var weights = msg.Data.Weights;
+            int count = weights.Count;
+            if (count == 0 || !HasNonZeroWeight(weights, count))
+            {
+                return Task.CompletedTask;
+            }
             m_hasRowsSinceWatermark = true;
+            var coordinator = _stagedCoordinator;
+            if (coordinator != null && WillCoordinatorRoute(coordinator))
+            {
+                if (HasAlwaysNullColumn(received))
+                {
+                    return OnRecieveWithMaterializedNullsAsync(coordinator, msg, time);
+                }
+                if (coordinator.TryRoute(0, msg, time, out var routed))
+                {
+                    return DrainRoutedAsync(routed);
+                }
+            }
+            return ProcessBatchAsync(msg, time);
+        }
+
+        private async Task OnRecieveWithMaterializedNullsAsync(StagedTreeCoordinator coordinator, StreamEventBatch msg, long time)
+        {
+            var weights = msg.Data.Weights;
+            int count = weights.Count;
+            var owned = RowStoreHost.WithoutAlwaysNullColumns(msg.Data.EventBatchData, count, MemoryAllocator, out var batch);
+            Debug.Assert(owned != null);
+            for (int i = 0; i < owned.Count; i++)
+            {
+                owned[i].Rent(1);
+            }
+            try
+            {
+                var materialized = new StreamEventBatch(new EventBatchWeighted(weights, msg.Data.Iterations, batch));
+                if (coordinator.TryRoute(0, materialized, time, out var routed))
+                {
+                    await DrainRoutedAsync(routed);
+                    return;
+                }
+                await ProcessBatchAsync(materialized, time, nullsMaterialized: true);
+            }
+            finally
+            {
+                for (int i = 0; i < owned.Count; i++)
+                {
+                    owned[i].Return();
+                }
+            }
+        }
+
+        private async Task ProcessBatchAsync(StreamEventBatch msg, long time, bool nullsMaterialized = false)
+        {
+            Debug.Assert(m_tree != null);
+            Debug.Assert(m_modified != null);
+
+            var received = msg.Data.EventBatchData;
+            var weights = msg.Data.Weights;
             int count = weights.Count;
             if (count == 0)
             {
@@ -647,22 +1131,45 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
                 _modifiedMarks = new int[count];
                 _modifiedTags = new int[count];
             }
-            // Rows without weight change nothing and are left out
-            int active = 0;
-            for (int i = 0; i < count; i++)
+            bool preSorted = _currentBatchPreSorted;
+            int treeActive;
+            int modifiedActive;
+            if (preSorted)
             {
-                if (weights[i] != 0)
+                // Weight-0 tombstones represent rows that cancelled in StagedTree: skip m_tree but still mark m_modified
+                treeActive = 0;
+                for (int i = 0; i < count; i++)
                 {
-                    _batchSorted[active++] = i;
+                    if (weights[i] != 0)
+                    {
+                        _batchSorted[treeActive] = i;
+                        _batchTags[treeActive] = treeActive;
+                        treeActive++;
+                    }
                 }
+                modifiedActive = count;
             }
-            if (active == 0)
+            else
             {
-                return;
+                // Rows without weight change nothing and are left out
+                treeActive = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    if (weights[i] != 0)
+                    {
+                        _batchSorted[treeActive++] = i;
+                    }
+                }
+                if (treeActive == 0)
+                {
+                    return;
+                }
+                modifiedActive = treeActive;
             }
             m_hasModified = true;
             // A column of only nulls gets real rows to insert
-            var owned = RowStoreHost.WithoutAlwaysNullColumns(received, count, MemoryAllocator, out var batch);
+            var owned = (preSorted || nullsMaterialized) ? null : RowStoreHost.WithoutAlwaysNullColumns(received, count, MemoryAllocator, out received);
+            var batch = received;
             try
             {
                 for (int i = 0; i < count; i++)
@@ -671,12 +1178,38 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
                     _batchKeys[i] = new ColumnRowReference() { referenceBatch = batch, RowIndex = i };
                     _batchWeights[i] = weights[i];
                 }
-                for (int i = 0; i < _treeSortColumns.Length; i++)
+                if (preSorted)
                 {
-                    _treeSortColumns[i] = batch.Columns[_treeInsertComparer!.ColumnOrder[i]];
+                    Interlocked.Increment(ref _preSortedSkipCount);
+#if DEBUG
+                    for (int i = 1; i < count; i++)
+                    {
+                        var prev = _batchKeys[i - 1];
+                        var curr = _batchKeys[i];
+                        Debug.Assert(_treeInsertComparer!.CompareTo(in prev, in curr) < 0,
+                            "Pre-sorted staged chunk violated strict ascending output tree order.");
+                    }
+#endif
                 }
-                Sort(_treeSorter!, _treeSortColumns, _batchSorted, _batchTags, active);
-                await _treeInserter!.ApplyBatch(_batchKeys, _batchWeights, active, _batchSorted, _batchTags, new WriteWeightMutator(_treeColumnCount), batch.GetByteSize() + active * sizeof(int));
+                else
+                {
+                    for (int i = 0; i < _treeSortColumns.Length; i++)
+                    {
+                        _treeSortColumns[i] = batch.Columns[_treeInsertComparer!.ColumnOrder[i]];
+                    }
+                    Sort(_treeSorter!, _treeSortColumns, _batchSorted, _batchTags, treeActive);
+                }
+                BeginPrimaryBatch();
+                int treeLeafHits = 0;
+                long treeMissesAfter = 0;
+                if (treeActive > 0)
+                {
+                    await _treeInserter!.ApplyBatch(_batchKeys, _batchWeights, treeActive, _batchSorted, _batchTags, new WriteWeightMutator(_treeColumnCount), batch.GetByteSize() + treeActive * sizeof(int));
+                    treeLeafHits = _treeInserter.LeafHitCount;
+                    treeMissesAfter = (_primaryTrackWasBuffering && _stagedCoordinator != null && _stagedCoordinator.IsStagedEnabled)
+                        ? m_tree.CacheMisses
+                        : 0;
+                }
 
                 // The changed keys, as a view of the key columns alone
                 for (int i = 0; i < _keyColumns.Length; i++)
@@ -688,9 +1221,18 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
                     _modifiedKeys[i] = new ColumnRowReference() { referenceBatch = _keyBatch!, RowIndex = i };
                     _modifiedMarks[i] = 1;
                 }
+                if (preSorted && treeActive < count)
+                {
+                    // Restore full pre-sorted index order so weight-0 tombstones also mark m_modified
+                    for (int i = 0; i < count; i++)
+                    {
+                        _batchSorted[i] = i;
+                    }
+                }
                 // The rows are in key order already, equal keys lie together
-                KeyTags(_keyColumns, _batchSorted, _modifiedTags, active);
-                await _modifiedInserter!.ApplyBatch(_modifiedKeys, _modifiedMarks, active, _batchSorted, _modifiedTags, new ChangedKeyMutator(_keyColumns.Length), _keyBatch!.GetByteSize() + active * sizeof(int));
+                KeyTags(_keyColumns, _batchSorted, _modifiedTags, modifiedActive);
+                await _modifiedInserter!.ApplyBatch(_modifiedKeys, _modifiedMarks, modifiedActive, _batchSorted, _modifiedTags, new ChangedKeyMutator(_keyColumns.Length), _keyBatch!.GetByteSize() + modifiedActive * sizeof(int));
+                EndPrimaryBatch(treeActive, treeLeafHits, treeMissesAfter);
             }
             finally
             {

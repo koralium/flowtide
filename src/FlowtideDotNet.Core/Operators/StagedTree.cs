@@ -31,6 +31,7 @@ namespace FlowtideDotNet.Core.Operators
         private readonly List<int> _keyOrder;
         private readonly int _columnCount;
         private readonly string _namePrefix;
+        private readonly bool _keepZeroWeightTombstones;
         private IStateManagerClient? _client;
         private readonly MultiJoinTreeWriter?[] _trees = new MultiJoinTreeWriter?[2];
         private int _active;
@@ -69,11 +70,42 @@ namespace FlowtideDotNet.Core.Operators
 
         public bool IsDraining => DrainTask != null;
 
-        public StagedTree(List<int> keyOrder, int columnCount, string namePrefix)
+        public StagedTree(List<int> keyOrder, int columnCount, string namePrefix, bool keepZeroWeightTombstones = false)
         {
             _keyOrder = keyOrder;
             _columnCount = columnCount;
             _namePrefix = namePrefix;
+            _keepZeroWeightTombstones = keepZeroWeightTombstones;
+        }
+
+        private readonly struct StagedTombstoneMutator : IRowMutator<ColumnRowReference, MultiJoinWeight>
+        {
+            private readonly int _columnCount;
+
+            public StagedTombstoneMutator(int columnCount)
+            {
+                _columnCount = columnCount;
+            }
+
+            public void GetSizePrefixSum(ColumnRowReference[] keys, ReadOnlySpan<int> indices, Span<int> sizes)
+            {
+                MultiJoinSecondaryMutator.AddSizes(_columnCount, keys, indices, sizes);
+            }
+
+            public GenericWriteOperation Process(ColumnRowReference key, bool exists, in MultiJoinWeight existingData, ref MultiJoinWeight incomingData, int sortedIndex)
+            {
+                if (incomingData.Value == 0)
+                {
+                    return GenericWriteOperation.None;
+                }
+                if (!exists)
+                {
+                    return GenericWriteOperation.Upsert;
+                }
+                // Keep cancelled rows as weight-0 tombstones so downstream change tracking still marks the key
+                incomingData = new MultiJoinWeight(existingData.Value + incomingData.Value);
+                return GenericWriteOperation.Upsert;
+            }
         }
 
         public async ValueTask InitializeAsync(IStateManagerClient client, IMemoryAllocator allocator)
@@ -197,14 +229,29 @@ namespace FlowtideDotNet.Core.Operators
             {
                 writer.Prepare(batch, count);
                 MemoryMarshal.Cast<int, MultiJoinWeight>(weights.Span.Slice(0, count)).CopyTo(writer.Values);
-                await writer.Inserter.ApplyBatch(
-                    writer.Refs,
-                    writer.Values,
-                    count,
-                    writer.Sorted,
-                    writer.Tags,
-                    new MultiJoinSecondaryMutator(writer.ColumnCount),
-                    (int)Math.Min(batchBytes, int.MaxValue));
+                int estimatedBytes = (int)Math.Min(batchBytes, int.MaxValue);
+                if (_keepZeroWeightTombstones)
+                {
+                    await writer.Inserter.ApplyBatch(
+                        writer.Refs,
+                        writer.Values,
+                        count,
+                        writer.Sorted,
+                        writer.Tags,
+                        new StagedTombstoneMutator(writer.ColumnCount),
+                        estimatedBytes);
+                }
+                else
+                {
+                    await writer.Inserter.ApplyBatch(
+                        writer.Refs,
+                        writer.Values,
+                        count,
+                        writer.Sorted,
+                        writer.Tags,
+                        new MultiJoinSecondaryMutator(writer.ColumnCount),
+                        estimatedBytes);
+                }
             }
             finally
             {
