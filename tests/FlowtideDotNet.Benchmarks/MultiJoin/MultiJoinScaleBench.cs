@@ -1007,6 +1007,31 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                 return value ^ (value >> 31);
             }
 
+            private static ulong HashOperation(in ColumnWriteOperation op, DataValueContainer val)
+            {
+                var cols = op.EventBatchData.Columns;
+                ulong h = op.IsDeleted ? 0xD1B54A32D192ED03UL : 0x517CC1B727220A95UL;
+                for (int c = 0; c < cols.Count; c++)
+                {
+                    cols[c].GetValueAt(op.Index, val, default);
+                    if (val.Type == ArrowTypeId.Int64)
+                    {
+                        h = MixHash(h ^ (ulong)val.AsLong);
+                    }
+                    else if (val.Type == ArrowTypeId.String)
+                    {
+                        var span = val.AsString.Span;
+                        h = MixHash(h ^ (ulong)span.Length);
+                        int prefixLen = Math.Min(span.Length, 16);
+                        for (int b = 0; b < prefixLen; b++)
+                        {
+                            h = MixHash(h ^ span[b]);
+                        }
+                    }
+                }
+                return h;
+            }
+
             protected override async Task UploadChanges(IAsyncEnumerable<ColumnWriteOperation> rows, Watermark watermark, bool isInitialData, CancellationToken cancellationToken)
             {
                 int batch = 0;
@@ -1020,26 +1045,7 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                     {
                         localDeletes++;
                     }
-                    var cols = op.EventBatchData.Columns;
-                    ulong h = op.IsDeleted ? 0xD1B54A32D192ED03UL : 0x517CC1B727220A95UL;
-                    for (int c = 0; c < cols.Count; c++)
-                    {
-                        cols[c].GetValueAt(op.Index, val, default);
-                        if (val.Type == ArrowTypeId.Int64)
-                        {
-                            h = MixHash(h ^ (ulong)val.AsLong);
-                        }
-                        else if (val.Type == ArrowTypeId.String)
-                        {
-                            var span = val.AsString.Span;
-                            h = MixHash(h ^ (ulong)span.Length);
-                            int prefixLen = Math.Min(span.Length, 16);
-                            for (int b = 0; b < prefixLen; b++)
-                            {
-                                h = MixHash(h ^ span[b]);
-                            }
-                        }
-                    }
+                    ulong h = HashOperation(op, val);
                     localXor ^= h;
                     localSum += h;
 
