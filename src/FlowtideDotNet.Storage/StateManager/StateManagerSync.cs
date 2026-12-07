@@ -163,6 +163,8 @@ namespace FlowtideDotNet.Storage.StateManager
 
         internal int LookupCacheSize => 0;
 
+        internal Tree.Diagnostics.TreeDiagnosticsRecorder? TreeDiagnostics => options?.TreeDiagnostics;
+
         internal StateSerializeOptions SerializeOptions => options?.SerializeOptions ?? throw new InvalidOperationException("Manager must be initialized before getting serialize options");
 
         public ulong PageCommits => m_metadata != null ? Volatile.Read(ref m_metadata.PageCommits) : throw new InvalidOperationException("Manager must be initialized before getting page commits");
@@ -742,6 +744,8 @@ namespace FlowtideDotNet.Storage.StateManager
                 }
 
                 Setup();
+                // The trees of the run before are made again
+                options?.TreeDiagnostics?.Clear();
                 Debug.Assert(m_cacheTable != null);
                 Debug.Assert(m_persistentStorage != null);
 
@@ -908,6 +912,7 @@ namespace FlowtideDotNet.Storage.StateManager
                     {
                         _stateClients.Clear();
                     }
+                    options?.TreeDiagnostics?.Clear();
 
                     // A supplied storage belongs to the caller and must outlive a stop, otherwise
                     // the next start has nothing to recover from. Setup resets it for restore.
