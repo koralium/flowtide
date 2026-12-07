@@ -1783,6 +1783,66 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
             throw new NotImplementedException();
         }
 
+        // Match column type, avoids implicit conversion scans
+        public static ColumnParameterType GetColumnParameterType(DbColumn column)
+        {
+            var sqlDbType = GetSqlDbType(column.DataTypeName);
+
+            switch (sqlDbType)
+            {
+                case null:
+                    return new ColumnParameterType(null, null, null, null);
+                case SqlDbType.Char:
+                case SqlDbType.NChar:
+                case SqlDbType.VarChar:
+                case SqlDbType.NVarChar:
+                case SqlDbType.Binary:
+                case SqlDbType.VarBinary:
+                    // max columns report int.MaxValue
+                    int? size = column.ColumnSize is int s ? (s <= 0 || s > 8000 ? -1 : s) : null;
+                    return new ColumnParameterType(sqlDbType, size, null, null);
+                case SqlDbType.Decimal:
+                    return new ColumnParameterType(sqlDbType, null, (byte?)column.NumericPrecision, (byte?)column.NumericScale);
+                case SqlDbType.DateTime2:
+                case SqlDbType.DateTimeOffset:
+                case SqlDbType.Time:
+                    return new ColumnParameterType(sqlDbType, null, null, (byte?)column.NumericScale);
+                default:
+                    return new ColumnParameterType(sqlDbType, null, null, null);
+            }
+        }
+
+        private static SqlDbType? GetSqlDbType(string? dataTypeName)
+        {
+            return dataTypeName switch
+            {
+                "bigint" => SqlDbType.BigInt,
+                "binary" => SqlDbType.Binary,
+                "bit" => SqlDbType.Bit,
+                "char" => SqlDbType.Char,
+                "date" => SqlDbType.Date,
+                "datetime" => SqlDbType.DateTime,
+                "datetime2" => SqlDbType.DateTime2,
+                "datetimeoffset" => SqlDbType.DateTimeOffset,
+                "decimal" or "numeric" => SqlDbType.Decimal,
+                "float" => SqlDbType.Float,
+                "int" => SqlDbType.Int,
+                "money" => SqlDbType.Money,
+                "nchar" => SqlDbType.NChar,
+                "nvarchar" => SqlDbType.NVarChar,
+                "real" => SqlDbType.Real,
+                "smalldatetime" => SqlDbType.SmallDateTime,
+                "smallint" => SqlDbType.SmallInt,
+                "smallmoney" => SqlDbType.SmallMoney,
+                "time" => SqlDbType.Time,
+                "tinyint" => SqlDbType.TinyInt,
+                "uniqueidentifier" => SqlDbType.UniqueIdentifier,
+                "varbinary" => SqlDbType.VarBinary,
+                "varchar" => SqlDbType.VarChar,
+                _ => null
+            };
+        }
+
         public static string? GetInitialLoadWhereStatement(List<string> primaryKeys)
         {
             List<string> primaryKeyComparators = new List<string>();

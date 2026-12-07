@@ -39,6 +39,9 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
         protected List<string>? PrimaryKeys { get; private set; }
         protected Dictionary<string, int>? PrimaryKeyToOrdinal { get; private set; }
         protected List<int>? PrimaryKeyOrdinals { get; private set; }
+
+        // Indexed like PrimaryKeys, for typed pk parameters
+        protected List<ColumnParameterType>? PrimaryKeyParameterTypes { get; private set; }
         protected List<Action<SqlDataReader, IColumn>>? ConvertFunctions { get; private set; }
 
         protected string FullTableName { get; }
@@ -139,6 +142,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
             using var reader = await command.ExecuteReaderAsync();
             var schema = await reader.GetColumnSchemaAsync();
             ConvertFunctions = SqlServerUtils.GetColumnEventCreator(schema);
+            PrimaryKeyParameterTypes = PrimaryKeyOrdinals.Select(ordinal => SqlServerUtils.GetColumnParameterType(schema[ordinal])).ToList();
 
             State = await stateManagerClient.GetOrCreateObjectStateAsync<SqlServerState>("sqlserver_state");
 

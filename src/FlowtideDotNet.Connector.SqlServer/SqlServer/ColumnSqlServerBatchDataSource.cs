@@ -41,6 +41,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
             Debug.Assert(PrimaryKeys != null);
             Debug.Assert(PrimaryKeyOrdinals != null);
             Debug.Assert(PrimaryKeyToOrdinal != null);
+            Debug.Assert(PrimaryKeyParameterTypes != null);
             Debug.Assert(ConvertFunctions != null);
 
             Logger.SelectingAllData(FullTableName, StreamName, Name);
@@ -82,6 +83,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                     Filter,
                     primaryKeyValues,
                     PrimaryKeyToOrdinal,
+                    PrimaryKeyParameterTypes,
                     Logger,
                     StreamName,
                     Name);
@@ -104,7 +106,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                             {
                                 throw new InvalidOperationException($"Primary key '{pk.Key}' not found in the primary key ordinals.");
                             }
-                            command.Parameters.AddWithValue($"@pk{ordinal}", pk.Value);
+                            command.Parameters.Add(state.PrimaryKeyParameterTypes[ordinal].Create($"@pk{ordinal}", pk.Value));
                         }
 
                         var reader = await command.ExecuteReaderAsync(ctx.CancellationToken);
@@ -194,6 +196,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
             string? Filter,
             Dictionary<string, object> PrimaryKeyValues,
             Dictionary<string, int> PrimaryKeyToOrdinal,
+            List<ColumnParameterType> PrimaryKeyParameterTypes,
             ILogger Logger,
             string StreamName,
             string OperatorId)

@@ -40,6 +40,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
             Debug.Assert(State != null);
             Debug.Assert(State.Value != null);
             Debug.Assert(PrimaryKeyToOrdinal != null);
+            Debug.Assert(PrimaryKeyParameterTypes != null);
 
             var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, enumeratorCancellationToken);
             InitializeBatchCollections(out PrimitiveList<int> weights, out PrimitiveList<uint> iterations, out Column[] columns);
@@ -66,6 +67,15 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                 {
                     throw new InvalidOperationException($"Primary key ordinal not found for '{key}'");
                 }
+            }
+
+            // Indexed like keys, matches @pk{i} in the where
+            var keyToOrdinal = new Dictionary<string, int>();
+            var keyParameterTypes = new List<ColumnParameterType>();
+            for (int i = 0; i < keys.Count; i++)
+            {
+                keyToOrdinal.Add(keys[i], i);
+                keyParameterTypes.Add(PrimaryKeyParameterTypes[PrimaryKeyToOrdinal[keys[i]]]);
             }
 
             if (Options.IsChangeTrackingEnabled && State.Value.ChangeTrackingVersion < 1)
@@ -101,7 +111,8 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                         Filter,
                         primaryKeyValues,
                         partitionId,
-                        PrimaryKeyToOrdinal);
+                        keyToOrdinal,
+                        keyParameterTypes);
 
                     var pipelineResult = await Options.ResiliencePipeline.ExecuteOutcomeAsync(static async (ctx, state) =>
                     {
@@ -124,7 +135,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                                 {
                                     throw new InvalidOperationException($"Primary key '{pk.Key}' not found in the primary key ordinals.");
                                 }
-                                command.Parameters.AddWithValue($"@pk{ordinal}", pk.Value);
+                                command.Parameters.Add(state.PrimaryKeyParameterTypes[ordinal].Create($"@pk{ordinal}", pk.Value));
                             }
 
                             var reader = await command.ExecuteReaderAsync(ctx.CancellationToken);
@@ -210,7 +221,8 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
             string? Filter,
             Dictionary<string, object> PrimaryKeyValues,
             int partitionId,
-            Dictionary<string, int> PrimaryKeyToOrdinal)
+            Dictionary<string, int> PrimaryKeyToOrdinal,
+            List<ColumnParameterType> PrimaryKeyParameterTypes)
         {
 
         }
