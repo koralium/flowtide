@@ -60,6 +60,7 @@ namespace FlowtideDotNet.Core.Operators
         public DeferredInsertBuffer? Defer { get; }
         public StagedTree? Staged { get; }
         public bool AlignChunksToKeyOrder { get; }
+        public bool KeepZeroWeightTombstones { get; }
 
         public StagedTreeInputSpec(
             List<int> keyOrder,
@@ -67,7 +68,8 @@ namespace FlowtideDotNet.Core.Operators
             string treeNamePrefix,
             DeferredInsertBuffer? defer = null,
             StagedTree? staged = null,
-            bool alignChunksToKeyOrder = false)
+            bool alignChunksToKeyOrder = false,
+            bool keepZeroWeightTombstones = false)
         {
             KeyOrder = keyOrder;
             ColumnCount = columnCount;
@@ -75,6 +77,7 @@ namespace FlowtideDotNet.Core.Operators
             Defer = defer;
             Staged = staged;
             AlignChunksToKeyOrder = alignChunksToKeyOrder;
+            KeepZeroWeightTombstones = keepZeroWeightTombstones;
         }
     }
 
@@ -303,7 +306,7 @@ namespace FlowtideDotNet.Core.Operators
             {
                 var spec = inputs[i];
                 _defers[i] = spec.Defer ?? new DeferredInsertBuffer();
-                _staged[i] = spec.Staged ?? new StagedTree(spec.KeyOrder, spec.ColumnCount, spec.TreeNamePrefix);
+                _staged[i] = spec.Staged ?? new StagedTree(spec.KeyOrder, spec.ColumnCount, spec.TreeNamePrefix, spec.KeepZeroWeightTombstones);
                 _alignChunksToKeyOrder[i] = spec.AlignChunksToKeyOrder;
             }
         }

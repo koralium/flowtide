@@ -26,6 +26,7 @@ using FlowtideDotNet.Core.Operators.Join.MultiJoin;
 using FlowtideDotNet.Core.Operators.Window.Bulk;
 using FlowtideDotNet.Core.Operators.Read;
 using FlowtideDotNet.Core.Operators.Write;
+using FlowtideDotNet.Core.Operators.Write.Column;
 using FlowtideDotNet.Core.Optimizer;
 using FlowtideDotNet.Storage;
 using FlowtideDotNet.Storage.DataStructures;
@@ -59,8 +60,9 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
             "Usage: --multi-join-scale " +
             "[--rows 5000000] [--accounts 100000] [--dim2 20000] " +
             "[--cache-pages 15000] [--payload-bytes 180] [--batch-size 4096] " +
-            "[--window 250000] [--shape chain|star|merge|agg|agg-minmax|win|win-desc] [--lookup-updates 5000] " +
-            "[--checkpoint-every 0] [--staged on|off] [--staged-mb 0] [--min-swap-mb 32] [--drain-pages 32] [--state-dir path] [--memory-state] [--seed 42]";
+            "[--window 250000] [--shape chain|star|merge|agg|agg-minmax|win|win-desc|sink] [--lookup-updates 5000] " +
+            "[--checkpoint-every 0] [--staged on|off] [--staged-mb 0] [--min-swap-mb 32] [--drain-pages 32] " +
+            "[--sequential] [--exec-mode onwatermark|oncheckpoint|hybrid] [--state-dir path] [--memory-state] [--seed 42]";
 
         private sealed class Options
         {
@@ -78,6 +80,8 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
             public int StagedMb { get; set; } = 0;
             public int MinSwapMb { get; set; } = 32;
             public int DrainPages { get; set; } = 32;
+            public bool Sequential { get; set; }
+            public ExecutionMode ExecMode { get; set; } = ExecutionMode.OnWatermark;
             public string? StateDirectory { get; set; }
             public bool MemoryState { get; set; }
             public long Seed { get; set; } = 42;
@@ -91,6 +95,11 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                     if (arg == "--memory-state")
                     {
                         opt.MemoryState = true;
+                        continue;
+                    }
+                    if (arg == "--sequential")
+                    {
+                        opt.Sequential = true;
                         continue;
                     }
                     if (arg == "--help" || arg == "-h")
@@ -129,9 +138,9 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                             break;
                         case "--shape":
                             opt.Shape = val.ToLowerInvariant();
-                            if (opt.Shape != "chain" && opt.Shape != "star" && opt.Shape != "merge" && opt.Shape != "agg" && opt.Shape != "agg-minmax" && opt.Shape != "win" && opt.Shape != "win-desc")
+                            if (opt.Shape != "chain" && opt.Shape != "star" && opt.Shape != "merge" && opt.Shape != "agg" && opt.Shape != "agg-minmax" && opt.Shape != "win" && opt.Shape != "win-desc" && opt.Shape != "sink")
                             {
-                                throw new ArgumentException($"Unknown shape '{val}', expected 'chain', 'star', 'merge', 'agg', 'agg-minmax', 'win', or 'win-desc'.");
+                                throw new ArgumentException($"Unknown shape '{val}', expected 'chain', 'star', 'merge', 'agg', 'agg-minmax', 'win', 'win-desc', or 'sink'.");
                             }
                             break;
                         case "--lookup-updates":
@@ -162,6 +171,24 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                             break;
                         case "--drain-pages":
                             opt.DrainPages = int.Parse(val, CultureInfo.InvariantCulture);
+                            break;
+                        case "--exec-mode":
+                            if (val.Equals("onwatermark", StringComparison.OrdinalIgnoreCase))
+                            {
+                                opt.ExecMode = ExecutionMode.OnWatermark;
+                            }
+                            else if (val.Equals("oncheckpoint", StringComparison.OrdinalIgnoreCase))
+                            {
+                                opt.ExecMode = ExecutionMode.OnCheckpoint;
+                            }
+                            else if (val.Equals("hybrid", StringComparison.OrdinalIgnoreCase))
+                            {
+                                opt.ExecMode = ExecutionMode.Hybrid;
+                            }
+                            else
+                            {
+                                throw new ArgumentException($"Invalid --exec-mode value '{val}', expected 'onwatermark', 'oncheckpoint', or 'hybrid'.");
+                            }
                             break;
                         case "--state-dir":
                             opt.StateDirectory = val;
@@ -358,6 +385,9 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
 
             private long _loadSinkRows;
             private long _lookupSinkRows;
+            private ulong _sinkXor;
+            private ulong _sinkSum;
+            private long _sinkDeletes;
             private bool _inLookupPhase;
             private long _nextWindowTarget;
             private MetricsSnapshot? _loadStart;
@@ -372,6 +402,30 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
 
             public long LoadSinkRows => Interlocked.Read(ref _loadSinkRows);
             public long LookupSinkRows => Interlocked.Read(ref _lookupSinkRows);
+            public ulong SinkChecksum
+            {
+                get
+                {
+                    lock (_windowLock)
+                    {
+                        return _sinkXor ^ (_sinkSum * 0x9E3779B97F4A7C15UL);
+                    }
+                }
+            }
+            public long SinkDeletes => Interlocked.Read(ref _sinkDeletes);
+
+            public void RecordSinkUploadHash(ulong xorHash, ulong sumHash, long deletes)
+            {
+                lock (_windowLock)
+                {
+                    _sinkXor ^= xorHash;
+                    _sinkSum += sumHash;
+                }
+                if (deletes > 0)
+                {
+                    Interlocked.Add(ref _sinkDeletes, deletes);
+                }
+            }
 
             public BenchControl(Options options, MetricsTracker metrics, string dim2Name)
             {
@@ -480,7 +534,7 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
             public void OnSinkWatermark(Watermark watermark)
             {
                 long txWm = GetWatermarkValue(watermark, "transactions");
-                if (_options.Shape == "agg" || _options.Shape == "agg-minmax" || _options.Shape == "win" || _options.Shape == "win-desc")
+                if (_options.Shape == "agg" || _options.Shape == "agg-minmax" || _options.Shape == "win" || _options.Shape == "win-desc" || _options.Shape == "sink")
                 {
                     if (txWm >= 1)
                     {
@@ -601,6 +655,10 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
 
                 if (_table == "transactions")
                 {
+                    if (_options.Shape == "sink" && _options.ExecMode != ExecutionMode.OnWatermark)
+                    {
+                        _control.DimensionsReady.TrySetResult();
+                    }
                     _ = RunTask(StreamTransactionsAsync);
                 }
                 else if (_table == "accounts" && _options.LookupUpdates > 0)
@@ -748,8 +806,11 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                                         cols[c].Add(new Int64Value(20260101L + (txId / 100_000L)));
                                         break;
                                     case "account_id":
-                                        // Uniform random join key uncorrelated with arrival order
-                                        cols[c].Add(new Int64Value(Mix64(txId ^ seed) % accounts));
+                                        // Sequential (monotonic) or uniform random key uncorrelated with arrival order
+                                        long accountId = _options.Sequential
+                                            ? Math.Min(accounts - 1, txId / Math.Max(1L, (total + accounts - 1) / accounts))
+                                            : Mix64(txId ^ seed) % accounts;
+                                        cols[c].Add(new Int64Value(accountId));
                                         break;
                                     case "product_id":
                                         cols[c].Add(new Int64Value(Mix64((txId ^ seed) + unchecked((long)0x9E3779B97F4A7C15UL)) % dim2));
@@ -792,6 +853,11 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                     {
                         output.ExitCheckpointLock();
                     }
+                }
+
+                if (_options.Shape == "sink" && _options.ExecMode != ExecutionMode.OnWatermark)
+                {
+                    ScheduleCheckpoint(TimeSpan.Zero);
                 }
             }
 
@@ -887,21 +953,109 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
 
         private sealed class BenchSinkFactory : RegexConnectorSinkFactory
         {
+            private readonly Options _options;
             private readonly BenchControl _control;
 
-            public BenchSinkFactory(BenchControl control) : base("*")
+            public BenchSinkFactory(Options options, BenchControl control) : base("*")
             {
+                _options = options;
                 _control = control;
             }
 
             public override IStreamEgressVertex CreateSink(WriteRelation writeRelation, IFunctionsRegister functionsRegister, ExecutionDataflowBlockOptions dataflowBlockOptions)
             {
+                if (_options.Shape == "sink")
+                {
+                    return new BenchGroupedSinkOperator(_options.ExecMode, _control, writeRelation, dataflowBlockOptions);
+                }
                 return new BenchSinkOperator(_control, dataflowBlockOptions);
             }
 
             public override TableLineageMetadata GetLineageMetadata(WriteRelation writeRelation, bool includeSchema)
             {
                 return new TableLineageMetadata("mjbench", writeRelation.NamedObject.DotSeperated, default);
+            }
+        }
+
+        private sealed class BenchGroupedSinkOperator : ColumnGroupedWriteOperator
+        {
+            private readonly BenchControl _control;
+            private static readonly IReadOnlyList<int> PrimaryKeys = new[] { 0, 1 };
+
+            public BenchGroupedSinkOperator(ExecutionMode execMode, BenchControl control, WriteRelation writeRelation, ExecutionDataflowBlockOptions options)
+                : base(execMode, writeRelation, options)
+            {
+                _control = control;
+            }
+
+            public override string DisplayName => "ColumnGroupedWrite";
+
+            protected override ValueTask<IReadOnlyList<int>> GetPrimaryKeyColumns()
+            {
+                return ValueTask.FromResult(PrimaryKeys);
+            }
+
+            protected override void Checkpoint(long checkpointTime)
+            {
+            }
+
+            private static ulong MixHash(ulong value)
+            {
+                value += 0x9E3779B97F4A7C15UL;
+                value = (value ^ (value >> 30)) * 0xBF58476D1CE4E5B9UL;
+                value = (value ^ (value >> 27)) * 0x94D049BB133111EBUL;
+                return value ^ (value >> 31);
+            }
+
+            protected override async Task UploadChanges(IAsyncEnumerable<ColumnWriteOperation> rows, Watermark watermark, bool isInitialData, CancellationToken cancellationToken)
+            {
+                int batch = 0;
+                ulong localXor = 0;
+                ulong localSum = 0;
+                long localDeletes = 0;
+                var val = new DataValueContainer();
+                await foreach (var op in rows)
+                {
+                    if (op.IsDeleted)
+                    {
+                        localDeletes++;
+                    }
+                    var cols = op.EventBatchData.Columns;
+                    ulong h = op.IsDeleted ? 0xD1B54A32D192ED03UL : 0x517CC1B727220A95UL;
+                    for (int c = 0; c < cols.Count; c++)
+                    {
+                        cols[c].GetValueAt(op.Index, val, default);
+                        if (val.Type == ArrowTypeId.Int64)
+                        {
+                            h = MixHash(h ^ (ulong)val.AsLong);
+                        }
+                        else if (val.Type == ArrowTypeId.String)
+                        {
+                            var span = val.AsString.Span;
+                            h = MixHash(h ^ (ulong)span.Length);
+                            int prefixLen = Math.Min(span.Length, 16);
+                            for (int b = 0; b < prefixLen; b++)
+                            {
+                                h = MixHash(h ^ span[b]);
+                            }
+                        }
+                    }
+                    localXor ^= h;
+                    localSum += h;
+
+                    batch++;
+                    if (batch == 4096)
+                    {
+                        _control.OnSinkRows(batch);
+                        batch = 0;
+                    }
+                }
+                if (batch > 0)
+                {
+                    _control.OnSinkRows(batch);
+                }
+                _control.RecordSinkUploadHash(localXor, localSum, localDeletes);
+                _control.OnSinkWatermark(watermark);
             }
         }
 
@@ -977,6 +1131,10 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
             long prevWinMinSwap = BulkWindowOperator.StagedTreeMinSwapBytes;
             long prevWinMaxBytes = BulkWindowOperator.StagedTreeMaxBytes;
             int prevWinDrainPages = BulkWindowOperator.StagedTreeDrainPages;
+            bool prevWriteBuffering = ColumnGroupedWriteOperator.StagedTreeBuffering;
+            long prevWriteMinSwap = ColumnGroupedWriteOperator.StagedTreeMinSwapBytes;
+            long prevWriteMaxBytes = ColumnGroupedWriteOperator.StagedTreeMaxBytes;
+            int prevWriteDrainPages = ColumnGroupedWriteOperator.StagedTreeDrainPages;
 
             string stagedDesc = !options.Staged
                 ? "off"
@@ -984,7 +1142,7 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                     ? $"on (unbounded, minSwap={options.MinSwapMb} MB, {options.DrainPages} pages/chunk)"
                     : $"on (cap={options.StagedMb} MB, minSwap={options.MinSwapMb} MB, {options.DrainPages} pages/chunk)";
             Console.WriteLine($"MultiJoin Scale Benchmark ({options.Shape})");
-            Console.WriteLine($"  rows={options.Rows:N0}  accounts={options.Accounts:N0}  {dim2Name}={options.Dim2:N0}  payloadBytes={options.PayloadBytes}  batchSize={options.BatchSize:N0}");
+            Console.WriteLine($"  rows={options.Rows:N0}  accounts={options.Accounts:N0}  {dim2Name}={options.Dim2:N0}  payloadBytes={options.PayloadBytes}  batchSize={options.BatchSize:N0}  order={(options.Sequential ? "sequential" : "scattered")}  execMode={options.ExecMode}");
             Console.WriteLine($"  cachePages={options.CachePages:N0} (~{options.CachePages * 32.0 / 1024.0:F0} MB)  staged={stagedDesc}  window={options.WindowRows:N0}  lookupUpdates={options.LookupUpdates:N0}");
             Console.WriteLine($"  stateDir={runDir}  persistent={(options.MemoryState ? "memory" : "disk")}  tempFileCache=disk");
             Console.WriteLine();
@@ -1009,6 +1167,10 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                 BulkWindowOperator.StagedTreeMinSwapBytes = (long)options.MinSwapMb * 1024L * 1024L;
                 BulkWindowOperator.StagedTreeMaxBytes = (long)options.StagedMb * 1024L * 1024L;
                 BulkWindowOperator.StagedTreeDrainPages = options.DrainPages;
+                ColumnGroupedWriteOperator.StagedTreeBuffering = options.Staged;
+                ColumnGroupedWriteOperator.StagedTreeMinSwapBytes = (long)options.MinSwapMb * 1024L * 1024L;
+                ColumnGroupedWriteOperator.StagedTreeMaxBytes = (long)options.StagedMb * 1024L * 1024L;
+                ColumnGroupedWriteOperator.StagedTreeDrainPages = options.DrainPages;
 
                 var plan = BuildPlan(options);
                 using var metrics = new MetricsTracker(streamName);
@@ -1016,7 +1178,7 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
 
                 var connectors = new ConnectorManager();
                 connectors.AddSource(new BenchSourceFactory(options, control));
-                connectors.AddSink(new BenchSinkFactory(control));
+                connectors.AddSink(new BenchSinkFactory(options, control));
 
                 using var reservoir = new ReservoirPersistentStorage(new ReservoirStorageOptions()
                 {
@@ -1031,7 +1193,7 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                     .SetLateMaterialization(LateMaterializationMode.Off)
                     .AddConnectorManager(connectors)
                     .WithFailureListener(err => failures.Enqueue(err?.ToString() ?? "stream failure"))
-                    .SetMinimumTimeBetweenCheckpoint(options.CheckpointEvery > 0 ? TimeSpan.Zero : TimeSpan.FromDays(1))
+                    .SetMinimumTimeBetweenCheckpoint((options.CheckpointEvery > 0 || (options.Shape == "sink" && options.ExecMode != ExecutionMode.OnWatermark)) ? TimeSpan.Zero : TimeSpan.FromDays(1))
                     .WithStateOptions(new StateManagerOptions()
                     {
                         CachePageCount = options.CachePages,
@@ -1049,8 +1211,9 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                     var graph = stream.GetDiagnosticsGraph();
                     bool isAggShape = options.Shape == "agg" || options.Shape == "agg-minmax";
                     bool isWinShape = options.Shape == "win" || options.Shape == "win-desc";
-                    bool isSingleInputShape = isAggShape || isWinShape;
-                    string expectedOp = isAggShape ? "Aggregation" : isWinShape ? "BulkWindowOperator" : options.Shape == "merge" ? "Merge Join Bulk" : "Multi Join";
+                    bool isSinkShape = options.Shape == "sink";
+                    bool isSingleInputShape = isAggShape || isWinShape || isSinkShape;
+                    string expectedOp = isAggShape ? "Aggregation" : isWinShape ? "BulkWindowOperator" : isSinkShape ? "ColumnGroupedWrite" : options.Shape == "merge" ? "Merge Join Bulk" : "Multi Join";
                     bool hasExpectedOp = graph.Nodes.Values.Any(n => n.DisplayName == expectedOp);
                     Console.WriteLine("Operators: " + string.Join(", ", graph.Nodes.Values.Select(n => n.DisplayName)));
                     if (!hasExpectedOp)
@@ -1085,15 +1248,20 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                     {
                         throw new InvalidOperationException($"Expected {options.Rows:N0} output rows in Phase 1, got {control.LoadSinkRows:N0}.");
                     }
+                    if (isSinkShape && control.SinkDeletes != 0)
+                    {
+                        throw new InvalidOperationException($"Expected 0 deleted rows in insert-only sink load, got {control.SinkDeletes:N0}.");
+                    }
                     using var proc = Process.GetCurrentProcess();
                     Console.WriteLine(new string('-', 132));
                     long totalHits = loadEndSnap.CacheHits - startSnap.CacheHits;
                     long totalMiss = loadEndSnap.CacheMisses - startSnap.CacheMisses;
                     double totalHitPct = (totalHits + totalMiss) > 0 ? 100.0 * totalHits / (totalHits + totalMiss) : 100.0;
                     long throughputRows = isSingleInputShape ? options.Rows : control.LoadSinkRows;
+                    string checksumSuffix = isSinkShape ? $" | checksum=0x{control.SinkChecksum:X16}" : string.Empty;
                     Console.WriteLine(string.Format(
                         CultureInfo.InvariantCulture,
-                        "Phase 1 (Load)   : {0:N0} rows (out={13:N0}) in {1:F2}s ({2:N0} rows/s) | ins={3:F0}ms ({4:N0} calls) stgIns={11:F0}ms ({12:N0} swaps) lkp={5:F0}ms tmpR={6:F0}ms tmpW={7:F0}ms | hit={8:F1}% misses={9:N0} | peakRSS={10:F0} MB",
+                        "Phase 1 (Load)   : {0:N0} rows (out={13:N0}) in {1:F2}s ({2:N0} rows/s) | ins={3:F0}ms ({4:N0} calls) stgIns={11:F0}ms ({12:N0} swaps) lkp={5:F0}ms tmpR={6:F0}ms tmpW={7:F0}ms | hit={8:F1}% misses={9:N0} | peakRSS={10:F0} MB{14}",
                         throughputRows,
                         loadSec,
                         throughputRows / Math.Max(1e-6, loadSec),
@@ -1107,9 +1275,10 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                         proc.PeakWorkingSet64 / (1024.0 * 1024.0),
                         loadEndSnap.StagedInsertMs - startSnap.StagedInsertMs,
                         loadEndSnap.StagedSwaps - startSnap.StagedSwaps,
-                        control.LoadSinkRows));
+                        control.LoadSinkRows,
+                        checksumSuffix));
 
-                    if (control.Windows.Count >= 4)
+                    if (!isSinkShape && control.Windows.Count >= 4)
                     {
                         int quarter = Math.Max(1, control.Windows.Count / 4);
                         double earlyRps = control.Windows.Take(quarter).Average(w => w.WindowRowsPerSec);
@@ -1175,6 +1344,10 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                 BulkWindowOperator.StagedTreeMinSwapBytes = prevWinMinSwap;
                 BulkWindowOperator.StagedTreeMaxBytes = prevWinMaxBytes;
                 BulkWindowOperator.StagedTreeDrainPages = prevWinDrainPages;
+                ColumnGroupedWriteOperator.StagedTreeBuffering = prevWriteBuffering;
+                ColumnGroupedWriteOperator.StagedTreeMinSwapBytes = prevWriteMinSwap;
+                ColumnGroupedWriteOperator.StagedTreeMaxBytes = prevWriteMaxBytes;
+                ColumnGroupedWriteOperator.StagedTreeDrainPages = prevWriteDrainPages;
                 if (Directory.Exists(runDir))
                 {
                     try
@@ -1311,6 +1484,24 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                                SUM(t.amount) OVER (PARTITION BY t.account_id ORDER BY t.tx_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_sum
                         FROM transactions t");
                 }
+            }
+            else if (options.Shape == "sink")
+            {
+                builder.AddTableDefinition("transactions", new NamedStruct()
+                {
+                    Names = new List<string>() { "tx_id", "tx_date", "account_id", "amount", "payload" },
+                    Struct = new Struct()
+                    {
+                        Types = new List<SubstraitBaseType>()
+                        {
+                            new Int64Type(), new Int64Type(), new Int64Type(), new Int64Type(), new StringType()
+                        }
+                    }
+                });
+                builder.Sql(@"
+                    INSERT INTO output
+                    SELECT t.account_id, t.tx_id, t.tx_date, t.amount, t.payload
+                    FROM transactions t");
             }
             else if (options.Shape == "merge")
             {
