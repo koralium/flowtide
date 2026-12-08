@@ -122,7 +122,7 @@ namespace FlowtideDotNet.Core.Operators
             {
                 return 1;
             }
-            int raw = (int)Math.Ceiling((double)(childCount * minBucketBytes) / Math.Max(1, parentBytes));
+            int raw = (int)Math.Ceiling(((double)childCount * minBucketBytes) / Math.Max(1d, (double)parentBytes));
             int p = 2;
             while (p < raw && p < maxGroup)
             {
