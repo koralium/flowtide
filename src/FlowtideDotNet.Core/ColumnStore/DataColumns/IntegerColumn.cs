@@ -601,5 +601,22 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             }
             return 0;
         }
+
+        internal unsafe void GetRawPointer_Unsafe(out void* dataPtr, out byte elementSize)
+        {
+            dataPtr = _list.GetPointer_Unsafe();
+            elementSize = _list.ElementSize;
+        }
+
+        internal void AppendGathered(
+            ReadOnlySpan<nint> srcPtrs,
+            ReadOnlySpan<byte> srcWidths,
+            byte maxWidth,
+            ReadOnlySpan<int> batchIds,
+            ReadOnlySpan<int> rowIndices,
+            IMemoryAllocator memoryAllocator)
+        {
+            _list.AppendGathered(srcPtrs, srcWidths, maxWidth, batchIds, rowIndices, memoryAllocator);
+        }
     }
 }

@@ -57,6 +57,8 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
 
         public ArrowTypeId Type => ArrowTypeId.Union;
 
+        internal List<IDataColumn> ValueColumns => _valueColumns;
+
         bool IDataColumn.HoldsRowReferences
         {
             get

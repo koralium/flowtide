@@ -70,9 +70,15 @@ namespace FlowtideDotNet.Core.ColumnStore.Utils
 
         internal void EnsureCapacity(int length, IMemoryAllocator memoryAllocator)
         {
-            if (DataLength < length)
+            if ((uint)DataLength < (uint)length)
             {
-                var newLength = length * 2;
+                const int maxElements = int.MaxValue / sizeof(int);
+                if (length < 0 || length > maxElements)
+                {
+                    throw new OverflowException("IntList capacity exceeded maximum allocatable byte size.");
+                }
+                long doubled = (long)length * 2;
+                int newLength = doubled > maxElements ? maxElements : (int)doubled;
                 if (newLength < 64)
                 {
                     newLength = 64;

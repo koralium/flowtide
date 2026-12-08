@@ -18,6 +18,7 @@ using FlowtideDotNet.Storage.Utils;
 using System.Buffers;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 
@@ -25,103 +26,75 @@ namespace FlowtideDotNet.Storage.FileCache
 {
     internal class FileCache : IDisposable, IFileCache
     {
-        private struct FreePage : IComparable<FreePage>
+        private sealed class SegmentEntry
         {
-            public FreePage(long size, LinkedListNode<Allocation>? node = null)
+            public readonly IFileCacheWriter Writer;
+            private int _inFlightIo;
+            private int _disposeRequested;
+
+            public SegmentEntry(IFileCacheWriter writer)
             {
-                Size = size;
-                Node = node;
+                Writer = writer;
             }
 
-            public long Size { get; }
-            public LinkedListNode<Allocation>? Node { get; set; }
+            public void EnterIo() => Interlocked.Increment(ref _inFlightIo);
 
-            public int CompareTo(FreePage other)
+            public void ExitIo()
             {
-                var c = Size.CompareTo(other.Size);
-                if (c != 0)
+                if (Interlocked.Decrement(ref _inFlightIo) == 0 && Volatile.Read(ref _disposeRequested) != 0)
                 {
-                    return c;
+                    if (Interlocked.Exchange(ref _disposeRequested, 2) == 1)
+                    {
+                        Writer.Dispose();
+                    }
                 }
-                if (Node == null)
+            }
+
+            public void RequestDispose()
+            {
+                if (Interlocked.CompareExchange(ref _disposeRequested, 1, 0) == 0)
                 {
-                    return -1;
+                    if (Volatile.Read(ref _inFlightIo) == 0)
+                    {
+                        if (Interlocked.Exchange(ref _disposeRequested, 2) == 1)
+                        {
+                            Writer.Dispose();
+                        }
+                    }
                 }
-                if (other.Node == null)
-                {
-                    return 1;
-                }
-                return Node.ValueRef.position.CompareTo(other.Node.ValueRef.position);
-            }
-
-            public override bool Equals([NotNullWhen(true)] object? obj)
-            {
-                if (obj is FreePage page)
-                {
-                    return this.CompareTo(page) == 0;
-                }
-
-                return false;
-            }
-
-            public override int GetHashCode()
-            {
-                return HashCode.Combine(Size, Node?.ValueRef.position);
-            }
-
-            public static bool operator ==(FreePage left, FreePage right)
-            {
-                return left.Equals(right);
-            }
-
-            public static bool operator !=(FreePage left, FreePage right)
-            {
-                return !(left == right);
-            }
-
-            public static bool operator <(FreePage left, FreePage right)
-            {
-                return left.CompareTo(right) < 0;
-            }
-
-            public static bool operator <=(FreePage left, FreePage right)
-            {
-                return left.CompareTo(right) <= 0;
-            }
-
-            public static bool operator >(FreePage left, FreePage right)
-            {
-                return left.CompareTo(right) > 0;
-            }
-
-            public static bool operator >=(FreePage left, FreePage right)
-            {
-                return left.CompareTo(right) >= 0;
-            }
-
-            public override string ToString()
-            {
-                return $"Size: {Size}, Node: {Node?.ValueRef.position}";
             }
         }
 
         private readonly long cacheSegmentSize;
         private readonly object m_lock = new object();
+        private readonly object m_writeLock = new object();
         private readonly FileCacheOptions fileCacheOptions;
         private readonly string fileName;
         private readonly IMemoryAllocator m_memoryAllocator;
         private readonly int m_sectorSize;
         private readonly Dictionary<long, LinkedListNode<Allocation>> allocatedPages = new Dictionary<long, LinkedListNode<Allocation>>();
         private readonly LinkedList<Allocation> memoryNodes = new LinkedList<Allocation>();
-        private readonly SortedSet<FreePage> _freePages = new SortedSet<FreePage>();
+        private readonly List<LinkedListNode<Allocation>>?[] _freeBuckets = new List<LinkedListNode<Allocation>>?[64];
+        private ulong _nonEmptyBuckets;
+        private int _freePageCount;
+        private LinkedListNode<Allocation>? _spareEmptySegmentNode;
+        private readonly Stack<LinkedListNode<Allocation>> _nodePool = new Stack<LinkedListNode<Allocation>>();
 
-        private readonly Dictionary<int, IFileCacheWriter> segmentWriters = new Dictionary<int, IFileCacheWriter>();
+        private readonly Dictionary<int, SegmentEntry> segmentWriters = new Dictionary<int, SegmentEntry>();
         private readonly Func<int, IFileCacheWriter> createWriterFunc;
         private bool disposedValue;
+        private bool _hasInFlightWrite;
+        private long _inFlightWriteKey;
+        private bool _inFlightWriteFreed;
 
         private FileCacheBufferWriter _bufferWriter;
 
         public FileCache(FileCacheOptions fileCacheOptions, string fileName, IMemoryAllocator memoryAllocator)
+            : this(fileCacheOptions, fileName, memoryAllocator, null)
+        {
+        }
+
+        internal FileCache(FileCacheOptions fileCacheOptions, string fileName, IMemoryAllocator memoryAllocator, Func<int, IFileCacheWriter>? customCreateWriterFunc)
         {
             cacheSegmentSize = fileCacheOptions.SegmentSize;
             this.fileCacheOptions = fileCacheOptions;
@@ -130,7 +103,11 @@ namespace FlowtideDotNet.Storage.FileCache
             m_sectorSize = GetSectorSize();
             _bufferWriter = new FileCacheBufferWriter(memoryAllocator, m_sectorSize);
 
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux) && fileCacheOptions.UseDirectIOOnLinux)
+            if (customCreateWriterFunc != null)
+            {
+                createWriterFunc = customCreateWriterFunc;
+            }
+            else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux) && fileCacheOptions.UseDirectIOOnLinux)
             {
                 createWriterFunc = (i) => new FileCacheUnixDirectWriter(GenerateFileName(i), m_sectorSize, fileCacheOptions);
             }
@@ -173,117 +150,211 @@ namespace FlowtideDotNet.Storage.FileCache
             return Path.Combine(fileCacheOptions.DirectoryPath, $"fileCache.{fileName}.{fileNumber}.data");
         }
 
-        private void CheckifSegmentCanBeRemoved(LinkedListNode<Allocation> node)
+        private LinkedListNode<Allocation> RentNode_NoLock(in Allocation value)
         {
-            if (((node.Previous != null && node.Previous.ValueRef.fileNumber != node.ValueRef.fileNumber) || node.Previous == null) &&
-                        (node.Next == null || node.ValueRef.fileNumber != node.Next.ValueRef.fileNumber))
+            if (_nodePool.Count > 0)
             {
-                // Remove the node completely
-                node.ValueRef.removeLocation = "109";
-                _freePages.Remove(new FreePage(node.ValueRef.allocatedSize, node));
-                memoryNodes.Remove(node);
-                if (segmentWriters.TryGetValue(node.ValueRef.fileNumber, out var segment))
+                var node = _nodePool.Pop();
+                node.ValueRef = value;
+                return node;
+            }
+            return new LinkedListNode<Allocation>(value);
+        }
+
+        private void ReturnNode_NoLock(LinkedListNode<Allocation> node)
+        {
+            node.ValueRef = default;
+            node.ValueRef.freeBucketIndex = -1;
+            if (_nodePool.Count < 4096)
+            {
+                _nodePool.Push(node);
+            }
+        }
+
+        private void AddFreePage_NoLock(LinkedListNode<Allocation> node)
+        {
+            Debug.Assert(Monitor.IsEntered(m_lock));
+            Debug.Assert(node.ValueRef.allocatedSize > 0);
+            Debug.Assert(node.ValueRef.freeBucketIndex < 0);
+            int bucket = BitOperations.Log2((ulong)node.ValueRef.allocatedSize);
+            var list = _freeBuckets[bucket];
+            if (list == null)
+            {
+                list = new List<LinkedListNode<Allocation>>(4);
+                _freeBuckets[bucket] = list;
+            }
+            node.ValueRef.freeBucketIndex = list.Count;
+            list.Add(node);
+            _nonEmptyBuckets |= 1UL << bucket;
+            _freePageCount++;
+        }
+
+        private void RemoveFreePage_NoLock(LinkedListNode<Allocation> node)
+        {
+            Debug.Assert(Monitor.IsEntered(m_lock));
+            int idx = node.ValueRef.freeBucketIndex;
+            if (idx < 0)
+            {
+                return;
+            }
+            int bucket = BitOperations.Log2((ulong)node.ValueRef.allocatedSize);
+            var list = _freeBuckets[bucket]!;
+            int lastIdx = list.Count - 1;
+            if (idx != lastIdx)
+            {
+                var moved = list[lastIdx];
+                list[idx] = moved;
+                moved.ValueRef.freeBucketIndex = idx;
+            }
+            list.RemoveAt(lastIdx);
+            node.ValueRef.freeBucketIndex = -1;
+            if (list.Count == 0)
+            {
+                _nonEmptyBuckets &= ~(1UL << bucket);
+            }
+            _freePageCount--;
+        }
+
+        private LinkedListNode<Allocation>? TryPopFreePage_NoLock(long allocationSize)
+        {
+            Debug.Assert(Monitor.IsEntered(m_lock));
+            int minBucket = BitOperations.Log2((ulong)allocationSize);
+            ulong eligible = _nonEmptyBuckets >> minBucket;
+            if (eligible == 0)
+            {
+                return null;
+            }
+            int bucket = minBucket + BitOperations.TrailingZeroCount(eligible);
+            var list = _freeBuckets[bucket]!;
+            int lastIdx = list.Count - 1;
+            var node = list[lastIdx];
+            list.RemoveAt(lastIdx);
+            node.ValueRef.freeBucketIndex = -1;
+            if (list.Count == 0)
+            {
+                _nonEmptyBuckets &= ~(1UL << bucket);
+            }
+            _freePageCount--;
+            if (node == _spareEmptySegmentNode)
+            {
+                _spareEmptySegmentNode = null;
+            }
+            return node;
+        }
+
+        private bool TryRemoveEmptySegment_NoLock(LinkedListNode<Allocation> node, bool allowSpareRetention = true)
+        {
+            Debug.Assert(Monitor.IsEntered(m_lock));
+            Debug.Assert(node.ValueRef.freeBucketIndex < 0);
+            if (((node.Previous != null && node.Previous.ValueRef.fileNumber != node.ValueRef.fileNumber) || node.Previous == null) &&
+                (node.Next == null || node.ValueRef.fileNumber != node.Next.ValueRef.fileNumber))
+            {
+                if (allowSpareRetention && allocatedPages.Count > 0 && _spareEmptySegmentNode == null)
                 {
-                    segment.Dispose();
-                    segmentWriters.Remove(node.ValueRef.fileNumber);
+                    // Retain one spare empty segment while other segments hold live pages to avoid COW segment thrash.
+                    _spareEmptySegmentNode = node;
+                    return false;
+                }
+                int fileNumber = node.ValueRef.fileNumber;
+                memoryNodes.Remove(node);
+                ReturnNode_NoLock(node);
+                if (segmentWriters.TryGetValue(fileNumber, out var segment))
+                {
+                    segmentWriters.Remove(fileNumber);
+                    segment.RequestDispose();
                 }
                 else
                 {
                     throw new InvalidOperationException("Segment not found");
                 }
+                return true;
+            }
+            return false;
+        }
+
+        private void ReleaseSpareSegmentIfEmpty_NoLock()
+        {
+            Debug.Assert(Monitor.IsEntered(m_lock));
+            if (allocatedPages.Count == 0 && _spareEmptySegmentNode != null)
+            {
+                var spare = _spareEmptySegmentNode;
+                _spareEmptySegmentNode = null;
+                RemoveFreePage_NoLock(spare);
+                TryRemoveEmptySegment_NoLock(spare);
             }
         }
 
         private void Free_NoLock(in long pageKey)
         {
             Debug.Assert(Monitor.IsEntered(m_lock));
+            if (_hasInFlightWrite && _inFlightWriteKey == pageKey)
+            {
+                _inFlightWriteFreed = true;
+            }
             if (allocatedPages.TryGetValue(pageKey, out var node))
             {
-                if (node.Next != null && node.Next.ValueRef.pageKey == null && node.Next.ValueRef.fileNumber == node.ValueRef.fileNumber)
-                {
-                    node.ValueRef.pageKey = null;
-                    node.ValueRef.allocatedSize = node.ValueRef.allocatedSize + node.Next.ValueRef.allocatedSize;
-                    // remove the next node since we took its size
-                    node.Next.ValueRef.removeLocation = "134";
-                    _freePages.Remove(new FreePage(node.Next.ValueRef.allocatedSize, node.Next));
-                    memoryNodes.Remove(node.Next);
-                    allocatedPages.Remove(pageKey);
-
-
-                    // Check if we can remove this segment
-                    CheckifSegmentCanBeRemoved(node);
-                }
-                // Check if the previous node exist and it is free, if so, give the size of this node to the previous node.
-                // They must also be on the same file segment to be able to be merged.
-                if (node.Previous != null && node.Previous.ValueRef.pageKey == null && node.Previous.ValueRef.fileNumber == node.ValueRef.fileNumber)
-                {
-                    var previousNode = node.Previous;
-                    // Remove the previous node since we need to update its location since it increased in since
-                    _freePages.Remove(new FreePage(node.Previous.ValueRef.allocatedSize, node.Previous));
-                    node.Previous.ValueRef.allocatedSize = node.Previous.ValueRef.allocatedSize + node.ValueRef.allocatedSize;
-                    // Readd the previous node
-                    _freePages.Add(new FreePage(node.Previous.ValueRef.allocatedSize, node.Previous));
-
-                    // remove the node
-                    if (node.List != null)
-                    {
-                        node.ValueRef.removeLocation = "153";
-                        memoryNodes.Remove(node);
-                    }
-                    allocatedPages.Remove(pageKey);
-
-                    CheckifSegmentCanBeRemoved(previousNode);
-                }
-                // Check if this is the only free page in a segment, this allows deletion of the entire segment.
-                else if (node.List != null &&
-                        ((node.Previous != null && node.Previous.ValueRef.fileNumber != node.ValueRef.fileNumber) || node.Previous == null) &&
-                        (node.Next == null || node.ValueRef.fileNumber != node.Next.ValueRef.fileNumber))
-                {
-                    // Remove the node completely
-                    if (node.List != null)
-                    {
-                        _freePages.Remove(new FreePage(node.ValueRef.allocatedSize, node));
-                        node.ValueRef.removeLocation = "168";
-                        memoryNodes.Remove(node);
-                    }
-
-
-                    allocatedPages.Remove(pageKey);
-                    // Schedule a remove file task for that segment
-                    if (segmentWriters.TryGetValue(node.ValueRef.fileNumber, out var segment))
-                    {
-                        segment.Dispose();
-                        segmentWriters.Remove(node.ValueRef.fileNumber);
-                    }
-                    else
-                    {
-                        throw new InvalidOperationException("Segment not found");
-                    }
-                }
-                // Check if there is a free node after this node
-                else
-                {
-                    // Only free this allocation
-                    node.ValueRef.pageKey = null;
-                    allocatedPages.Remove(pageKey);
-                }
-
-                if (node.List != null)
-                {
-                    // Add the page to the free pages if it is not removed
-                    _freePages.Add(new FreePage(node.ValueRef.allocatedSize, node));
-                }
+                allocatedPages.Remove(pageKey);
+                RetireNode_NoLock(node);
+                ReleaseSpareSegmentIfEmpty_NoLock();
             }
+        }
+
+        private void RetireNode_NoLock(LinkedListNode<Allocation> node, bool allowSpareRetention = true)
+        {
+            Debug.Assert(Monitor.IsEntered(m_lock));
+            if (node.ValueRef.activeReaders > 0)
+            {
+                node.ValueRef.pageKey = long.MinValue;
+                node.ValueRef.pendingFree = true;
+                return;
+            }
+            ReleaseNodeImmediate_NoLock(node, allowSpareRetention);
+        }
+
+        private void ReleaseNodeImmediate_NoLock(LinkedListNode<Allocation> node, bool allowSpareRetention = true)
+        {
+            Debug.Assert(Monitor.IsEntered(m_lock));
+            if (node.List == null)
+            {
+                return;
+            }
+            node.ValueRef.pendingFree = false;
+            node.ValueRef.pageKey = null;
+            if (node.Next != null && node.Next.ValueRef.pageKey == null && node.Next.ValueRef.fileNumber == node.ValueRef.fileNumber)
+            {
+                var nextNode = node.Next;
+                RemoveFreePage_NoLock(nextNode);
+                node.ValueRef.allocatedSize += nextNode.ValueRef.allocatedSize;
+                memoryNodes.Remove(nextNode);
+                ReturnNode_NoLock(nextNode);
+            }
+            if (node.Previous != null && node.Previous.ValueRef.pageKey == null && node.Previous.ValueRef.fileNumber == node.ValueRef.fileNumber)
+            {
+                var previousNode = node.Previous;
+                RemoveFreePage_NoLock(previousNode);
+                previousNode.ValueRef.allocatedSize += node.ValueRef.allocatedSize;
+                memoryNodes.Remove(node);
+                ReturnNode_NoLock(node);
+                node = previousNode;
+            }
+            if (!TryRemoveEmptySegment_NoLock(node, allowSpareRetention))
+            {
+                AddFreePage_NoLock(node);
+            }
+            ReleaseSpareSegmentIfEmpty_NoLock();
         }
 
         public void FreeAll(IEnumerable<long> keysToFree)
         {
-            lock (m_lock)
+            lock (m_writeLock)
             {
-                var keys = allocatedPages.Keys.ToList();
-                foreach (var key in keys)
+                lock (m_lock)
                 {
-                    Free_NoLock(key);
+                    var keys = allocatedPages.Keys.ToList();
+                    foreach (var key in keys)
+                    {
+                        Free_NoLock(key);
+                    }
                 }
             }
         }
@@ -292,66 +363,84 @@ namespace FlowtideDotNet.Storage.FileCache
         {
             lock (m_lock)
             {
+                if (disposedValue)
+                {
+                    throw new ObjectDisposedException(nameof(FileCache));
+                }
                 Allocate_NoLock(pageKey, size);
             }
         }
 
-        private void Allocate_NoLock(long pageKey, int size)
+        private LinkedListNode<Allocation>? TryReserveSlot_NoLock(int allocationByteLength, int logicalSize)
         {
             Debug.Assert(Monitor.IsEntered(m_lock));
 
-            var allocationSize = UpperPowerOfTwo(size);
-
-            // If there are no memory nodes, initialize them and a segment file.
-            if (memoryNodes.Count == 0)
+            var allocationSize = UpperPowerOfTwo(allocationByteLength);
+            if (allocationSize > cacheSegmentSize)
             {
-                segmentWriters.Add(0, createWriterFunc(0));
-                var startNode = memoryNodes.AddLast(new Allocation()
+                return null;
+            }
+
+            var iteratorNode = TryPopFreePage_NoLock(allocationSize);
+            if (iteratorNode == null)
+            {
+                int nextFileNumber = 0;
+                while (segmentWriters.ContainsKey(nextFileNumber))
                 {
-                    fileNumber = 0,
+                    nextFileNumber++;
+                }
+                segmentWriters.Add(nextFileNumber, new SegmentEntry(createWriterFunc(nextFileNumber)));
+                iteratorNode = RentNode_NoLock(new Allocation()
+                {
+                    fileNumber = nextFileNumber,
                     pageKey = null,
                     position = 0,
                     allocatedSize = cacheSegmentSize,
-                    size = 0
+                    size = 0,
+                    freeBucketIndex = -1
                 });
-                _freePages.Add(new FreePage(cacheSegmentSize, startNode));
+                memoryNodes.AddLast(iteratorNode);
             }
 
-            // Get pages that are free and can fit the allocation size
-            var freePagesView = _freePages.GetViewBetween(new FreePage(allocationSize), new FreePage(long.MaxValue));
+            iteratorNode.ValueRef.pageKey = long.MinValue;
+            iteratorNode.ValueRef.size = logicalSize;
+            iteratorNode.ValueRef.activeReaders = 0;
+            iteratorNode.ValueRef.pendingFree = false;
+            iteratorNode.ValueRef.freeBucketIndex = -1;
 
-            var page = freePagesView.FirstOrDefault();
-
-            if (page.Node == null)
-            {
-                throw new InvalidOperationException("Cache is full");
-            }
-
-            var iteratorNode = page.Node;
-            iteratorNode.ValueRef.pageKey = pageKey;
-            iteratorNode.ValueRef.size = size;
-
-            allocatedPages.Add(pageKey, iteratorNode);
-
-            var newNode = new LinkedListNode<Allocation>(new Allocation()
-            {
-                pageKey = null,
-                position = iteratorNode.ValueRef.position + allocationSize,
-                allocatedSize = iteratorNode.ValueRef.allocatedSize - allocationSize
-            });
+            var remaining = iteratorNode.ValueRef.allocatedSize - allocationSize;
             iteratorNode.ValueRef.allocatedSize = allocationSize;
-
-            memoryNodes.AddAfter(iteratorNode, newNode);
-            _freePages.Remove(page);
-            _freePages.Add(new FreePage(newNode.ValueRef.allocatedSize, newNode));
+            if (remaining > 0)
+            {
+                var newNode = RentNode_NoLock(new Allocation()
+                {
+                    fileNumber = iteratorNode.ValueRef.fileNumber,
+                    pageKey = null,
+                    position = iteratorNode.ValueRef.position + allocationSize,
+                    allocatedSize = remaining,
+                    freeBucketIndex = -1
+                });
+                memoryNodes.AddAfter(iteratorNode, newNode);
+                AddFreePage_NoLock(newNode);
+            }
+            return iteratorNode;
         }
 
-
+        private void Allocate_NoLock(long pageKey, int size)
+        {
+            var node = TryReserveSlot_NoLock(size, size) ?? throw new InvalidOperationException("Cache is full");
+            node.ValueRef.pageKey = pageKey;
+            allocatedPages.Add(pageKey, node);
+        }
 
         public void Write(long id, SerializableObject serializableObject)
         {
-            lock (m_lock)
+            lock (m_writeLock)
             {
+                if (Volatile.Read(ref disposedValue))
+                {
+                    throw new ObjectDisposedException(nameof(FileCache));
+                }
                 _bufferWriter.Reset(4096);
                 serializableObject.Serialize(_bufferWriter);
                 Write(id, _bufferWriter.Memory, _bufferWriter.Position);
@@ -359,61 +448,75 @@ namespace FlowtideDotNet.Storage.FileCache
         }
 
         /// <summary>
-        /// Write data for a page key to storage
+        /// Writes data for a page key to storage using copy-on-write publication.
         /// </summary>
-        /// <param name="pageKey"></param>
-        /// <param name="data"></param>
-        /// <returns></returns>
         private void Write(long pageKey, Memory<byte> data, int size)
         {
-            long position = 0;
-            IFileCacheWriter? segmentWriter = null;
-            if (allocatedPages.TryGetValue(pageKey, out var node))
+            long position;
+            SegmentEntry? segmentEntry;
+            LinkedListNode<Allocation> reservedNode;
+
+            lock (m_lock)
             {
-                // Check if the current node has enough size
-                if (node.ValueRef.allocatedSize >= data.Length)
+                if (disposedValue)
                 {
-                    if (segmentWriters.TryGetValue(node.ValueRef.fileNumber, out segmentWriter))
+                    throw new ObjectDisposedException(nameof(FileCache));
+                }
+                reservedNode = TryReserveSlot_NoLock(data.Length, size) ?? throw new InvalidOperationException("Cache is full");
+                position = reservedNode.ValueRef.position;
+                if (!segmentWriters.TryGetValue(reservedNode.ValueRef.fileNumber, out segmentEntry))
+                {
+                    ReleaseNodeImmediate_NoLock(reservedNode);
+                    throw new InvalidOperationException("Segment not found");
+                }
+                _hasInFlightWrite = true;
+                _inFlightWriteKey = pageKey;
+                _inFlightWriteFreed = false;
+                segmentEntry.EnterIo();
+            }
+
+            try
+            {
+                segmentEntry.Writer.Write(position, data);
+            }
+            catch
+            {
+                segmentEntry.ExitIo();
+                lock (m_lock)
+                {
+                    _hasInFlightWrite = false;
+                    if (!disposedValue && reservedNode.List != null)
                     {
-                        position = node.ValueRef.position;
-                        node.ValueRef.size = size;
+                        RetireNode_NoLock(reservedNode, allowSpareRetention: false);
+                    }
+                }
+                throw;
+            }
+
+            segmentEntry.ExitIo();
+            lock (m_lock)
+            {
+                bool freedDuringWrite = _inFlightWriteFreed;
+                _hasInFlightWrite = false;
+                if (disposedValue || freedDuringWrite)
+                {
+                    if (reservedNode.List != null)
+                    {
+                        RetireNode_NoLock(reservedNode);
                     }
                 }
                 else
                 {
-                    // Free the previous page
-                    Free(pageKey);
-                    // Create a new allocation
-                    Allocate_NoLock(pageKey, data.Length);
-                    if (allocatedPages.TryGetValue(pageKey, out var newNode))
+                    allocatedPages.TryGetValue(pageKey, out var oldNode);
+                    reservedNode.ValueRef.pageKey = pageKey;
+                    reservedNode.ValueRef.size = size;
+                    allocatedPages[pageKey] = reservedNode;
+                    if (oldNode != null)
                     {
-                        if (segmentWriters.TryGetValue(newNode.ValueRef.fileNumber, out segmentWriter))
-                        {
-                            position = newNode.ValueRef.position;
-                            newNode.ValueRef.size = size;
-                        }
+                        RetireNode_NoLock(oldNode);
                     }
                 }
             }
-            else
-            {
-                Allocate_NoLock(pageKey, data.Length);
-                if (allocatedPages.TryGetValue(pageKey, out var newNode))
-                {
-                    if (segmentWriters.TryGetValue(newNode.ValueRef.fileNumber, out segmentWriter))
-                    {
-                        position = newNode.ValueRef.position;
-                        newNode.ValueRef.size = size;
-                    }
-                }
-            }
-
-            if (segmentWriter == null)
-            {
-                throw new InvalidOperationException("Segment not found");
-            }
-
-            segmentWriter.Write(position, data);
         }
 
         public bool Exists(long pageKey)
@@ -449,36 +552,39 @@ namespace FlowtideDotNet.Storage.FileCache
                 long highestEnd = 0;
                 for (var node = memoryNodes.First; node != null; node = node.Next)
                 {
-                    if (node.ValueRef.pageKey.HasValue)
+                    if (node.ValueRef.pageKey.HasValue && node.ValueRef.pageKey.Value != long.MinValue)
                     {
                         allocatedNodes++;
                         allocations[node.ValueRef.pageKey.Value] = (node.ValueRef.size, node.ValueRef.allocatedSize);
                         highestEnd = Math.Max(highestEnd, node.ValueRef.position + node.ValueRef.allocatedSize);
                     }
-                    else
+                    else if (!node.ValueRef.pageKey.HasValue)
                     {
                         freeNodes++;
                     }
                 }
                 var segmentLengths = new Dictionary<int, long>();
                 int directReadBuffer = 0;
-                foreach (var (fileNumber, writer) in segmentWriters)
+                foreach (var (fileNumber, entry) in segmentWriters)
                 {
+                    var writer = entry.Writer;
                     if (writer is FileCacheSegmentWriter segmentWriter)
                     {
                         segmentLengths[fileNumber] = segmentWriter.FileLengthForTests;
                     }
-                    else
+                    else if (writer is FileCacheUnixDirectWriter directWriter)
                     {
                         // The direct writer is on Linux, where the path length is coherent with the descriptor
                         segmentLengths[fileNumber] = new FileInfo(GenerateFileName(fileNumber)).Length;
-                        if (writer is FileCacheUnixDirectWriter directWriter)
-                        {
-                            directReadBuffer = Math.Max(directReadBuffer, directWriter.ReadBufferSizeForTests);
-                        }
+                        directReadBuffer = Math.Max(directReadBuffer, directWriter.ReadBufferSizeForTests);
+                    }
+                    else
+                    {
+                        var fileInfo = new FileInfo(GenerateFileName(fileNumber));
+                        segmentLengths[fileNumber] = fileInfo.Exists ? fileInfo.Length : 0;
                     }
                 }
-                return new LayoutForTests(m_sectorSize, allocations, allocatedPages.Count, allocatedPages.EnsureCapacity(0), memoryNodes.Count, allocatedNodes, freeNodes, _freePages.Count, highestEnd, segmentLengths, _bufferWriter.CapacityForTests, directReadBuffer);
+                return new LayoutForTests(m_sectorSize, allocations, allocatedPages.Count, allocatedPages.EnsureCapacity(0), memoryNodes.Count, allocatedNodes, freeNodes, _freePageCount, highestEnd, segmentLengths, _bufferWriter.CapacityForTests, directReadBuffer);
             }
         }
 
@@ -487,8 +593,45 @@ namespace FlowtideDotNet.Storage.FileCache
         public ValueTask<T> Read<T>(long pageKey, IStateSerializer<T> serializer)
             where T : ICacheObject
         {
-            var memory = ReadSync(pageKey);
-            return ValueTask.FromResult(serializer.Deserialize(new ReadOnlySequence<byte>(memory), memory.Length));
+            SegmentEntry? segmentEntry = null;
+            LinkedListNode<Allocation>? node;
+            long position = 0;
+            int size = 0;
+            lock (m_lock)
+            {
+                if (allocatedPages.TryGetValue(pageKey, out node) &&
+                    segmentWriters.TryGetValue(node.ValueRef.fileNumber, out segmentEntry))
+                {
+                    position = node.ValueRef.position;
+                    size = node.ValueRef.size;
+                    node.ValueRef.activeReaders++;
+                    segmentEntry.EnterIo();
+                }
+                else
+                {
+                    throw new InvalidOperationException("Segment not found");
+                }
+            }
+
+            try
+            {
+                return ValueTask.FromResult(segmentEntry.Writer.Read(position, size, serializer));
+            }
+            finally
+            {
+                segmentEntry.ExitIo();
+                lock (m_lock)
+                {
+                    if (!disposedValue && node.List != null)
+                    {
+                        node.ValueRef.activeReaders--;
+                        if (node.ValueRef.activeReaders == 0 && node.ValueRef.pendingFree)
+                        {
+                            ReleaseNodeImmediate_NoLock(node);
+                        }
+                    }
+                }
+            }
         }
 
         public ValueTask<ReadOnlyMemory<byte>> Read(long pageKey)
@@ -497,31 +640,48 @@ namespace FlowtideDotNet.Storage.FileCache
         }
 
         /// <summary>
-        /// This memory only keeps the same value until the next call of Read.
+        /// Reads raw bytes for a page key.
         /// </summary>
-        /// <param name="pageKey"></param>
-        /// <returns></returns>
-        /// <exception cref="InvalidOperationException"></exception>
         public ReadOnlyMemory<byte> ReadSync(long pageKey)
         {
-            IFileCacheWriter? segmentWriter = default;
+            SegmentEntry? segmentEntry = null;
+            LinkedListNode<Allocation>? node;
             long position = 0;
             int size = 0;
             lock (m_lock)
             {
-                if (allocatedPages.TryGetValue(pageKey, out var node) &&
-                    segmentWriters.TryGetValue(node.ValueRef.fileNumber, out var segment))
+                if (allocatedPages.TryGetValue(pageKey, out node) &&
+                    segmentWriters.TryGetValue(node.ValueRef.fileNumber, out segmentEntry))
                 {
                     position = node.ValueRef.position;
                     size = node.ValueRef.size;
-                    segmentWriter = segment;
+                    node.ValueRef.activeReaders++;
+                    segmentEntry.EnterIo();
                 }
-
-                if (segmentWriter != null)
+                else
                 {
-                    return segmentWriter.Read(position, size);
+                    throw new InvalidOperationException("Segment not found");
                 }
-                throw new InvalidOperationException("Segment not found");
+            }
+
+            try
+            {
+                return segmentEntry.Writer.Read(position, size);
+            }
+            finally
+            {
+                segmentEntry.ExitIo();
+                lock (m_lock)
+                {
+                    if (!disposedValue && node.List != null)
+                    {
+                        node.ValueRef.activeReaders--;
+                        if (node.ValueRef.activeReaders == 0 && node.ValueRef.pendingFree)
+                        {
+                            ReleaseNodeImmediate_NoLock(node);
+                        }
+                    }
+                }
             }
         }
 
@@ -545,23 +705,29 @@ namespace FlowtideDotNet.Storage.FileCache
 
         public void Flush()
         {
-            lock (m_lock)
+            lock (m_writeLock)
             {
-                foreach (var writer in segmentWriters)
+                lock (m_lock)
                 {
-                    writer.Value.Flush();
+                    foreach (var writer in segmentWriters)
+                    {
+                        writer.Value.Writer.Flush();
+                    }
                 }
             }
         }
 
         public void ClearTemporaryAllocations()
         {
-            lock (m_lock)
+            lock (m_writeLock)
             {
-                _bufferWriter.ClearTemporaryAllocations();
-                foreach (var writer in segmentWriters)
+                lock (m_lock)
                 {
-                    writer.Value.ClearTemporaryAllocations();
+                    _bufferWriter.ClearTemporaryAllocations();
+                    foreach (var writer in segmentWriters)
+                    {
+                        writer.Value.Writer.ClearTemporaryAllocations();
+                    }
                 }
             }
         }
@@ -572,20 +738,37 @@ namespace FlowtideDotNet.Storage.FileCache
             {
                 if (disposing)
                 {
-                    lock (m_lock)
+                    lock (m_writeLock)
                     {
-                        allocatedPages.Clear();
-                        memoryNodes.Clear();
-                        _freePages.Clear();
-                        foreach (var segment in segmentWriters)
+                        lock (m_lock)
                         {
-                            segment.Value.Dispose();
+                            if (!disposedValue)
+                            {
+                                Volatile.Write(ref disposedValue, true);
+                                allocatedPages.Clear();
+                                memoryNodes.Clear();
+                                for (int b = 0; b < _freeBuckets.Length; b++)
+                                {
+                                    _freeBuckets[b]?.Clear();
+                                }
+                                _nonEmptyBuckets = 0;
+                                _freePageCount = 0;
+                                _spareEmptySegmentNode = null;
+                                _nodePool.Clear();
+                                foreach (var segment in segmentWriters)
+                                {
+                                    segment.Value.RequestDispose();
+                                }
+                                segmentWriters.Clear();
+                                _bufferWriter.Dispose();
+                            }
                         }
-                        segmentWriters.Clear();
-                        _bufferWriter.Dispose();
                     }
                 }
-                disposedValue = true;
+                else
+                {
+                    disposedValue = true;
+                }
             }
         }
 

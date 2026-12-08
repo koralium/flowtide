@@ -66,6 +66,7 @@ namespace FlowtideDotNet.Base.Vertices
         private readonly List<(ITargetBlock<IStreamEvent>, DataflowLinkOptions)> _links = new List<(ITargetBlock<IStreamEvent>, DataflowLinkOptions)>();
         private bool _isHealthy = true;
         private CancellationTokenSource? tokenSource;
+        protected CancellationToken CancellationToken => tokenSource?.Token ?? CancellationToken.None;
         private IMemoryAllocator? _memoryAllocator;
         private readonly PauseGate _pauseGate = new PauseGate();
         private bool _initialWatermarkSent;

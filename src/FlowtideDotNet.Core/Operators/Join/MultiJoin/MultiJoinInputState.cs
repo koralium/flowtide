@@ -19,6 +19,7 @@ using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Serializers;
 using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Storage.Tree;
+using FlowtideDotNet.Storage.Tree.Internal;
 using System.Runtime.InteropServices;
 using FlowtideDotNet.Substrait.Relations;
 
@@ -588,7 +589,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
     internal sealed class MultiJoinTreeWriter
     {
         public required IBPlusTree<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer> Tree { get; init; }
+        public IBPlusTreeStaging<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer> Staging
+            => (IBPlusTreeStaging<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>)Tree;
         public required IBPlusTreeBulkInserter<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer> Inserter { get; init; }
+        internal IBPlusTreePrefetchBulkInserter<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>? PrefetchInserter { get; init; }
         public required MergeJoinInsertComparer Comparer { get; init; }
         public required BatchSorter Sorter { get; init; }
         public required IColumn[] SortColumns { get; init; }
@@ -933,6 +937,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         internal int ParallelIndexUpdates;
         internal long PrimaryCacheMissesForTests => _primary?.Tree.CacheMisses ?? 0;
         internal long SecondaryCacheMissesForTests => _secondaries.Sum(s => s.Writer.Tree.CacheMisses);
+        internal IBPlusTreeKeyRouter<ColumnRowReference>? PrimaryKeyRouter => _primary?.Tree as IBPlusTreeKeyRouter<ColumnRowReference>;
         private int[]? _secondaryHits;
         private MultiJoinSecondaryIndex[] _secondaries = Array.Empty<MultiJoinSecondaryIndex>();
         private sbyte[] _changes = Array.Empty<sbyte>();
@@ -948,7 +953,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 : new StagedTree(new List<int>(), 0, $"stg{index}");
         }
 
-        internal static async Task<MultiJoinTreeWriter> CreateWriter(IStateManagerClient client, string name, List<int> order, int columnCount, IMemoryAllocator allocator, bool ephemeral = false, bool orderIsUnique = false)
+        internal static async Task<MultiJoinTreeWriter> CreateWriter(IStateManagerClient client, string name, List<int> order, int columnCount, IMemoryAllocator allocator, bool ephemeral = false, bool orderIsUnique = false, int? pageSizeBytes = null)
         {
             var comparer = new MergeJoinInsertComparer(order, columnCount);
             // Columns after an order that is unique are never compared between two rows, and a sort would read them comparing a row with itself
@@ -959,13 +964,16 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 KeySerializer = new ColumnStoreSerializer(columnCount, allocator),
                 ValueSerializer = new MultiJoinWeightSerializer(allocator),
                 UseByteBasedPageSizes = true,
+                PageSizeBytes = pageSizeBytes,
                 MemoryAllocator = allocator
             };
             var tree = ephemeral ? await client.GetOrCreateEphemeralTree(name, options) : await client.GetOrCreateTree(name, options);
+            var inserter = tree.CreateBulkInserter();
             return new MultiJoinTreeWriter()
             {
                 Tree = tree,
-                Inserter = tree.CreateBulkInserter(),
+                Inserter = inserter,
+                PrefetchInserter = inserter as IBPlusTreePrefetchBulkInserter<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>,
                 Comparer = comparer,
                 Sorter = new BatchSorter(sortCount),
                 SortColumns = new IColumn[sortCount],
@@ -1134,20 +1142,29 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 if (preSorted)
                 {
                     primary.PreparePreSorted(batch, count);
+                    MemoryMarshal.Cast<int, MultiJoinWeight>(weights.Span.Slice(0, count)).CopyTo(primary.Values);
+                    await primary.PrefetchInserter!.ApplyBatchWithLeafPrefetch(
+                        primary.Refs,
+                        primary.Values,
+                        count,
+                        primary.Sorted,
+                        primary.Tags,
+                        new MultiJoinPrimaryMutator(primary.ColumnCount, _changes),
+                        batch.GetByteSize() + count * sizeof(int));
                 }
                 else
                 {
                     primary.Prepare(batch, count);
+                    MemoryMarshal.Cast<int, MultiJoinWeight>(weights.Span.Slice(0, count)).CopyTo(primary.Values);
+                    await primary.Inserter.ApplyBatch(
+                        primary.Refs,
+                        primary.Values,
+                        count,
+                        primary.Sorted,
+                        primary.Tags,
+                        new MultiJoinPrimaryMutator(primary.ColumnCount, _changes),
+                        batch.GetByteSize() + count * sizeof(int));
                 }
-                MemoryMarshal.Cast<int, MultiJoinWeight>(weights.Span.Slice(0, count)).CopyTo(primary.Values);
-                await primary.Inserter.ApplyBatch(
-                    primary.Refs,
-                    primary.Values,
-                    count,
-                    primary.Sorted,
-                    primary.Tags,
-                    new MultiJoinPrimaryMutator(primary.ColumnCount, _changes),
-                    batch.GetByteSize() + count * sizeof(int));
 
                 if (_secondaries.Length > 0)
                 {

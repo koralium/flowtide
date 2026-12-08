@@ -88,6 +88,7 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
 
         private IBPlusTree<ColumnRowReference, ColumnAggregateStateReference, AggregateKeyStorageContainer, ColumnAggregateValueContainer>? _tree;
         private IBPlusTreeBulkInserter<ColumnRowReference, ColumnAggregateStateReference, AggregateKeyStorageContainer, ColumnAggregateValueContainer>? _treeBulkInserter;
+        private IBPlusTreeBulkInserter<ColumnRowReference, ColumnAggregateStateReference, AggregateKeyStorageContainer, ColumnAggregateValueContainer>? _stagedTreeBulkInserter;
         private IBPlusTree<ColumnRowReference, int, AggregateKeyStorageContainer, PrimitiveListValueContainer<int>>? _temporaryTree;
         private IBPlusTreeBulkInserter<ColumnRowReference, int, AggregateKeyStorageContainer, PrimitiveListValueContainer<int>>? _temporaryTreeBulkInserter;
         private IBplusTreeBulkSearch<ColumnRowReference, ColumnAggregateStateReference, AggregateKeyStorageContainer, ColumnAggregateValueContainer, AggregateSearchComparer>? _treeBulkSearch;
@@ -921,6 +922,9 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
             }
             _currentBatchPreSorted = true;
             _currentBatchDeferLastGroupDelete = writer.LastGroupContinues;
+            var savedInserter = _treeBulkInserter;
+            _treeBulkInserter = _stagedTreeBulkInserter ??=
+                ((IBPlusTreePrefetchBulkInserter<ColumnRowReference, ColumnAggregateStateReference, AggregateKeyStorageContainer, ColumnAggregateValueContainer>)savedInserter!).CreateLeafPrefetchWrapper();
             try
             {
                 var msg = new StreamEventBatch(chunk);
@@ -931,6 +935,7 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
             }
             finally
             {
+                _treeBulkInserter = savedInserter;
                 _currentBatchPreSorted = false;
                 _currentBatchDeferLastGroupDelete = false;
             }
@@ -1689,8 +1694,22 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
                 });
 
             _treeBulkInserter = _tree.CreateBulkInserter();
+            _stagedTreeBulkInserter = null;
             _temporaryTreeBulkInserter = _temporaryTree.CreateBulkInserter();
             _treeBulkSearch = _tree.CreateBulkSearcher(new AggregateSearchComparer(m_groupValues.Length));
+            if (_canUseStagedTree && m_groupDirectFields != null && m_groupDirectFields.Length > 0)
+            {
+                var directFields = m_groupDirectFields;
+                _stagedCoordinator.SetKeyRouter(0, _tree as IBPlusTreeKeyRouter<ColumnRowReference>, batch =>
+                {
+                    var cols = new IColumn[directFields.Length];
+                    for (int i = 0; i < directFields.Length; i++)
+                    {
+                        cols[i] = batch.Columns[directFields[i]];
+                    }
+                    return new EventBatchData(cols);
+                });
+            }
         }
 
         private void TagPreSortedData(int dataCount)

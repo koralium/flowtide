@@ -16,7 +16,10 @@ using System.Text;
 
 namespace FlowtideDotNet.Storage.Tree.Internal
 {
-    internal partial class BPlusTree<K, V, TKeyContainer, TValueContainer> : IBPlusTree<K, V, TKeyContainer, TValueContainer>
+    internal partial class BPlusTree<K, V, TKeyContainer, TValueContainer>
+        : IBPlusTree<K, V, TKeyContainer, TValueContainer>,
+          IBPlusTreeKeyRouter<K>,
+          IBPlusTreeStaging<K, V, TKeyContainer, TValueContainer>
         where TKeyContainer : IKeyContainer<K>
         where TValueContainer : IValueContainer<V>
     {

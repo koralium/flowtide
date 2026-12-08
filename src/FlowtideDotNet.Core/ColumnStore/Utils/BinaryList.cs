@@ -122,9 +122,14 @@ namespace FlowtideDotNet.Core.ColumnStore.Utils
 
         private void EnsureCapacity(int length, IMemoryAllocator memoryAllocator)
         {
-            if (_memory.Length < length)
+            if ((uint)_memory.Length < (uint)length)
             {
-                var allocLength = length * 2;
+                if (length < 0)
+                {
+                    throw new OverflowException("BinaryList capacity exceeded Int32.MaxValue.");
+                }
+                long doubled = (long)length * 2;
+                int allocLength = doubled > int.MaxValue ? int.MaxValue : (int)doubled;
                 if (allocLength < 64)
                 {
                     allocLength = 64;
@@ -550,6 +555,74 @@ namespace FlowtideDotNet.Core.ColumnStore.Utils
 
             _offsets.RemoveRange(oldCount + 1 - deleteCount, deleteCount, memoryAllocator);
             CheckSizeReduction(memoryAllocator);
+        }
+
+        public void AppendGathered(
+            ReadOnlySpan<nint> srcDataPtrs,
+            ReadOnlySpan<nint> srcOffsetPtrs,
+            ReadOnlySpan<int> batchIds,
+            ReadOnlySpan<int> rowIndices,
+            IMemoryAllocator memoryAllocator)
+        {
+            int count = batchIds.Length;
+            if (count == 0) return;
+            if (rowIndices.Length < count)
+            {
+                throw new ArgumentException("rowIndices length must be at least batchIds length.", nameof(rowIndices));
+            }
+            if (srcDataPtrs.Length < srcOffsetPtrs.Length)
+            {
+                throw new ArgumentException("srcDataPtrs length must be at least srcOffsetPtrs length.", nameof(srcDataPtrs));
+            }
+
+            long totalNewBytes = 0;
+            for (int i = 0; i < count; i++)
+            {
+                int* offs = (int*)srcOffsetPtrs[batchIds[i]];
+                int r = rowIndices[i];
+                int len = offs[r + 1] - offs[r];
+                if (len < 0)
+                {
+                    throw new InvalidOperationException("Corrupt negative binary element length.");
+                }
+                totalNewBytes += len;
+            }
+
+            int oldDataCount = Count;
+            int oldTotalBytes = DataByteLength;
+            long requiredBytes = (long)oldTotalBytes + totalNewBytes;
+            if (requiredBytes > int.MaxValue)
+            {
+                throw new OverflowException("BinaryList byte length exceeded Int32.MaxValue.");
+            }
+            long requiredOffsets = (long)oldDataCount + count + 1;
+            if (requiredOffsets > int.MaxValue / sizeof(int))
+            {
+                throw new OverflowException("BinaryList element count exceeded maximum allocatable offset capacity.");
+            }
+
+            EnsureCapacity((int)requiredBytes, memoryAllocator);
+            _offsets.EnsureCapacity((int)requiredOffsets, memoryAllocator);
+
+            byte* dstData = (byte*)_memory.Pointer;
+            int* dstOffs = _offsets.GetPointer_Unsafe();
+            int pos = oldTotalBytes;
+
+            for (int i = 0; i < count; i++)
+            {
+                int b = batchIds[i];
+                int r = rowIndices[i];
+                int* offs = (int*)srcOffsetPtrs[b];
+                int start = offs[r];
+                int len = offs[r + 1] - start;
+                if (len > 0)
+                {
+                    Buffer.MemoryCopy(((byte*)srcDataPtrs[b]) + start, dstData + pos, (long)_memory.Length - pos, len);
+                    pos += len;
+                }
+                dstOffs[oldDataCount + 1 + i] = pos;
+            }
+            _offsets.IncreaseLength(count);
         }
     }
 }

@@ -14,10 +14,11 @@ using FlowtideDotNet.Core.ColumnStore;
 using FlowtideDotNet.Core.ColumnStore.BoundarySearching;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
 using FlowtideDotNet.Storage.Tree;
+using FlowtideDotNet.Storage.Tree.Internal;
 
 namespace FlowtideDotNet.Core.Operators.Aggregate.Column
 {
-    internal class AggregateInsertComparer : IBplusTreeComparer<ColumnRowReference, AggregateKeyStorageContainer>
+    internal class AggregateInsertComparer : IBplusTreeComparer<ColumnRowReference, AggregateKeyStorageContainer>, IBatchKeyBoundaryComparer<ColumnRowReference, AggregateKeyStorageContainer>
     {
         private DataValueContainer dataValueContainer;
         private readonly int columnCount;
@@ -137,10 +138,41 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Column
                 // No keys routed to this leaf (e.g. a zero-row batch). Nothing to search.
                 return;
             }
-            var firstIndex = sortedLookup[0];
-
-            var incomingBatch = keys[firstIndex].referenceBatch.Columns;
+            var incomingBatch = keys[sortedLookup[0]].referenceBatch.Columns;
             _columnBoundarySearch.SearchBoundries(keyContainer._data.Columns, incomingBatch, sortedLookup, lowerBounds, upperBounds, 0, keyContainer.Count - 1, false, lookupBuffer);
+        }
+
+        void IBatchKeyBoundaryComparer<ColumnRowReference, AggregateKeyStorageContainer>.FindBoundriesForSingleBatch(
+            in ColumnRowReference repKey,
+            ReadOnlySpan<int> sortedLookup,
+            in AggregateKeyStorageContainer keyContainer,
+            Span<int> lowerBounds,
+            Span<int> upperBounds,
+            Span<int> lookupBuffer)
+        {
+            if (keyContainer.Count == 0)
+            {
+                for (int i = 0; i < lowerBounds.Length; i++)
+                {
+                    lowerBounds[i] = -1;
+                    upperBounds[i] = -1;
+                }
+                return;
+            }
+            if (sortedLookup.Length == 0)
+            {
+                return;
+            }
+            if (columnCount == 0)
+            {
+                for (int i = 0; i < lowerBounds.Length; i++)
+                {
+                    lowerBounds[i] = 0;
+                    upperBounds[i] = 0;
+                }
+                return;
+            }
+            _columnBoundarySearch.SearchBoundries(keyContainer._data.Columns, repKey.referenceBatch.Columns, sortedLookup, lowerBounds, upperBounds, 0, keyContainer.Count - 1, false, lookupBuffer);
         }
     }
 }

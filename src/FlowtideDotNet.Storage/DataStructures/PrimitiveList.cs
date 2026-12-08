@@ -107,6 +107,8 @@ namespace FlowtideDotNet.Storage.DataStructures
         /// </summary>
         public Memory<byte> Memory => _list.Memory;
 
+        internal int CapacityBytes => _list.CapacityBytes;
+
         /// <summary>
         /// The current elements for consumers that need Memory.
         /// </summary>

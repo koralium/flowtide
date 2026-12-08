@@ -10,6 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using FlowtideDotNet.Storage.Exceptions;
 using System.Buffers;
 using System.Diagnostics;
 
@@ -255,6 +256,311 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                         lowerBoundsBuffer, upperBoundsBuffer, lookupBuffer);
                 }
             }
+        }
+
+        public async ValueTask<(long NodeId, int Depth, int ChildCount)> RouteSingleLevelBatchAsync(
+            long nodeId,
+            ReadOnlyMemory<(K BatchRepKey, ReadOnlyMemory<byte> SortedIndicesBytes, int Offset, int Length)> inputSlices,
+            List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> outputSlices,
+            List<long>? orderedChildren = null)
+        {
+            outputSlices.Clear();
+            orderedChildren?.Clear();
+            Debug.Assert(m_stateClient.Metadata != null);
+            int depth;
+            if (nodeId < 0)
+            {
+                nodeId = m_stateClient.Metadata.Root;
+                depth = m_stateClient.Metadata.Depth;
+                if (depth == 0)
+                {
+                    return (nodeId, 0, 0);
+                }
+            }
+            else
+            {
+                depth = -1;
+            }
+
+            var rawNodeTask = m_stateClient.GetValue(nodeId);
+            var rawNode = rawNodeTask.IsCompletedSuccessfully ? rawNodeTask.Result : await rawNodeTask;
+            if (rawNode is not InternalNode<K, V, TKeyContainer> node)
+            {
+                rawNode?.Return();
+                return (nodeId, 0, 0);
+            }
+
+            int childCount = node.children.Count;
+            if (depth == 1 || inputSlices.Length == 0)
+            {
+                node.Return();
+                return (nodeId, depth, childCount);
+            }
+
+            try
+            {
+                if (orderedChildren != null)
+                {
+                    for (int c = 0; c < childCount; c++)
+                    {
+                        orderedChildren.Add(node.children[c]);
+                    }
+                }
+                RouteSingleLevelBatchSync(node, inputSlices.Span, outputSlices);
+            }
+            finally
+            {
+                node.Return();
+            }
+
+            return (nodeId, depth, childCount);
+        }
+
+        public bool TryRouteSingleLevelBatchFromCache(
+            long nodeId,
+            ReadOnlySpan<(K BatchRepKey, ReadOnlyMemory<byte> SortedIndicesBytes, int Offset, int Length)> inputSlices,
+            List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> outputSlices,
+            List<long>? orderedChildren,
+            out long resolvedNodeId,
+            out int depth,
+            out int childCount,
+            out long missingPageId)
+        {
+            outputSlices.Clear();
+            orderedChildren?.Clear();
+            Debug.Assert(m_stateClient.Metadata != null);
+            if (nodeId < 0)
+            {
+                nodeId = m_stateClient.Metadata.Root;
+                depth = m_stateClient.Metadata.Depth;
+                if (depth == 0)
+                {
+                    resolvedNodeId = nodeId;
+                    childCount = 0;
+                    missingPageId = -1;
+                    return true;
+                }
+            }
+            else
+            {
+                depth = -1;
+            }
+
+            resolvedNodeId = nodeId;
+            if (!m_stateClient.TryGetCachedValue(nodeId, out var rawNode))
+            {
+                childCount = 0;
+                missingPageId = nodeId;
+                return false;
+            }
+
+            if (rawNode is not InternalNode<K, V, TKeyContainer> node)
+            {
+                rawNode?.Return();
+                depth = 0;
+                childCount = 0;
+                missingPageId = -1;
+                return true;
+            }
+
+            childCount = node.children.Count;
+            missingPageId = -1;
+            if (depth == 1 || inputSlices.Length == 0)
+            {
+                node.Return();
+                return true;
+            }
+
+            try
+            {
+                if (orderedChildren != null)
+                {
+                    for (int c = 0; c < childCount; c++)
+                    {
+                        orderedChildren.Add(node.children[c]);
+                    }
+                }
+                RouteSingleLevelBatchSync(node, inputSlices, outputSlices);
+            }
+            finally
+            {
+                node.Return();
+            }
+
+            return true;
+        }
+
+        public async ValueTask WarmRoutingNodeAsync(long pageId)
+        {
+            var metadata = m_stateClient.Metadata;
+            if (metadata == null || metadata.Depth == 0)
+            {
+                return;
+            }
+            if (pageId < 0)
+            {
+                pageId = metadata.Root;
+            }
+            try
+            {
+                var rawNode = await m_stateClient.GetValue(pageId);
+                rawNode?.Return();
+            }
+            catch (FlowtidePersistentStorageException)
+            {
+                // Advisory routing warm hint: page may have been deleted by a concurrent merge or root collapse.
+            }
+            catch (InvalidOperationException ex) when (ex.Message.Contains("Segment not found", StringComparison.Ordinal))
+            {
+                // Advisory routing warm hint: page may have been freed or removed before read.
+            }
+        }
+
+        private void RouteSingleLevelBatchSync(
+            InternalNode<K, V, TKeyContainer> node,
+            ReadOnlySpan<(K BatchRepKey, ReadOnlyMemory<byte> SortedIndicesBytes, int Offset, int Length)> slicesSpan,
+            List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> outputSlices)
+        {
+            int maxLen = 0;
+            for (int s = 0; s < slicesSpan.Length; s++)
+            {
+                if (slicesSpan[s].Length > maxLen)
+                {
+                    maxLen = slicesSpan[s].Length;
+                }
+            }
+            if (maxLen == 0)
+            {
+                return;
+            }
+
+            var allocator = m_options.MemoryAllocator;
+            int bytesNeeded = checked(maxLen * sizeof(int));
+            FlowtideDotNet.Storage.Memory.FlowtideMemory lowerBoundsMem = default;
+            FlowtideDotNet.Storage.Memory.FlowtideMemory upperBoundsMem = default;
+            FlowtideDotNet.Storage.Memory.FlowtideMemory lookupBufferMem = default;
+            var batchComparer = m_keyComparer as IBatchKeyBoundaryComparer<K, TKeyContainer>;
+            try
+            {
+                lowerBoundsMem = allocator.AllocateMemory(bytesNeeded);
+                upperBoundsMem = allocator.AllocateMemory(bytesNeeded);
+                lookupBufferMem = allocator.AllocateMemory(bytesNeeded);
+                var lowerBounds = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, int>(lowerBoundsMem.Span);
+                var upperBounds = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, int>(upperBoundsMem.Span);
+                var lookupBuffer = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, int>(lookupBufferMem.Span);
+
+                int keyCount = node.keys.Count;
+                for (int s = 0; s < slicesSpan.Length; s++)
+                {
+                    var (repKey, sortedIndicesBytes, offset, length) = slicesSpan[s];
+                    if (length == 0)
+                    {
+                        continue;
+                    }
+
+                    var sortedIndices = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, int>(sortedIndicesBytes.Span);
+                    if (batchComparer != null)
+                    {
+                        batchComparer.FindBoundriesForSingleBatch(
+                            in repKey,
+                            sortedIndices.Slice(offset, length),
+                            in node.keys,
+                            lowerBounds.Slice(0, length),
+                            upperBounds.Slice(0, length),
+                            lookupBuffer.Slice(0, length));
+                    }
+                    else
+                    {
+                        throw new NotSupportedException($"Comparer {m_keyComparer.GetType().Name} does not implement IBatchKeyBoundaryComparer.");
+                    }
+
+                    int i = 0;
+                    while (i < length)
+                    {
+                        int targetChildIndex = lowerBounds[i];
+                        if (targetChildIndex < 0)
+                        {
+                            targetChildIndex = ~targetChildIndex;
+                        }
+
+                        int runLen;
+                        if (targetChildIndex == keyCount)
+                        {
+                            runLen = length - i;
+                        }
+                        else
+                        {
+                            runLen = 1;
+                            while (i + runLen < length)
+                            {
+                                int nextChildIndex = lowerBounds[i + runLen];
+                                if (nextChildIndex < 0)
+                                {
+                                    nextChildIndex = ~nextChildIndex;
+                                }
+                                if (nextChildIndex == targetChildIndex)
+                                {
+                                    runLen++;
+                                }
+                                else
+                                {
+                                    break;
+                                }
+                            }
+                        }
+
+                        long prevChildId = targetChildIndex > 0 ? node.children[targetChildIndex - 1] : -1;
+                        outputSlices.Add((s, node.children[targetChildIndex], prevChildId, i, runLen));
+                        i += runLen;
+                    }
+                }
+            }
+            finally
+            {
+                if (!lowerBoundsMem.IsNull) allocator.Free(ref lowerBoundsMem);
+                if (!upperBoundsMem.IsNull) allocator.Free(ref upperBoundsMem);
+                if (!lookupBufferMem.IsNull) allocator.Free(ref lookupBufferMem);
+            }
+        }
+
+        public long StoreBufferPageDirect(TKeyContainer keys, TValueContainer values)
+        {
+            long pageId;
+            try
+            {
+                pageId = m_stateClient.AllocateTempPageId();
+            }
+            catch
+            {
+                keys.Dispose();
+                values.Dispose();
+                throw;
+            }
+            var leaf = new LeafNode<K, V, TKeyContainer, TValueContainer>(pageId, keys, values);
+            try
+            {
+                m_stateClient.WriteDirectToTempFileCache(pageId, leaf);
+                return pageId;
+            }
+            finally
+            {
+                leaf.Dispose();
+            }
+        }
+
+        public async ValueTask<BPlusTreeBufferPage<K, V, TKeyContainer, TValueContainer>> ReadAndFreeBufferPageDirectAsync(long pageId)
+        {
+            var rawNode = await m_stateClient.ReadAndFreeFromTempFileCacheAsync(pageId);
+            var leaf = (LeafNode<K, V, TKeyContainer, TValueContainer>)rawNode!;
+            return new BPlusTreeBufferPage<K, V, TKeyContainer, TValueContainer>(
+                leaf,
+                leaf.keys,
+                leaf.values);
+        }
+
+        public void FreeBufferPageDirect(long pageId)
+        {
+            m_stateClient.FreeFromTempFileCache(pageId);
         }
     }
 }

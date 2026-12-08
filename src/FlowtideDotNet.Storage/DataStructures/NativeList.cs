@@ -33,6 +33,8 @@ namespace FlowtideDotNet.Storage.DataStructures
         // Capacity in elements, derived from the block.
         private readonly int DataLength => _memory.Length / sizeof(T);
 
+        internal readonly int CapacityBytes => _memory.Length;
+
         /// <summary>
         /// Creates a list with backing memory pre-allocated for at least <paramref name="initialCapacity"/> elements.
         /// </summary>

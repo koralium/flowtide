@@ -64,6 +64,7 @@ namespace FlowtideDotNet.Storage.FileCache.Internal
             if (_memory != null)
             {
                 _memory.Dispose();
+                _memory = null;
             }
         }
 

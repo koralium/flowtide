@@ -26,6 +26,7 @@ using FlowtideDotNet.Core.Operators.Aggregate.Bulk;
 using FlowtideDotNet.Storage.Serializers;
 using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Storage.Tree;
+using FlowtideDotNet.Storage.Tree.Internal;
 using FlowtideDotNet.Substrait.Expressions;
 using FlowtideDotNet.Substrait.Relations;
 using System.Diagnostics;
@@ -65,6 +66,7 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
 
         private IBPlusTree<ColumnRowReference, BulkWindowValue, ColumnKeyStorageContainer, BulkWindowValueContainer>? _persistentTree;
         private IBPlusTreeBulkInserter<ColumnRowReference, BulkWindowValue, ColumnKeyStorageContainer, BulkWindowValueContainer>? _persistentBulkInserter;
+        private IBPlusTreeBulkInserter<ColumnRowReference, BulkWindowValue, ColumnKeyStorageContainer, BulkWindowValueContainer>? _stagedPersistentBulkInserter;
         private IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>? _temporaryTree;
         private IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>? _temporaryBulkInserter;
         private IBPlusTreeIterator<ColumnRowReference, BulkWindowValue, ColumnKeyStorageContainer, BulkWindowValueContainer>? _scanIterator;
@@ -683,6 +685,9 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
                 return;
             }
             _currentBatchPreSorted = true;
+            var savedInserter = _persistentBulkInserter;
+            _persistentBulkInserter = _stagedPersistentBulkInserter ??=
+                ((IBPlusTreePrefetchBulkInserter<ColumnRowReference, BulkWindowValue, ColumnKeyStorageContainer, BulkWindowValueContainer>)savedInserter!).CreateLeafPrefetchWrapper();
             try
             {
                 var msg = new StreamEventBatch(chunk);
@@ -693,6 +698,7 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
             }
             finally
             {
+                _persistentBulkInserter = savedInserter;
                 _currentBatchPreSorted = false;
             }
         }
@@ -1635,7 +1641,14 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
                     UsePreviousPointers = true
                 });
             _persistentBulkInserter = _persistentTree.CreateBulkInserter();
+            _stagedPersistentBulkInserter = null;
             _scanIterator = _persistentTree.CreateIterator();
+            if (_canUseStagedTree &&
+                _sortLayoutDirections != null &&
+                _sortLayoutDirections.All(d => d == ColumnStore.Sort.SortColumnDirection.AscendingNullsFirst))
+            {
+                _stagedCoordinator.SetKeyRouter(0, _persistentTree as IBPlusTreeKeyRouter<ColumnRowReference>);
+            }
 
             _temporaryTree = await stateManagerClient.GetOrCreateTree("temporary_v1",
                 new BPlusTreeOptions<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>()

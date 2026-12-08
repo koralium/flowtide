@@ -373,6 +373,42 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
         }
 
         bool IDataColumn.SupportSelfCompareExpression => true;
+
+        internal unsafe void* GetRawPointer_Unsafe() => _values.GetPointer_Unsafe();
+
+        internal unsafe void AppendGathered(
+            ReadOnlySpan<nint> srcPtrs,
+            ReadOnlySpan<int> batchIds,
+            ReadOnlySpan<int> rowIndices,
+            IMemoryAllocator memoryAllocator)
+        {
+            int count = batchIds.Length;
+            if (count == 0) return;
+            if (rowIndices.Length < count)
+            {
+                throw new ArgumentException("rowIndices length must be at least batchIds length.", nameof(rowIndices));
+            }
+            uint srcCount = (uint)srcPtrs.Length;
+            for (int i = 0; i < count; i++)
+            {
+                if ((uint)batchIds[i] >= srcCount)
+                {
+                    throw new IndexOutOfRangeException("batchIds index was outside the bounds of srcPtrs.");
+                }
+            }
+            int oldCount = _values.Count;
+            _values.MoveAtIndex(oldCount, count, memoryAllocator);
+            TimestampTzValue* dst = _values.GetPointer_Unsafe() + oldCount;
+            fixed (nint* pSrcs = srcPtrs)
+            fixed (int* pBatches = batchIds)
+            fixed (int* pRows = rowIndices)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    dst[i] = ((TimestampTzValue*)pSrcs[pBatches[i]])[pRows[i]];
+                }
+            }
+        }
     }
 }
 

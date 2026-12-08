@@ -1,0 +1,996 @@
+// Licensed under the Apache License, Version 2.0 (the "License")
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+using FlowtideDotNet.Core.Operators.Join.MultiJoin;
+
+namespace FlowtideDotNet.Core.Operators
+{
+    /// <summary>
+    /// Thread-safe sibling-group bucket manager and continuous elevator-sweep scheduler for B-epsilon Tier-3 staging.
+    ///
+    /// Lock ordering invariant: whenever both locks are needed, callers ALWAYS acquire the coordinator's l1Lock
+    /// before entering <see cref="BEpsilonSiblingBuckets"/>'s internal <c>_bufLock</c>. Stage 2 never acquires l1Lock,
+    /// and Stage 3 never acquires <c>_bufLock</c>.
+    /// </summary>
+    internal sealed class BEpsilonSiblingBuckets
+    {
+        private const long MaxGroupFlushBytes = 12L * 1024 * 1024;
+        private const long DefaultMaxTotalBufferedBytes = 6144L * 1024 * 1024;
+
+        private readonly long _l1FlushBytes;
+        private readonly long _globalMaxBufferedBytes;
+        private readonly int _bufferPageTargetBytes;
+
+        private readonly object _bufLock = new();
+        private readonly Dictionary<long, BEpsilonBucket> _buckets = new();
+        private readonly Dictionary<long, BEpsilonBucket> _childToGroup = new();
+        private readonly List<long> _orderedGroupIds = new();
+        private readonly Queue<BEpsilonWorkItem> _directQueue = new();
+
+        private long _nextGroupId = 1;
+        private long _totalBufferedBytes;
+        private long _inFlightBytes;
+        private long _spaceWakeLiveBytes;
+        private int _elevatorCursor;
+        private bool _drainingToWatermark;
+        private TaskCompletionSource<bool>? _drainWakeTcs;
+        private TaskCompletionSource<bool>? _spaceWakeTcs;
+
+        public BEpsilonSiblingBuckets(long l1FlushBytes, long globalMaxBufferedBytes, int bufferPageTargetBytes)
+        {
+            _l1FlushBytes = Math.Max(1, l1FlushBytes);
+            _globalMaxBufferedBytes = globalMaxBufferedBytes;
+            _bufferPageTargetBytes = Math.Max(1024, bufferPageTargetBytes);
+        }
+
+        public long EffectiveMaxBufferedBytes => _globalMaxBufferedBytes > 0 ? _globalMaxBufferedBytes : DefaultMaxTotalBufferedBytes;
+
+        public long TotalBufferedBytes => Volatile.Read(ref _totalBufferedBytes);
+
+        public bool IsBackpressured(long liveRawBytes)
+        {
+            lock (_bufLock)
+            {
+                long inDrainer = _totalBufferedBytes + _inFlightBytes;
+                return inDrainer > 0 && (inDrainer + liveRawBytes) >= EffectiveMaxBufferedBytes;
+            }
+        }
+
+        public bool HasBufferedData
+        {
+            get
+            {
+                lock (_bufLock)
+                {
+                    return _buckets.Count > 0 || _directQueue.Count > 0;
+                }
+            }
+        }
+
+        internal int BucketCountForTests
+        {
+            get
+            {
+                lock (_bufLock)
+                {
+                    return _buckets.Count;
+                }
+            }
+        }
+
+        public bool HasDrainableWork
+        {
+            get
+            {
+                lock (_bufLock)
+                {
+                    if (_directQueue.Count > 0 || _drainingToWatermark)
+                    {
+                        return true;
+                    }
+                    foreach (var kv in _buckets)
+                    {
+                        if (kv.Value.Pages.Count > 0)
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+
+        public int ComputeGroupSize(long parentBytes, int childCount)
+        {
+            if (childCount <= 1)
+            {
+                return 1;
+            }
+            bool productionScale = _l1FlushBytes >= 1L * 1024 * 1024;
+            long minBucketBytes = productionScale ? _bufferPageTargetBytes : (_bufferPageTargetBytes * 3L) / 4;
+            int maxGroup = productionScale ? 128 : 32;
+            if (minBucketBytes <= 0 || parentBytes / childCount >= minBucketBytes)
+            {
+                return 1;
+            }
+            int raw = (int)Math.Ceiling((double)(childCount * minBucketBytes) / Math.Max(1, parentBytes));
+            int p = 2;
+            while (p < raw && p < maxGroup)
+            {
+                p <<= 1;
+            }
+            return p;
+        }
+
+        public void AttachRoutedToL1Buckets(
+            List<BEpsilonMemSlice> sourceSlices,
+            List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> routed,
+            List<long> orderedChildren,
+            long parentId,
+            int groupSize,
+            List<long> orderedGroupIdsOut)
+        {
+            lock (_bufLock)
+            {
+                AttachRoutedToL1BucketsLocked(sourceSlices, routed, orderedChildren, parentId, groupSize, orderedGroupIdsOut);
+            }
+        }
+
+        public void AttachRoutedInternalSlices(
+            List<BEpsilonMemSlice> sourceSlices,
+            List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> routed,
+            long parentId,
+            int childHeight,
+            List<BEpsilonBucket> touched,
+            HashSet<long> touchedSet)
+        {
+            lock (_bufLock)
+            {
+                for (int r = 0; r < routed.Count; r++)
+                {
+                    var (inIdx, childId, _, relOff, len) = routed[r];
+                    var src = sourceSlices[inIdx];
+                    long sliceBytes = (long)len * src.Entry.AvgRowBytes;
+
+                    if (!_buckets.TryGetValue(childId, out var childBuf))
+                    {
+                        childBuf = new BEpsilonBucket
+                        {
+                            BucketId = childId,
+                            ParentId = parentId,
+                            HeightAboveLeaves = childHeight,
+                            FlushThresholdBytes = _l1FlushBytes
+                        };
+                        _buckets.Add(childId, childBuf);
+                    }
+                    else
+                    {
+                        childBuf.ParentId = parentId;
+                        childBuf.HeightAboveLeaves = childHeight;
+                    }
+
+                    childBuf.MemSlices.Add(new BEpsilonMemSlice(src.Entry, src.Offset + relOff, len));
+                    childBuf.MemBytes += sliceBytes;
+                    childBuf.MemRows += len;
+                    childBuf.TotalRows += len;
+                    _totalBufferedBytes += sliceBytes;
+                    if (_totalBufferedBytes > BEpsilonStats.PeakBufferedBytes)
+                    {
+                        BEpsilonStats.PeakBufferedBytes = _totalBufferedBytes;
+                    }
+
+                    if (touchedSet.Add(childId))
+                    {
+                        touched.Add(childBuf);
+                    }
+                }
+            }
+        }
+
+        public void DetachInternalAndRouteChildren(
+            BEpsilonBucket internalBucket,
+            List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> routed,
+            List<long> orderedChildren,
+            long resolvedParentId,
+            int childHeight,
+            List<BEpsilonBucket>? nextFrontier,
+            HashSet<long>? nextFrontierSet,
+            List<long>? orderedGroupIdsOut)
+        {
+            lock (_bufLock)
+            {
+                var parentSlices = new List<BEpsilonMemSlice>(internalBucket.MemSlices);
+                long parentBytes = internalBucket.MemBytes;
+                internalBucket.MemSlices.Clear();
+                _totalBufferedBytes = Math.Max(0, _totalBufferedBytes - internalBucket.MemBytes);
+                internalBucket.MemBytes = 0;
+                internalBucket.MemRows = 0;
+                internalBucket.TotalRows = internalBucket.DiskRows;
+                _buckets.Remove(internalBucket.BucketId);
+
+                if (childHeight == 1)
+                {
+                    int gs = ComputeGroupSize(parentBytes, orderedChildren.Count);
+                    AttachRoutedToL1BucketsLocked(parentSlices, routed, orderedChildren, resolvedParentId, gs, orderedGroupIdsOut!);
+                }
+                else
+                {
+                    for (int r = 0; r < routed.Count; r++)
+                    {
+                        var (inIdx, childId, _, relOff, len) = routed[r];
+                        var src = parentSlices[inIdx];
+                        long sliceBytes = (long)len * src.Entry.AvgRowBytes;
+
+                        if (!_buckets.TryGetValue(childId, out var childBuf))
+                        {
+                            childBuf = new BEpsilonBucket
+                            {
+                                BucketId = childId,
+                                ParentId = resolvedParentId,
+                                HeightAboveLeaves = childHeight,
+                                FlushThresholdBytes = _l1FlushBytes
+                            };
+                            _buckets.Add(childId, childBuf);
+                        }
+                        else
+                        {
+                            childBuf.ParentId = resolvedParentId;
+                            childBuf.HeightAboveLeaves = childHeight;
+                        }
+
+                        childBuf.MemSlices.Add(new BEpsilonMemSlice(src.Entry, src.Offset + relOff, len));
+                        childBuf.MemBytes += sliceBytes;
+                        childBuf.MemRows += len;
+                        childBuf.TotalRows += len;
+                        _totalBufferedBytes += sliceBytes;
+                        if (_totalBufferedBytes > BEpsilonStats.PeakBufferedBytes)
+                        {
+                            BEpsilonStats.PeakBufferedBytes = _totalBufferedBytes;
+                        }
+
+                        if (nextFrontierSet!.Add(childId))
+                        {
+                            nextFrontier!.Add(childBuf);
+                        }
+                    }
+                }
+            }
+        }
+
+        public void RefreshOrderAndDetachSpillWork(
+            List<long> newOrderedGroupIds,
+            List<BEpsilonSpillWorkItem> spillWork,
+            out long pendingSpillBytes)
+        {
+            pendingSpillBytes = 0;
+            lock (_bufLock)
+            {
+                if (newOrderedGroupIds.Count > 0)
+                {
+                    _orderedGroupIds.Clear();
+                    var seen = new HashSet<long>(newOrderedGroupIds.Count);
+                    for (int i = 0; i < newOrderedGroupIds.Count; i++)
+                    {
+                        long gid = newOrderedGroupIds[i];
+                        if (_buckets.ContainsKey(gid) && seen.Add(gid))
+                        {
+                            _orderedGroupIds.Add(gid);
+                        }
+                    }
+                    if (seen.Count < _buckets.Count)
+                    {
+                        foreach (var kv in _buckets)
+                        {
+                            if (kv.Value.HeightAboveLeaves == 1 && kv.Value.Pages.Count > 0 && seen.Add(kv.Key))
+                            {
+                                _orderedGroupIds.Add(kv.Key);
+                            }
+                        }
+                    }
+                }
+
+                foreach (var kv in _buckets)
+                {
+                    var nb = kv.Value;
+                    if (nb.MemSlices.Count > 0)
+                    {
+                        var slicesCopy = new List<BEpsilonMemSlice>(nb.MemSlices);
+                        long memBytes = nb.MemBytes;
+                        long memRows = nb.MemRows;
+                        nb.MemSlices.Clear();
+                        nb.MemBytes = 0;
+                        nb.MemRows = 0;
+                        nb.TotalRows = nb.DiskRows;
+                        nb.PendingSpillCount++;
+                        pendingSpillBytes += memBytes;
+                        spillWork.Add(new BEpsilonSpillWorkItem(nb, slicesCopy, memBytes, memRows));
+                    }
+                }
+            }
+        }
+
+        public void CommitSpilledPages(
+            List<BEpsilonSpillWorkItem> spillWork,
+            List<BEpsilonBufferPageRef>[] writtenPages,
+            long[] canceledPerWork,
+            bool isFinalWatermarkFlush)
+            => CommitSpilledPages(spillWork, writtenPages, canceledPerWork, null, isFinalWatermarkFlush);
+
+        public void CommitSpilledPages(
+            List<BEpsilonSpillWorkItem> spillWork,
+            List<BEpsilonBufferPageRef>[] writtenPages,
+            long[] canceledPerWork,
+            long[]? actualBytesPerWork,
+            bool isFinalWatermarkFlush)
+        {
+            lock (_bufLock)
+            {
+                for (int i = 0; i < spillWork.Count; i++)
+                {
+                    var w = spillWork[i];
+                    var nb = w.Target;
+                    nb.PendingSpillCount = Math.Max(0, nb.PendingSpillCount - 1);
+                    var newPages = writtenPages[i];
+                    if (newPages != null && newPages.Count > 0)
+                    {
+                        long actualBytes = actualBytesPerWork != null ? actualBytesPerWork[i] : w.MemBytes;
+                        nb.Pages.AddRange(newPages);
+                        nb.DiskBytes += actualBytes;
+                        _totalBufferedBytes = Math.Max(0, _totalBufferedBytes - w.MemBytes + actualBytes);
+                        nb.DiskRows += Math.Max(0, w.MemRows - canceledPerWork[i]);
+                        nb.TotalRows = nb.DiskRows + nb.MemRows;
+                        if (!_buckets.ContainsKey(nb.BucketId))
+                        {
+                            _buckets[nb.BucketId] = nb;
+                        }
+                    }
+                    else
+                    {
+                        _totalBufferedBytes = Math.Max(0, _totalBufferedBytes - w.MemBytes);
+                        if (nb.Pages.Count == 0 && nb.MemSlices.Count == 0 && nb.PendingSpillCount == 0)
+                        {
+                            RemoveBucketLocked(nb);
+                        }
+                    }
+                }
+                if (_totalBufferedBytes > BEpsilonStats.PeakBufferedBytes)
+                {
+                    BEpsilonStats.PeakBufferedBytes = _totalBufferedBytes;
+                }
+                if (isFinalWatermarkFlush)
+                {
+                    _drainingToWatermark = true;
+                }
+                if ((_totalBufferedBytes + _inFlightBytes + _spaceWakeLiveBytes) < EffectiveMaxBufferedBytes)
+                {
+                    SignalSpaceWakeLocked();
+                }
+                SignalDrainWakeLocked();
+            }
+        }
+
+        public void RollbackPendingSpillBytes(long pendingSpillBytes, List<BEpsilonSpillWorkItem>? spillWork = null)
+        {
+            if (pendingSpillBytes <= 0 && (spillWork == null || spillWork.Count == 0))
+            {
+                return;
+            }
+            lock (_bufLock)
+            {
+                if (spillWork != null)
+                {
+                    for (int i = 0; i < spillWork.Count; i++)
+                    {
+                        var nb = spillWork[i].Target;
+                        nb.PendingSpillCount = Math.Max(0, nb.PendingSpillCount - 1);
+                        if (nb.Pages.Count == 0 && nb.MemSlices.Count == 0 && nb.PendingSpillCount == 0)
+                        {
+                            RemoveBucketLocked(nb);
+                        }
+                    }
+                }
+                if (pendingSpillBytes > 0)
+                {
+                    _totalBufferedBytes = Math.Max(0, _totalBufferedBytes - pendingSpillBytes);
+                }
+                SignalSpaceWakeLocked();
+            }
+        }
+
+        public void DiscardUnspilledMemSlices()
+        {
+            lock (_bufLock)
+            {
+                long discardedBytes = 0;
+                List<BEpsilonBucket>? toRemove = null;
+                foreach (var kv in _buckets)
+                {
+                    var nb = kv.Value;
+                    if (nb.MemSlices.Count > 0)
+                    {
+                        discardedBytes += nb.MemBytes;
+                        nb.MemSlices.Clear();
+                        nb.MemBytes = 0;
+                        nb.MemRows = 0;
+                        nb.TotalRows = nb.DiskRows;
+                    }
+                    if (nb.Pages.Count == 0 && nb.MemSlices.Count == 0 && nb.PendingSpillCount == 0)
+                    {
+                        (toRemove ??= new List<BEpsilonBucket>()).Add(nb);
+                    }
+                }
+                if (toRemove != null)
+                {
+                    for (int i = 0; i < toRemove.Count; i++)
+                    {
+                        RemoveBucketLocked(toRemove[i]);
+                    }
+                }
+                if (discardedBytes > 0)
+                {
+                    _totalBufferedBytes = Math.Max(0, _totalBufferedBytes - discardedBytes);
+                    SignalSpaceWakeLocked();
+                }
+            }
+        }
+
+        public List<BEpsilonMemSlice> DetachInternalSlicesToFallback(BEpsilonBucket nb, out long detachedBytes, out long detachedRows)
+        {
+            lock (_bufLock)
+            {
+                var slices = new List<BEpsilonMemSlice>(nb.MemSlices);
+                detachedBytes = nb.MemBytes;
+                detachedRows = nb.MemRows;
+                nb.MemSlices.Clear();
+                nb.MemBytes = 0;
+                nb.MemRows = 0;
+                nb.TotalRows = nb.DiskRows;
+                _totalBufferedBytes = Math.Max(0, _totalBufferedBytes - detachedBytes);
+                if (nb.Pages.Count == 0 && nb.PendingSpillCount == 0)
+                {
+                    RemoveBucketLocked(nb);
+                }
+                return slices;
+            }
+        }
+
+        public void ReleaseInFlightBytes(long bytes)
+        {
+            if (bytes <= 0)
+            {
+                return;
+            }
+            lock (_bufLock)
+            {
+                _inFlightBytes = Math.Max(0, _inFlightBytes - bytes);
+                long inDrainer = _totalBufferedBytes + _inFlightBytes;
+                if (inDrainer == 0 || (inDrainer + _spaceWakeLiveBytes) < EffectiveMaxBufferedBytes)
+                {
+                    SignalSpaceWakeLocked();
+                }
+            }
+        }
+
+        public void ClearInFlightBytes()
+        {
+            lock (_bufLock)
+            {
+                _inFlightBytes = 0;
+                _spaceWakeLiveBytes = 0;
+                SignalSpaceWakeLocked();
+            }
+        }
+
+        public void EnqueueDirectItem(BEpsilonWorkItem item, bool isFinalWatermarkFlush)
+        {
+            lock (_bufLock)
+            {
+                _directQueue.Enqueue(item);
+                _totalBufferedBytes += item.ByteSize;
+                if (_totalBufferedBytes > BEpsilonStats.PeakBufferedBytes)
+                {
+                    BEpsilonStats.PeakBufferedBytes = _totalBufferedBytes;
+                }
+                if (isFinalWatermarkFlush)
+                {
+                    _drainingToWatermark = true;
+                }
+                SignalDrainWakeLocked();
+            }
+        }
+
+        public void MarkDrainingToWatermark()
+        {
+            lock (_bufLock)
+            {
+                _drainingToWatermark = true;
+                SignalDrainWakeLocked();
+            }
+        }
+
+        public Task WaitForBufferSpaceAsync(long liveRawBytes, CancellationToken ct)
+        {
+            Task waitTask;
+            lock (_bufLock)
+            {
+                long inDrainer = _totalBufferedBytes + _inFlightBytes;
+                if (inDrainer == 0 || (inDrainer + liveRawBytes) < EffectiveMaxBufferedBytes)
+                {
+                    return Task.CompletedTask;
+                }
+                _spaceWakeLiveBytes = liveRawBytes;
+                _spaceWakeTcs ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                waitTask = _spaceWakeTcs.Task;
+                // Wake Stage 2 immediately so the backpressure safety valve drains a bucket even if below normal floor.
+                SignalDrainWakeLocked();
+            }
+            return ct.CanBeCanceled ? waitTask.WaitAsync(ct) : waitTask;
+        }
+
+        public BEpsilonWorkItem? TryTakeNextBucketImmediate()
+        {
+            lock (_bufLock)
+            {
+                return TryStealNextBucketLocked(_drainingToWatermark);
+            }
+        }
+
+        public async ValueTask<BEpsilonWorkItem?> TakeNextBucketAsync(CancellationToken ct)
+        {
+            while (true)
+            {
+                Task wakeTask;
+                lock (_bufLock)
+                {
+                    var item = TryStealNextBucketLocked(_drainingToWatermark);
+                    if (item != null)
+                    {
+                        return item;
+                    }
+                    if (_drainingToWatermark)
+                    {
+                        return null;
+                    }
+                    _drainWakeTcs ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    wakeTask = _drainWakeTcs.Task;
+                }
+                await wakeTask.WaitAsync(ct);
+            }
+        }
+
+        public void ResetForNextWatermark()
+        {
+            lock (_bufLock)
+            {
+                _drainingToWatermark = false;
+                _elevatorCursor = 0;
+                _orderedGroupIds.Clear();
+                _buckets.Clear();
+                _childToGroup.Clear();
+                _directQueue.Clear();
+                _totalBufferedBytes = 0;
+                _inFlightBytes = 0;
+                _spaceWakeLiveBytes = 0;
+                _drainWakeTcs = null;
+                _spaceWakeTcs = null;
+            }
+        }
+
+        public void FreeAllPages(MultiJoinTreeWriter[]? stores)
+        {
+            lock (_bufLock)
+            {
+                if (stores != null)
+                {
+                    while (_directQueue.Count > 0)
+                    {
+                        var pages = _directQueue.Dequeue().Pages;
+                        for (int i = 0; i < pages.Count; i++)
+                        {
+                            stores[pages[i].StoreIdx].Staging.FreeBufferPageDirect(pages[i].PageId);
+                        }
+                    }
+                    foreach (var kv in _buckets)
+                    {
+                        var pages = kv.Value.Pages;
+                        for (int i = 0; i < pages.Count; i++)
+                        {
+                            stores[pages[i].StoreIdx].Staging.FreeBufferPageDirect(pages[i].PageId);
+                        }
+                        kv.Value.Pages.Clear();
+                        kv.Value.MemSlices.Clear();
+                    }
+                }
+                _buckets.Clear();
+                _childToGroup.Clear();
+                _orderedGroupIds.Clear();
+                _directQueue.Clear();
+                _drainingToWatermark = false;
+                _elevatorCursor = 0;
+                _totalBufferedBytes = 0;
+                _inFlightBytes = 0;
+                _spaceWakeLiveBytes = 0;
+                SignalDrainWakeLocked();
+                SignalSpaceWakeLocked();
+            }
+        }
+
+        private void AttachRoutedToL1BucketsLocked(
+            List<BEpsilonMemSlice> sourceSlices,
+            List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> routed,
+            List<long> orderedChildren,
+            long parentId,
+            int groupSize,
+            List<long> orderedGroupIdsOut)
+        {
+            long threshold = groupSize <= 1
+                ? _l1FlushBytes
+                : Math.Min(MaxGroupFlushBytes, _l1FlushBytes * groupSize);
+
+            // Step 0: Prune any buckets emptied by the background elevator drain so contiguous L1s
+            // cleanly re-pack into full groupSize buckets (prevents half-sized bucket bloat after splits).
+            for (int c = 0; c < orderedChildren.Count; c++)
+            {
+                if (_childToGroup.TryGetValue(orderedChildren[c], out var existing) &&
+                    existing.Pages.Count == 0 &&
+                    existing.MemSlices.Count == 0 &&
+                    existing.PendingSpillCount == 0)
+                {
+                    RemoveBucketLocked(existing);
+                }
+            }
+
+            // Step 1: Left-to-right contiguous pass over L2's ordered children[].
+            List<BEpsilonBucket>? newlyCreated = null;
+            BEpsilonBucket? prevGroup = null;
+            for (int c = 0; c < orderedChildren.Count; c++)
+            {
+                long cid = orderedChildren[c];
+                if (_childToGroup.TryGetValue(cid, out var cur))
+                {
+                    if (groupSize > 1 &&
+                        prevGroup != null &&
+                        !ReferenceEquals(prevGroup, cur) &&
+                        cur.PendingSpillCount == 0 &&
+                        prevGroup.MemberChildIds.Count + cur.MemberChildIds.Count <= groupSize &&
+                        prevGroup.TotalBytes + cur.TotalBytes < threshold * 2)
+                    {
+                        if (cur.Pages.Count > 0)
+                        {
+                            prevGroup.Pages.AddRange(cur.Pages);
+                            cur.Pages.Clear();
+                        }
+                        if (cur.MemSlices.Count > 0)
+                        {
+                            prevGroup.MemSlices.AddRange(cur.MemSlices);
+                            cur.MemSlices.Clear();
+                        }
+                        prevGroup.DiskBytes += cur.DiskBytes;
+                        prevGroup.MemBytes += cur.MemBytes;
+                        prevGroup.DiskRows += cur.DiskRows;
+                        prevGroup.MemRows += cur.MemRows;
+                        prevGroup.TotalRows += cur.TotalRows;
+                        prevGroup.FlushThresholdBytes = threshold;
+                        for (int m = 0; m < cur.MemberChildIds.Count; m++)
+                        {
+                            long mid = cur.MemberChildIds[m];
+                            prevGroup.MemberChildIds.Add(mid);
+                            _childToGroup[mid] = prevGroup;
+                        }
+                        cur.MemberChildIds.Clear();
+                        _buckets.Remove(cur.BucketId);
+                        cur = prevGroup;
+                    }
+                    else
+                    {
+                        cur.ParentId = parentId;
+                        cur.FlushThresholdBytes = threshold;
+                    }
+                    prevGroup = cur;
+                }
+                else
+                {
+                    if (groupSize > 1 &&
+                        prevGroup != null &&
+                        prevGroup.MemberChildIds.Count < groupSize)
+                    {
+                        prevGroup.MemberChildIds.Add(cid);
+                        prevGroup.FlushThresholdBytes = threshold;
+                        _childToGroup[cid] = prevGroup;
+                    }
+                    else
+                    {
+                        long bucketKey = groupSize <= 1 ? cid : -(_nextGroupId++);
+                        var created = new BEpsilonBucket
+                        {
+                            BucketId = bucketKey,
+                            ParentId = parentId,
+                            HeightAboveLeaves = 1,
+                            FlushThresholdBytes = threshold
+                        };
+                        created.MemberChildIds.Add(cid);
+                        _buckets.Add(bucketKey, created);
+                        _childToGroup[cid] = created;
+                        newlyCreated ??= new List<BEpsilonBucket>();
+                        newlyCreated.Add(created);
+                        prevGroup = created;
+                    }
+                }
+            }
+
+            // Step 2: Attach routed slices into their contiguous sibling buckets, coalescing adjacent slices.
+            for (int r = 0; r < routed.Count; r++)
+            {
+                var (inIdx, childId, _, relOff, len) = routed[r];
+                var src = sourceSlices[inIdx];
+                long sliceBytes = (long)len * src.Entry.AvgRowBytes;
+
+                if (!_childToGroup.TryGetValue(childId, out var bucketBuf))
+                {
+                    long bucketKey = groupSize <= 1 ? childId : -(_nextGroupId++);
+                    bucketBuf = new BEpsilonBucket
+                    {
+                        BucketId = bucketKey,
+                        ParentId = parentId,
+                        HeightAboveLeaves = 1,
+                        FlushThresholdBytes = threshold
+                    };
+                    bucketBuf.MemberChildIds.Add(childId);
+                    _buckets.Add(bucketKey, bucketBuf);
+                    _childToGroup[childId] = bucketBuf;
+                }
+
+                int newOff = src.Offset + relOff;
+                var memList = bucketBuf.MemSlices;
+                if (memList.Count > 0)
+                {
+                    var last = memList[memList.Count - 1];
+                    if (ReferenceEquals(last.Entry, src.Entry) && last.Offset + last.Length == newOff)
+                    {
+                        memList[memList.Count - 1] = new BEpsilonMemSlice(last.Entry, last.Offset, last.Length + len);
+                    }
+                    else
+                    {
+                        memList.Add(new BEpsilonMemSlice(src.Entry, newOff, len));
+                    }
+                }
+                else
+                {
+                    memList.Add(new BEpsilonMemSlice(src.Entry, newOff, len));
+                }
+
+                bucketBuf.MemBytes += sliceBytes;
+                bucketBuf.MemRows += len;
+                bucketBuf.TotalRows += len;
+                _totalBufferedBytes += sliceBytes;
+                if (_totalBufferedBytes > BEpsilonStats.PeakBufferedBytes)
+                {
+                    BEpsilonStats.PeakBufferedBytes = _totalBufferedBytes;
+                }
+            }
+
+            // Prune any newly created groups that received 0 slices in this flush.
+            if (newlyCreated != null)
+            {
+                for (int i = 0; i < newlyCreated.Count; i++)
+                {
+                    var nb = newlyCreated[i];
+                    if (nb.Pages.Count == 0 && nb.MemSlices.Count == 0 && nb.TotalRows == 0)
+                    {
+                        RemoveBucketLocked(nb);
+                    }
+                }
+            }
+
+            // Emit left-to-right ordered group IDs for the continuous elevator sweep.
+            BEpsilonBucket? lastEmitted = null;
+            for (int c = 0; c < orderedChildren.Count; c++)
+            {
+                if (_childToGroup.TryGetValue(orderedChildren[c], out var g) && !ReferenceEquals(g, lastEmitted))
+                {
+                    orderedGroupIdsOut.Add(g.BucketId);
+                    lastEmitted = g;
+                }
+            }
+        }
+
+        private void RemoveBucketLocked(BEpsilonBucket nb)
+        {
+            if (!_buckets.Remove(nb.BucketId))
+            {
+                return;
+            }
+            for (int i = 0; i < nb.MemberChildIds.Count; i++)
+            {
+                _childToGroup.Remove(nb.MemberChildIds[i]);
+            }
+            nb.MemberChildIds.Clear();
+        }
+
+        private BEpsilonWorkItem? TryStealNextBucketLocked(bool isWatermark)
+        {
+            if (_directQueue.Count > 0)
+            {
+                var item = _directQueue.Dequeue();
+                _totalBufferedBytes = Math.Max(0, _totalBufferedBytes - item.ByteSize);
+                _inFlightBytes += item.ByteSize;
+                return item;
+            }
+
+            if (_buckets.Count == 0)
+            {
+                return null;
+            }
+
+            // 1. Hot-bucket preempt (normal mode): if any skewed bucket exceeds 2x threshold, drain immediately.
+            if (!isWatermark)
+            {
+                BEpsilonBucket? hotBest = null;
+                foreach (var kv in _buckets)
+                {
+                    var nb = kv.Value;
+                    if (nb.HeightAboveLeaves != 1 || nb.Pages.Count == 0)
+                    {
+                        continue;
+                    }
+                    long thresh = nb.FlushThresholdBytes > 0 ? nb.FlushThresholdBytes : _l1FlushBytes;
+                    if (nb.DiskBytes >= thresh * 2 && (hotBest == null || nb.DiskBytes > hotBest.DiskBytes))
+                    {
+                        hotBest = nb;
+                    }
+                }
+                if (hotBest != null)
+                {
+                    return StealBucketPagesLocked(hotBest);
+                }
+            }
+
+            // 2. Soft-ramp cruise mode: phase-shift buckets smoothly once reservoir reaches 50%.
+            bool cruiseMode = false;
+            if (!isWatermark)
+            {
+                int activeGroups = Math.Max(1, _orderedGroupIds.Count);
+                long maxThresh = _l1FlushBytes;
+                foreach (var kv in _buckets)
+                {
+                    if (kv.Value.FlushThresholdBytes > maxThresh)
+                    {
+                        maxThresh = kv.Value.FlushThresholdBytes;
+                    }
+                }
+                long reservoirTarget = Math.Min(EffectiveMaxBufferedBytes, (long)activeGroups * maxThresh);
+                long softStart = activeGroups <= 16 ? _l1FlushBytes : reservoirTarget / 2;
+                cruiseMode = _totalBufferedBytes >= softStart;
+            }
+
+            // 3. Left-to-right elevator cursor sweep over _orderedGroupIds.
+            int count = _orderedGroupIds.Count;
+            if (count > 0)
+            {
+                if (_elevatorCursor >= count || _elevatorCursor < 0)
+                {
+                    _elevatorCursor = 0;
+                }
+                for (int k = 0; k < count; k++)
+                {
+                    int idx = (_elevatorCursor + k) % count;
+                    long gid = _orderedGroupIds[idx];
+                    if (!_buckets.TryGetValue(gid, out var nb) || nb.HeightAboveLeaves != 1 || nb.Pages.Count == 0)
+                    {
+                        continue;
+                    }
+                    if (!isWatermark)
+                    {
+                        long thresh = nb.FlushThresholdBytes > 0 ? nb.FlushThresholdBytes : _l1FlushBytes;
+                        long floor = cruiseMode ? Math.Max(_l1FlushBytes, (thresh * 3) / 4) : thresh;
+                        if (nb.DiskBytes < floor)
+                        {
+                            continue;
+                        }
+                    }
+                    _elevatorCursor = (idx + 1) % count;
+                    return StealBucketPagesLocked(nb);
+                }
+            }
+
+            // 4. Deadlock-proof backpressure safety valve: if Stage 1 is waiting on maxTotalBuf
+            //    (or reservoir >= 85% of cap), never stall waiting for a higher floor.
+            if (!isWatermark && (_spaceWakeTcs != null || _totalBufferedBytes >= (EffectiveMaxBufferedBytes * 85) / 100))
+            {
+                BEpsilonBucket? heaviest = null;
+                long maxDisk = 0;
+                foreach (var kv in _buckets)
+                {
+                    var nb = kv.Value;
+                    if (nb.HeightAboveLeaves == 1 && nb.Pages.Count > 0 && nb.DiskBytes > maxDisk)
+                    {
+                        maxDisk = nb.DiskBytes;
+                        heaviest = nb;
+                    }
+                }
+                if (maxDisk > 0 && count > 0)
+                {
+                    long bpFloor = maxDisk / 2;
+                    for (int k = 0; k < count; k++)
+                    {
+                        int idx = (_elevatorCursor + k) % count;
+                        long gid = _orderedGroupIds[idx];
+                        if (_buckets.TryGetValue(gid, out var nb) &&
+                            nb.HeightAboveLeaves == 1 &&
+                            nb.Pages.Count > 0 &&
+                            nb.DiskBytes >= bpFloor)
+                        {
+                            _elevatorCursor = (idx + 1) % count;
+                            return StealBucketPagesLocked(nb);
+                        }
+                    }
+                }
+                if (heaviest != null)
+                {
+                    return StealBucketPagesLocked(heaviest);
+                }
+            }
+
+            // 5. Watermark fallback: catch any bucket not present in _orderedGroupIds.
+            if (isWatermark)
+            {
+                foreach (var kv in _buckets)
+                {
+                    if (kv.Value.Pages.Count > 0)
+                    {
+                        return StealBucketPagesLocked(kv.Value);
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private BEpsilonWorkItem StealBucketPagesLocked(BEpsilonBucket nb)
+        {
+            var stolen = nb.Pages;
+            nb.Pages = new List<BEpsilonBufferPageRef>();
+            long stolenBytes = nb.DiskBytes;
+            long stolenRows = nb.DiskRows;
+            nb.DiskBytes = 0;
+            nb.DiskRows = 0;
+            nb.TotalRows = nb.MemRows;
+            _totalBufferedBytes = Math.Max(0, _totalBufferedBytes - stolenBytes);
+            _inFlightBytes += stolenBytes;
+            if (nb.Pages.Count == 0 && nb.MemSlices.Count == 0 && nb.PendingSpillCount == 0)
+            {
+                RemoveBucketLocked(nb);
+            }
+            return new BEpsilonWorkItem(stolen, stolenRows, stolenBytes);
+        }
+
+        private void SignalDrainWakeLocked()
+        {
+            var tcs = _drainWakeTcs;
+            if (tcs != null)
+            {
+                _drainWakeTcs = null;
+                tcs.TrySetResult(true);
+            }
+        }
+
+        private void SignalSpaceWakeLocked()
+        {
+            var tcs = _spaceWakeTcs;
+            if (tcs != null)
+            {
+                _spaceWakeTcs = null;
+                tcs.TrySetResult(true);
+            }
+        }
+    }
+}
