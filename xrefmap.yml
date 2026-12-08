@@ -37319,6 +37319,19 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.LateMaterializationMinimumSaving
   nameWithType: PlanOptimizerSettings.LateMaterializationMinimumSaving
+- uid: FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.LateMaterializationTrialBudget
+  name: LateMaterializationTrialBudget
+  href: api/FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.html#FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_LateMaterializationTrialBudget
+  commentId: P:FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.LateMaterializationTrialBudget
+  fullName: FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.LateMaterializationTrialBudget
+  nameWithType: PlanOptimizerSettings.LateMaterializationTrialBudget
+- uid: FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.LateMaterializationTrialBudget*
+  name: LateMaterializationTrialBudget
+  href: api/FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.html#FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_LateMaterializationTrialBudget_
+  commentId: Overload:FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.LateMaterializationTrialBudget
+  isSpec: "True"
+  fullName: FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.LateMaterializationTrialBudget
+  nameWithType: PlanOptimizerSettings.LateMaterializationTrialBudget
 - uid: FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.MultiJoin
   name: MultiJoin
   href: api/FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings.html#FlowtideDotNet_Core_Optimizer_PlanOptimizerSettings_MultiJoin
@@ -58762,25 +58775,6 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.GetHashCode
   nameWithType: StoreDataColumnsRelation.GetHashCode
-- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Keyed
-  name: Keyed
-  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_Keyed
-  commentId: P:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Keyed
-  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Keyed
-  nameWithType: StoreDataColumnsRelation.Keyed
-- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Keyed*
-  name: Keyed
-  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_Keyed_
-  commentId: Overload:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Keyed
-  isSpec: "True"
-  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.Keyed
-  nameWithType: StoreDataColumnsRelation.Keyed
-- uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.KeyedFieldNumber
-  name: KeyedFieldNumber
-  href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_KeyedFieldNumber
-  commentId: F:FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.KeyedFieldNumber
-  fullName: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.KeyedFieldNumber
-  nameWithType: StoreDataColumnsRelation.KeyedFieldNumber
 - uid: FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.MergeFrom(FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation)
   name: MergeFrom(StoreDataColumnsRelation)
   href: api/FlowtideDotNet.Substrait.CustomProtobuf.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_MergeFrom_FlowtideDotNet_Substrait_CustomProtobuf_StoreDataColumnsRelation_
@@ -71827,19 +71821,6 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Input
   nameWithType: StoreDataColumnsRelation.Input
-- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Keyed
-  name: Keyed
-  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_Keyed
-  commentId: P:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Keyed
-  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Keyed
-  nameWithType: StoreDataColumnsRelation.Keyed
-- uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Keyed*
-  name: Keyed
-  href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_Keyed_
-  commentId: Overload:FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Keyed
-  isSpec: "True"
-  fullName: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.Keyed
-  nameWithType: StoreDataColumnsRelation.Keyed
 - uid: FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.OutputLength
   name: OutputLength
   href: api/FlowtideDotNet.Substrait.Relations.StoreDataColumnsRelation.html#FlowtideDotNet_Substrait_Relations_StoreDataColumnsRelation_OutputLength
