@@ -55,6 +55,9 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
         // The most rows the source sends in one batch
         public int MaxBatch { get; set; } = int.MaxValue;
 
+        // Checkpoint fallback tests can withhold delta watermarks
+        public bool SuppressDeltaWatermarks { get; set; }
+
         public List<object?[]> Rows { get; } = new List<object?[]>();
 
         public ConcurrentQueue<(object?[] row, int weight)[]> Deltas { get; } = new ConcurrentQueue<(object?[] row, int weight)[]>();
@@ -220,7 +223,7 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
                         }
                         foreach (var part in rows.Chunk(_table.MaxBatch))
                         {
-                            yield return new DeltaReadEvent(Batch(part), new Watermark(_table.WatermarkName, LongWatermarkValue.Create(++_watermark)));
+                            yield return new DeltaReadEvent(Batch(part), _table.SuppressDeltaWatermarks ? null : new Watermark(_table.WatermarkName, LongWatermarkValue.Create(++_watermark)));
                         }
                         // Counted last, a settle waits for it
                         Interlocked.Increment(ref _table.Sent);

@@ -1411,14 +1411,7 @@ namespace FlowtideDotNet.Substrait
             public override Rel VisitStoreDataColumnsRelation(StoreDataColumnsRelation storeDataColumnsRelation, SerializerVisitorState state)
             {
                 var rel = new Protobuf.ExtensionSingleRel();
-                if (storeDataColumnsRelation.RowStore == null && storeDataColumnsRelation.Keyed)
-                {
-                    throw new InvalidOperationException("A store data columns relation without a row store cannot be keyed");
-                }
-                var storeRel = new CustomProtobuf.StoreDataColumnsRelation()
-                {
-                    Keyed = storeDataColumnsRelation.Keyed
-                };
+                var storeRel = new CustomProtobuf.StoreDataColumnsRelation();
                 if (storeDataColumnsRelation.RowStore != null)
                 {
                     storeRel.RowStore = SerializeRowStore(storeDataColumnsRelation.RowStore);

@@ -158,7 +158,7 @@ public class PaddedFetchedValueCostTests(Xunit.Abstractions.ITestOutputHelper ou
                 .AddPlan(plan, false)
                 .AddConnectorManager(connectors)
                 .SetLateMaterializationMinimumSaving(minimumSaving)
-                .WithStateOptions(new StateManagerOptions() { PersistentStorage = storage, CachePageCount = 240, MinCachePageCount = 240 });
+                .WithStateOptions(new StateManagerOptions() { PersistentStorage = storage, CachePageCount = 320, MinCachePageCount = 320 });
             await using var stream = builder.Build();
             report = builder.LateMaterializationReport!;
         }

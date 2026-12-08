@@ -422,14 +422,20 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         private readonly Dictionary<Relation, List<int>>? _own;
         // What each union may pass on, null for all it can
         private readonly Dictionary<Relation, List<int>>? _unions;
+        // Grouping columns an aggregate groups on a reference, as analysed
+        private readonly Dictionary<Relation, List<int>>? _groupKeys;
         private readonly Dictionary<Relation, Layout> _layouts = new Dictionary<Relation, Layout>(ReferenceEqualityComparer.Instance);
         // 0 not visited, 1 being visited, 2 done
         private readonly int[] _rootState;
         private readonly HashSet<int> _referenced;
         private readonly HashSet<int> _exactRoots;
         private int _loopDepth;
+        // Places that hold only some of their columns
+        private HashSet<Relation>? _narrowed;
         private bool _underNormalization;
         private int _stores;
+        // Column count of each own store, by name
+        private readonly Dictionary<string, int> _ownStoreColumns = new Dictionary<string, int>(StringComparer.Ordinal);
         // Null columns of every union's inputs, read before the plan changes
         private readonly Dictionary<Relation, bool[][]> _unionNulls = new Dictionary<Relation, bool[][]>(ReferenceEqualityComparer.Instance);
 
@@ -479,10 +485,11 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             }
         }
 
-        private LateMaterializationPass(List<Relation> relations, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, ReferenceScan scan, Dictionary<Relation, List<int>>? selection, Dictionary<Relation, List<int>>? own, Dictionary<Relation, List<int>>? unions)
+        private LateMaterializationPass(List<Relation> relations, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, ReferenceScan scan, Dictionary<Relation, List<int>>? selection, Dictionary<Relation, List<int>>? own, Dictionary<Relation, List<int>>? unions, Dictionary<Relation, List<int>>? groupKeys)
         {
             _selection = selection;
             _unions = unions;
+            _groupKeys = groupKeys;
             _own = own;
             _relations = relations;
             _connectorManager = connectorManager;
@@ -494,7 +501,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         }
 
         // Rewrites the plan in place, returns the number of stores placed
-        public static int Run(Plan plan, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, Dictionary<Relation, List<int>>? selection = null, Dictionary<Relation, List<int>>? own = null, Dictionary<Relation, List<int>>? unions = null)
+        public static int Run(Plan plan, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, Dictionary<Relation, List<int>>? selection = null, Dictionary<Relation, List<int>>? own = null, Dictionary<Relation, List<int>>? unions = null, Dictionary<Relation, List<int>>? groupKeys = null, HashSet<Relation>? narrowed = null)
         {
             if (RowStoreHostCollector.UsesRowStores(plan.Relations))
             {
@@ -511,7 +518,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 // Rewritten in place, a shared relation would be rewritten twice
                 return 0;
             }
-            var pass = new LateMaterializationPass(plan.Relations, connectorManager, functions, parallelism, scan, selection, own, unions);
+            var pass = new LateMaterializationPass(plan.Relations, connectorManager, functions, parallelism, scan, selection, own, unions, groupKeys) { _narrowed = narrowed };
             var nullScan = new UnionNullScan(plan.Relations, pass._unionNulls);
             for (int i = 0; i < plan.Relations.Count; i++)
             {
@@ -553,10 +560,13 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             _rootState[index] = 2;
         }
 
-        private static bool PassesReferences(Relation relation)
+        private bool PassesReferences(Relation relation)
         {
             switch (relation)
             {
+                case AggregateRelation aggregate:
+                    // One grouping set: it reads only what it uses
+                    return _parallelism <= 1 && aggregate.Groupings != null && aggregate.Groupings.Count == 1;
                 case ReadRelation:
                 case NormalizationRelation:
                 case FilterRelation:
@@ -592,7 +602,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 // Admitted for a store of its own, placed right after it.
                 // A place by hand also takes in the references passing it.
                 bool[]? wanted = state is GroupDemand group ? group.Need : state is ColumnDemand asked ? asked.Need : null;
-                result = Standalone(result, positions, relation is StoreDataColumnsRelation { RowStore: null }, wanted);
+                // A narrowed place leaves the references that pass it
+                result = Standalone(result, positions, relation is StoreDataColumnsRelation { RowStore: null } && !(_narrowed?.Contains(relation) ?? false), wanted);
             }
             if (state is GroupDemand demand)
             {
@@ -688,12 +699,11 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             stored.Sort();
             var name = $"lm{_stores}_own";
             _stores++;
+            _ownStoreColumns[name] = stored.Count;
             var store = new StoreDataColumnsRelation()
             {
                 Input = relation,
-                RowStore = new RowStoreDefinition() { Name = name, StoredColumns = stored },
-                // Then a row found again is not read back to compare
-                Keyed = KeyedStoreRule.Holds(relation, stored)
+                RowStore = new RowStoreDefinition() { Name = name, StoredColumns = stored }
             };
             int newLength = length - stored.Count + 1;
             var slots = new Slot[count];
@@ -942,6 +952,145 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             }
             Register(exchangeRelation, layout.Slots, layout.Length);
             return exchangeRelation;
+        }
+
+        // Reads what it uses, groups on a whole store's reference
+        public override Relation VisitAggregateRelation(AggregateRelation aggregateRelation, object state)
+        {
+            if (_loopDepth > 0 || _parallelism > 1 || aggregateRelation.Groupings == null || aggregateRelation.Groupings.Count != 1)
+            {
+                return base.VisitAggregateRelation(aggregateRelation, null!);
+            }
+            List<int>? planned = null;
+            _groupKeys?.TryGetValue(aggregateRelation, out planned);
+            var groupings = aggregateRelation.Groupings[0].GroupingExpressions;
+            var need = new bool[aggregateRelation.Input.OutputLength];
+            var reader = new FieldReader(_functions, need);
+            for (int i = 0; i < groupings.Count; i++)
+            {
+                if (planned == null || !planned.Contains(i))
+                {
+                    reader.Visit(groupings[i], null);
+                }
+            }
+            if (aggregateRelation.Measures != null)
+            {
+                foreach (var measure in aggregateRelation.Measures)
+                {
+                    foreach (var argument in measure.Measure.Arguments)
+                    {
+                        reader.Visit(argument, null);
+                    }
+                    if (measure.Filter != null)
+                    {
+                        reader.Visit(measure.Filter, null);
+                    }
+                }
+            }
+            var visited = Visit(aggregateRelation.Input, Ask(aggregateRelation.Input, reader.Rows ? null : need));
+            var arrives = Of(visited);
+            // Groupings that stay on a reference, by its column
+            var grouped = new HashSet<int>();
+            if (arrives != null && !reader.Rows && planned != null)
+            {
+                var ofReference = new Dictionary<int, HashSet<int>>();
+                foreach (var index in planned)
+                {
+                    if (StoredField(groupings[index], arrives, need) is { } slot)
+                    {
+                        (ofReference.TryGetValue(slot.Position, out var columns) ? columns : ofReference[slot.Position] = new HashSet<int>()).Add(slot.Stored);
+                    }
+                }
+                foreach (var index in planned)
+                {
+                    if (StoredField(groupings[index], arrives, need) is not { } slot)
+                    {
+                        // Behind a nested reference, or a value: read as it is
+                        reader.Visit(groupings[index], null);
+                        continue;
+                    }
+                    // Part of a store: two references could be one group
+                    if (_ownStoreColumns.TryGetValue(slot.Store!, out var held) && ofReference[slot.Position].Count == held)
+                    {
+                        grouped.Add(index);
+                    }
+                    else
+                    {
+                        need[((StructReferenceSegment)((DirectFieldReference)groupings[index]).ReferenceSegment).Field] = true;
+                    }
+                }
+            }
+            var input = Fetch(visited, reader.Rows ? null : need);
+            aggregateRelation.Input = input;
+            var layout = Of(input);
+            if (layout == null)
+            {
+                // No store was placed under it, it groups on values
+                return aggregateRelation;
+            }
+            var mover = new FieldMover(Values(layout.Slots));
+            int measures = aggregateRelation.Measures?.Count ?? 0;
+            var slots = new Slot[groupings.Count + measures];
+            var values = new List<Expression>();
+            var onReference = new List<(int Grouping, Slot Slot)>();
+            for (int i = 0; i < groupings.Count; i++)
+            {
+                if (grouped.Contains(i))
+                {
+                    onReference.Add((i, layout.Slots[((StructReferenceSegment)((DirectFieldReference)groupings[i]).ReferenceSegment).Field]));
+                    continue;
+                }
+                slots[i] = new Slot(values.Count);
+                values.Add(mover.Move(groupings[i]));
+            }
+            // One group column per reference, behind the value columns
+            var references = new Dictionary<int, int>();
+            foreach (var (grouping, slot) in onReference)
+            {
+                if (!references.TryGetValue(slot.Position, out var column))
+                {
+                    column = values.Count;
+                    references.Add(slot.Position, column);
+                    values.Add(new DirectFieldReference() { ReferenceSegment = new StructReferenceSegment() { Field = slot.Position } });
+                }
+                slots[grouping] = slot.At(column);
+            }
+            // New objects: a plan may share the old ones
+            aggregateRelation.Groupings = [new AggregateGrouping() { GroupingExpressions = values }];
+            if (measures > 0)
+            {
+                var moved = new List<AggregateMeasure>(measures);
+                for (int i = 0; i < measures; i++)
+                {
+                    var measure = aggregateRelation.Measures![i];
+                    moved.Add(new AggregateMeasure()
+                    {
+                        Measure = new AggregateFunction()
+                        {
+                            ExtensionUrn = measure.Measure.ExtensionUrn,
+                            ExtensionName = measure.Measure.ExtensionName,
+                            Arguments = measure.Measure.Arguments.Select(mover.Move).ToList(),
+                            Options = measure.Measure.Options,
+                            OutputType = measure.Measure.OutputType
+                        },
+                        Filter = measure.Filter != null ? mover.Move(measure.Filter) : null
+                    });
+                    slots[groupings.Count + i] = new Slot(values.Count + i);
+                }
+                aggregateRelation.Measures = moved;
+            }
+            ApplyEmit(aggregateRelation, slots, values.Count + measures);
+            return aggregateRelation;
+        }
+
+        // The slot of a grouping that names an own store's column
+        private static Slot? StoredField(Expression grouping, Layout arrives, bool[] need)
+        {
+            if (grouping is DirectFieldReference { ReferenceSegment: StructReferenceSegment { Child: null } field } && !need[field.Field] && arrives.Slots[field.Field] is { Store: not null, Via: null } slot)
+            {
+                return slot;
+            }
+            return null;
         }
 
         public override Relation VisitFilterRelation(FilterRelation filterRelation, object state)

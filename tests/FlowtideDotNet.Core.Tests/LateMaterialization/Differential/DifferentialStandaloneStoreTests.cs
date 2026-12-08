@@ -100,7 +100,7 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
                 Fetches = [new RowStoreFetch() { ReferenceColumn = 2, StoreName = "t", Columns = [0] }]
             };
             var project = new ProjectRelation() { Input = fetch, Expressions = [Exclaimed(3)], Emit = [0, 1, 2, 4] };
-            var store = new StoreDataColumnsRelation() { Input = project, RowStore = new RowStoreDefinition() { Name = "s", StoredColumns = [3] }, Keyed = true };
+            var store = new StoreDataColumnsRelation() { Input = project, RowStore = new RowStoreDefinition() { Name = "s", StoredColumns = [3] } };
             return Write(new FetchRequiredColumnsRelation()
             {
                 Input = store,

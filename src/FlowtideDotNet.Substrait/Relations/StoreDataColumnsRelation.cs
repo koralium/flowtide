@@ -26,12 +26,6 @@ namespace FlowtideDotNet.Substrait.Relations
         /// </summary>
         public RowStoreDefinition? RowStore { get; set; }
 
-        /// <summary>
-        /// True when references among the kept columns decide the stored values.
-        /// A row found again is then not read back to compare.
-        /// </summary>
-        public bool Keyed { get; set; }
-
         public override int OutputLength => RowStore != null ? RowStore.OutputLength(Input.OutputLength) : EmitSet ? Emit.Count : Input.OutputLength;
 
         public override TReturn Accept<TReturn, TState>(RelationVisitor<TReturn, TState> visitor, TState state)
@@ -50,7 +44,6 @@ namespace FlowtideDotNet.Substrait.Relations
             return other != null &&
                 base.Equals(other) &&
                 Equals(RowStore, other.RowStore) &&
-                Keyed == other.Keyed &&
                 Equals(Input, other.Input);
         }
 
@@ -59,7 +52,6 @@ namespace FlowtideDotNet.Substrait.Relations
             var code = new HashCode();
             code.Add(base.GetHashCode());
             code.Add(RowStore);
-            code.Add(Keyed);
             code.Add(Input);
             return code.ToHashCode();
         }

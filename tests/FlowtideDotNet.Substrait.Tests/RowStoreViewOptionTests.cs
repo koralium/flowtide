@@ -67,7 +67,6 @@ namespace FlowtideDotNet.Substrait.Tests
         {
             var place = Assert.Single(Places(PlanOf("WITH (ROW_STORE = true)")));
             Assert.Null(place.RowStore);
-            Assert.False(place.Keyed);
             Assert.Equal(2, place.OutputLength);
         }
 
@@ -121,28 +120,6 @@ namespace FlowtideDotNet.Substrait.Tests
                 Assert.Null(place.RowStore);
                 Assert.Equal(emit?.Count ?? 2, place.OutputLength);
             }
-        }
-
-        [Fact]
-        public void APlaceCannotBeKeyed()
-        {
-            var place = Place(null);
-            place.Keyed = true;
-            var plan = new Plan() { Relations = [place] };
-            // Refused when written, nothing is read back here
-            var exception = Assert.Throws<InvalidOperationException>(() => SubstraitSerializer.SerializeToJson(plan));
-            Assert.Contains("cannot be keyed", exception.Message);
-        }
-
-        [Fact]
-        public void AKeyedPlaceIsRefusedWhenRead()
-        {
-            // The message as another writer could send it
-            var message = SubstraitSerializer.Serialize(new Plan() { Relations = [Place(null)] });
-            var place = message.Relations[0].Rel.ExtensionSingle;
-            place.Detail = Google.Protobuf.WellKnownTypes.Any.Pack(new CustomProtobuf.StoreDataColumnsRelation() { Keyed = true });
-            var exception = Assert.Throws<InvalidOperationException>(() => new SubstraitDeserializer().Deserialize(message));
-            Assert.Contains("cannot be keyed", exception.Message);
         }
     }
 }

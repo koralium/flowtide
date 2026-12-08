@@ -56,6 +56,8 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
         private readonly int m_groupLength;
         private List<GroupExpressionInfo>? groupExpressions;
         private int[]? m_groupDirectFields;
+        // The plan says a group column is a reference
+        private readonly bool _groupsHoldReferences;
         private IColumn[]? m_groupValues;
         private readonly BatchSorter _batchSorter;
 
@@ -257,6 +259,8 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
         public BulkAggregateOperator(AggregateRelation aggregateRelation, FunctionsRegister functionsRegister, ExecutionDataflowBlockOptions executionDataflowBlockOptions) : base(executionDataflowBlockOptions)
         {
             this._aggregateRelation = aggregateRelation;
+            // Known from the plan, nothing is looked at per batch
+            _groupsHoldReferences = aggregateRelation.Hint.Optimizations.Properties.TryGetValue(FlowtideDotNet.Core.Engine.LateMaterialization.LateMaterializationHints.GroupsOnReference, out var onReference) && onReference == "true";
             this._functionsRegister = functionsRegister;
             _measures = new IColumnBulkAggregation[aggregateRelation.Measures?.Count ?? 0];
             _measureFilters = new Func<EventBatchData, int, bool>?[aggregateRelation.Measures?.Count ?? 0];
@@ -381,7 +385,23 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
         // Checkpoints arrive independently of watermarks, keep buffering latched
         protected override IAsyncEnumerable<StreamEventBatch> OnCheckpointFlush()
         {
-            return _stagedCoordinator.FlushAll();
+            var flushed = _stagedCoordinator.FlushAll();
+            // Nothing more to do, and nothing allocated, without references
+            return _groupsHoldReferences ? FlushAndEmit(flushed) : flushed;
+        }
+
+        // No watermark came: groups on references go out here
+        private async IAsyncEnumerable<StreamEventBatch> FlushAndEmit(IAsyncEnumerable<StreamEventBatch> flushed)
+        {
+            await foreach (var batch in flushed)
+            {
+                yield return batch;
+            }
+            // Not the watermark path: buffering stays as it is
+            await foreach (var batch in EmitChanges())
+            {
+                yield return batch;
+            }
         }
 
         // Buffered data must be visible to the loop before it can settle
@@ -392,13 +412,6 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
 
         protected override async IAsyncEnumerable<StreamEventBatch> OnWatermark(Watermark watermark)
         {
-            Debug.Assert(_temporaryTree != null);
-            Debug.Assert(_treeBulkSearch != null);
-            Debug.Assert(m_groupValues != null);
-            Debug.Assert(m_hasSentInitialData != null);
-            Debug.Assert(weights != null);
-            Debug.Assert(iterations != null);
-
             // Buffered and staged batches must be in state before emitting results
             CancellationToken.ThrowIfCancellationRequested();
             await foreach (var batch in _stagedCoordinator.OnWatermark())
@@ -406,6 +419,21 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
                 yield return batch;
                 CancellationToken.ThrowIfCancellationRequested();
             }
+            await foreach (var batch in EmitChanges())
+            {
+                yield return batch;
+            }
+        }
+
+        // Sends the groups that changed since the last emit
+        private async IAsyncEnumerable<StreamEventBatch> EmitChanges()
+        {
+            Debug.Assert(_temporaryTree != null);
+            Debug.Assert(_treeBulkSearch != null);
+            Debug.Assert(m_groupValues != null);
+            Debug.Assert(m_hasSentInitialData != null);
+            Debug.Assert(weights != null);
+            Debug.Assert(iterations != null);
 
             int groupLength = m_groupValues.Length;
 

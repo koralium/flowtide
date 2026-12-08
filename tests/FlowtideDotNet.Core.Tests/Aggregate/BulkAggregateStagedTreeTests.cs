@@ -280,6 +280,10 @@ namespace FlowtideDotNet.Core.Tests.Aggregate
                     {
                         cols[c].Add(new StringValue(s));
                     }
+                    else if (val is RowRefValue reference)
+                    {
+                        cols[c].Add(reference);
+                    }
                     else
                     {
                         throw new NotSupportedException($"Unsupported test value type: {val.GetType()}");
@@ -881,6 +885,94 @@ namespace FlowtideDotNet.Core.Tests.Aggregate
             Assert.Equal(2, actual.Count);
             Assert.Equal(1L, actual["10|10|2|8"]);
             Assert.Equal(1L, actual["20|20|1|7"]);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task GroupsOnAReferenceAreEmittedAtACheckpointWithoutAWatermark(bool reference)
+        {
+            var relation = MakeAggregate(
+                inputColumns: 3,
+                groupExpressions: new List<Expression>() { Field(0), Field(1) },
+                measures: new List<AggregateMeasure>() { SumMeasure(2) });
+            if (reference)
+            {
+                // As the rewrite marks an aggregate that groups on a reference
+                relation.Hint.Optimizations.Properties["GROUPS_ON_REFERENCE"] = "true";
+            }
+            var op = await Start(relation, buffering: false, stageEveryBatch: false);
+            object Group(ulong row) => reference ? new RowRefValue(row) : (long)row;
+            var msg = CreateMessage(new (object?[] row, int weight)[]
+            {
+                (new object?[] { 1L, Group(100), 10L }, 1),
+                (new object?[] { 1L, Group(100), 5L }, 1),
+                (new object?[] { 2L, Group(200), 20L }, 1),
+            }, 3);
+            try
+            {
+                await DrainDirect(op.OnRecieve(msg.Data, 1));
+            }
+            finally { msg.Data.Data.Return(); }
+
+            // No watermark came before the checkpoint
+            int rows = 0;
+            await foreach (var batch in InvokeOnCheckpointFlush(op))
+            {
+                batch.Rent(1);
+                rows += batch.Data.Count;
+                batch.Return();
+            }
+            await op.OnCheckpoint();
+
+            // A row behind a retired reference is freed after the checkpoint
+            Assert.Equal(reference ? 2 : 0, rows);
+
+            // The watermark emits what is left, nothing twice
+            int late = 0;
+            await foreach (var batch in InvokeOnWatermark(op, MakeWatermark(1)))
+            {
+                batch.Rent(1);
+                late += batch.Data.Count;
+                batch.Return();
+            }
+            Assert.Equal(reference ? 0 : 2, late);
+        }
+
+        [Theory]
+        [InlineData(true, true, false)]
+        [InlineData(false, false, true)]
+        public async Task GroupsOnAReferenceAreEmittedAtACheckpointWhenDeferredOrStaged(bool buffering, bool stageEveryBatch, bool deferEveryBatch)
+        {
+            var relation = MakeAggregate(
+                inputColumns: 3,
+                groupExpressions: new List<Expression>() { Field(0), Field(1) },
+                measures: new List<AggregateMeasure>() { SumMeasure(2) });
+            // As the rewrite marks an aggregate that groups on a reference
+            relation.Hint.Optimizations.Properties["GROUPS_ON_REFERENCE"] = "true";
+            var op = await Start(relation, buffering: buffering, stageEveryBatch: stageEveryBatch, deferEveryBatch: deferEveryBatch);
+            var msg = CreateMessage(new (object?[] row, int weight)[]
+            {
+                (new object?[] { 1L, new RowRefValue(100), 10L }, 1),
+                (new object?[] { 2L, new RowRefValue(200), 20L }, 1),
+            }, 3);
+            try
+            {
+                await DrainDirect(op.OnRecieve(msg.Data, 1));
+            }
+            finally { msg.Data.Data.Return(); }
+
+            int rows = 0;
+            await foreach (var batch in InvokeOnCheckpointFlush(op))
+            {
+                batch.Rent(1);
+                rows += batch.Data.Count;
+                batch.Return();
+            }
+            await op.OnCheckpoint();
+
+            // Deferred or staged groups go out at the checkpoint too
+            Assert.Equal(2, rows);
         }
 
         [Fact]

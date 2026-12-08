@@ -120,6 +120,21 @@ namespace FlowtideDotNet.Core.Optimizer
             }
         }
 
+        private int _lateMaterializationTrialBudget = Engine.LateMaterialization.LateMaterializationPass.DefaultTrialBudget;
+
+        /// <summary>
+        /// Work spent trying row stores of the stream's own, default 1 million; 0 tries none.
+        /// </summary>
+        public int LateMaterializationTrialBudget
+        {
+            get => _lateMaterializationTrialBudget;
+            set
+            {
+                ArgumentOutOfRangeException.ThrowIfNegative(value);
+                _lateMaterializationTrialBudget = value;
+            }
+        }
+
         // A stream keeps its own, later changes do not reach it
         internal PlanOptimizerSettings Copy()
         {

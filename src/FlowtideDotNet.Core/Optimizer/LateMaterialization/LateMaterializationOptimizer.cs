@@ -34,8 +34,8 @@ namespace FlowtideDotNet.Core.Optimizer.LateMaterialization
             if (mode == LateMaterializationMode.ForceOn)
             {
                 // Every place an own store can go, whatever it saves
-                var own = LateMaterializationPass.Analyze(plan, connectorManager, functions, parallelism, everyPlace: true).OwnStores();
-                LateMaterializationPass.Run(plan, connectorManager, functions, parallelism, null, own);
+                var forced = LateMaterializationPass.Analyze(plan, connectorManager, functions, parallelism, everyPlace: true);
+                LateMaterializationPass.Run(plan, connectorManager, functions, parallelism, null, forced.OwnStores(), null, forced.GroupKeys);
                 return null;
             }
             int minimumSaving = settings.LateMaterializationMinimumSaving;
@@ -45,7 +45,7 @@ namespace FlowtideDotNet.Core.Optimizer.LateMaterialization
             {
                 // Not analysed when no store can come of it
                 report = planSerializes
-                    ? LateMaterializationPass.Decide(plan, connectorManager, functions, parallelism, minimumSaving)
+                    ? LateMaterializationPass.Decide(plan, connectorManager, functions, parallelism, minimumSaving, settings.LateMaterializationTrialBudget)
                     : new LateMaterializationReport();
             }
             catch (Exception e) when (e is not RowStoreKeyLookupException)
@@ -71,7 +71,7 @@ namespace FlowtideDotNet.Core.Optimizer.LateMaterialization
             if (mode == LateMaterializationMode.Auto && report.Admitted > 0 && report.Skipped.Length == 0)
             {
                 LateMaterializationPass.Place(plan, report);
-                LateMaterializationPass.Run(plan, connectorManager, functions, parallelism, report.Selection(), report.OwnStores(), report.Unions);
+                LateMaterializationPass.Run(plan, connectorManager, functions, parallelism, report.Selection(), report.OwnStores(), report.Unions, report.GroupKeys, report.Narrowed());
             }
             return report;
         }
@@ -104,7 +104,7 @@ namespace FlowtideDotNet.Core.Optimizer.LateMaterialization
             try
             {
                 LateMaterializationPass.Place(copy, decided);
-                LateMaterializationPass.Run(copy, connectorManager, functions, parallelism, decided.Selection(), decided.OwnStores(), decided.Unions);
+                LateMaterializationPass.Run(copy, connectorManager, functions, parallelism, decided.Selection(), decided.OwnStores(), decided.Unions, decided.GroupKeys, decided.Narrowed());
                 SubstraitSerializer.SerializeToJson(copy, includeHints: false);
             }
             catch (Exception e) when (e is not RowStoreKeyLookupException)

@@ -55,8 +55,8 @@ message FetchRequiredColumnsRelation {
 message StoreDataColumnsRelation {
     // The store, its columns are positions in the input.
     RowStoreDefinition row_store = 1;
-    // References among the kept columns decide the stored values.
-    bool keyed = 2;
+    // Was keyed: rows are told apart by their stored values alone.
+    reserved 2;
 }
 
 message BufferRelation {

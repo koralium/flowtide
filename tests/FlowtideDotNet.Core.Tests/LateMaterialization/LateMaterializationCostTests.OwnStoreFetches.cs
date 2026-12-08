@@ -28,10 +28,11 @@ public partial class LateMaterializationCostTests
         var computed = ComputedFact();
         var filter = new FilterRelation()
         {
-            Input = JoinedTo(JoinedTo(computed, "d1"), "d2"),
+            // Read behind three joins: storing it still pays
+            Input = JoinedTo(JoinedTo(JoinedTo(computed, "d1"), "d2"), "d3"),
             Condition = Compare(FunctionsComparison.GreaterThan, Field(3), new StringLiteral() { Value = "a" })
         };
-        var plan = Write(JoinedTo(JoinedTo(filter, "d3"), "d4"), 13);
+        var plan = Write(JoinedTo(filter, "d4"), 13);
         var (report, connectors, functions) = Analyze(plan);
         var place = Assert.Single(report.MidPlan, x => ReferenceEquals(x.Relation, computed));
         Assert.True(place.Admitted);
@@ -42,7 +43,8 @@ public partial class LateMaterializationCostTests
         Assert.Equal(Assert.Single(partial.Fetches).StoreName, Assert.Single(final.Fetches).StoreName);
         Assert.Single(Assert.Single(partial.Fetches).Columns);
         Assert.Equal(7, Assert.Single(final.Fetches).Columns.Count);
-        Assert.Equal(8 * 16 + 16 + 8 + 8 + 8 + 8 + 4 * 8 + 2 * 16, place.Cost);
+        // Heap, index entry, four held places, two fetches
+        Assert.Equal(8 * 16 + 8 + 8 + 8 + 8 + 4 * 8 + 2 * 16, place.Cost);
     }
 
     [Fact]

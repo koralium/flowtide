@@ -81,18 +81,14 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
         private readonly SemaphoreSlim _lock = new SemaphoreSlim(1, 1);
         private volatile bool _failed;
         private bool _disposed;
-        // Kept references decide the values: an equal hash is the same row
-        private readonly bool _keyed;
 
         private RowContentStore(
             RowStoreHostLayout layout,
             IMemoryAllocator memoryAllocator,
             IBPlusTree<ColumnRowReference, ColumnRowReference, NormalizeKeyStorage, NormalizeValueStorage> tree,
             RowStore store,
-            RowHeapReader reader,
-            bool keyed)
+            RowHeapReader reader)
         {
-            _keyed = keyed;
             _layout = layout;
             _memoryAllocator = memoryAllocator;
             _tree = tree;
@@ -139,21 +135,20 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
         }
 
         // Rows are told apart by layout.KeyColumns and their stored values
-        // With keyed set a row found under its hash is not read back to compare
+        // A row found under its hash is read back and compared
         public static async Task<RowContentStore> CreateAsync(
             IStateManagerClient stateManagerClient,
             string treeName,
             string storeName,
             RowStoreHostLayout layout,
             RowHeapOptions heapOptions,
-            IMemoryAllocator memoryAllocator,
-            bool keyed = false)
+            IMemoryAllocator memoryAllocator)
         {
             if (layout.DeferredColumns.Count == 0)
             {
                 throw new InvalidOperationException($"Row store '{storeName}' has no column to store.");
             }
-            var mode = keyed ? RowStoreMode.ContentKeyed : RowStoreMode.Content;
+            var mode = RowStoreMode.Content;
             var record = await stateManagerClient.GetOrCreateObjectStateAsync<RowStoreHostLayoutRecord>($"{storeName}_layout");
             var stored = record.Value;
             if (stored != null && !stored.Matches(layout, mode))
@@ -183,7 +178,7 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                 store.Dispose();
                 throw;
             }
-            var content = new RowContentStore(layout, memoryAllocator, tree, store, reader, keyed);
+            var content = new RowContentStore(layout, memoryAllocator, tree, store, reader);
             if (stored == null)
             {
                 record.Value = RowStoreHostLayoutRecord.From(layout, mode);
@@ -226,7 +221,10 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             }
         }
 
-        // Gives every row its reference, references gets one value per row
+        private bool[] _nullRows = [];
+
+        // Gives every row its reference, references gets one value per row.
+        // A row of nulls gets the null reference.
         public async ValueTask ApplyAsync(EventBatchData batch, PrimitiveList<int> weights, Column references)
         {
             await EnterAsync().ConfigureAwait(false);
@@ -355,9 +353,18 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                 LastLeafHits = _inserter.LeafHitCount;
             }
 
+            // Only nulls stored: the null reference, as padded rows
+            var nulls = NullRows(batch, count);
             for (int i = 0; i < count; i++)
             {
-                references.Add(new RowRefValue(_references[_leaders[i]]));
+                if (nulls != null && nulls[i])
+                {
+                    references.Add(NullValue.Instance);
+                }
+                else
+                {
+                    references.Add(new RowRefValue(_references[_leaders[i]]));
+                }
             }
             for (int i = 0; i < _contentCount; i++)
             {
@@ -372,6 +379,37 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             {
                 await _store.RetireAsync(_retired[i]).ConfigureAwait(false);
             }
+        }
+
+        // Marks rows that store only nulls, null without any
+        private bool[]? NullRows(EventBatchData batch, int count)
+        {
+            var deferred = _layout.DeferredColumns;
+            for (int k = 0; k < deferred.Count; k++)
+            {
+                // The common case: a column without a null.
+                // A column of mixed types does not count its nulls.
+                if (batch.Columns[deferred[k]] is Column column && column.Type != ArrowTypeId.Union && column.GetNullCount() == 0)
+                {
+                    return null;
+                }
+            }
+            if (_nullRows.Length < count)
+            {
+                _nullRows = new bool[count];
+            }
+            bool any = false;
+            for (int i = 0; i < count; i++)
+            {
+                bool all = true;
+                for (int k = 0; k < deferred.Count && all; k++)
+                {
+                    all = batch.Columns[deferred[k]].GetTypeAt(i, default) == ArrowTypeId.Null;
+                }
+                _nullRows[i] = all;
+                any |= all;
+            }
+            return any ? _nullRows : null;
         }
 
         // One entry per key and hash, equal rows share a leader
@@ -398,7 +436,7 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                 for (int j = at; j < end; j++)
                 {
                     int row = _sorted[j];
-                    if (row == entry || _keyed || SameStoredValues(batch, entry, row))
+                    if (row == entry || SameStoredValues(batch, entry, row))
                     {
                         _leaders[row] = entry;
                         _net[entry] += weights[row];
@@ -494,16 +532,6 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
         // Finds the stored row that equals each content
         private async ValueTask MatchAsync(EventBatchData batch)
         {
-            if (_keyed)
-            {
-                for (int i = 0; i < _contentCount; i++)
-                {
-                    // The kept references decide the values, the row is the same
-                    int leader = _contents[i];
-                    _match[leader] = _found[leader] ? 0 : -1;
-                }
-                return;
-            }
             int longest = 0;
             foreach (var others in _others.Values)
             {

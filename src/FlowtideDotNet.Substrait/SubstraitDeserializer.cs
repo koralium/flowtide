@@ -1677,10 +1677,6 @@ namespace FlowtideDotNet.Substrait
                     if (storeRel.RowStore == null)
                     {
                         // A place for a store, the planner chooses its columns
-                        if (storeRel.Keyed)
-                        {
-                            throw new InvalidOperationException("A store data columns relation without a row store cannot be keyed");
-                        }
                         return new StoreDataColumnsRelation()
                         {
                             Input = input,
@@ -1694,8 +1690,7 @@ namespace FlowtideDotNet.Substrait
                     return new StoreDataColumnsRelation()
                     {
                         Input = input,
-                        RowStore = ReadRowStore(storeRel.RowStore),
-                        Keyed = storeRel.Keyed
+                        RowStore = ReadRowStore(storeRel.RowStore)
                     };
                 }
                 else if (typeName == CustomProtobuf.CheckRelation.Descriptor.FullName)

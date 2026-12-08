@@ -64,6 +64,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         // The same by walk order, to decide a copy alike
         public List<int> ProposedAt { get; } = new List<int>();
         public List<int> WithoutAt { get; } = new List<int>();
+        // Per proposed place: the columns it stores, empty for all
+        public List<List<int>> NarrowAt { get; } = new List<List<int>>();
 
         // Sources without a store, a place keeps their values
         public List<string> Without { get; } = new List<string>();
@@ -73,6 +75,9 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
 
         // Columns each union with null inputs passes on as references
         public Dictionary<Relation, List<int>> Unions { get; } = new Dictionary<Relation, List<int>>(ReferenceEqualityComparer.Instance);
+
+        // Grouping columns each aggregate groups on a reference
+        public Dictionary<Relation, List<int>> GroupKeys { get; } = new Dictionary<Relation, List<int>>(ReferenceEqualityComparer.Instance);
 
         // Leaves the whole plan alone, no host is admitted
         public void Skip(string reason)
@@ -107,6 +112,20 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 }
             }
             return selection;
+        }
+
+        // Proposed places that hold only some columns
+        internal HashSet<Relation> Narrowed()
+        {
+            var narrowed = new HashSet<Relation>(ReferenceEqualityComparer.Instance);
+            for (int i = 0; i < Proposed.Count && i < NarrowAt.Count; i++)
+            {
+                if (NarrowAt[i].Count > 0)
+                {
+                    narrowed.Add(Proposed[i].Place);
+                }
+            }
+            return narrowed;
         }
 
         // The relations that get a store of their own, with the positions to store

@@ -138,9 +138,10 @@ public class LateMaterializationPassTests
         var aggregate = new AggregateRelation()
         {
             Input = Read("t", false),
-            Groupings = [new AggregateGrouping() { GroupingExpressions = [Field(2)] }]
+            // Two grouping sets: such an aggregate reads whole rows
+            Groupings = [new AggregateGrouping() { GroupingExpressions = [Field(2)] }, new AggregateGrouping() { GroupingExpressions = [Field(2)] }]
         };
-        var plan = Write(aggregate, 1);
+        var plan = Write(aggregate, aggregate.OutputLength);
         Assert.Equal(1, Run(plan));
 
         var fetch = Assert.IsType<FetchRequiredColumnsRelation>(aggregate.Input);

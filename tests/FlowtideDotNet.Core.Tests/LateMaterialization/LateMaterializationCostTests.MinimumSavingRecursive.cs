@@ -53,7 +53,7 @@ public partial class LateMaterializationCostTests
         Assert.False(Of(atDefault, "narrow").Admitted);
         Assert.InRange(Of(atDefault, "narrow").Net, 40, 127);
 
-        var lower = LateMaterializationPass.Analyze(plan, connectors, functions, 1, minimumSaving: 40);
+        var lower = LateMaterializationPass.Analyze(plan, connectors, functions, 1, minimumSaving: 48);
         Assert.Empty(lower.Skipped);
         Assert.True(Of(lower, "narrow").Admitted, lower.ToString());
         Assert.Equal(Of(atDefault, "narrow").Net, Of(lower, "narrow").Net);

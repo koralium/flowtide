@@ -138,6 +138,17 @@ The value is in bytes for each row and is 1 or more; 1 places every store the es
 
 The log line of a stream gives the net saving of each candidate, at a source or in the middle of the plan (there, each whose saving before costs reaches the bar), and whether it was admitted; that is the number to look at before changing the bar, and the `Placebo` mode writes it without changing the plan. A view with `ROW_STORE` gets its store whatever the bar, and the `ForceOn` mode does not use the bar. Changing the bar can change where stores are placed, which changes the plan's version as changing the mode does.
 
+Trying a row store of the stream's own means analysing the whole plan again with the store in it, so the stream spends a fixed amount of work on such tries when it is built, in `Auto` and in `Placebo`. The amount is counted in columns the analyses pass, not in time, so the same plan gets the same stores on every machine, and a larger plan gets fewer tries out of it. The default is 1 million; on a plan of some fifty relations 200,000 is about six analyses. It can be raised for a very large plan when a store that should pay is not placed:
+
+```csharp
+new PlanOptimizerSettings()
+{
+    LateMaterializationTrialBudget = 5_000_000
+};
+```
+
+At most 16 points are tried and at most 8 such stores are placed, whatever the budget. With 0 no such store is tried; the stores at the sources, the stores for values computed in the query and the views with `ROW_STORE` are placed as before. The work is done once for each substream when the stream is built. More tries can place more stores, and every store needs room in the cache: a stream whose `CachePageCount` is too small for its stores fails when it is built, with the value it needs. Like the bar, another budget can give another plan, and with it another version of the stream.
+
 ## Changing the setting on an existing stream
 
 A plan with row stores stores its rows differently from the same plan without them. A stream cannot continue on the state it had before, in either direction.
@@ -152,12 +163,18 @@ The same happens the first time a stream is started with a version of Flowtide t
 A row store is a file of pages that rows are added to. A row gets a reference, a number that says where it is, and the reference is what travels through the plan in place of the stored columns.
 
 - A source that holds a store knows its rows by their key. When a row changes, the new values get a new reference and the old row is freed. An update that changes none of the stored columns keeps its reference.
-- A row store of its own knows rows by the columns it keeps and a hash of the values it stores. Equal rows share one stored copy and are counted, and the copy is freed when the last of them is removed.
+- A row store of its own knows rows by the values it stores alone: it finds them by a hash and compares the stored copy. Rows with equal stored values share one stored copy and one reference, whatever their other columns hold; they are counted, and the copy is freed when the last of them is removed. A change in a column the store does not hold gives no new reference. A row whose stored values are all null gets the null reference and is not told apart from a row that an outer join or a `UNION ALL` filled with nulls. Values that compare equal are one stored copy, so a reader gets the first of them back: the same instant with another offset, `1.0` for `1.00`, or `0.0` for `-0.0`. The store counts on every row being taken back with the values it came with.
 - A row store of its own can keep the references of other row stores among its values. A value behind such a reference is read back in steps: the reference from the outer store, then the value from the store it points into, and so on when stores are nested deeper.
 - A freed row is kept until the next checkpoint is done, sinks included, so nothing that is still on its way through the plan reads a row that is gone.
 - A page with few rows left is rewritten together with others, so the file does not keep growing when rows change.
 
 Operators that only pass columns on, such as joins, the exchanges that split and spread rows, and filters on other columns, pass the references on untouched. An operator that reads a stored column gets it read back in front of it.
+
+An aggregate reads only the columns it groups by and the ones its measures use. Stored columns in its `GROUP BY` are not read back when a row store of the stream's own holds exactly those columns: such a store gives rows with equal values the same reference, so grouping on the reference gives the same groups as grouping on the values. The aggregate then groups on the reference and gives it on, so a `UNION ALL` beside the other rows and a sink behind it can hold it.
+
+For this the stream tries, within its trial budget (see the settings above), a row store on the rows of each table an aggregate groups by, holding the table's columns that every such aggregate groups by, wide or narrow. As in `GROUP BY o.customerkey, c.region, c.segment` after `JOIN customers c ON c.customerkey = o.customerkey`: a store on `customers` holds `region` and `segment`, and every join and `UNION ALL` branch that reads `customers` carries its reference. The table then has no store at its source; its other wide columns can get a row store of the stream's own beside this one, with a reference of its own. Each is taken when the estimate says it pays, as any store. An aggregate that groups by only some of a store's columns reads them back in front of it as before. The same holds for several grouping sets, for a grouping column that is computed, and for a stream with parallelism set on the builder.
+
+Such an aggregate sends its changes at every watermark, as any aggregate does, and also at a checkpoint when a source sent rows without a watermark after them, so what has gone into a checkpoint has also gone out. A group whose last row is removed is taken back at once in either case, so no group outlives the stored row its reference names.
 
 A `UNION ALL` passes a reference on when every input carries the same stored columns. An input that has null in those columns, such as helper rows added to a wide table, also passes: it gives a null reference, which reads back as null in every stored column. A column that has other values in another input is read back before the union. This holds for every row store: one at a source, one of the stream's own, such as a view with `ROW_STORE`, and one that keeps other stores' references.
 

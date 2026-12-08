@@ -142,7 +142,7 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
                 DeferredPositions = [1],
                 StoredColumnOfPosition = [0]
             };
-            using var store = await RowContentStore.CreateAsync(stream.Client, "identities", "rows", layout, new RowHeapOptions(), GlobalMemoryManager.Instance, keyed: false);
+            using var store = await RowContentStore.CreateAsync(stream.Client, "identities", "rows", layout, new RowHeapOptions(), GlobalMemoryManager.Instance);
             store.HashHookForTests = _ => 7UL;
 
             var utc = new DateTimeOffset(2026, 1, 1, 23, 0, 0, TimeSpan.Zero);
@@ -163,50 +163,6 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
             ulong secondRef = (ulong)references.GetValueAt(1, default).AsLong;
 
             Assert.NotEqual(firstRef, secondRef);
-        }
-
-        [Fact]
-        public void ValidatorRejectsOutOfRangeProjectEmitUnderKeyedStoreWithInvalidOperationException()
-        {
-            var read = new ReadRelation()
-            {
-                NamedTable = new NamedTable() { Names = ["t"] },
-                BaseSchema = new NamedStruct()
-                {
-                    Names = ["k", "v"],
-                    Struct = new Struct() { Types = [new Int64Type(), new StringType()] }
-                }
-            };
-            var project = new ProjectRelation()
-            {
-                Input = read,
-                Expressions =
-                [
-                    new ScalarFunction()
-                    {
-                        ExtensionUrn = FunctionsString.Urn,
-                        ExtensionName = FunctionsString.Concat,
-                        Arguments = [Field(1), new StringLiteral() { Value = "!" }]
-                    }
-                ],
-                Emit = [-1, 1, 99]
-            };
-            var store = new StoreDataColumnsRelation()
-            {
-                Input = project,
-                RowStore = new RowStoreDefinition() { Name = "s", StoredColumns = [2] },
-                Keyed = true
-            };
-            var plan = Write(new FetchRequiredColumnsRelation()
-            {
-                Input = store,
-                Fetches = [new RowStoreFetch() { ReferenceColumn = 2, StoreName = "s", Columns = [0] }],
-                Emit = [0, 1, 3]
-            }, 3);
-            var functions = new FunctionsRegister();
-            BuiltinFunctions.RegisterFunctions(functions);
-
-            Assert.Throws<InvalidOperationException>(() => RowReferencePlanValidator.Validate(plan.Relations, functions, 1));
         }
     }
 }
