@@ -190,6 +190,8 @@
       href: internal/multijoin.md
     - name: Late Materialization
       href: internal/latematerialization.md
+    - name: B-Epsilon Staging
+      href: internal/bepsilonstaging.md
     - name: Storage
       items:
         - name: Persistent Storage Rules
