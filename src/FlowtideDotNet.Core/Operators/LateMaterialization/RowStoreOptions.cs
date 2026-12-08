@@ -19,9 +19,8 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
         // The host knows rows by key and retires old versions
         Keyed = 2,
         // A store of its own tells rows apart and counts them
-        Content = 3,
-        // A store of its own whose kept references decide its values
-        ContentKeyed = 4
+        Content = 3
+        // 4 was a content store that skipped the compare
     }
 
     internal class RowStoreOptions

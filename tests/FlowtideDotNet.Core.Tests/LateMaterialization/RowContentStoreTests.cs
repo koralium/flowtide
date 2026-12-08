@@ -37,46 +37,9 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
             };
         }
 
-        private static Task<RowContentStore> Store(RowHeapTests.Stream stream, bool byContent = true, bool keyed = false)
+        private static Task<RowContentStore> Store(RowHeapTests.Stream stream, bool byContent = true)
         {
-            return RowContentStore.CreateAsync(stream.Client, "identities", "rows", Layout(byContent), new RowHeapOptions(), GlobalMemoryManager.Instance, keyed);
-        }
-
-        [Fact]
-        public async Task AKeyedStoreFindsARowAgainWithoutReadingItBack()
-        {
-            using var stream = await Open();
-            using var store = await Store(stream, keyed: true);
-
-            var first = await Apply(store, new Row(1, 10, "a", 100), new Row(1, 10, "a", 100), new Row(1, 11, "a", 100));
-            var changed = await Apply(store, new Row(1, 10, "a", 100, -1), new Row(1, 10, "b", 100));
-            var gone = await Apply(store, new Row(1, 10, "a", 100, -1));
-            var back = await Apply(store, new Row(1, 10, "b", 100));
-
-            Assert.Equal(first[0], first[1]);
-            Assert.NotEqual(first[0], first[2]);
-            Assert.Equal(first[0], changed[0]);
-            Assert.NotEqual(first[0], changed[1]);
-            Assert.Equal(first[0], gone[0]);
-            Assert.Equal(changed[1], back[0]);
-            Assert.Equal(0, store.VerifiedRows);
-            await Checkpoint(stream, store);
-            await Checkpoint(stream, store);
-            Assert.False(store.Store.Heap.IsLive(first[0]));
-            Assert.True(store.Store.Heap.IsLive(changed[1]));
-        }
-
-        [Fact]
-        public async Task AKeyedStoreIsNotOpenedOverAContentStore()
-        {
-            using var stream = await Open();
-            using (var store = await Store(stream))
-            {
-                await Apply(store, new Row(1, 10, "a", 100));
-                await Checkpoint(stream, store);
-            }
-
-            await Assert.ThrowsAsync<InvalidOperationException>(() => Store(stream, keyed: true));
+            return RowContentStore.CreateAsync(stream.Client, "identities", "rows", Layout(byContent), new RowHeapOptions(), GlobalMemoryManager.Instance);
         }
 
         private static async Task<List<ulong>> Apply(RowContentStore store, params Row[] rows)

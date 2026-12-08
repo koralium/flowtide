@@ -84,7 +84,7 @@ public partial class LateMaterializationCostTests
         connectors.AddSink(new Sinks(null));
         var functions = new FunctionsRegister();
         BuiltinFunctions.RegisterFunctions(functions);
-        var report = LateMaterializationPass.Analyze(plan, connectors, functions, 1, minimumSaving: 40);
+        var report = LateMaterializationPass.Analyze(plan, connectors, functions, 1, minimumSaving: 48);
         var last = Assert.Single(report.MidPlan, x => ReferenceEquals(x.Relation, lastProducer));
         Assert.Equal(192, last.Saving);
         Assert.False(last.Admitted, report.ToString());

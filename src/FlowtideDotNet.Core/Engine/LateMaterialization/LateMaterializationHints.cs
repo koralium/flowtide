@@ -21,5 +21,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         /// FROM t WITH (FAST_GROWING = true): this table grows a lot
         /// </summary>
         public const string FastGrowing = "FAST_GROWING";
+
+        // Set on an aggregate that groups on a row reference
+        internal const string GroupsOnReference = "GROUPS_ON_REFERENCE";
     }
 }

@@ -2972,14 +2972,11 @@ supported_relations:
           notes: Keeps the listed input columns in a row store of its own. The output is the other input columns
             in their order followed by one reference column; a common.emit is refused. A stored column may hold
             the references of another row store; read back, it is a reference column of that store again. Rows are told apart by the
-            kept columns and the stored values, and equal rows share one stored copy. With keyed set, a row
-            found under its kept columns and the hash of its stored values is taken as the same row without
-            reading the stored copy; that is accepted only over a projection whose stored expressions read
-            nothing but columns fetched below it, also below filters, through a reference the store keeps. A
-            FetchRequiredColumnsRelation reads the stored columns back by the store's name.
+            stored values alone, so rows with equal stored values share one stored copy and one reference, whatever
+            their other columns hold. A FetchRequiredColumnsRelation reads the stored columns back by the store's name.
             Without row_store the relation is a place where the stream builder puts a row store and chooses its
-            columns, or takes the relation out; its output is then its input's, a common.emit is written and read,
-            and keyed is refused. Such a relation never reaches a running stream.
+            columns, or takes the relation out; its output is then its input's, a common.emit is written and read.
+            Such a relation never reaches a running stream.
       notes: The listed Any detail messages are imported and have runtime implementations. Their per-message restrictions
         below are part of the supported contract.
   - relation: EXTENSION_LEAF

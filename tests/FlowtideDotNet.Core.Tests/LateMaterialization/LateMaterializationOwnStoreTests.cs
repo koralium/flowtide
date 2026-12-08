@@ -134,9 +134,9 @@ public partial class LateMaterializationCostTests
     }
 
     [Theory]
-    [InlineData(1, true)]
-    [InlineData(0, false)]
-    public void AStoreIsKeyedOnlyWhenItsValuesComeThroughAReferenceItKeeps(int field, bool keyed)
+    [InlineData(1)]
+    [InlineData(0)]
+    public void AStoreOfComputedValuesIsPlacedBehindTheProjection(int field)
     {
         var plan = ComputedAfterJoins(field);
         var (report, connectors, functions) = Analyze(plan);
@@ -146,7 +146,6 @@ public partial class LateMaterializationCostTests
         var stores = RowStoreHostCollector.Collect(plan.Relations).Values.OfType<StoreDataColumnsRelation>().ToList();
         var store = Assert.Single(stores, x => x.Input is ProjectRelation);
         Assert.Equal(8, store.RowStore.StoredColumns.Count);
-        Assert.Equal(keyed, store.Keyed);
     }
 
     [Fact]

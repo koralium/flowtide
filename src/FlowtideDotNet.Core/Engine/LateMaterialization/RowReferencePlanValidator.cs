@@ -131,6 +131,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     return ExchangeOutputColumns(exchangeOutput);
                 case SetRelation set when set.Operation == SetOperation.UnionAll:
                     return UnionColumns(set);
+                case AggregateRelation aggregate when aggregate.Groupings != null && aggregate.Groupings.Count == 1:
+                    return AggregateColumns(aggregate);
                 case RootRelation root:
                     return _columns.TryGetValue(root.Input, out var rootInput) ? rootInput : new string?[root.Input.OutputLength];
                 default:
@@ -180,10 +182,6 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             }
             // Name and positions are checked as for a host
             HostColumns(store, store.RowStore, input.Length);
-            if (store.Keyed && !KeyedStoreRule.Holds(store.Input, store.RowStore.StoredColumns))
-            {
-                throw new InvalidOperationException($"Row store '{store.RowStore.Name}' is keyed, but its kept columns do not decide its stored columns. That needs a projection whose stored expressions read only columns fetched through a kept reference.");
-            }
             var stored = store.RowStore.StoredColumns;
             // A stored reference is read back as a reference
             _storedReferences[store.RowStore.Name] = stored.Select(x => input[x]).ToArray();
@@ -209,6 +207,68 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             }
             RowReferenceExpressionCheck.Check(filter, "condition", filter.Condition, input, _functions);
             return Emitted(filter, input);
+        }
+
+        // A group column may be a reference, as a plain field
+        private string?[] AggregateColumns(AggregateRelation aggregate)
+        {
+            var input = Input(aggregate.Input);
+            if (!HasReferences(input))
+            {
+                return new string?[aggregate.OutputLength];
+            }
+            if (_parallelism > 1)
+            {
+                throw new InvalidOperationException(
+                    "An aggregate gets row references and the stream runs with parallelism set on the builder, that groups rows as row events and a row reference cannot be one. Fetch the stored columns before the aggregate.");
+            }
+            var groupings = aggregate.Groupings![0].GroupingExpressions;
+            int measures = aggregate.Measures?.Count ?? 0;
+            var columns = new string?[groupings.Count + measures];
+            for (int i = 0; i < groupings.Count; i++)
+            {
+                if (groupings[i] is DirectFieldReference { Root: RootReference } direct &&
+                    direct.ReferenceSegment is StructReferenceSegment segment &&
+                    segment.Child == null &&
+                    segment.Field >= 0 && segment.Field < input.Length)
+                {
+                    if (input[segment.Field] is { } store)
+                    {
+                        if (!_storedReferences.TryGetValue(store, out var nested))
+                        {
+                            // A keyed store: equal values, a reference per row
+                            throw new InvalidOperationException(
+                                $"An aggregate groups on a reference of row store '{store}', which a source holds by its key: rows with equal values have different references there and would be separate groups. Fetch the stored columns before the aggregate, or group on a row store of the stream's own.");
+                        }
+                        if (nested.Any(x => x != null))
+                        {
+                            throw new InvalidOperationException(
+                                $"An aggregate groups on a reference of row store '{store}', which holds references of another row store among its values: rows with equal values can have different references there and would be separate groups. Fetch the stored columns before the aggregate.");
+                        }
+                        // The operator then also sends its groups at a checkpoint
+                        aggregate.Hint.Optimizations.Properties[LateMaterializationHints.GroupsOnReference] = "true";
+                    }
+                    // One group a stored row, the reference goes on
+                    columns[i] = input[segment.Field];
+                }
+                else
+                {
+                    RowReferenceExpressionCheck.Check(aggregate, "groupings", groupings[i], input, _functions);
+                }
+            }
+            for (int i = 0; i < measures; i++)
+            {
+                var measure = aggregate.Measures![i];
+                foreach (var argument in measure.Measure.Arguments)
+                {
+                    RowReferenceExpressionCheck.Check(aggregate, "measures", argument, input, _functions);
+                }
+                if (measure.Filter != null)
+                {
+                    RowReferenceExpressionCheck.Check(aggregate, "measures", measure.Filter, input, _functions);
+                }
+            }
+            return Emitted(aggregate, columns);
         }
 
         private string?[] ProjectColumns(ProjectRelation project)

@@ -509,7 +509,7 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
             var report = LateMaterializationPass.Analyze(plan, null, functions, 1);
 
             var place = Assert.Single(report.MidPlan, x => ReferenceEquals(x.Relation, project));
-            Assert.True(place.Cost >= 8 * 16 + 2 * 8 + 16 + 40, $"Expected cost >= 200 (heap 128 + refs 16 + fetch 16 + index 40), got {place.Cost}.");
+            Assert.True(place.Cost >= 8 * 16 + 2 * 8 + 16 + 32, $"Expected cost >= 192 (heap 128 + refs 16 + fetch 16 + index 32), got {place.Cost}.");
             Assert.False(place.Admitted);
         }
 

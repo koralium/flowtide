@@ -13,6 +13,7 @@
 using FlowtideDotNet.Core.Engine.LateMaterialization;
 using FlowtideDotNet.Substrait.Expressions;
 using FlowtideDotNet.Substrait.Expressions.Literals;
+using FlowtideDotNet.Substrait.FunctionExtensions;
 using FlowtideDotNet.Substrait.Relations;
 using FlowtideDotNet.Substrait.Type;
 
@@ -67,6 +68,88 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
                 Input = input,
                 RowStore = new RowStoreDefinition() { Name = name, StoredColumns = stored.ToList() }
             };
+        }
+
+        private static AggregateRelation GroupedBy(Relation input, int field)
+        {
+            var grouping = new DirectFieldReference() { ReferenceSegment = new StructReferenceSegment() { Field = field } };
+            return new AggregateRelation() { Input = input, Groupings = [new AggregateGrouping() { GroupingExpressions = [grouping] }] };
+        }
+
+        [Fact]
+        public void AnAggregateMayNotGroupOnAKeyedStoresReference()
+        {
+            // An own store: equal values, one reference, one group
+            RowReferencePlanValidator.Validate([Write(Fetch(GroupedBy(Own(Read("t", null), "own", [1, 2]), 1), 0, "own", [0, 1], [1, 2]))]);
+
+            // A source's store: a reference per row
+            var message = Refused(Write(Fetch(GroupedBy(Read("t", "rows", 1, 2), 1), 0, "rows", [0, 1], [1, 2])));
+            Assert.Contains("which a source holds by its key", message);
+        }
+
+        [Fact]
+        public void AnAggregateMayNotGroupOnAnOwnStoreHoldingAKeyedReference()
+        {
+            var own = Own(Read("t", "rows", 1, 2), "own", [1]);
+            var aggregate = GroupedBy(own, 1);
+            var chained = new FetchRequiredColumnsRelation()
+            {
+                Input = aggregate,
+                Fetches =
+                [
+                    new RowStoreFetch() { ReferenceColumn = 0, StoreName = "own", Columns = [0] },
+                    new RowStoreFetch() { ReferenceColumn = 1, StoreName = "rows", Columns = [0, 1] }
+                ],
+                Emit = [2, 3]
+            };
+
+            // The outer content reference still distinguishes source keys
+            Assert.Throws<InvalidOperationException>(() => RowReferencePlanValidator.Validate([Write(chained)]));
+        }
+
+        [Theory]
+        [InlineData("measure", "measures")]
+        [InlineData("filter", "measures")]
+        [InlineData("computed", "groupings")]
+        [InlineData("parallel", "parallelism")]
+        [InlineData("sets", "gets row references")]
+        public void AggregateReferenceReadsAreRejected(string shape, string reason)
+        {
+            DirectFieldReference Reference() => new() { ReferenceSegment = new StructReferenceSegment() { Field = 1 } };
+            var aggregate = GroupedBy(Own(Read("t", null), "own", [1, 2]), 1);
+            var measure = new AggregateMeasure()
+            {
+                Measure = new AggregateFunction()
+                {
+                    ExtensionUrn = FunctionsAggregateGeneric.Urn,
+                    ExtensionName = FunctionsAggregateGeneric.Count,
+                    Arguments = []
+                }
+            };
+            aggregate.Measures = [measure];
+            switch (shape)
+            {
+                case "measure":
+                    measure.Measure.Arguments.Add(Reference());
+                    break;
+                case "filter":
+                    measure.Filter = Reference();
+                    break;
+                case "computed":
+                    aggregate.Groupings![0].GroupingExpressions = [new ScalarFunction()
+                    {
+                        ExtensionUrn = FunctionsString.Urn,
+                        ExtensionName = FunctionsString.Concat,
+                        Arguments = [Reference(), new StringLiteral() { Value = "!" }]
+                    }];
+                    break;
+                case "sets":
+                    aggregate.Groupings!.Add(new AggregateGrouping() { GroupingExpressions = [] });
+                    break;
+            }
+            var error = Assert.Throws<InvalidOperationException>(() =>
+                RowReferencePlanValidator.Validate([aggregate], parallelism: shape == "parallel" ? 2 : 1));
+            Assert.Contains(reason, error.Message);
         }
 
         [Fact]

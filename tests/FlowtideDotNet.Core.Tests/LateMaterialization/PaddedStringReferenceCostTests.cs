@@ -196,6 +196,10 @@ public class PaddedStringReferenceCostTests(Xunit.Abstractions.ITestOutputHelper
                 .AddConnectorManager(connectors)
                 .SetLateMaterializationMinimumSaving(1)
                 .WithStateOptions(new StateManagerOptions() { PersistentStorage = storage, CachePageCount = 160, MinCachePageCount = 160 });
+            // No tries: the source's store alone is what is measured
+            var settings = builder.OptimizerSettings;
+            settings.LateMaterializationTrialBudget = 0;
+            builder.SetOptimizerSettings(settings);
             await using var stream = builder.Build();
             report = builder.LateMaterializationReport!;
         }

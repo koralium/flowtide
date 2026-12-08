@@ -65,8 +65,8 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                 positions.Add(i);
             }
             _keptColumns = kept.ToArray();
-            // Rows are told apart by what they keep and store
-            _layout = new RowStoreHostLayout(inputLength, kept, kept, stored.ToList())
+            // Rows are told apart by what they store, nothing else
+            _layout = new RowStoreHostLayout(inputLength, new List<int>(), kept, stored.ToList())
             {
                 DeferredPositions = stored.ToList(),
                 StoredColumnOfPosition = positions
@@ -141,7 +141,7 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             // Rows gathered before a restore are sent again by the input
             _defer.ReturnPending();
             var heap = RowHeapOptions ?? new RowHeapOptions() { WriteQueueCapacity = _rowStoreHandle?.WriteQueuePages ?? 16 };
-            _store = await RowContentStore.CreateAsync(stateManagerClient, "identities", "rows", _layout, heap, MemoryAllocator, _relation.Keyed);
+            _store = await RowContentStore.CreateAsync(stateManagerClient, "identities", "rows", _layout, heap, MemoryAllocator);
             _rowStoreHandle?.Open(_store);
         }
 

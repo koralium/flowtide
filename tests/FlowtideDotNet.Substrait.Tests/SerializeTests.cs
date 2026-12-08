@@ -694,13 +694,6 @@ namespace FlowtideDotNet.Substrait.Tests
             Assert.Equal(3, readStore.OutputLength);
             Assert.Equal([2, 3], readStore.RowStore.StoredColumns);
             Assert.NotEqual(store, new StoreDataColumnsRelation() { Input = store.Input, RowStore = new RowStoreDefinition() { Name = "own", StoredColumns = [3] } });
-            Assert.False(readStore.Keyed);
-
-            store.Keyed = true;
-            AssertPlanCanSerializeDeserialize(plan);
-            read = (FetchRequiredColumnsRelation)SubstraitDeserializer.DeserializeFromJson(SubstraitSerializer.SerializeToJson(plan)).Relations[0];
-            Assert.True(Assert.IsType<StoreDataColumnsRelation>(read.Input).Keyed);
-            Assert.NotEqual(store, new StoreDataColumnsRelation() { Input = store.Input, RowStore = store.RowStore });
         }
 
         [Fact]

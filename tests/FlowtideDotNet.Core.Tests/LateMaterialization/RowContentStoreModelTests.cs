@@ -38,6 +38,17 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
             return RowContentStore.CreateAsync(stream.Client, "identities", "rows", Layout(byContent), new RowHeapOptions(), GlobalMemoryManager.Instance);
         }
 
+        // As an own store: rows known by stored values
+        private static Task<RowContentStore> ByValues(RowHeapTests.Stream stream)
+        {
+            var layout = new RowStoreHostLayout(4, [], [0, 1], [2, 3])
+            {
+                DeferredPositions = [2, 3],
+                StoredColumnOfPosition = [0, 1]
+            };
+            return RowContentStore.CreateAsync(stream.Client, "identities", "rows", layout, new RowHeapOptions(), GlobalMemoryManager.Instance);
+        }
+
         private static IDataValue TextValue(string? text)
         {
             return text == null ? NullValue.Instance : new StringValue(text);
@@ -121,7 +132,7 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
             var random = new Random(seed);
             var provider = new FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider();
             var stream = await Open(provider);
-            var store = await Store(stream, true);
+            var store = await ByValues(stream);
             Func<ulong, ulong>? hook = hashModulus == 0 ? null : h => h % (ulong)hashModulus;
             store.HashHookForTests = hook;
             var live = new Dictionary<(long, long, string?, long), (long Weight, ulong Reference)>();
@@ -145,7 +156,7 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
                         store.Dispose();
                         stream.Dispose();
                         stream = await Open(provider);
-                        store = await Store(stream, true);
+                        store = await ByValues(stream);
                         store.HashHookForTests = hook;
                         live = new Dictionary<(long, long, string?, long), (long Weight, ulong Reference)>(savedLive);
                         retired = new HashSet<ulong>(savedRetired);
@@ -166,7 +177,8 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
                     var byIdentity = new Dictionary<(long, long, string?, long), (long Sum, ulong Reference)>();
                     for (int i = 0; i < rows.Count; i++)
                     {
-                        var id = (rows[i].Key, rows[i].Kept, rows[i].Text, rows[i].Number);
+                        // Key and kept column are no part of a row's identity
+                        var id = (0L, 0L, rows[i].Text, rows[i].Number);
                         if (byIdentity.TryGetValue(id, out var seen))
                         {
                             Assert.True(seen.Reference == references[i], $"{context}: equal rows got references {seen.Reference} and {references[i]}");
@@ -231,7 +243,7 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
             var random = new Random(seed);
             var provider = new FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider();
             var stream = await Open(provider);
-            var store = await Store(stream, true);
+            var store = await ByValues(stream);
             Func<ulong, ulong>? hook = hashModulus == 0 ? null : h => h % (ulong)hashModulus;
             store.HashHookForTests = hook;
             var live = new Dictionary<(long, long, string?, long), (long Weight, ulong Reference)>();
@@ -268,7 +280,7 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
                         store.Dispose();
                         stream.Dispose();
                         stream = await Open(provider);
-                        store = await Store(stream, true);
+                        store = await ByValues(stream);
                         store.HashHookForTests = hook;
                         live = new Dictionary<(long, long, string?, long), (long Weight, ulong Reference)>(savedLive);
                         retired = new HashSet<ulong>(savedRetired);
@@ -289,7 +301,8 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
                     var byIdentity = new Dictionary<(long, long, string?, long), (long Sum, ulong Reference)>();
                     for (int i = 0; i < rows.Count; i++)
                     {
-                        var id = (rows[i].Key, rows[i].Kept, rows[i].Text, rows[i].Number);
+                        // Key and kept column are no part of a row's identity
+                        var id = (0L, 0L, rows[i].Text, rows[i].Number);
                         if (byIdentity.TryGetValue(id, out var seen))
                         {
                             Assert.True(seen.Reference == references[i], $"{context}: equal rows got references {seen.Reference} and {references[i]}");
