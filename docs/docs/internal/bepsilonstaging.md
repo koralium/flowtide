@@ -25,6 +25,7 @@ Incoming batches are added to the staging root buffer without copying their data
 When the root buffer reaches its flush size (or when a watermark or checkpoint arrives), the stage does not build a second B+ tree. Instead, it routes the sorted slices top-down using the upper internal nodes of the primary B+ tree:
 
 * Pages are grouped into sibling buckets under the primary tree's internal nodes. Because buckets follow parent key ranges rather than individual leaves, leaf splits in the primary tree do not invalidate buffered pages.
+* If an internal node or the root splits, buffered pages stay valid because buckets are only a locality grouping—when drained, chunks are applied through normal bulk insert against the current tree. The next root flush starts from the current root, attaches any new right sibling into an adjacent bucket (or starts a new one), refreshes the left-to-right sweep order, and keeps any older buckets with pending pages until they drain.
 * If the primary tree is empty or too shallow to route, pages go straight to a direct queue instead.
 * Spill pages are written to temporary files directly on disk, bypassing the memory cache so large spills never evict hot pages from the primary tree.
 
