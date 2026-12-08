@@ -42,7 +42,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
     }
 
     internal class BPlusTreeBulkInserter<K, V, TKeyContainer, TValueContainer>
-        : IBPlusTreeBulkInserter<K, V, TKeyContainer, TValueContainer>
+        : IBPlusTreeBulkInserter<K, V, TKeyContainer, TValueContainer>,
+          IBPlusTreePrefetchBulkInserter<K, V, TKeyContainer, TValueContainer>
         where TKeyContainer : IKeyContainer<K>
         where TValueContainer : IValueContainer<V>
     {
@@ -103,6 +104,46 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             await StartBatch(keys, values, keyLength, sortedIndices, duplicateTags);
             await MutateBatch(mutator);
             await ApplySplitsAndMerges();
+        }
+
+        public async ValueTask ApplyBatchWithLeafPrefetch<TMutator>(K[] keys, V[] values, int keyLength, int[] sortedIndices, int[] duplicateTags, TMutator mutator, int totalBatchByteSize)
+            where TMutator : IRowMutator<K, V>
+        {
+            if (keyLength == 0)
+            {
+                _mappings.Clear();
+                return;
+            }
+            _totalBatchByteSize = totalBatchByteSize;
+            await StartBatch(keys, values, keyLength, sortedIndices, duplicateTags);
+            await MutateBatchWithLeafPrefetch(mutator);
+            await ApplySplitsAndMerges();
+        }
+
+        public IBPlusTreeBulkInserter<K, V, TKeyContainer, TValueContainer> CreateLeafPrefetchWrapper()
+            => new LeafPrefetchWrapper(this);
+
+        private sealed class LeafPrefetchWrapper : IBPlusTreeBulkInserter<K, V, TKeyContainer, TValueContainer>
+        {
+            private readonly BPlusTreeBulkInserter<K, V, TKeyContainer, TValueContainer> _inner;
+
+            public LeafPrefetchWrapper(BPlusTreeBulkInserter<K, V, TKeyContainer, TValueContainer> inner)
+            {
+                _inner = inner;
+            }
+
+            public int LeafHitCount => _inner.LeafHitCount;
+
+            public int[] SortAndGetIndices(K[] keys, int keyLength)
+                => _inner.SortAndGetIndices(keys, keyLength);
+
+            public ValueTask ApplyBatch<TMutator>(K[] keys, V[] values, int keyLength, TMutator mutator, int totalBatchByteSize)
+                where TMutator : IRowMutator<K, V>
+                => _inner.ApplyBatch(keys, values, keyLength, mutator, totalBatchByteSize);
+
+            public ValueTask ApplyBatch<TMutator>(K[] keys, V[] values, int keyLength, int[] sortedIndices, int[] duplicateTags, TMutator mutator, int totalBatchByteSize)
+                where TMutator : IRowMutator<K, V>
+                => _inner.ApplyBatchWithLeafPrefetch(keys, values, keyLength, sortedIndices, duplicateTags, mutator, totalBatchByteSize);
         }
 
         public int[] SortAndGetIndices(K[] keys, int keyLength)
@@ -192,6 +233,11 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         /// kind eviction can reclaim, so every routed leaf in the chunk is safe until it is done.
         /// </summary>
         private LeafNode<K, V, TKeyContainer, TValueContainer>?[] _heldLeaves = Array.Empty<LeafNode<K, V, TKeyContainer, TValueContainer>?>();
+        private long[]? _prefetchKeys;
+        private int[]? _prefetchSlots;
+        private IBPlusTreeNode?[]? _prefetchResults;
+
+        private const int PrefetchWaveSize = 32;
 
         /// <summary>
         /// Every leaf the routing mapped will be read before this batch ends, so the ones already
@@ -266,6 +312,119 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             {
                 // A throw part way through must not strand rents, a page nobody returns is
                 // never evicted again.
+                for (int slot = 0; slot < chunkSize; slot++)
+                {
+                    _heldLeaves[slot]?.Return();
+                    _heldLeaves[slot] = null;
+                }
+            }
+        }
+
+        private async ValueTask MutateBatchWithLeafPrefetch<TMutator>(TMutator mutator)
+            where TMutator : IRowMutator<K, V>
+        {
+            var chunkSize = Math.Min(_mappings.Count, _tree.m_stateClient.MaxHeldPages);
+            if (chunkSize <= 0)
+            {
+                return;
+            }
+            if (_heldLeaves.Length < chunkSize)
+            {
+                _heldLeaves = new LeafNode<K, V, TKeyContainer, TValueContainer>?[chunkSize];
+            }
+
+            var chunkStart = 0;
+            try
+            {
+                while (chunkStart < _mappings.Count)
+                {
+                    var chunkEnd = Math.Min(chunkStart + chunkSize, _mappings.Count);
+                    for (int i = chunkStart; i < chunkEnd; i++)
+                    {
+                        _heldLeaves[i - chunkStart] = _tree.m_stateClient.TryGetCachedValue(_mappings[i].LeafId, out var cached)
+                                    ? cached as LeafNode<K, V, TKeyContainer, TValueContainer>
+                                    : null;
+                    }
+
+                    for (int i = chunkStart; i < chunkEnd; i++)
+                    {
+                        var mapping = _mappings[i];
+                        var slot = i - chunkStart;
+                        var leaf = _heldLeaves[slot];
+                        if (leaf == null)
+                        {
+                            if (_tree.m_stateClient.HasSpilledPages)
+                            {
+                                _prefetchKeys ??= new long[PrefetchWaveSize];
+                                _prefetchSlots ??= new int[PrefetchWaveSize];
+                                _prefetchResults ??= new IBPlusTreeNode?[PrefetchWaveSize];
+
+                                int missCount = 0;
+                                int scanLimit = Math.Min(chunkEnd, i + 64);
+                                for (int j = i; j < scanLimit && missCount < PrefetchWaveSize; j++)
+                                {
+                                    int jSlot = j - chunkStart;
+                                    if (_heldLeaves[jSlot] == null)
+                                    {
+                                        _prefetchKeys[missCount] = _mappings[j].LeafId;
+                                        _prefetchSlots[missCount] = jSlot;
+                                        missCount++;
+                                    }
+                                }
+
+                                if (missCount >= 2)
+                                {
+                                    try
+                                    {
+                                        await _tree.m_stateClient.FetchUncachedBatchAsync(_prefetchKeys.AsMemory(0, missCount), _prefetchResults);
+                                    }
+                                    finally
+                                    {
+                                        for (int m = 0; m < missCount; m++)
+                                        {
+                                            if (_prefetchResults[m] != null)
+                                            {
+                                                _heldLeaves[_prefetchSlots[m]] = _prefetchResults[m] as LeafNode<K, V, TKeyContainer, TValueContainer>;
+                                                _prefetchResults[m] = null;
+                                            }
+                                        }
+                                    }
+                                    leaf = _heldLeaves[slot];
+                                }
+                                else
+                                {
+                                    var leafTask = _tree.m_stateClient.GetValue(mapping.LeafId);
+                                    leaf = (leafTask.IsCompletedSuccessfully ? leafTask.Result : await leafTask)
+                                                as LeafNode<K, V, TKeyContainer, TValueContainer>;
+                                    _heldLeaves[slot] = leaf;
+                                }
+                            }
+                            else
+                            {
+                                var leafTask = _tree.m_stateClient.GetValue(mapping.LeafId);
+                                leaf = (leafTask.IsCompletedSuccessfully ? leafTask.Result : await leafTask)
+                                            as LeafNode<K, V, TKeyContainer, TValueContainer>;
+                                _heldLeaves[slot] = leaf;
+                            }
+                        }
+                        Debug.Assert(leaf != null, "Expected leaf node");
+                        var insertCount = LeafMutateFromBatch(leaf, mutator, in mapping, _tree.m_keyComparer);
+
+                        if (insertCount > 0)
+                        {
+                            var leafByteSize = leaf.ByteSize;
+                            var incomingSize = _prefixSumBuffer[insertCount - 1];
+                            await NWaySplitAndMutate(leaf, mutator, mapping, insertCount, leafByteSize, incomingSize, _tree.m_stateClient.Metadata!.PageSizeBytes);
+                        }
+
+                        leaf.Return();
+                        _heldLeaves[slot] = null;
+                    }
+                    chunkStart = chunkEnd;
+                }
+            }
+            finally
+            {
                 for (int slot = 0; slot < chunkSize; slot++)
                 {
                     _heldLeaves[slot]?.Return();

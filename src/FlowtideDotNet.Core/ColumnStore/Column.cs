@@ -25,7 +25,9 @@ using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Substrait.Expressions;
 using FlowtideDotNet.Substrait.Relations;
 using System.Collections;
+using System.Buffers;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.IO.Hashing;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -1889,6 +1891,490 @@ namespace FlowtideDotNet.Core.ColumnStore
                 throw new NotImplementedException();
             }
         }
+
+        internal unsafe bool TryGetNonNullIntegerPointer_Unsafe(out void* ptr, out byte elementSize)
+        {
+            if (_type == ArrowTypeId.Int64 && _nullCounter == 0 && _dataColumn is IntegerColumn intCol)
+            {
+                intCol.GetRawPointer_Unsafe(out ptr, out elementSize);
+                if (ptr != null && elementSize != 0)
+                {
+                    return true;
+                }
+            }
+            ptr = null;
+            elementSize = 0;
+            return false;
+        }
+
+        internal static bool TryGetDataColumnFixedRowByteSize(IDataColumn? dataColumn, out int fixedElementBytes)
+        {
+            if (dataColumn == null)
+            {
+                fixedElementBytes = 0;
+                return true;
+            }
+            switch (dataColumn.Type)
+            {
+                case ArrowTypeId.Null:
+                    fixedElementBytes = 0;
+                    return true;
+                case ArrowTypeId.Boolean:
+                    fixedElementBytes = 1;
+                    return true;
+                case ArrowTypeId.Int64:
+                    if (dataColumn is IntegerColumn intCol)
+                    {
+                        unsafe
+                        {
+                            intCol.GetRawPointer_Unsafe(out _, out byte elemSize);
+                            fixedElementBytes = elemSize == 0 ? 1 : elemSize;
+                            return true;
+                        }
+                    }
+                    fixedElementBytes = sizeof(long);
+                    return true;
+                case ArrowTypeId.Double:
+                    fixedElementBytes = sizeof(double);
+                    return true;
+                case ArrowTypeId.RowRef:
+                    fixedElementBytes = sizeof(ulong);
+                    return true;
+                case ArrowTypeId.Decimal128:
+                case ArrowTypeId.Timestamp:
+                    fixedElementBytes = 16;
+                    return true;
+                default:
+                    fixedElementBytes = 0;
+                    return false;
+            }
+        }
+
+        internal bool TryGetFixedRowByteSize(out int fixedElementBytes, out int validityBytes)
+        {
+            if (_type == ArrowTypeId.Null)
+            {
+                fixedElementBytes = 0;
+                validityBytes = 0;
+                return true;
+            }
+            if (TryGetDataColumnFixedRowByteSize(_dataColumn, out fixedElementBytes))
+            {
+                validityBytes = _nullCounter > 0 ? 1 : 0;
+                return true;
+            }
+            validityBytes = 0;
+            return false;
+        }
+
+        internal bool TryGetStructInfo(out StructHeader header, [NotNullWhen(true)] out Column[]? children, out int validityBytes)
+        {
+            if (_type == ArrowTypeId.Struct && _dataColumn is StructColumn sc)
+            {
+                header = sc._header;
+                children = sc._columns;
+                validityBytes = _nullCounter > 0 ? 1 : 0;
+                return true;
+            }
+            header = default;
+            children = null;
+            validityBytes = 0;
+            return false;
+        }
+
+        internal bool TryGetListInfo([NotNullWhen(true)] out ListColumn? listColumn, out int validityBytes)
+        {
+            if (_type == ArrowTypeId.List && _dataColumn is ListColumn lc)
+            {
+                listColumn = lc;
+                validityBytes = _nullCounter > 0 ? 1 : 0;
+                return true;
+            }
+            listColumn = null;
+            validityBytes = 0;
+            return false;
+        }
+
+        internal bool TryGetMapInfo([NotNullWhen(true)] out MapColumn? mapColumn, out int validityBytes)
+        {
+            if (_type == ArrowTypeId.Map && _dataColumn is MapColumn mc)
+            {
+                mapColumn = mc;
+                validityBytes = _nullCounter > 0 ? 1 : 0;
+                return true;
+            }
+            mapColumn = null;
+            validityBytes = 0;
+            return false;
+        }
+
+        internal bool TryGetUnionInfo([NotNullWhen(true)] out List<IDataColumn>? valueColumns, out int validityBytes)
+        {
+            if (_type == ArrowTypeId.Union && _dataColumn is UnionColumn uc)
+            {
+                valueColumns = uc.ValueColumns;
+                validityBytes = _nullCounter > 0 ? 1 : 0;
+                return true;
+            }
+            valueColumns = null;
+            validityBytes = 0;
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static unsafe bool TryUnwrapNonNullColumn(IColumn src, out Column? unwrapped, out nint offsetPtr)
+        {
+            if (src is Column c)
+            {
+                if (c._nullCounter == 0)
+                {
+                    unwrapped = c;
+                    offsetPtr = 0;
+                    return true;
+                }
+                unwrapped = null;
+                offsetPtr = 0;
+                return false;
+            }
+            if (src is ColumnWithOffset view &&
+                view.Offsets.Count > 0 &&
+                view.InnerColumn is Column inner &&
+                inner._nullCounter == 0 &&
+                !view.HasNullOffsets_ReadOnly())
+            {
+                unwrapped = inner;
+                offsetPtr = (nint)view.Offsets.GetPointer_Unsafe();
+                return true;
+            }
+            unwrapped = null;
+            offsetPtr = 0;
+            return false;
+        }
+
+        internal unsafe void AppendGatheredFromBatches(
+            IReadOnlyList<EventBatchData> batches,
+            int colIndex,
+            ReadOnlySpan<int> batchIds,
+            ReadOnlySpan<int> rowIndices)
+        {
+            ThrowIfSealed();
+            int count = batchIds.Length;
+            if (count == 0) return;
+            if (rowIndices.Length < count)
+            {
+                throw new ArgumentException("rowIndices length must be at least batchIds length.", nameof(rowIndices));
+            }
+
+            int numBatches = batches.Count;
+            if (numBatches > 0 && batches[0].Columns[colIndex].Type == ArrowTypeId.Null)
+            {
+                bool allNull = true;
+                for (int b = 1; b < numBatches; b++)
+                {
+                    if (batches[b].Columns[colIndex].Type != ArrowTypeId.Null)
+                    {
+                        allNull = false;
+                        break;
+                    }
+                }
+                if (allNull)
+                {
+                    InsertNullRange(Count, count);
+                    return;
+                }
+            }
+
+            if (_nullCounter == 0 && numBatches > 0 && TryUnwrapNonNullColumn(batches[0].Columns[colIndex], out var firstSrc, out nint firstOffPtr) && !ReferenceEquals(firstSrc, this))
+            {
+                ArrowTypeId srcType = firstSrc!._type;
+                if ((_type == ArrowTypeId.Null || _type == srcType) &&
+                    (srcType == ArrowTypeId.Int64 ||
+                     srcType == ArrowTypeId.String ||
+                     srcType == ArrowTypeId.Binary ||
+                     srcType == ArrowTypeId.Double ||
+                     srcType == ArrowTypeId.Decimal128 ||
+                     srcType == ArrowTypeId.Timestamp ||
+                     srcType == ArrowTypeId.Boolean))
+                {
+                    nint[]? offPtrRent = numBatches > 256 ? ArrayPool<nint>.Shared.Rent(numBatches) : null;
+                    Span<nint> offPtrs = offPtrRent != null ? offPtrRent.AsSpan(0, numBatches) : stackalloc nint[numBatches];
+                    FlowtideMemory resolvedRowsMem = default;
+                    try
+                    {
+                        offPtrs[0] = firstOffPtr;
+                        bool anyIndirect = firstOffPtr != 0;
+                        bool allCompatible = true;
+                        for (int b = 1; b < numBatches; b++)
+                        {
+                            if (!TryUnwrapNonNullColumn(batches[b].Columns[colIndex], out var sc, out nint op) || sc!._type != srcType || ReferenceEquals(sc, this))
+                            {
+                                allCompatible = false;
+                                break;
+                            }
+                            offPtrs[b] = op;
+                            if (op != 0) anyIndirect = true;
+                        }
+
+                        if (allCompatible)
+                        {
+                            for (int i = 0; i < count; i++)
+                            {
+                                if ((uint)batchIds[i] >= (uint)numBatches)
+                                {
+                                    throw new IndexOutOfRangeException("batchIds index was outside the bounds of batches.");
+                                }
+                            }
+
+                            ReadOnlySpan<int> effectiveRows = rowIndices;
+                            if (anyIndirect)
+                            {
+                                resolvedRowsMem = _memoryAllocator!.AllocateMemory(checked(count * sizeof(int)));
+                                var resolvedSpan = MemoryMarshal.Cast<byte, int>(resolvedRowsMem.Span).Slice(0, count);
+                                for (int i = 0; i < count; i++)
+                                {
+                                    nint op = offPtrs[batchIds[i]];
+                                    resolvedSpan[i] = op != 0 ? ((int*)op)[rowIndices[i]] : rowIndices[i];
+                                }
+                                effectiveRows = resolvedSpan;
+                            }
+
+                            if (_type == ArrowTypeId.Null)
+                            {
+                                _dataColumn = CreateArrayByType(srcType);
+                                _type = srcType;
+                            }
+
+                            if (srcType == ArrowTypeId.Int64 && _dataColumn is IntegerColumn dstInt)
+                            {
+                                nint[]? ptrRent = numBatches > 256 ? ArrayPool<nint>.Shared.Rent(numBatches) : null;
+                                byte[]? widthRent = numBatches > 256 ? ArrayPool<byte>.Shared.Rent(numBatches) : null;
+                                Span<nint> ptrs = ptrRent != null ? ptrRent.AsSpan(0, numBatches) : stackalloc nint[numBatches];
+                                Span<byte> widths = widthRent != null ? widthRent.AsSpan(0, numBatches) : stackalloc byte[numBatches];
+                                try
+                                {
+                                    bool ok = true;
+                                    for (int b = 0; b < numBatches; b++)
+                                    {
+                                        var sc = batches[b].Columns[colIndex] is ColumnWithOffset v ? (Column)v.InnerColumn : (Column)batches[b].Columns[colIndex];
+                                        if (sc._dataColumn is IntegerColumn sic)
+                                        {
+                                            sic.GetRawPointer_Unsafe(out void* p, out byte w);
+                                            if (w == 0) { ok = false; break; }
+                                            ptrs[b] = (nint)p;
+                                            widths[b] = w;
+                                        }
+                                        else { ok = false; break; }
+                                    }
+                                    if (ok)
+                                    {
+                                        byte maxW = 0;
+                                        for (int i = 0; i < count; i++)
+                                        {
+                                            byte w = widths[batchIds[i]];
+                                            if (w > maxW) maxW = w;
+                                        }
+                                        dstInt.AppendGathered(ptrs, widths, maxW, batchIds, effectiveRows, _memoryAllocator!);
+                                        return;
+                                    }
+                                }
+                                finally
+                                {
+                                    if (ptrRent != null) ArrayPool<nint>.Shared.Return(ptrRent);
+                                    if (widthRent != null) ArrayPool<byte>.Shared.Return(widthRent);
+                                }
+                            }
+                            else if (srcType == ArrowTypeId.String && _dataColumn is StringColumn dstStr)
+                            {
+                                nint[]? dRent = numBatches > 256 ? ArrayPool<nint>.Shared.Rent(numBatches) : null;
+                                nint[]? oRent = numBatches > 256 ? ArrayPool<nint>.Shared.Rent(numBatches) : null;
+                                Span<nint> dPtrs = dRent != null ? dRent.AsSpan(0, numBatches) : stackalloc nint[numBatches];
+                                Span<nint> oPtrs = oRent != null ? oRent.AsSpan(0, numBatches) : stackalloc nint[numBatches];
+                                try
+                                {
+                                    bool ok = true;
+                                    for (int b = 0; b < numBatches; b++)
+                                    {
+                                        var sc = batches[b].Columns[colIndex] is ColumnWithOffset v ? (Column)v.InnerColumn : (Column)batches[b].Columns[colIndex];
+                                        if (sc._dataColumn is StringColumn ssc)
+                                        {
+                                            ssc.GetRawPointers_Unsafe(out void* dp, out void* op);
+                                            dPtrs[b] = (nint)dp;
+                                            oPtrs[b] = (nint)op;
+                                        }
+                                        else { ok = false; break; }
+                                    }
+                                    if (ok)
+                                    {
+                                        dstStr.AppendGathered(dPtrs, oPtrs, batchIds, effectiveRows, _memoryAllocator!);
+                                        return;
+                                    }
+                                }
+                                finally
+                                {
+                                    if (dRent != null) ArrayPool<nint>.Shared.Return(dRent);
+                                    if (oRent != null) ArrayPool<nint>.Shared.Return(oRent);
+                                }
+                            }
+                            else if (srcType == ArrowTypeId.Binary && _dataColumn is BinaryColumn dstBin)
+                            {
+                                nint[]? dRent = numBatches > 256 ? ArrayPool<nint>.Shared.Rent(numBatches) : null;
+                                nint[]? oRent = numBatches > 256 ? ArrayPool<nint>.Shared.Rent(numBatches) : null;
+                                Span<nint> dPtrs = dRent != null ? dRent.AsSpan(0, numBatches) : stackalloc nint[numBatches];
+                                Span<nint> oPtrs = oRent != null ? oRent.AsSpan(0, numBatches) : stackalloc nint[numBatches];
+                                try
+                                {
+                                    bool ok = true;
+                                    for (int b = 0; b < numBatches; b++)
+                                    {
+                                        var sc = batches[b].Columns[colIndex] is ColumnWithOffset v ? (Column)v.InnerColumn : (Column)batches[b].Columns[colIndex];
+                                        if (sc._dataColumn is BinaryColumn sbc)
+                                        {
+                                            sbc.GetRawPointers_Unsafe(out void* dp, out void* op);
+                                            dPtrs[b] = (nint)dp;
+                                            oPtrs[b] = (nint)op;
+                                        }
+                                        else { ok = false; break; }
+                                    }
+                                    if (ok)
+                                    {
+                                        dstBin.AppendGathered(dPtrs, oPtrs, batchIds, effectiveRows, _memoryAllocator!);
+                                        return;
+                                    }
+                                }
+                                finally
+                                {
+                                    if (dRent != null) ArrayPool<nint>.Shared.Return(dRent);
+                                    if (oRent != null) ArrayPool<nint>.Shared.Return(oRent);
+                                }
+                            }
+                            else if (srcType == ArrowTypeId.Double && _dataColumn is DoubleColumn dstDbl)
+                            {
+                                nint[]? ptrRent = numBatches > 256 ? ArrayPool<nint>.Shared.Rent(numBatches) : null;
+                                Span<nint> ptrs = ptrRent != null ? ptrRent.AsSpan(0, numBatches) : stackalloc nint[numBatches];
+                                try
+                                {
+                                    bool ok = true;
+                                    for (int b = 0; b < numBatches; b++)
+                                    {
+                                        var sc = batches[b].Columns[colIndex] is ColumnWithOffset v ? (Column)v.InnerColumn : (Column)batches[b].Columns[colIndex];
+                                        if (sc._dataColumn is DoubleColumn sdc)
+                                        {
+                                            ptrs[b] = (nint)sdc.GetRawPointer_Unsafe();
+                                        }
+                                        else { ok = false; break; }
+                                    }
+                                    if (ok)
+                                    {
+                                        dstDbl.AppendGathered(ptrs, batchIds, effectiveRows, _memoryAllocator!);
+                                        return;
+                                    }
+                                }
+                                finally
+                                {
+                                    if (ptrRent != null) ArrayPool<nint>.Shared.Return(ptrRent);
+                                }
+                            }
+                            else if (srcType == ArrowTypeId.Decimal128 && _dataColumn is DecimalColumn dstDec)
+                            {
+                                nint[]? ptrRent = numBatches > 256 ? ArrayPool<nint>.Shared.Rent(numBatches) : null;
+                                Span<nint> ptrs = ptrRent != null ? ptrRent.AsSpan(0, numBatches) : stackalloc nint[numBatches];
+                                try
+                                {
+                                    bool ok = true;
+                                    for (int b = 0; b < numBatches; b++)
+                                    {
+                                        var sc = batches[b].Columns[colIndex] is ColumnWithOffset v ? (Column)v.InnerColumn : (Column)batches[b].Columns[colIndex];
+                                        if (sc._dataColumn is DecimalColumn sdc)
+                                        {
+                                            ptrs[b] = (nint)sdc.GetRawPointer_Unsafe();
+                                        }
+                                        else { ok = false; break; }
+                                    }
+                                    if (ok)
+                                    {
+                                        dstDec.AppendGathered(ptrs, batchIds, effectiveRows, _memoryAllocator!);
+                                        return;
+                                    }
+                                }
+                                finally
+                                {
+                                    if (ptrRent != null) ArrayPool<nint>.Shared.Return(ptrRent);
+                                }
+                            }
+                            else if (srcType == ArrowTypeId.Timestamp && _dataColumn is TimestampTzColumn dstTs)
+                            {
+                                nint[]? ptrRent = numBatches > 256 ? ArrayPool<nint>.Shared.Rent(numBatches) : null;
+                                Span<nint> ptrs = ptrRent != null ? ptrRent.AsSpan(0, numBatches) : stackalloc nint[numBatches];
+                                try
+                                {
+                                    bool ok = true;
+                                    for (int b = 0; b < numBatches; b++)
+                                    {
+                                        var sc = batches[b].Columns[colIndex] is ColumnWithOffset v ? (Column)v.InnerColumn : (Column)batches[b].Columns[colIndex];
+                                        if (sc._dataColumn is TimestampTzColumn stc)
+                                        {
+                                            ptrs[b] = (nint)stc.GetRawPointer_Unsafe();
+                                        }
+                                        else { ok = false; break; }
+                                    }
+                                    if (ok)
+                                    {
+                                        dstTs.AppendGathered(ptrs, batchIds, effectiveRows, _memoryAllocator!);
+                                        return;
+                                    }
+                                }
+                                finally
+                                {
+                                    if (ptrRent != null) ArrayPool<nint>.Shared.Return(ptrRent);
+                                }
+                            }
+                            else if (srcType == ArrowTypeId.Boolean && _dataColumn is BoolColumn dstBool)
+                            {
+                                nint[]? ptrRent = numBatches > 256 ? ArrayPool<nint>.Shared.Rent(numBatches) : null;
+                                Span<nint> ptrs = ptrRent != null ? ptrRent.AsSpan(0, numBatches) : stackalloc nint[numBatches];
+                                try
+                                {
+                                    bool ok = true;
+                                    for (int b = 0; b < numBatches; b++)
+                                    {
+                                        var sc = batches[b].Columns[colIndex] is ColumnWithOffset v ? (Column)v.InnerColumn : (Column)batches[b].Columns[colIndex];
+                                        if (sc._dataColumn is BoolColumn sbc)
+                                        {
+                                            ptrs[b] = (nint)sbc.GetRawPointer_Unsafe();
+                                        }
+                                        else { ok = false; break; }
+                                    }
+                                    if (ok)
+                                    {
+                                        dstBool.AppendGathered(ptrs, batchIds, effectiveRows, _memoryAllocator!);
+                                        return;
+                                    }
+                                }
+                                finally
+                                {
+                                    if (ptrRent != null) ArrayPool<nint>.Shared.Return(ptrRent);
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (!resolvedRowsMem.IsNull) _memoryAllocator!.Free(ref resolvedRowsMem);
+                        if (offPtrRent != null) ArrayPool<nint>.Shared.Return(offPtrRent);
+                    }
+                }
+            }
+
+            // General fallback for nullable or exotic column types
+            GatherFallbackCallsForTests++;
+            for (int i = 0; i < count; i++)
+            {
+                InsertRangeFrom(Count, batches[batchIds[i]].Columns[colIndex], rowIndices[i], 1);
+            }
+        }
+
+        [ThreadStatic]
+        internal static long GatherFallbackCallsForTests;
 
         public void DeleteBatch(ReadOnlySpan<int> targets)
         {

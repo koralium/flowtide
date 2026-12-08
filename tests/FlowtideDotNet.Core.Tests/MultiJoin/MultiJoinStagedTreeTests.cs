@@ -784,7 +784,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         [Fact]
         public async Task StartStagedDrainSchedulerFailureLeavesCleanStateAndRecovers()
         {
-            using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 512, drainPages: 2);
+            using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 1024, drainPages: 2);
             var scheduler = new FailingTaskScheduler();
             var op = await Start(Chain(), scheduler);
 
@@ -1449,19 +1449,6 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 MultiJoinOperator.ParallelInsertMinRows = prevMinParallel;
                 MultiJoinOperator.RowBudget = prevBudget;
             }
-        }
-
-        [Fact]
-        public async Task ReadSortedChunkRejectsNonPositiveMaxPages()
-        {
-            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
-            {
-                await StagedTree.ReadSortedChunk(null!, columnCount: 2, maxPages: 0, GlobalMemoryManager.Instance);
-            });
-            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
-            {
-                await StagedTree.ReadSortedChunk(null!, columnCount: 2, maxPages: -1, GlobalMemoryManager.Instance);
-            });
         }
 
         // Mirrors FailureStreamState.StopAndDispose() -> StartStreamState on the same vertex instance

@@ -154,6 +154,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         private readonly SemaphoreSlim? m_sessionLock;
         private readonly FlowtideDotNet.Storage.FileCache.IFileCache m_fileCache;
         private readonly ConcurrentDictionary<long, long> m_fileCacheVersion;
+        private int m_spillCount;
 
         /// <summary>
         /// Monotonic write generation, guarded by m_lock and never reset.
@@ -391,6 +392,41 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         internal List<long> SpillVersionKeysForTests => new List<long>(m_fileCacheVersion.Keys);
 
         internal bool HasSpillVersionForTests(long key) => m_fileCacheVersion.ContainsKey(key);
+
+        public bool HasSpilledPages => Volatile.Read(ref m_spillCount) > 0;
+
+        private void SetSpillVersion(long key, long version)
+        {
+            while (true)
+            {
+                if (m_fileCacheVersion.TryAdd(key, version))
+                {
+                    Interlocked.Increment(ref m_spillCount);
+                    return;
+                }
+                if (m_fileCacheVersion.TryGetValue(key, out var existing) &&
+                    m_fileCacheVersion.TryUpdate(key, version, existing))
+                {
+                    return;
+                }
+            }
+        }
+
+        private void RemoveSpillVersion(long key)
+        {
+            if (m_fileCacheVersion.TryRemove(key, out _))
+            {
+                Interlocked.Decrement(ref m_spillCount);
+            }
+        }
+
+        private void TryRemoveSpillVersion(long key, long version)
+        {
+            if (m_fileCacheVersion.TryRemove(new KeyValuePair<long, long>(key, version)))
+            {
+                Interlocked.Decrement(ref m_spillCount);
+            }
+        }
 
         internal FlowtideDotNet.Storage.FileCache.IFileCache FileCacheForTests => m_fileCache;
 
@@ -862,7 +898,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                     else
                     {
                         // Set version to -2 which marks that it is a read only version
-                        m_fileCacheVersion[key] = -2;
+                        SetSpillVersion(key, -2);
                     }
                 }
             }
@@ -951,8 +987,9 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         {
             Debug.Assert(Monitor.IsEntered(m_lock));
             ClearLookupSlot_NoLock(key);
-            FreeSpill(key);
+            // Waits out any in-flight spill of the page before freeing spill storage.
             stateManager.DeleteFromCache(key);
+            FreeSpill(key);
         }
 
         /// <summary>
@@ -969,13 +1006,331 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             }
         }
 
+        public long AllocateTempPageId()
+        {
+            return stateManager.GetNewPageId();
+        }
+
+        public void FreeFromTempFileCache(in long key)
+        {
+            m_fileCache.Free(key);
+        }
+
+        public ValueTask FetchUncachedBatchAsync(ReadOnlyMemory<long> keys, V?[] results)
+        {
+            int count = keys.Length;
+            if (count == 0)
+            {
+                return ValueTask.CompletedTask;
+            }
+            Array.Clear(results, 0, count);
+            if (count == 1)
+            {
+                var vt = GetValue(keys.Span[0]);
+                if (vt.IsCompletedSuccessfully)
+                {
+                    results[0] = vt.Result;
+                    return ValueTask.CompletedTask;
+                }
+                return FetchSingleSlowAsync(vt, results);
+            }
+
+            // Allocation-free synchronous fast path when a background commit is active or no temp file spills exist.
+            if (Volatile.Read(ref m_generation) != null || Volatile.Read(ref m_spillCount) == 0)
+            {
+                var span = keys.Span;
+                for (int i = 0; i < count; i++)
+                {
+                    var vt = GetValue(span[i]);
+                    if (vt.IsCompletedSuccessfully)
+                    {
+                        results[i] = vt.Result;
+                    }
+                    else
+                    {
+                        return FetchSequentialSlowAsync(keys, results, i, vt);
+                    }
+                }
+                return ValueTask.CompletedTask;
+            }
+
+            return FetchUncachedBatchSpilledAsync(keys, results);
+        }
+
+        private static async ValueTask FetchSingleSlowAsync(ValueTask<V?> pending, V?[] results)
+        {
+            results[0] = await pending;
+        }
+
+        private async ValueTask FetchSequentialSlowAsync(ReadOnlyMemory<long> keys, V?[] results, int startIndex, ValueTask<V?> pending)
+        {
+            int count = keys.Length;
+            try
+            {
+                results[startIndex] = await pending;
+                for (int i = startIndex + 1; i < count; i++)
+                {
+                    results[i] = await GetValue(keys.Span[i]);
+                }
+            }
+            catch
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    var val = results[i];
+                    if (val != null)
+                    {
+                        results[i] = default;
+                        val.Return();
+                    }
+                }
+                throw;
+            }
+        }
+
+        private async ValueTask FetchUncachedBatchSpilledAsync(ReadOnlyMemory<long> keys, V?[] results)
+        {
+            int count = keys.Length;
+            List<(long Key, int Slot)>? fileMisses = null;
+            List<(int FirstMissIndex, int Slot)>? dupFileSlots = null;
+            List<(long Key, int Slot)>? persistMisses = null;
+            List<(int FirstMissIndex, int Slot)>? dupPersistSlots = null;
+            bool needCommitFallback = false;
+
+            try
+            {
+                lock (m_lock)
+                {
+                    if (m_generation != null)
+                    {
+                        needCommitFallback = true;
+                    }
+                    else
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            long key = keys.Span[i];
+                            if (stateManager.TryGetCacheValueFromCache(key, out var cacheVal))
+                            {
+                                Volatile.Write(ref _lookupTable[key % LookupTableSize], cacheVal);
+                                results[i] = (V)cacheVal.Value;
+                                continue;
+                            }
+                            Interlocked.Increment(ref cacheMisses);
+                            if (m_fileCacheVersion.ContainsKey(key))
+                            {
+                                fileMisses ??= new List<(long Key, int Slot)>(count);
+                                int existingIdx = -1;
+                                for (int j = 0; j < fileMisses.Count; j++)
+                                {
+                                    if (fileMisses[j].Key == key)
+                                    {
+                                        existingIdx = j;
+                                        break;
+                                    }
+                                }
+                                if (existingIdx >= 0)
+                                {
+                                    dupFileSlots ??= new List<(int FirstMissIndex, int Slot)>(4);
+                                    dupFileSlots.Add((existingIdx, i));
+                                }
+                                else
+                                {
+                                    fileMisses.Add((key, i));
+                                }
+                            }
+                            else
+                            {
+                                persistMisses ??= new List<(long Key, int Slot)>(count);
+                                int existingIdx = -1;
+                                for (int j = 0; j < persistMisses.Count; j++)
+                                {
+                                    if (persistMisses[j].Key == key)
+                                    {
+                                        existingIdx = j;
+                                        break;
+                                    }
+                                }
+                                if (existingIdx >= 0)
+                                {
+                                    dupPersistSlots ??= new List<(int FirstMissIndex, int Slot)>(4);
+                                    dupPersistSlots.Add((existingIdx, i));
+                                }
+                                else
+                                {
+                                    persistMisses.Add((key, i));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (needCommitFallback)
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        results[i] = await GetValue(keys.Span[i]);
+                    }
+                    return;
+                }
+
+                if (fileMisses != null && fileMisses.Count > 0)
+                {
+                    Debug.Assert(options.ValueSerializer != null);
+                    int n = fileMisses.Count;
+                    if (n == 1)
+                    {
+                        var (key, slot) = fileMisses[0];
+                        results[slot] = await GetValue_FromCache(key);
+                    }
+                    else
+                    {
+                        int workerCount = Math.Min(8, n);
+                        var tasks = new Task[workerCount];
+                        for (int w = 0; w < workerCount; w++)
+                        {
+                            int workerIdx = w;
+                            tasks[w] = Task.Run(async () =>
+                            {
+                                for (int k = workerIdx; k < n; k += workerCount)
+                                {
+                                    var (key, slot) = fileMisses[k];
+                                    var sw = ValueStopwatch.StartNew();
+                                    var value = await m_fileCache.Read<V>(key, options.ValueSerializer).ConfigureAwait(false);
+                                    if (!value.TryRent())
+                                    {
+                                        throw new InvalidOperationException("Could not rent value when fetched from storage.");
+                                    }
+                                    try
+                                    {
+                                        stateManager.AddOrUpdate(key, value, this);
+                                    }
+                                    catch
+                                    {
+                                        value.Return();
+                                        value.Return();
+                                        throw;
+                                    }
+                                    results[slot] = value;
+                                    if (m_temporaryReadMsHistogram != null)
+                                    {
+                                        m_temporaryReadMsHistogram.Record((float)sw.GetElapsedTime().TotalMilliseconds, tagList);
+                                    }
+                                }
+                            });
+                        }
+                        await Task.WhenAll(tasks);
+                    }
+
+                    if (dupFileSlots != null)
+                    {
+                        for (int d = 0; d < dupFileSlots.Count; d++)
+                        {
+                            var (firstMissIdx, dupSlot) = dupFileSlots[d];
+                            var val = results[fileMisses[firstMissIdx].Slot];
+                            if (val != null)
+                            {
+                                if (!val.TryRent())
+                                {
+                                    throw new InvalidOperationException("Could not rent value for duplicate prefetch slot.");
+                                }
+                                results[dupSlot] = val;
+                            }
+                        }
+                    }
+                }
+
+                if (persistMisses != null)
+                {
+                    for (int i = 0; i < persistMisses.Count; i++)
+                    {
+                        var (key, slot) = persistMisses[i];
+                        results[slot] = await GetValue_Persistent(key);
+                    }
+                    if (dupPersistSlots != null)
+                    {
+                        for (int d = 0; d < dupPersistSlots.Count; d++)
+                        {
+                            var (firstMissIdx, dupSlot) = dupPersistSlots[d];
+                            var val = results[persistMisses[firstMissIdx].Slot];
+                            if (val != null)
+                            {
+                                if (!val.TryRent())
+                                {
+                                    throw new InvalidOperationException("Could not rent value for duplicate persistent prefetch slot.");
+                                }
+                                results[dupSlot] = val;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    var val = results[i];
+                    if (val != null)
+                    {
+                        results[i] = default;
+                        val.Return();
+                    }
+                }
+                throw;
+            }
+        }
+
+        public void WriteDirectToTempFileCache(in long key, V value)
+        {
+            Debug.Assert(options.ValueSerializer != null);
+            var sw = ValueStopwatch.StartNew();
+            m_fileCache.Write(key, new SerializableObject(value, options.ValueSerializer));
+            if (m_temporaryWriteMsHistogram != null)
+            {
+                m_temporaryWriteMsHistogram.Record((float)sw.GetElapsedTime().TotalMilliseconds, tagList);
+            }
+        }
+
+        public async ValueTask<V> ReadAndFreeFromTempFileCacheAsync(long key)
+        {
+            Debug.Assert(options.ValueSerializer != null);
+            var sw = ValueStopwatch.StartNew();
+            V value = default!;
+            bool hasValue = false;
+            try
+            {
+                value = await m_fileCache.Read<V>(key, options.ValueSerializer);
+                hasValue = true;
+            }
+            finally
+            {
+                try
+                {
+                    m_fileCache.Free(key);
+                }
+                catch
+                {
+                    if (hasValue && value is IDisposable disposable)
+                    {
+                        disposable.Dispose();
+                    }
+                    throw;
+                }
+            }
+            if (m_temporaryReadMsHistogram != null)
+            {
+                m_temporaryReadMsHistogram.Record((float)sw.GetElapsedTime().TotalMilliseconds, tagList);
+            }
+            return value;
+        }
+
         /// <summary>
         /// Free before removing the version entry, a surviving entry must always point at live spill data.
         /// </summary>
         private void FreeSpill(long key)
         {
             m_fileCache.Free(key);
-            m_fileCacheVersion.Remove(key, out _);
+            RemoveSpillVersion(key);
         }
 
         public long GetNewPageId()
@@ -1057,7 +1412,16 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             {
                 throw new InvalidOperationException("Could not rent value when fetched from storage.");
             }
-            stateManager.AddOrUpdate(key, value, this);
+            try
+            {
+                stateManager.AddOrUpdate(key, value, this);
+            }
+            catch
+            {
+                value.Return();
+                value.Return();
+                throw;
+            }
 
             if (m_temporaryReadMsHistogram != null)
             {
@@ -1088,7 +1452,16 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             {
                 throw new InvalidOperationException("Could not rent value when fetched from storage.");
             }
-            stateManager.AddOrUpdate(key, value, this);
+            try
+            {
+                stateManager.AddOrUpdate(key, value, this);
+            }
+            catch
+            {
+                value.Return();
+                value.Return();
+                throw;
+            }
 
             if (m_persistenceReadMsHistogram != null)
             {
@@ -1216,6 +1589,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                     m_commit.Count = 0;
                     m_generation = null;
                     m_fileCacheVersion.Clear();
+                    Volatile.Write(ref m_spillCount, 0);
                     // Reset clears uncommitted new page counter.
                     Interlocked.Exchange(ref newPages, 0);
                 }
@@ -1370,7 +1744,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                         // Record the version entry before the spill write.
                         // A surviving version entry then always points at live spill data,
                         // so a read never hits freed data and throws Segment not found.
-                        m_fileCacheVersion[entry.Key] = val;
+                        SetSpillVersion(entry.Key, val);
                         try
                         {
                             m_fileCache.Write(entry.Key, new SerializableObject(entry.Value, options.ValueSerializer));
@@ -1379,7 +1753,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                         catch
                         {
                             // A failed spill write must not leave a version entry behind.
-                            m_fileCacheVersion.TryRemove(new KeyValuePair<long, long>(entry.Key, val));
+                            TryRemoveSpillVersion(entry.Key, val);
                             throw;
                         }
                     }

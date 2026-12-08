@@ -399,5 +399,21 @@ namespace FlowtideDotNet.Core.ColumnStore
         {
             return CompareColumnStateBuilder.Create(ArrowTypeId.String);
         }
+
+        internal unsafe void GetRawPointers_Unsafe(out void* dataPtr, out void* offsetPtr)
+        {
+            dataPtr = _binaryList.GetDataPointer_Unsafe();
+            offsetPtr = _binaryList.GetOffsetPointer_Unsafe();
+        }
+
+        internal void AppendGathered(
+            ReadOnlySpan<nint> srcDataPtrs,
+            ReadOnlySpan<nint> srcOffsetPtrs,
+            ReadOnlySpan<int> batchIds,
+            ReadOnlySpan<int> rowIndices,
+            IMemoryAllocator memoryAllocator)
+        {
+            _binaryList.AppendGathered(srcDataPtrs, srcOffsetPtrs, batchIds, rowIndices, memoryAllocator);
+        }
     }
 }

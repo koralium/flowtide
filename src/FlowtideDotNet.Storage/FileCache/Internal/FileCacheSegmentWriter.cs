@@ -23,11 +23,9 @@ namespace FlowtideDotNet.Storage.FileCache
     {
         private FileStream fileStream;
         private bool disposedValue;
-        private SemaphoreSlim semaphoreSlim;
 
         public FileCacheSegmentWriter(string fileName, FileCacheOptions fileCacheOptions)
         {
-            semaphoreSlim = new SemaphoreSlim(1, 1);
             var directoryName = Path.GetDirectoryName(fileName);
             if (directoryName != null && !Directory.Exists(directoryName))
             {
@@ -47,57 +45,52 @@ namespace FlowtideDotNet.Storage.FileCache
                 }
             }
 
-            fileStream = new FileStream(fileName, FileMode.Create, FileAccess.ReadWrite, fileCacheOptions.FileShare, 512, FileOptions.DeleteOnClose | FileOptions.RandomAccess);
+            fileStream = new FileStream(fileName, FileMode.Create, FileAccess.ReadWrite, fileCacheOptions.FileShare, 0, FileOptions.DeleteOnClose | FileOptions.RandomAccess);
         }
 
         // Read through the open handle, the file is DeleteOnClose
-        internal long FileLengthForTests => fileStream.Length;
+        internal long FileLengthForTests => RandomAccess.GetLength(fileStream.SafeFileHandle);
 
         public void Write(long position, Memory<byte> data)
         {
-            semaphoreSlim.Wait();
-            try
+            RandomAccess.Write(fileStream.SafeFileHandle, data.Span, position);
+        }
+
+        public void ReadInto(long position, Span<byte> destination)
+        {
+            int length = destination.Length;
+            int totalRead = 0;
+            while (totalRead < length)
             {
-                fileStream.Position = position;
-                fileStream.Write(data.Span);
-            }
-            finally
-            {
-                semaphoreSlim.Release();
+                int n = RandomAccess.Read(fileStream.SafeFileHandle, destination.Slice(totalRead), position + totalRead);
+                if (n == 0)
+                {
+                    throw new EndOfStreamException();
+                }
+                totalRead += n;
             }
         }
 
         public T Read<T>(long position, int length, IStateSerializer<T> serializer)
             where T : ICacheObject
         {
-            semaphoreSlim.Wait();
+            var rented = ArrayPool<byte>.Shared.Rent(length);
             try
             {
-                var bytes = new byte[length];
-                fileStream.Position = position;
-                fileStream.ReadExactly(bytes);
-                return serializer.Deserialize(new ReadOnlySequence<byte>(bytes), bytes.Length);
+                ReadInto(position, rented.AsSpan(0, length));
+                return serializer.Deserialize(new ReadOnlySequence<byte>(rented, 0, length), length);
             }
             finally
             {
-                semaphoreSlim.Release();
+                ArrayPool<byte>.Shared.Return(rented);
             }
         }
 
         public ReadOnlyMemory<byte> Read(long position, int length)
         {
-            semaphoreSlim.Wait();
-            try
-            {
-                var bytes = new byte[length];
-                fileStream.Position = position;
-                fileStream.ReadExactly(bytes);
-                return bytes;
-            }
-            finally
-            {
-                semaphoreSlim.Release();
-            }
+            var bytes = new byte[length];
+            ReadInto(position, bytes.AsSpan());
+            return bytes;
         }
 
         protected virtual void Dispose(bool disposing)
@@ -106,15 +99,7 @@ namespace FlowtideDotNet.Storage.FileCache
             {
                 if (disposing)
                 {
-                    semaphoreSlim.Wait();
-                    try
-                    {
-                        fileStream.Dispose();
-                    }
-                    finally
-                    {
-                        semaphoreSlim.Release();
-                    }
+                    fileStream.Dispose();
                 }
 
                 disposedValue = true;
@@ -123,18 +108,8 @@ namespace FlowtideDotNet.Storage.FileCache
 
         public void Flush()
         {
-            semaphoreSlim.Wait();
-            try
-            {
-                // Flush data
-                fileStream.Flush(true);
-                // Clear cache
-                PosixUnix.SetAdvice(fileStream.SafeFileHandle, 0, 0, PosixUnix.FileAdvice.POSIX_FADV_DONTNEED);
-            }
-            finally
-            {
-                semaphoreSlim.Release();
-            }
+            fileStream.Flush(true);
+            PosixUnix.SetAdvice(fileStream.SafeFileHandle, 0, 0, PosixUnix.FileAdvice.POSIX_FADV_DONTNEED);
         }
 
         public void Dispose()

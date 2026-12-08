@@ -613,5 +613,147 @@ namespace FlowtideDotNet.Core.ColumnStore.Utils
                 }
             }
         }
+
+        public void AppendGathered(
+            ReadOnlySpan<nint> srcPtrs,
+            ReadOnlySpan<byte> srcWidths,
+            byte maxWidth,
+            ReadOnlySpan<int> batchIds,
+            ReadOnlySpan<int> rowIndices,
+            IMemoryAllocator memoryAllocator)
+        {
+            int count = batchIds.Length;
+            if (count == 0) return;
+            if (rowIndices.Length < count)
+            {
+                throw new ArgumentException("rowIndices length must be at least batchIds length.", nameof(rowIndices));
+            }
+            if (maxWidth != 1 && maxWidth != 2 && maxWidth != 4 && maxWidth != 8)
+            {
+                throw new ArgumentOutOfRangeException(nameof(maxWidth), "maxWidth must be 1, 2, 4, or 8.");
+            }
+            if (srcWidths.Length < srcPtrs.Length)
+            {
+                throw new ArgumentException("srcWidths length must be at least srcPtrs length.", nameof(srcWidths));
+            }
+            uint srcCount = (uint)srcPtrs.Length;
+            for (int i = 0; i < count; i++)
+            {
+                if ((uint)batchIds[i] >= srcCount)
+                {
+                    throw new IndexOutOfRangeException("batchIds index was outside the bounds of srcPtrs.");
+                }
+            }
+
+            if (_elementSize == 0)
+            {
+                _elementSize = maxWidth;
+            }
+            else if (maxWidth > _elementSize)
+            {
+                Widen(maxWidth, memoryAllocator);
+            }
+
+            int oldCount = _storage.Count;
+            byte targetWidth = _elementSize;
+            bool uniformWidth = true;
+            for (int i = 0; i < srcWidths.Length; i++)
+            {
+                if (srcWidths[i] != targetWidth)
+                {
+                    uniformWidth = false;
+                    break;
+                }
+            }
+
+            switch (targetWidth)
+            {
+                case 8:
+                {
+                    AsInt64(ref _storage).MoveAtIndex(oldCount, count, memoryAllocator);
+                    long* dst = (long*)_storage.GetPointer_Unsafe() + oldCount;
+                    if (uniformWidth)
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            dst[i] = ((long*)srcPtrs[batchIds[i]])[rowIndices[i]];
+                        }
+                    }
+                    else
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            int b = batchIds[i];
+                            int r = rowIndices[i];
+                            dst[i] = ReadSignedAt((void*)srcPtrs[b], srcWidths[b], r);
+                        }
+                    }
+                    break;
+                }
+                case 4:
+                {
+                    AsInt32(ref _storage).MoveAtIndex(oldCount, count, memoryAllocator);
+                    int* dst = (int*)_storage.GetPointer_Unsafe() + oldCount;
+                    if (uniformWidth)
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            dst[i] = ((int*)srcPtrs[batchIds[i]])[rowIndices[i]];
+                        }
+                    }
+                    else
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            int b = batchIds[i];
+                            int r = rowIndices[i];
+                            dst[i] = (int)ReadSignedAt((void*)srcPtrs[b], srcWidths[b], r);
+                        }
+                    }
+                    break;
+                }
+                case 2:
+                {
+                    AsInt16(ref _storage).MoveAtIndex(oldCount, count, memoryAllocator);
+                    short* dst = (short*)_storage.GetPointer_Unsafe() + oldCount;
+                    if (uniformWidth)
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            dst[i] = ((short*)srcPtrs[batchIds[i]])[rowIndices[i]];
+                        }
+                    }
+                    else
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            int b = batchIds[i];
+                            int r = rowIndices[i];
+                            dst[i] = (short)ReadSignedAt((void*)srcPtrs[b], srcWidths[b], r);
+                        }
+                    }
+                    break;
+                }
+                default:
+                {
+                    AsInt8(ref _storage).MoveAtIndex(oldCount, count, memoryAllocator);
+                    sbyte* dst = (sbyte*)_storage.GetPointer_Unsafe() + oldCount;
+                    for (int i = 0; i < count; i++)
+                    {
+                        dst[i] = ((sbyte*)srcPtrs[batchIds[i]])[rowIndices[i]];
+                    }
+                    break;
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long ReadSignedAt(void* ptr, byte width, int row) => width switch
+        {
+            8 => ((long*)ptr)[row],
+            4 => ((int*)ptr)[row],
+            2 => ((short*)ptr)[row],
+            _ => ((sbyte*)ptr)[row],
+        };
     }
 }

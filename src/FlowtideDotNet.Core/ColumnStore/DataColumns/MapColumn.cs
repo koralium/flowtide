@@ -51,6 +51,13 @@ namespace FlowtideDotNet.Core.ColumnStore
 
         public ArrowTypeId Type => ArrowTypeId.Map;
 
+        internal Column KeyColumn => _keyColumn;
+
+        internal Column ValueColumn => _valueColumn;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal int GetElementCount(int row) => _offsets.Get(row + 1) - _offsets.Get(row);
+
         bool IDataColumn.HoldsRowReferences => _keyColumn.HoldsRowReferences || _valueColumn.HoldsRowReferences;
 
         public StructHeader StructHeader => throw new NotImplementedException();

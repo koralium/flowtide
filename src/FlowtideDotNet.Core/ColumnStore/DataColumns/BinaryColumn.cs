@@ -379,6 +379,22 @@ namespace FlowtideDotNet.Core.ColumnStore
         }
 
         bool IDataColumn.SupportSelfCompareExpression => true;
+
+        internal unsafe void GetRawPointers_Unsafe(out void* dataPtr, out void* offsetPtr)
+        {
+            dataPtr = _data.GetDataPointer_Unsafe();
+            offsetPtr = _data.GetOffsetPointer_Unsafe();
+        }
+
+        internal void AppendGathered(
+            ReadOnlySpan<nint> srcDataPtrs,
+            ReadOnlySpan<nint> srcOffsetPtrs,
+            ReadOnlySpan<int> batchIds,
+            ReadOnlySpan<int> rowIndices,
+            IMemoryAllocator memoryAllocator)
+        {
+            _data.AppendGathered(srcDataPtrs, srcOffsetPtrs, batchIds, rowIndices, memoryAllocator);
+        }
     }
 }
 

@@ -16,6 +16,7 @@ using FlowtideDotNet.Core.ColumnStore.Comparers;
 using FlowtideDotNet.Core.ColumnStore.Sort;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
 using FlowtideDotNet.Storage.Tree;
+using FlowtideDotNet.Storage.Tree.Internal;
 
 namespace FlowtideDotNet.Core.Operators.Window.Bulk
 {
@@ -23,7 +24,7 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
     /// Orders rows by partition columns, then order by, then the remaining columns.
     /// Plain order by columns get the vectorized bulk search, computed ones search per key.
     /// </summary>
-    internal class BulkWindowInsertComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>
+    internal class BulkWindowInsertComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>, IBatchKeyBoundaryComparer<ColumnRowReference, ColumnKeyStorageContainer>
     {
         private readonly IColumnComparer<ColumnRowReference>? _orderComparer;
         private readonly Func<EventBatchData, int, EventBatchData, int, int>? _orderCompareFunction;
@@ -84,6 +85,33 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
             {
                 var keyIndex = sortedLookup[i];
                 var bounds = FindBoundries(in keys[keyIndex], in keyContainer, currentStart, maxEnd);
+                lowerBounds[i] = bounds.lowerBounds;
+                upperBounds[i] = bounds.upperBounds;
+                currentStart = bounds.lowerBounds < 0 ? ~bounds.lowerBounds : bounds.lowerBounds;
+            }
+        }
+
+        void IBatchKeyBoundaryComparer<ColumnRowReference, ColumnKeyStorageContainer>.FindBoundriesForSingleBatch(
+            in ColumnRowReference repKey,
+            ReadOnlySpan<int> sortedLookup,
+            in ColumnKeyStorageContainer keyContainer,
+            Span<int> lowerBounds,
+            Span<int> upperBounds,
+            Span<int> lookupBuffer)
+        {
+            if (_bulkSearch != null)
+            {
+                _bulkSearch.SearchBoundries(keyContainer._data.Columns, repKey.referenceBatch.Columns, sortedLookup, lowerBounds, upperBounds, 0, keyContainer.Count - 1, false, lookupBuffer);
+                return;
+            }
+
+            int currentStart = 0;
+            int maxEnd = keyContainer.Count - 1;
+            var batch = repKey.referenceBatch;
+            for (int i = 0; i < sortedLookup.Length; i++)
+            {
+                var key = new ColumnRowReference { referenceBatch = batch, RowIndex = sortedLookup[i] };
+                var bounds = FindBoundries(in key, in keyContainer, currentStart, maxEnd);
                 lowerBounds[i] = bounds.lowerBounds;
                 upperBounds[i] = bounds.upperBounds;
                 currentStart = bounds.lowerBounds < 0 ? ~bounds.lowerBounds : bounds.lowerBounds;

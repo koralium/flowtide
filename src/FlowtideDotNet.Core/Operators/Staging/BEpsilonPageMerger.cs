@@ -1,0 +1,2757 @@
+// Licensed under the Apache License, Version 2.0 (the "License")
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+using FlowtideDotNet.Core.ColumnStore;
+using FlowtideDotNet.Core.ColumnStore.Comparers;
+using FlowtideDotNet.Core.ColumnStore.DataColumns;
+using FlowtideDotNet.Core.ColumnStore.DataValues;
+using FlowtideDotNet.Core.ColumnStore.TreeStorage;
+using FlowtideDotNet.Core.ColumnStore.Utils;
+using FlowtideDotNet.Core.Operators.Join.MultiJoin;
+using FlowtideDotNet.Storage.DataStructures;
+using FlowtideDotNet.Storage.Memory;
+using FlowtideDotNet.Storage.Tree;
+using FlowtideDotNet.Storage.Tree.Internal;
+using System.Buffers;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
+namespace FlowtideDotNet.Core.Operators
+{
+    /// <summary>
+    /// Pooled synchronous K-way loser-tree merger over sorted temp FileCache buffer pages and/or
+    /// zero-copy in-memory batch slices (<see cref="BEpsilonMemSlice"/>).
+    /// Uses direct-pointer Int64 Key0 comparisons, vectorized <see cref="Column.AppendGatheredFromBatches"/>,
+    /// full weight folding / tombstone preservation, and optional key-order chunk alignment.
+    /// </summary>
+    internal sealed class BEpsilonPageMerger : IDisposable
+    {
+        private struct PageCursor
+        {
+            public EventBatchData Batch;
+            public int BatchSlot;
+            public MultiJoinWeightContainer? DiskWeights;
+            public PrimitiveList<int>? PermIdx;
+            public PrimitiveList<int>? PermWeights;
+            public int Pos;
+            public int EndPos;
+            public int RowIndex;
+            public bool Exhausted;
+            public bool PageHasPicks;
+            public bool Key0IsInt64;
+            public long Key0Int64;
+            public nint Key0IntPtr;
+            public nint Key0OffsetsPtr;
+            public byte Key0IntWidth;
+            public DataValueContainer Key0;
+        }
+
+        private const int MaxRetiredStreamingPages = 8;
+
+        private sealed class StructFieldLayout
+        {
+            public readonly StructHeader Header;
+            public readonly int[] ChildWidths;
+            public readonly ArrowTypeId[] ChildTypes;
+            public readonly StructFieldLayout?[]? ChildStructs;
+            public readonly int FixedSum;
+            public readonly int ValiditySum;
+            public readonly bool HasVarChild;
+
+            private StructFieldLayout(
+                StructHeader header,
+                int[] childWidths,
+                ArrowTypeId[] childTypes,
+                StructFieldLayout?[]? childStructs,
+                int fixedSum,
+                int validitySum,
+                bool hasVarChild)
+            {
+                Header = header;
+                ChildWidths = childWidths;
+                ChildTypes = childTypes;
+                ChildStructs = childStructs;
+                FixedSum = fixedSum;
+                ValiditySum = validitySum;
+                HasVarChild = hasVarChild;
+            }
+
+            public static StructFieldLayout Build(StructHeader header, Column[] children, int rootValidity)
+            {
+                int count = children.Length;
+                var childWidths = new int[count];
+                var childTypes = new ArrowTypeId[count];
+                StructFieldLayout?[]? childStructs = null;
+                int fixedSum = 0;
+                int validitySum = rootValidity;
+                bool hasVarChild = false;
+                for (int i = 0; i < count; i++)
+                {
+                    var child = children[i];
+                    if (child.TryGetFixedRowByteSize(out int fixedBytes, out int childValidity))
+                    {
+                        validitySum += childValidity;
+                        childWidths[i] = fixedBytes;
+                        childTypes[i] = child.Type;
+                        fixedSum += fixedBytes;
+                    }
+                    else if (child.TryGetStructInfo(out var nestedHeader, out var nestedChildren, out int nestedValidity))
+                    {
+                        var nested = Build(nestedHeader, nestedChildren, nestedValidity);
+                        childWidths[i] = nested.FixedSum;
+                        childTypes[i] = ArrowTypeId.Struct;
+                        (childStructs ??= new StructFieldLayout?[count])[i] = nested;
+                        fixedSum += nested.FixedSum;
+                        validitySum += nested.ValiditySum;
+                        if (nested.HasVarChild)
+                        {
+                            hasVarChild = true;
+                        }
+                    }
+                    else if (child.TryGetUnionInfo(out var unionMembers, out int unionValidity))
+                    {
+                        ComputeUnionLayout(unionMembers, out int unionFixedWidth, out bool unionHasVar);
+                        childWidths[i] = unionFixedWidth;
+                        childTypes[i] = ArrowTypeId.Union;
+                        fixedSum += unionFixedWidth;
+                        validitySum += unionValidity;
+                        if (unionHasVar)
+                        {
+                            hasVarChild = true;
+                        }
+                    }
+                    else
+                    {
+                        childWidths[i] = sizeof(int);
+                        childTypes[i] = child.Type;
+                        fixedSum += sizeof(int);
+                        hasVarChild = true;
+                    }
+                }
+                return new StructFieldLayout(header, childWidths, childTypes, childStructs, fixedSum, validitySum, hasVarChild);
+            }
+        }
+
+        private static void ComputeUnionLayout(List<IDataColumn> valueColumns, out int unionFixedWidth, out bool hasVarMember)
+        {
+            int maxMemberFixed = 0;
+            hasVarMember = false;
+            for (int i = 0; i < valueColumns.Count; i++)
+            {
+                var member = valueColumns[i];
+                if (Column.TryGetDataColumnFixedRowByteSize(member, out int fixedBytes))
+                {
+                    if (fixedBytes > maxMemberFixed)
+                    {
+                        maxMemberFixed = fixedBytes;
+                    }
+                }
+                else if (member is StructColumn sc)
+                {
+                    var sl = StructFieldLayout.Build(sc._header, sc._columns, 0);
+                    if (sl.FixedSum > maxMemberFixed)
+                    {
+                        maxMemberFixed = sl.FixedSum;
+                    }
+                    if (sl.HasVarChild)
+                    {
+                        hasVarMember = true;
+                    }
+                }
+                else
+                {
+                    if (sizeof(int) > maxMemberFixed)
+                    {
+                        maxMemberFixed = sizeof(int);
+                    }
+                    hasVarMember = true;
+                }
+            }
+            unionFixedWidth = PageByteTracker.UnionOverheadBytes + maxMemberFixed;
+        }
+
+        private static void DescribeChildColumn(
+            Column child,
+            out int width,
+            out ArrowTypeId type,
+            out StructFieldLayout? structLayout,
+            out bool hasVar)
+        {
+            if (child.TryGetFixedRowByteSize(out int fixedBytes, out _))
+            {
+                width = fixedBytes;
+                type = child.Type;
+                structLayout = null;
+                hasVar = false;
+                return;
+            }
+            if (child.TryGetStructInfo(out var header, out var children, out _))
+            {
+                var sl = StructFieldLayout.Build(header, children, 0);
+                width = sl.FixedSum;
+                type = ArrowTypeId.Struct;
+                structLayout = sl;
+                hasVar = sl.HasVarChild;
+                return;
+            }
+            if (child.TryGetUnionInfo(out var unionMembers, out _))
+            {
+                ComputeUnionLayout(unionMembers, out width, out hasVar);
+                type = ArrowTypeId.Union;
+                structLayout = null;
+                return;
+            }
+            width = sizeof(int);
+            type = child.Type;
+            structLayout = null;
+            hasVar = true;
+        }
+
+        private sealed class CollectionColLayout
+        {
+            public readonly int ColIndex;
+            public readonly IColumn SourceCol;
+            public readonly ListColumn? ListCol;
+            public readonly MapColumn? MapCol;
+            public readonly int Child0Width;
+            public readonly ArrowTypeId Child0Type;
+            public readonly StructFieldLayout? Child0Struct;
+            public readonly int Child1Width;
+            public readonly ArrowTypeId Child1Type;
+            public readonly StructFieldLayout? Child1Struct;
+            public readonly int SourceElemFixedSum;
+            public readonly bool HasVarChild;
+
+            public CollectionColLayout(int colIndex, IColumn sourceCol, ListColumn listCol)
+            {
+                ColIndex = colIndex;
+                SourceCol = sourceCol;
+                ListCol = listCol;
+                DescribeChildColumn(listCol.InternalColumn, out Child0Width, out Child0Type, out Child0Struct, out HasVarChild);
+                Child1Width = 0;
+                Child1Type = ArrowTypeId.Null;
+                Child1Struct = null;
+                SourceElemFixedSum = Child0Width;
+            }
+
+            public CollectionColLayout(int colIndex, IColumn sourceCol, MapColumn mapCol)
+            {
+                ColIndex = colIndex;
+                SourceCol = sourceCol;
+                MapCol = mapCol;
+                DescribeChildColumn(mapCol.KeyColumn, out Child0Width, out Child0Type, out Child0Struct, out bool keyVar);
+                DescribeChildColumn(mapCol.ValueColumn, out Child1Width, out Child1Type, out Child1Struct, out bool valVar);
+                HasVarChild = keyVar || valVar;
+                SourceElemFixedSum = Child0Width + Child1Width;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public int GetRowElementCount(int row)
+            {
+                int innerRow = row;
+                IColumn cur = SourceCol;
+                while (cur is ColumnWithOffset view)
+                {
+                    innerRow = view.Offsets[innerRow];
+                    if (innerRow == ColumnWithOffset.NullValueIndex)
+                    {
+                        return 0;
+                    }
+                    cur = view.InnerColumn;
+                }
+                return ListCol != null ? ListCol.GetElementCount(innerRow) : MapCol!.GetElementCount(innerRow);
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public void GetRowElementCountAndVarBytes(int row, out int elemCount, out long varBytes)
+            {
+                elemCount = GetRowElementCount(row);
+                if (!HasVarChild || elemCount == 0)
+                {
+                    varBytes = 0;
+                    return;
+                }
+                int totalRowBytes = SourceCol.GetByteSize(row, row);
+                long fixedPart = sizeof(int) + (long)elemCount * SourceElemFixedSum;
+                varBytes = totalRowBytes > fixedPart ? totalRowBytes - fixedPart : 0;
+            }
+        }
+
+        private struct CollectionMergeState
+        {
+            public long TotalElemCount;
+            public int Child0Width;
+            public ArrowTypeId Child0Type;
+            public StructMergeState Child0Struct;
+            public int Child1Width;
+            public ArrowTypeId Child1Type;
+            public StructMergeState Child1Struct;
+
+            public readonly int MergedElemFixedSum => Child0Width + Child1Width;
+
+            public void Reset()
+            {
+                TotalElemCount = 0;
+                Child0Width = 0;
+                Child0Type = ArrowTypeId.Null;
+                Child0Struct.Reset();
+                Child1Width = 0;
+                Child1Type = ArrowTypeId.Null;
+                Child1Struct.Reset();
+            }
+        }
+
+        private struct StructMergeState
+        {
+            public StructHeader? Header;
+            public int[]? ChildWidths;
+            public ArrowTypeId[]? ChildTypes;
+            public StructMergeState[]? ChildStructs;
+            public int ChildCount;
+
+            public void Reset()
+            {
+                Header = null;
+                if (ChildStructs != null)
+                {
+                    for (int i = 0; i < ChildStructs.Length; i++)
+                    {
+                        ChildStructs[i].Reset();
+                    }
+                }
+                ChildCount = 0;
+            }
+
+            public void CopyFrom(StructFieldLayout layout)
+            {
+                int count = layout.ChildWidths.Length;
+                if (ChildWidths == null || ChildWidths.Length < count)
+                {
+                    ChildWidths = new int[count];
+                    ChildTypes = new ArrowTypeId[count];
+                }
+                Array.Copy(layout.ChildWidths, ChildWidths, count);
+                Array.Copy(layout.ChildTypes, ChildTypes!, count);
+                if (layout.ChildStructs != null)
+                {
+                    if (ChildStructs == null || ChildStructs.Length < count)
+                    {
+                        ChildStructs = new StructMergeState[count];
+                    }
+                    for (int i = 0; i < count; i++)
+                    {
+                        var nested = i < layout.ChildStructs.Length ? layout.ChildStructs[i] : null;
+                        if (nested != null)
+                        {
+                            ChildStructs[i].CopyFrom(nested);
+                        }
+                        else
+                        {
+                            ChildStructs[i].Reset();
+                        }
+                    }
+                    for (int i = count; i < ChildStructs.Length; i++)
+                    {
+                        ChildStructs[i].Reset();
+                    }
+                }
+                else if (ChildStructs != null)
+                {
+                    for (int i = 0; i < ChildStructs.Length; i++)
+                    {
+                        ChildStructs[i].Reset();
+                    }
+                    if (ChildStructs.Length < count)
+                    {
+                        ChildStructs = null;
+                    }
+                }
+                Header = layout.Header;
+                ChildCount = count;
+            }
+        }
+
+        private readonly struct BatchRowSizer
+        {
+            public readonly long BaseRowBytes;
+            public readonly int[]? FixedColWidths;
+            public readonly ArrowTypeId[]? ColTypes;
+            public readonly StructFieldLayout?[]? StructLayouts;
+            public readonly CollectionColLayout[]? CollectionCols;
+            public readonly (IColumn Col, int SubtractFixed)[]? VarCols;
+
+            public BatchRowSizer(
+                long baseRowBytes,
+                int[]? fixedColWidths,
+                ArrowTypeId[]? colTypes,
+                StructFieldLayout?[]? structLayouts,
+                CollectionColLayout[]? collectionCols,
+                (IColumn Col, int SubtractFixed)[]? varCols)
+            {
+                BaseRowBytes = baseRowBytes;
+                FixedColWidths = fixedColWidths;
+                ColTypes = colTypes;
+                StructLayouts = structLayouts;
+                CollectionCols = collectionCols;
+                VarCols = varCols;
+            }
+
+            public static BatchRowSizer Create(EventBatchData batch, int columnCount)
+            {
+                var cols = batch.GetColumns_Unsafe();
+                int colCount = Math.Min(columnCount, cols.Length);
+                long baseRowBytes = sizeof(int);
+                int[]? fixedColWidths = null;
+                ArrowTypeId[]? colTypes = null;
+                StructFieldLayout?[]? structLayouts = null;
+                List<CollectionColLayout>? collectionCols = null;
+                List<(IColumn Col, int SubtractFixed)>? varCols = null;
+                for (int c = 0; c < colCount; c++)
+                {
+                    var col = cols[c];
+                    IColumn target = col;
+                    int extraNullBytes = 0;
+                    while (target is ColumnWithOffset view)
+                    {
+                        if (view.HasNullOffsets_ReadOnly())
+                        {
+                            extraNullBytes = 1;
+                        }
+                        target = view.InnerColumn;
+                    }
+                    if (target is AlwaysNullColumn)
+                    {
+                        continue;
+                    }
+                    if (target is Column concrete)
+                    {
+                        if (concrete.TryGetFixedRowByteSize(out int fixedElemBytes, out int validityBytes))
+                        {
+                            baseRowBytes += validityBytes + extraNullBytes;
+                            if (concrete.Type != ArrowTypeId.Null)
+                            {
+                                (fixedColWidths ??= new int[colCount])[c] = fixedElemBytes;
+                                (colTypes ??= new ArrowTypeId[colCount])[c] = concrete.Type;
+                            }
+                            continue;
+                        }
+                        if (concrete.TryGetStructInfo(out var header, out var children, out int structValidity))
+                        {
+                            var layout = StructFieldLayout.Build(header, children, structValidity + extraNullBytes);
+                            baseRowBytes += layout.ValiditySum;
+                            (fixedColWidths ??= new int[colCount])[c] = layout.FixedSum;
+                            (colTypes ??= new ArrowTypeId[colCount])[c] = ArrowTypeId.Struct;
+                            (structLayouts ??= new StructFieldLayout?[colCount])[c] = layout;
+                            if (layout.HasVarChild)
+                            {
+                                (varCols ??= new List<(IColumn, int)>(2)).Add((col, layout.FixedSum));
+                            }
+                            continue;
+                        }
+                        if (concrete.TryGetUnionInfo(out var unionMembers, out int unionValidity))
+                        {
+                            ComputeUnionLayout(unionMembers, out int unionFixedWidth, out bool unionHasVar);
+                            baseRowBytes += unionValidity + extraNullBytes;
+                            (fixedColWidths ??= new int[colCount])[c] = unionFixedWidth;
+                            (colTypes ??= new ArrowTypeId[colCount])[c] = ArrowTypeId.Union;
+                            if (unionHasVar)
+                            {
+                                (varCols ??= new List<(IColumn, int)>(2)).Add((col, unionFixedWidth));
+                            }
+                            continue;
+                        }
+                        if (concrete.TryGetListInfo(out var listCol, out int listValidity))
+                        {
+                            baseRowBytes += listValidity + extraNullBytes;
+                            (fixedColWidths ??= new int[colCount])[c] = sizeof(int);
+                            (colTypes ??= new ArrowTypeId[colCount])[c] = ArrowTypeId.List;
+                            (collectionCols ??= new List<CollectionColLayout>(2)).Add(new CollectionColLayout(c, col, listCol));
+                            continue;
+                        }
+                        if (concrete.TryGetMapInfo(out var mapCol, out int mapValidity))
+                        {
+                            baseRowBytes += mapValidity + extraNullBytes;
+                            (fixedColWidths ??= new int[colCount])[c] = sizeof(int);
+                            (colTypes ??= new ArrowTypeId[colCount])[c] = ArrowTypeId.Map;
+                            (collectionCols ??= new List<CollectionColLayout>(2)).Add(new CollectionColLayout(c, col, mapCol));
+                            continue;
+                        }
+                        // Variable-width offset-backed columns (String, Binary) materialize a 4-byte offset per row.
+                        (fixedColWidths ??= new int[colCount])[c] = sizeof(int);
+                        (colTypes ??= new ArrowTypeId[colCount])[c] = concrete.Type;
+                        (varCols ??= new List<(IColumn, int)>(2)).Add((col, sizeof(int)));
+                    }
+                    else
+                    {
+                        var colType = target.Type;
+                        if (colType != ArrowTypeId.Null)
+                        {
+                            (fixedColWidths ??= new int[colCount])[c] = sizeof(int);
+                            (colTypes ??= new ArrowTypeId[colCount])[c] = colType;
+                            (varCols ??= new List<(IColumn, int)>(2)).Add((col, sizeof(int)));
+                        }
+                    }
+                }
+                return new BatchRowSizer(baseRowBytes, fixedColWidths, colTypes, structLayouts, collectionCols?.ToArray(), varCols?.ToArray());
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public long GetVarColBytes(int row)
+            {
+                var varCols = VarCols;
+                if (varCols == null)
+                {
+                    return 0;
+                }
+                long bytes = 0;
+                for (int i = 0; i < varCols.Length; i++)
+                {
+                    int colBytes = varCols[i].Col.GetByteSize(row, row) - varCols[i].SubtractFixed;
+                    if (colBytes > 0)
+                    {
+                        bytes += colBytes;
+                    }
+                }
+                return bytes;
+            }
+        }
+
+        private struct PageByteTracker
+        {
+            internal const int UnionOverheadBytes = sizeof(int) + 1;
+            private readonly int[] _maxFixedWidths;
+            private readonly ArrowTypeId[] _colTypes;
+            private StructMergeState[]? _structStates;
+            private CollectionMergeState[]? _collectionStates;
+            private long _maxFixedSum;
+            private long _collectionElemBytesSum;
+            private long _baseRowSum;
+            private long _varBytesSum;
+            private ulong _seenBatchesMask;
+
+            public PageByteTracker(
+                int[] maxFixedWidths,
+                ArrowTypeId[] colTypes,
+                StructMergeState[]? structStates,
+                CollectionMergeState[]? collectionStates)
+            {
+                Array.Clear(maxFixedWidths, 0, maxFixedWidths.Length);
+                Array.Clear(colTypes, 0, colTypes.Length);
+                if (structStates != null)
+                {
+                    for (int i = 0; i < structStates.Length; i++)
+                    {
+                        structStates[i].Reset();
+                    }
+                }
+                if (collectionStates != null)
+                {
+                    for (int i = 0; i < collectionStates.Length; i++)
+                    {
+                        collectionStates[i].Reset();
+                    }
+                }
+                _maxFixedWidths = maxFixedWidths;
+                _colTypes = colTypes;
+                _structStates = structStates;
+                _collectionStates = collectionStates;
+                _maxFixedSum = 0;
+                _collectionElemBytesSum = 0;
+                _baseRowSum = 0;
+                _varBytesSum = 0;
+                _seenBatchesMask = 0;
+            }
+
+            public StructMergeState[]? StructStates => _structStates;
+
+            public CollectionMergeState[]? CollectionStates => _collectionStates;
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public readonly long ProjectedBytes(int count)
+            {
+                long raw = _baseRowSum + (long)count * _maxFixedSum + _collectionElemBytesSum + _varBytesSum;
+                return Math.Max((long)count * 16L, raw);
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private static int ComputeScalarMergeDelta(int curWidth, ArrowTypeId curType, int srcWidth, ArrowTypeId srcType, out int newWidth, out ArrowTypeId newType)
+            {
+                if (srcType == ArrowTypeId.Null)
+                {
+                    newWidth = curWidth;
+                    newType = curType;
+                    return 0;
+                }
+                if (curType == ArrowTypeId.Null)
+                {
+                    newWidth = srcWidth;
+                    newType = srcType;
+                    return newWidth - curWidth;
+                }
+                if (curType == srcType)
+                {
+                    newWidth = srcWidth > curWidth ? srcWidth : curWidth;
+                    newType = curType;
+                    return newWidth - curWidth;
+                }
+                if (curType == ArrowTypeId.Union)
+                {
+                    int memberWithOverhead = srcWidth + UnionOverheadBytes;
+                    newWidth = memberWithOverhead > curWidth ? memberWithOverhead : curWidth;
+                    newType = ArrowTypeId.Union;
+                    return newWidth - curWidth;
+                }
+                if (srcType == ArrowTypeId.Union)
+                {
+                    int curWithOverhead = curWidth + UnionOverheadBytes;
+                    newWidth = srcWidth > curWithOverhead ? srcWidth : curWithOverhead;
+                    newType = ArrowTypeId.Union;
+                    return newWidth - curWidth;
+                }
+                int maxElem = srcWidth > curWidth ? srcWidth : curWidth;
+                newWidth = maxElem + UnionOverheadBytes;
+                newType = ArrowTypeId.Union;
+                return newWidth - curWidth;
+            }
+
+            private static int PreviewMergeColumn(
+                int curWidth,
+                ArrowTypeId curType,
+                in StructMergeState curStruct,
+                int srcWidth,
+                ArrowTypeId srcType,
+                StructFieldLayout? srcStruct,
+                out bool changed)
+            {
+                if (srcType == ArrowTypeId.Null)
+                {
+                    changed = false;
+                    return 0;
+                }
+                if (srcType == ArrowTypeId.Struct && srcStruct != null)
+                {
+                    if (curType == ArrowTypeId.Null)
+                    {
+                        changed = true;
+                        return srcWidth - curWidth;
+                    }
+                    if (curType == ArrowTypeId.Struct &&
+                        curStruct.Header.HasValue &&
+                        curStruct.Header.Value.Equals(srcStruct.Header) &&
+                        curStruct.ChildCount == srcStruct.ChildWidths.Length)
+                    {
+                        var curChildW = curStruct.ChildWidths!;
+                        var curChildT = curStruct.ChildTypes!;
+                        var curChildStructs = curStruct.ChildStructs;
+                        var srcChildW = srcStruct.ChildWidths;
+                        var srcChildT = srcStruct.ChildTypes;
+                        var srcChildStructs = srcStruct.ChildStructs;
+                        int childDelta = 0;
+                        bool anyChanged = false;
+                        StructMergeState emptyState = default;
+                        for (int i = 0; i < srcChildW.Length; i++)
+                        {
+                            bool childChanged;
+                            var srcNested = srcChildStructs != null && i < srcChildStructs.Length ? srcChildStructs[i] : null;
+                            if (curChildStructs != null && i < curChildStructs.Length)
+                            {
+                                childDelta += PreviewMergeColumn(
+                                    curChildW[i],
+                                    curChildT[i],
+                                    in curChildStructs[i],
+                                    srcChildW[i],
+                                    srcChildT[i],
+                                    srcNested,
+                                    out childChanged);
+                            }
+                            else
+                            {
+                                childDelta += PreviewMergeColumn(
+                                    curChildW[i],
+                                    curChildT[i],
+                                    in emptyState,
+                                    srcChildW[i],
+                                    srcChildT[i],
+                                    srcNested,
+                                    out childChanged);
+                            }
+                            if (childChanged)
+                            {
+                                anyChanged = true;
+                            }
+                        }
+                        changed = anyChanged;
+                        return childDelta;
+                    }
+                    if (curType == ArrowTypeId.Union)
+                    {
+                        int memberWithOverhead = srcWidth + UnionOverheadBytes;
+                        int newW = memberWithOverhead > curWidth ? memberWithOverhead : curWidth;
+                        changed = newW != curWidth;
+                        return newW - curWidth;
+                    }
+                    int maxElem = srcWidth > curWidth ? srcWidth : curWidth;
+                    int unionW = maxElem + UnionOverheadBytes;
+                    changed = true;
+                    return unionW - curWidth;
+                }
+                int d = ComputeScalarMergeDelta(curWidth, curType, srcWidth, srcType, out _, out var newT);
+                changed = d > 0 || newT != curType;
+                return d;
+            }
+
+            private static int CommitMergeColumn(
+                ref int curWidth,
+                ref ArrowTypeId curType,
+                ref StructMergeState curStruct,
+                int srcWidth,
+                ArrowTypeId srcType,
+                StructFieldLayout? srcStruct)
+            {
+                if (srcType == ArrowTypeId.Null)
+                {
+                    return 0;
+                }
+                if (srcType == ArrowTypeId.Struct && srcStruct != null)
+                {
+                    if (curType == ArrowTypeId.Null)
+                    {
+                        curStruct.CopyFrom(srcStruct);
+                        int delta = srcWidth - curWidth;
+                        curWidth = srcWidth;
+                        curType = ArrowTypeId.Struct;
+                        return delta;
+                    }
+                    if (curType == ArrowTypeId.Struct &&
+                        curStruct.Header.HasValue &&
+                        curStruct.Header.Value.Equals(srcStruct.Header) &&
+                        curStruct.ChildCount == srcStruct.ChildWidths.Length)
+                    {
+                        var curChildW = curStruct.ChildWidths!;
+                        var curChildT = curStruct.ChildTypes!;
+                        var srcChildW = srcStruct.ChildWidths;
+                        var srcChildT = srcStruct.ChildTypes;
+                        var srcChildStructs = srcStruct.ChildStructs;
+                        if (srcChildStructs != null && (curStruct.ChildStructs == null || curStruct.ChildStructs.Length < srcChildW.Length))
+                        {
+                            var next = new StructMergeState[srcChildW.Length];
+                            if (curStruct.ChildStructs != null)
+                            {
+                                Array.Copy(curStruct.ChildStructs, next, curStruct.ChildStructs.Length);
+                            }
+                            curStruct.ChildStructs = next;
+                        }
+                        var curChildStructs = curStruct.ChildStructs;
+                        int childDelta = 0;
+                        StructMergeState scratchState = default;
+                        for (int i = 0; i < srcChildW.Length; i++)
+                        {
+                            var srcNested = srcChildStructs != null && i < srcChildStructs.Length ? srcChildStructs[i] : null;
+                            if (curChildStructs != null && i < curChildStructs.Length)
+                            {
+                                childDelta += CommitMergeColumn(
+                                    ref curChildW[i],
+                                    ref curChildT[i],
+                                    ref curChildStructs[i],
+                                    srcChildW[i],
+                                    srcChildT[i],
+                                    srcNested);
+                            }
+                            else
+                            {
+                                childDelta += CommitMergeColumn(
+                                    ref curChildW[i],
+                                    ref curChildT[i],
+                                    ref scratchState,
+                                    srcChildW[i],
+                                    srcChildT[i],
+                                    srcNested);
+                            }
+                        }
+                        curWidth += childDelta;
+                        return childDelta;
+                    }
+                    if (curType == ArrowTypeId.Union)
+                    {
+                        int memberWithOverhead = srcWidth + UnionOverheadBytes;
+                        int newW = memberWithOverhead > curWidth ? memberWithOverhead : curWidth;
+                        int delta = newW - curWidth;
+                        curWidth = newW;
+                        curStruct.Reset();
+                        return delta;
+                    }
+                    int maxElem = srcWidth > curWidth ? srcWidth : curWidth;
+                    int unionW = maxElem + UnionOverheadBytes;
+                    int unionDelta = unionW - curWidth;
+                    curWidth = unionW;
+                    curType = ArrowTypeId.Union;
+                    curStruct.Reset();
+                    return unionDelta;
+                }
+                int d = ComputeScalarMergeDelta(curWidth, curType, srcWidth, srcType, out curWidth, out curType);
+                if (curType != ArrowTypeId.Struct)
+                {
+                    curStruct.Reset();
+                }
+                return d;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public readonly long PreviewAdd(
+                int nextCount,
+                int batchSlot,
+                in BatchRowSizer sizer,
+                int row,
+                out long nextBaseRow,
+                out long nextVar,
+                out long nextMaxFixedSum,
+                out long nextCollectionBytesSum,
+                out bool needsMerge,
+                out bool collectionNeedsMerge)
+            {
+                nextBaseRow = sizer.BaseRowBytes;
+                nextVar = sizer.GetVarColBytes(row);
+                bool batchSeen = (uint)batchSlot < 64 && (_seenBatchesMask & (1UL << batchSlot)) != 0;
+                var widths = sizer.FixedColWidths;
+                var types = sizer.ColTypes;
+                if (widths == null || types == null || batchSeen)
+                {
+                    nextMaxFixedSum = _maxFixedSum;
+                    needsMerge = false;
+                }
+                else
+                {
+                    long delta = 0;
+                    bool typeOrStructChange = false;
+                    var curWidths = _maxFixedWidths;
+                    var curTypes = _colTypes;
+                    var structLayouts = sizer.StructLayouts;
+                    StructMergeState emptyState = default;
+                    for (int c = 0; c < widths.Length; c++)
+                    {
+                        var srcType = types[c];
+                        if (srcType == ArrowTypeId.Null)
+                        {
+                            continue;
+                        }
+                        var curType = curTypes[c];
+                        int curW = curWidths[c];
+                        int srcW = widths[c];
+                        if (srcType == ArrowTypeId.Struct && structLayouts != null && structLayouts[c] != null)
+                        {
+                            bool colChanged;
+                            if (_structStates != null)
+                            {
+                                delta += PreviewMergeColumn(curW, curType, in _structStates[c], srcW, srcType, structLayouts[c], out colChanged);
+                            }
+                            else
+                            {
+                                delta += PreviewMergeColumn(curW, curType, in emptyState, srcW, srcType, structLayouts[c], out colChanged);
+                            }
+                            if (colChanged)
+                            {
+                                typeOrStructChange = true;
+                            }
+                        }
+                        else
+                        {
+                            int d = ComputeScalarMergeDelta(curW, curType, srcW, srcType, out _, out var newT);
+                            delta += d;
+                            if (newT != curType)
+                            {
+                                typeOrStructChange = true;
+                            }
+                        }
+                    }
+                    nextMaxFixedSum = _maxFixedSum + delta;
+                    needsMerge = delta > 0 || typeOrStructChange;
+                }
+
+                nextCollectionBytesSum = _collectionElemBytesSum;
+                collectionNeedsMerge = false;
+                var collCols = sizer.CollectionCols;
+                if (collCols != null)
+                {
+                    StructMergeState emptyState = default;
+                    for (int i = 0; i < collCols.Length; i++)
+                    {
+                        var cl = collCols[i];
+                        cl.GetRowElementCountAndVarBytes(row, out int elemCount, out long rowVar);
+                        nextVar += rowVar;
+                        int c = cl.ColIndex;
+                        long prevElems = _collectionStates != null ? _collectionStates[c].TotalElemCount : 0;
+                        int curSum = _collectionStates != null ? _collectionStates[c].MergedElemFixedSum : 0;
+                        int elemDelta = 0;
+                        if (!batchSeen)
+                        {
+                            if (_collectionStates != null)
+                            {
+                                ref readonly var st = ref _collectionStates[c];
+                                elemDelta += PreviewMergeColumn(st.Child0Width, st.Child0Type, in st.Child0Struct, cl.Child0Width, cl.Child0Type, cl.Child0Struct, out bool ch0);
+                                if (ch0)
+                                {
+                                    collectionNeedsMerge = true;
+                                }
+                                if (cl.MapCol != null)
+                                {
+                                    elemDelta += PreviewMergeColumn(st.Child1Width, st.Child1Type, in st.Child1Struct, cl.Child1Width, cl.Child1Type, cl.Child1Struct, out bool ch1);
+                                    if (ch1)
+                                    {
+                                        collectionNeedsMerge = true;
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                elemDelta += PreviewMergeColumn(0, ArrowTypeId.Null, in emptyState, cl.Child0Width, cl.Child0Type, cl.Child0Struct, out bool ch0);
+                                if (ch0)
+                                {
+                                    collectionNeedsMerge = true;
+                                }
+                                if (cl.MapCol != null)
+                                {
+                                    elemDelta += PreviewMergeColumn(0, ArrowTypeId.Null, in emptyState, cl.Child1Width, cl.Child1Type, cl.Child1Struct, out bool ch1);
+                                    if (ch1)
+                                    {
+                                        collectionNeedsMerge = true;
+                                    }
+                                }
+                            }
+                        }
+                        int nextSum = curSum + elemDelta;
+                        nextCollectionBytesSum += prevElems * elemDelta + (long)elemCount * nextSum;
+                        if (elemDelta > 0)
+                        {
+                            collectionNeedsMerge = true;
+                        }
+                    }
+                }
+
+                long raw = (_baseRowSum + nextBaseRow) + (long)nextCount * nextMaxFixedSum + nextCollectionBytesSum + (_varBytesSum + nextVar);
+                return Math.Max((long)nextCount * 16L, raw);
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public void CommitAdd(
+                int batchSlot,
+                in BatchRowSizer sizer,
+                int row,
+                long nextBaseRow,
+                long nextVar,
+                long nextMaxFixedSum,
+                long nextCollectionBytesSum,
+                bool needsMerge,
+                bool collectionNeedsMerge)
+            {
+                _baseRowSum += nextBaseRow;
+                _varBytesSum += nextVar;
+                if (needsMerge)
+                {
+                    var widths = sizer.FixedColWidths!;
+                    var types = sizer.ColTypes!;
+                    var curWidths = _maxFixedWidths;
+                    var curTypes = _colTypes;
+                    var structLayouts = sizer.StructLayouts;
+                    for (int c = 0; c < widths.Length; c++)
+                    {
+                        var srcType = types[c];
+                        if (srcType == ArrowTypeId.Null)
+                        {
+                            continue;
+                        }
+                        if (srcType == ArrowTypeId.Struct && structLayouts != null && structLayouts[c] != null)
+                        {
+                            _structStates ??= new StructMergeState[curWidths.Length];
+                            CommitMergeColumn(ref curWidths[c], ref curTypes[c], ref _structStates[c], widths[c], srcType, structLayouts[c]);
+                        }
+                        else
+                        {
+                            ComputeScalarMergeDelta(curWidths[c], curTypes[c], widths[c], srcType, out curWidths[c], out curTypes[c]);
+                            if (_structStates != null && curTypes[c] != ArrowTypeId.Struct)
+                            {
+                                _structStates[c].Reset();
+                            }
+                        }
+                    }
+                    _maxFixedSum = nextMaxFixedSum;
+                }
+                var collCols = sizer.CollectionCols;
+                if (collCols != null)
+                {
+                    _collectionStates ??= new CollectionMergeState[_maxFixedWidths.Length];
+                    for (int i = 0; i < collCols.Length; i++)
+                    {
+                        var cl = collCols[i];
+                        ref var st = ref _collectionStates[cl.ColIndex];
+                        if (collectionNeedsMerge)
+                        {
+                            CommitMergeColumn(ref st.Child0Width, ref st.Child0Type, ref st.Child0Struct, cl.Child0Width, cl.Child0Type, cl.Child0Struct);
+                            if (cl.MapCol != null)
+                            {
+                                CommitMergeColumn(ref st.Child1Width, ref st.Child1Type, ref st.Child1Struct, cl.Child1Width, cl.Child1Type, cl.Child1Struct);
+                            }
+                        }
+                        st.TotalElemCount += cl.GetRowElementCount(row);
+                    }
+                    _collectionElemBytesSum = nextCollectionBytesSum;
+                }
+                if ((uint)batchSlot < 64)
+                {
+                    _seenBatchesMask |= 1UL << batchSlot;
+                }
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public void AddRow(int nextCount, int batchSlot, in BatchRowSizer sizer, int row)
+            {
+                PreviewAdd(
+                    nextCount,
+                    batchSlot,
+                    in sizer,
+                    row,
+                    out long nextBaseRow,
+                    out long nextVar,
+                    out long nextMaxFixedSum,
+                    out long nextCollectionBytesSum,
+                    out bool needsMerge,
+                    out bool collectionNeedsMerge);
+                CommitAdd(
+                    batchSlot,
+                    in sizer,
+                    row,
+                    nextBaseRow,
+                    nextVar,
+                    nextMaxFixedSum,
+                    nextCollectionBytesSum,
+                    needsMerge,
+                    collectionNeedsMerge);
+            }
+        }
+
+        private readonly List<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>>? _pages;
+        private readonly EventBatchData[] _pageBatches;
+        private BatchRowSizer[]? _pageBatchSizers;
+        private List<(EventBatchData? Batch, BatchRowSizer Sizer)>? _chunkBatchSizers;
+        private int[]? _pageMaxFixedWidths;
+        private ArrowTypeId[]? _pageColTypes;
+        private StructMergeState[]? _pageStructStates;
+        private CollectionMergeState[]? _pageCollectionStates;
+        private readonly List<List<BEpsilonBufferPageRef>>? _runs;
+        private readonly MultiJoinTreeWriter[]? _stores;
+        private readonly int[]? _runNextPageIdx;
+        private readonly BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>?[]? _runCurrentPages;
+        private readonly List<EventBatchData>? _chunkBatches;
+        private readonly List<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>>? _retiredPages;
+        private readonly PageCursor[] _cursors;
+        private readonly int _cursorCount;
+        private FlowtideMemory _treeMem;
+        private nint _treePtr;
+        private readonly int _leafBase;
+        private readonly int _columnCount;
+        private readonly int _keyCol0;
+        private readonly int[] _remainingCols;
+        private readonly bool _keepZeroWeightTombstones;
+        private readonly IMemoryAllocator _allocator;
+        private readonly DataValueContainer _valA = new();
+        private readonly DataValueContainer _valB = new();
+        private readonly DataValueContainer _savedKey0 = new();
+        private int _activeCount;
+
+        private FlowtideMemory _pickBatchIdsMem;
+        private FlowtideMemory _pickRowIndicesMem;
+        private FlowtideMemory _pickWeightsMem;
+        private nint _pickBatchIdsPtr;
+        private nint _pickRowIndicesPtr;
+        private nint _pickWeightsPtr;
+        private int _pickCapacity;
+        private bool _hasCarriedRow;
+        private int _carriedBatchSlot;
+        private int _carriedRowIndex;
+        private int _carriedWeight;
+        private int _carriedRunCursor = -1;
+        private BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>? _carriedPage;
+        private bool _disposed;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private unsafe int GetTreeRoot() => ((int*)_treePtr)[0];
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private unsafe void SetPick(int idx, int batchId, int rowIndex, int weight)
+        {
+            ((int*)_pickBatchIdsPtr)[idx] = batchId;
+            ((int*)_pickRowIndicesPtr)[idx] = rowIndex;
+            ((int*)_pickWeightsPtr)[idx] = weight;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private unsafe (int BatchId, int RowIndex) GetPick(int idx) => (((int*)_pickBatchIdsPtr)[idx], ((int*)_pickRowIndicesPtr)[idx]);
+
+        private unsafe void GatherAndCopyPicked(
+            IReadOnlyList<EventBatchData> batches,
+            int pickCount,
+            IColumn[] cols,
+            Span<int> dstWeights)
+        {
+            var bSpan = new ReadOnlySpan<int>((int*)_pickBatchIdsPtr, pickCount);
+            var rSpan = new ReadOnlySpan<int>((int*)_pickRowIndicesPtr, pickCount);
+            for (int c = 0; c < _columnCount; c++)
+            {
+                var col = Column.Create(_allocator);
+                cols[c] = col;
+                col.AppendGatheredFromBatches(batches, c, bSpan, rSpan);
+            }
+            new ReadOnlySpan<int>((int*)_pickWeightsPtr, pickCount).CopyTo(dstWeights);
+        }
+
+        private unsafe void AllocateTreeBuffer(int intCount)
+        {
+            _treeMem = _allocator.AllocateMemory(intCount * sizeof(int));
+            _treePtr = (nint)_treeMem.Pointer;
+            new Span<int>((int*)_treePtr, intCount).Fill(-1);
+        }
+
+        public BEpsilonPageMerger(
+            List<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>>? pages,
+            List<BEpsilonMemSlice>? memSlices,
+            int columnCount,
+            int keyCol0,
+            int[] remainingCols,
+            bool keepZeroWeightTombstones,
+            IMemoryAllocator allocator)
+        {
+            _pages = pages;
+            _columnCount = columnCount;
+            _keyCol0 = keyCol0;
+            _remainingCols = remainingCols;
+            _keepZeroWeightTombstones = keepZeroWeightTombstones;
+            _allocator = allocator;
+
+            int pageCount = pages?.Count ?? 0;
+            int sliceCount = memSlices?.Count ?? 0;
+            int totalCursors = pageCount + sliceCount;
+            _cursorCount = totalCursors;
+
+            if (totalCursors == 0)
+            {
+                _pageBatches = Array.Empty<EventBatchData>();
+                _cursors = Array.Empty<PageCursor>();
+                _leafBase = 1;
+                AllocateTreeBuffer(2);
+                return;
+            }
+
+            _pageBatches = new EventBatchData[totalCursors];
+            _cursors = ArrayPool<PageCursor>.Shared.Rent(totalCursors);
+
+            int p = 1;
+            while (p < totalCursors) p <<= 1;
+            _leafBase = p;
+            try
+            {
+                AllocateTreeBuffer(p * 2);
+
+                int idx = 0;
+                for (int i = 0; i < pageCount; i++)
+                {
+                    var page = pages![i];
+                    var batch = page.Keys._data;
+                    int count = page.Keys.Count;
+                    _pageBatches[idx] = batch;
+                    ref var cur = ref _cursors[idx];
+                    cur = default;
+                    cur.Batch = batch;
+                    cur.BatchSlot = idx;
+                    cur.DiskWeights = page.Values;
+                    cur.Pos = 0;
+                    cur.EndPos = count;
+                    cur.Key0 = new DataValueContainer();
+                    if (count > 0)
+                    {
+                        cur.RowIndex = 0;
+                        cur.Exhausted = false;
+                        InitCursorKey0(ref cur);
+                        _activeCount++;
+                    }
+                    else
+                    {
+                        cur.Exhausted = true;
+                    }
+                    idx++;
+                }
+
+                for (int i = 0; i < sliceCount; i++)
+                {
+                    var slice = memSlices![i];
+                    var batch = slice.Entry.Batch.EventBatchData;
+                    _pageBatches[idx] = batch;
+                    ref var cur = ref _cursors[idx];
+                    cur = default;
+                    cur.Batch = batch;
+                    cur.BatchSlot = idx;
+                    cur.PermIdx = slice.Entry.FoldedIdx;
+                    cur.PermWeights = slice.Entry.FoldedW;
+                    cur.Pos = slice.Offset;
+                    cur.EndPos = slice.Offset + slice.Length;
+                    cur.Key0 = new DataValueContainer();
+                    if (slice.Length > 0)
+                    {
+                        cur.RowIndex = cur.PermIdx[cur.Pos];
+                        cur.Exhausted = false;
+                        InitCursorKey0(ref cur);
+                        _activeCount++;
+                    }
+                    else
+                    {
+                        cur.Exhausted = true;
+                    }
+                    idx++;
+                }
+
+                BuildTree();
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        private BEpsilonPageMerger(
+            List<List<BEpsilonBufferPageRef>> runs,
+            MultiJoinTreeWriter[] stores,
+            BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>?[] initialPages,
+            int[] nextPageIdx,
+            int columnCount,
+            int keyCol0,
+            int[] remainingCols,
+            bool keepZeroWeightTombstones,
+            IMemoryAllocator allocator)
+        {
+            _runs = runs;
+            _stores = stores;
+            _runCurrentPages = initialPages;
+            _runNextPageIdx = nextPageIdx;
+            _columnCount = columnCount;
+            _keyCol0 = keyCol0;
+            _remainingCols = remainingCols;
+            _keepZeroWeightTombstones = keepZeroWeightTombstones;
+            _allocator = allocator;
+
+            int totalCursors = runs.Count;
+            _cursorCount = totalCursors;
+            _pageBatches = Array.Empty<EventBatchData>();
+
+            if (totalCursors == 0)
+            {
+                _cursors = Array.Empty<PageCursor>();
+                _leafBase = 1;
+                AllocateTreeBuffer(2);
+                return;
+            }
+
+            _chunkBatches = new List<EventBatchData>(totalCursors + 4);
+            _retiredPages = new List<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>>(4);
+            _cursors = ArrayPool<PageCursor>.Shared.Rent(totalCursors);
+
+            int p = 1;
+            while (p < totalCursors) p <<= 1;
+            _leafBase = p;
+            try
+            {
+                AllocateTreeBuffer(p * 2);
+
+                for (int i = 0; i < totalCursors; i++)
+                {
+                    var pageOpt = initialPages[i];
+                    ref var cur = ref _cursors[i];
+                    cur = default;
+                    cur.Key0 = new DataValueContainer();
+                    if (pageOpt.HasValue && pageOpt.Value.Keys.Count > 0)
+                    {
+                        var page = pageOpt.Value;
+                        var batch = page.Keys._data;
+                        cur.BatchSlot = _chunkBatches.Count;
+                        _chunkBatches.Add(batch);
+                        cur.Batch = batch;
+                        cur.DiskWeights = page.Values;
+                        cur.Pos = 0;
+                        cur.EndPos = page.Keys.Count;
+                        cur.RowIndex = 0;
+                        cur.Exhausted = false;
+                        InitCursorKey0(ref cur);
+                        _activeCount++;
+                    }
+                    else
+                    {
+                        cur.BatchSlot = -1;
+                        cur.Exhausted = true;
+                    }
+                }
+
+                BuildTree();
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Creates a bounded-RAM streaming merger across multiple multi-page sorted runs on disk,
+        /// holding only one deserialized page per run in native memory at any time.
+        /// Takes ownership of all <see cref="BEpsilonBufferPageRef"/>s in <paramref name="runs"/>.
+        /// </summary>
+        public static async ValueTask<BEpsilonPageMerger> CreateStreamingAsync(
+            List<List<BEpsilonBufferPageRef>> runs,
+            MultiJoinTreeWriter[] stores,
+            int columnCount,
+            int keyCol0,
+            int[] remainingCols,
+            bool keepZeroWeightTombstones,
+            IMemoryAllocator allocator,
+            CancellationToken ct)
+        {
+            int n = runs.Count;
+            var initialPages = new BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>?[n];
+            var nextPageIdx = new int[n];
+            long tRead = Stopwatch.GetTimestamp();
+            int pagesRead = 0;
+            try
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    var run = runs[i];
+                    while (nextPageIdx[i] < run.Count)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        var pr = run[nextPageIdx[i]++];
+                        var page = await stores[pr.StoreIdx].Staging.ReadAndFreeBufferPageDirectAsync(pr.PageId);
+                        pagesRead++;
+                        if (page.Keys.Count > 0)
+                        {
+                            initialPages[i] = page;
+                            break;
+                        }
+                        page.Dispose();
+                    }
+                }
+                if (pagesRead > 0)
+                {
+                    Interlocked.Add(ref BEpsilonStats.BufferPagesRead, pagesRead);
+                    Interlocked.Add(ref BEpsilonStats.BufferReadTicks, Stopwatch.GetTimestamp() - tRead);
+                }
+                return new BEpsilonPageMerger(runs, stores, initialPages, nextPageIdx, columnCount, keyCol0, remainingCols, keepZeroWeightTombstones, allocator);
+            }
+            catch
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    initialPages[i]?.Dispose();
+                    var run = runs[i];
+                    for (int j = nextPageIdx[i]; j < run.Count; j++)
+                    {
+                        var pr = run[j];
+                        stores[pr.StoreIdx].Staging.FreeBufferPageDirect(pr.PageId);
+                    }
+                    run.Clear();
+                }
+                throw;
+            }
+        }
+
+        private unsafe void InitCursorKey0(ref PageCursor cur)
+        {
+            Column? concrete = null;
+            nint offsetsPtr = 0;
+            var col0 = cur.Batch.Columns[_keyCol0];
+            if (col0 is Column directCol)
+            {
+                concrete = directCol;
+            }
+            else if (col0 is ColumnWithOffset view &&
+                     view.InnerColumn is Column innerCol &&
+                     !view.HasNullOffsets_ReadOnly())
+            {
+                concrete = innerCol;
+                offsetsPtr = (nint)view.Offsets.GetPointer_Unsafe();
+            }
+
+            if (concrete != null &&
+                concrete.TryGetNonNullIntegerPointer_Unsafe(out void* ptr, out byte width))
+            {
+                cur.Key0IsInt64 = true;
+                cur.Key0IntPtr = (nint)ptr;
+                cur.Key0OffsetsPtr = offsetsPtr;
+                cur.Key0IntWidth = width;
+                int actualRow = offsetsPtr != 0 ? ((int*)offsetsPtr)[cur.RowIndex] : cur.RowIndex;
+                cur.Key0Int64 = IntegerList.ReadSignedAt(ptr, width, actualRow);
+            }
+            else
+            {
+                cur.Key0IntPtr = 0;
+                cur.Key0OffsetsPtr = 0;
+                cur.Key0IntWidth = 0;
+                col0.GetValueAt(cur.RowIndex, cur.Key0, default);
+                if (cur.Key0.Type == ArrowTypeId.Int64)
+                {
+                    cur.Key0IsInt64 = true;
+                    cur.Key0Int64 = cur.Key0.AsLong;
+                }
+                else
+                {
+                    cur.Key0IsInt64 = false;
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private unsafe void RefreshCursorKey0(ref PageCursor cur)
+        {
+            if (cur.Key0IntPtr != 0)
+            {
+                int actualRow = cur.Key0OffsetsPtr != 0 ? ((int*)cur.Key0OffsetsPtr)[cur.RowIndex] : cur.RowIndex;
+                cur.Key0Int64 = IntegerList.ReadSignedAt((void*)cur.Key0IntPtr, cur.Key0IntWidth, actualRow);
+                return;
+            }
+            cur.Batch.Columns[_keyCol0].GetValueAt(cur.RowIndex, cur.Key0, default);
+            if (cur.Key0.Type == ArrowTypeId.Int64)
+            {
+                cur.Key0IsInt64 = true;
+                cur.Key0Int64 = cur.Key0.AsLong;
+            }
+            else
+            {
+                cur.Key0IsInt64 = false;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int CompareCursors(int aIdx, int bIdx)
+        {
+            ref var a = ref _cursors[aIdx];
+            ref var b = ref _cursors[bIdx];
+            if (a.Exhausted) return b.Exhausted ? 0 : 1;
+            if (b.Exhausted) return -1;
+
+            int cmp;
+            if (a.Key0IsInt64 && b.Key0IsInt64)
+            {
+                long ka = a.Key0Int64;
+                long kb = b.Key0Int64;
+                if (ka != kb) return ka < kb ? -1 : 1;
+            }
+            else
+            {
+                if (a.Key0IsInt64) a.Batch.Columns[_keyCol0].GetValueAt(a.RowIndex, a.Key0, default);
+                if (b.Key0IsInt64) b.Batch.Columns[_keyCol0].GetValueAt(b.RowIndex, b.Key0, default);
+                cmp = DataValueComparer.CompareTo(a.Key0, b.Key0);
+                if (cmp != 0) return cmp;
+            }
+
+            var aCols = a.Batch.Columns;
+            var bCols = b.Batch.Columns;
+            int aRow = a.RowIndex;
+            int bRow = b.RowIndex;
+            for (int i = 0; i < _remainingCols.Length; i++)
+            {
+                int col = _remainingCols[i];
+                aCols[col].GetValueAt(aRow, _valA, default);
+                bCols[col].GetValueAt(bRow, _valB, default);
+                cmp = DataValueComparer.CompareTo(_valA, _valB);
+                if (cmp != 0) return cmp;
+            }
+            return 0;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool EqualRemaining(EventBatchData aBatch, int aRow, EventBatchData bBatch, int bRow)
+        {
+            var aCols = aBatch.Columns;
+            var bCols = bBatch.Columns;
+            for (int i = 0; i < _remainingCols.Length; i++)
+            {
+                int col = _remainingCols[i];
+                aCols[col].GetValueAt(aRow, _valA, default);
+                bCols[col].GetValueAt(bRow, _valB, default);
+                if (DataValueComparer.CompareTo(_valA, _valB) != 0)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool KeysEqualForAlignment(
+            EventBatchData aBatch,
+            int aRow,
+            EventBatchData bBatch,
+            int bRow,
+            IReadOnlyList<int> alignKeyOrder)
+        {
+            var aCols = aBatch.Columns;
+            var bCols = bBatch.Columns;
+            for (int i = 0; i < alignKeyOrder.Count; i++)
+            {
+                int col = alignKeyOrder[i];
+                aCols[col].GetValueAt(aRow, _valA, default);
+                bCols[col].GetValueAt(bRow, _valB, default);
+                if (DataValueComparer.CompareTo(_valA, _valB) != 0)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private unsafe void BuildTree()
+        {
+            int* tree = (int*)_treePtr;
+            for (int i = 0; i < _leafBase; i++)
+            {
+                tree[_leafBase + i] = (i < _cursorCount && !_cursors[i].Exhausted) ? i : -1;
+            }
+
+            for (int node = _leafBase - 1; node >= 1; node--)
+            {
+                int left = tree[node * 2];
+                int right = tree[node * 2 + 1];
+                if (left < 0) tree[node] = right;
+                else if (right < 0) tree[node] = left;
+                else tree[node] = CompareCursors(left, right) <= 0 ? left : right;
+            }
+            tree[0] = tree[1];
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private unsafe void ReplayFrom(int cursorIdx)
+        {
+            int* tree = (int*)_treePtr;
+            int pos = _leafBase + cursorIdx;
+            tree[pos] = _cursors[cursorIdx].Exhausted ? -1 : cursorIdx;
+            pos >>= 1;
+            while (pos >= 1)
+            {
+                int left = tree[pos * 2];
+                int right = tree[pos * 2 + 1];
+                if (left < 0) tree[pos] = right;
+                else if (right < 0) tree[pos] = left;
+                else tree[pos] = CompareCursors(left, right) <= 0 ? left : right;
+                pos >>= 1;
+            }
+            tree[0] = tree[1];
+        }
+
+        private unsafe void EnsurePickBuffers(int needed)
+        {
+            if (_pickCapacity < needed)
+            {
+                if (!_pickBatchIdsMem.IsNull) { _allocator.Free(ref _pickBatchIdsMem); _pickBatchIdsPtr = 0; }
+                if (!_pickRowIndicesMem.IsNull) { _allocator.Free(ref _pickRowIndicesMem); _pickRowIndicesPtr = 0; }
+                if (!_pickWeightsMem.IsNull) { _allocator.Free(ref _pickWeightsMem); _pickWeightsPtr = 0; }
+                _pickCapacity = 0;
+                int bytes = checked(needed * sizeof(int));
+                _pickBatchIdsMem = _allocator.AllocateMemory(bytes);
+                _pickRowIndicesMem = _allocator.AllocateMemory(bytes);
+                _pickWeightsMem = _allocator.AllocateMemory(bytes);
+                _pickBatchIdsPtr = (nint)_pickBatchIdsMem.Pointer;
+                _pickRowIndicesPtr = (nint)_pickRowIndicesMem.Pointer;
+                _pickWeightsPtr = (nint)_pickWeightsMem.Pointer;
+                _pickCapacity = needed;
+            }
+        }
+
+        private unsafe void PullSingleFoldedRow(ref int pickCount, ref long canceled)
+        {
+            int* tree = (int*)_treePtr;
+            int winIdx = tree[0];
+            ref var win = ref _cursors[winIdx];
+            int winPos = win.Pos;
+            int winRow = win.RowIndex;
+            var winBatch = win.Batch;
+            int sumWeight = win.PermWeights != null ? win.PermWeights[winPos] : win.DiskWeights!.Get(winRow).Value;
+            bool key0IsInt64 = win.Key0IsInt64;
+            long key0Int64 = win.Key0Int64;
+            if (!key0IsInt64)
+            {
+                winBatch.Columns[_keyCol0].GetValueAt(winRow, _savedKey0, default);
+            }
+
+            win.Pos++;
+            if (win.Pos < win.EndPos)
+            {
+                win.RowIndex = win.PermIdx != null ? win.PermIdx[win.Pos] : win.Pos;
+                RefreshCursorKey0(ref win);
+            }
+            else
+            {
+                win.Exhausted = true;
+                _activeCount--;
+            }
+            ReplayFrom(winIdx);
+
+            int duplicates = 0;
+            while (tree[0] >= 0)
+            {
+                int nextIdx = tree[0];
+                ref var next = ref _cursors[nextIdx];
+                bool eq;
+                if (key0IsInt64 && next.Key0IsInt64)
+                {
+                    eq = key0Int64 == next.Key0Int64 && EqualRemaining(winBatch, winRow, next.Batch, next.RowIndex);
+                }
+                else
+                {
+                    if (key0IsInt64)
+                    {
+                        winBatch.Columns[_keyCol0].GetValueAt(winRow, _savedKey0, default);
+                        key0IsInt64 = false;
+                    }
+                    if (next.Key0IsInt64)
+                    {
+                        next.Batch.Columns[_keyCol0].GetValueAt(next.RowIndex, next.Key0, default);
+                    }
+                    eq = DataValueComparer.CompareTo(_savedKey0, next.Key0) == 0 && EqualRemaining(winBatch, winRow, next.Batch, next.RowIndex);
+                }
+                if (!eq)
+                {
+                    break;
+                }
+
+                sumWeight += next.PermWeights != null ? next.PermWeights[next.Pos] : next.DiskWeights!.Get(next.RowIndex).Value;
+                duplicates++;
+                next.Pos++;
+                if (next.Pos < next.EndPos)
+                {
+                    next.RowIndex = next.PermIdx != null ? next.PermIdx[next.Pos] : next.Pos;
+                    RefreshCursorKey0(ref next);
+                }
+                else
+                {
+                    next.Exhausted = true;
+                    _activeCount--;
+                }
+                ReplayFrom(nextIdx);
+            }
+
+            if (sumWeight != 0 || _keepZeroWeightTombstones)
+            {
+                ((int*)_pickBatchIdsPtr)[pickCount] = winIdx;
+                ((int*)_pickRowIndicesPtr)[pickCount] = winRow;
+                ((int*)_pickWeightsPtr)[pickCount] = sumWeight;
+                pickCount++;
+                canceled += duplicates;
+            }
+            else
+            {
+                canceled += duplicates + 1;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private BatchRowSizer GetPageBatchSizer(int batchSlot)
+        {
+            var sizers = _pageBatchSizers;
+            if (sizers == null)
+            {
+                sizers = new BatchRowSizer[_pageBatches.Length];
+                for (int i = 0; i < _pageBatches.Length; i++)
+                {
+                    sizers[i] = BatchRowSizer.Create(_pageBatches[i], _columnCount);
+                }
+                _pageBatchSizers = sizers;
+            }
+            return sizers[batchSlot];
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private BatchRowSizer GetStreamingBatchSizer(int batchSlot)
+        {
+            var batch = _chunkBatches![batchSlot];
+            var sizers = _chunkBatchSizers ??= new List<(EventBatchData? Batch, BatchRowSizer Sizer)>(_chunkBatches.Count);
+            while (sizers.Count <= batchSlot)
+            {
+                sizers.Add((null, default));
+            }
+            var entry = sizers[batchSlot];
+            if (!ReferenceEquals(entry.Batch, batch))
+            {
+                entry = (batch, BatchRowSizer.Create(batch, _columnCount));
+                sizers[batchSlot] = entry;
+            }
+            return entry.Sizer;
+        }
+
+        private unsafe void PullPickedRows(
+            int targetRows,
+            bool alignChunksToKeyOrder,
+            IReadOnlyList<int>? alignKeyOrder,
+            out int pickCount,
+            out long canceled,
+            out bool lastGroupContinues,
+            int maxPageBytes = 0)
+        {
+            int* tree = (int*)_treePtr;
+            bool doAlign = alignChunksToKeyOrder && alignKeyOrder != null && alignKeyOrder.Count > 0;
+            int maxRows = doAlign
+                ? Math.Min((int.MaxValue - 1) / 2, targetRows) * 2
+                : targetRows;
+            EnsurePickBuffers(doAlign ? maxRows + 1 : maxRows);
+            pickCount = 0;
+            canceled = 0;
+            lastGroupContinues = false;
+            PageByteTracker pageBytes = maxPageBytes > 0
+                ? new PageByteTracker(
+                    _pageMaxFixedWidths ??= new int[_columnCount],
+                    _pageColTypes ??= new ArrowTypeId[_columnCount],
+                    _pageStructStates,
+                    _pageCollectionStates)
+                : default;
+
+            if (_hasCarriedRow)
+            {
+                SetPick(0, _carriedBatchSlot, _carriedRowIndex, _carriedWeight);
+                pickCount = 1;
+                _hasCarriedRow = false;
+                if (maxPageBytes > 0)
+                {
+                    var carriedSizer = GetPageBatchSizer(_carriedBatchSlot);
+                    pageBytes.AddRow(1, _carriedBatchSlot, in carriedSizer, _carriedRowIndex);
+                }
+            }
+
+            while (pickCount < targetRows && tree[0] >= 0)
+            {
+                bool preChecked = false;
+                int preBatchSlot = -1;
+                int preRowIndex = 0;
+                BatchRowSizer preSizer = default;
+                long preNonInt = 0;
+                long preVar = 0;
+                long preMaxIntSum = 0;
+                long preCollectionBytesSum = 0;
+                bool preWidensInt = false;
+                bool preCollectionMerge = false;
+                if (maxPageBytes > 0 && pickCount > 0)
+                {
+                    if (pageBytes.ProjectedBytes(pickCount) >= maxPageBytes)
+                    {
+                        break;
+                    }
+                    preBatchSlot = tree[0];
+                    preRowIndex = _cursors[preBatchSlot].RowIndex;
+                    preSizer = GetPageBatchSizer(preBatchSlot);
+                    long projected = pageBytes.PreviewAdd(
+                        pickCount + 1,
+                        preBatchSlot,
+                        in preSizer,
+                        preRowIndex,
+                        out preNonInt,
+                        out preVar,
+                        out preMaxIntSum,
+                        out preCollectionBytesSum,
+                        out preWidensInt,
+                        out preCollectionMerge);
+                    if (projected > maxPageBytes)
+                    {
+                        break;
+                    }
+                    preChecked = true;
+                }
+                int prevPickCount = pickCount;
+                PullSingleFoldedRow(ref pickCount, ref canceled);
+                if (maxPageBytes > 0 && pickCount > prevPickCount)
+                {
+                    if (preChecked)
+                    {
+                        pageBytes.CommitAdd(
+                            preBatchSlot,
+                            in preSizer,
+                            preRowIndex,
+                            preNonInt,
+                            preVar,
+                            preMaxIntSum,
+                            preCollectionBytesSum,
+                            preWidensInt,
+                            preCollectionMerge);
+                    }
+                    else
+                    {
+                        int last = pickCount - 1;
+                        int lastSlot = ((int*)_pickBatchIdsPtr)[last];
+                        var lastSizer = GetPageBatchSizer(lastSlot);
+                        pageBytes.AddRow(pickCount, lastSlot, in lastSizer, ((int*)_pickRowIndicesPtr)[last]);
+                    }
+                }
+            }
+            if (maxPageBytes > 0)
+            {
+                if (pageBytes.StructStates != null)
+                {
+                    _pageStructStates = pageBytes.StructStates;
+                }
+                if (pageBytes.CollectionStates != null)
+                {
+                    _pageCollectionStates = pageBytes.CollectionStates;
+                }
+            }
+
+            if (doAlign &&
+                pickCount > 0 &&
+                tree[0] >= 0)
+            {
+                var lastBatch = _pageBatches[((int*)_pickBatchIdsPtr)[pickCount - 1]];
+                int lastRow = ((int*)_pickRowIndicesPtr)[pickCount - 1];
+
+                while (tree[0] >= 0)
+                {
+                    ref var next = ref _cursors[tree[0]];
+                    if (!KeysEqualForAlignment(lastBatch, lastRow, next.Batch, next.RowIndex, alignKeyOrder!))
+                    {
+                        break;
+                    }
+                    if (pickCount >= maxRows)
+                    {
+                        PullSingleFoldedRow(ref pickCount, ref canceled);
+                        if (pickCount > maxRows)
+                        {
+                            _carriedBatchSlot = ((int*)_pickBatchIdsPtr)[maxRows];
+                            _carriedRowIndex = ((int*)_pickRowIndicesPtr)[maxRows];
+                            _carriedWeight = ((int*)_pickWeightsPtr)[maxRows];
+                            _hasCarriedRow = true;
+                            pickCount = maxRows;
+                            lastGroupContinues = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    PullSingleFoldedRow(ref pickCount, ref canceled);
+                }
+            }
+        }
+
+        public unsafe BEpsilonChunkResult ReadNextChunk(
+            int targetRows,
+            bool alignChunksToKeyOrder = false,
+            IReadOnlyList<int>? alignKeyOrder = null)
+        {
+            int* tree = (int*)_treePtr;
+            if (!_hasCarriedRow && (_activeCount == 0 || tree[0] < 0))
+            {
+                return new BEpsilonChunkResult(null, 0, false);
+            }
+
+            long tEmit = Stopwatch.GetTimestamp();
+
+            // Single active contiguous disk page fast-path: zero comparisons, direct range slice.
+            if (!_hasCarriedRow && _activeCount == 1 && _cursors[tree[0]].PermIdx == null)
+            {
+                int winIdx = tree[0];
+                ref var win = ref _cursors[winIdx];
+                int remaining = win.EndPos - win.Pos;
+                if (remaining <= 0)
+                {
+                    return new BEpsilonChunkResult(null, 0, false);
+                }
+
+                int avail = Math.Min(targetRows, remaining);
+                bool lastGroupContinues = false;
+                if (alignChunksToKeyOrder &&
+                    alignKeyOrder != null &&
+                    alignKeyOrder.Count > 0 &&
+                    avail < remaining)
+                {
+                    int maxAvail = Math.Min(remaining, Math.Min(int.MaxValue / 2, targetRows) * 2);
+                    int lastIdx = win.Pos + avail - 1;
+                    while (avail < maxAvail &&
+                           KeysEqualForAlignment(win.Batch, lastIdx, win.Batch, win.Pos + avail, alignKeyOrder))
+                    {
+                        avail++;
+                    }
+                    if (avail < remaining &&
+                        KeysEqualForAlignment(win.Batch, lastIdx, win.Batch, win.Pos + avail, alignKeyOrder))
+                    {
+                        lastGroupContinues = true;
+                    }
+                }
+
+                int startRow = win.Pos;
+                win.Pos += avail;
+                win.RowIndex = win.Pos;
+                if (win.Pos >= win.EndPos)
+                {
+                    win.Exhausted = true;
+                    _activeCount--;
+                    tree[0] = -1;
+                }
+
+                var outCols = new IColumn[_columnCount];
+                PrimitiveList<int>? outWeights = null;
+                PrimitiveList<uint>? outIters = null;
+                try
+                {
+                    var srcCols = win.Batch.Columns;
+                    for (int c = 0; c < _columnCount; c++)
+                    {
+                        var col = Column.Create(_allocator);
+                        outCols[c] = col;
+                        col.InsertRangeFrom(0, srcCols[c], startRow, avail);
+                    }
+                    outWeights = new PrimitiveList<int>(_allocator, avail);
+                    outWeights.MoveAtIndex(0, avail);
+                    var dstW = outWeights.Span.Slice(0, avail);
+                    for (int k = 0; k < avail; k++)
+                    {
+                        dstW[k] = win.DiskWeights!.Get(startRow + k).Value;
+                    }
+                    outIters = new PrimitiveList<uint>(_allocator, avail);
+                    outIters.InsertStaticRange(0, 0u, avail);
+                }
+                catch
+                {
+                    for (int c = 0; c < _columnCount; c++) outCols[c]?.Dispose();
+                    outWeights?.Dispose();
+                    outIters?.Dispose();
+                    throw;
+                }
+                Interlocked.Add(ref BEpsilonStats.EmitTicks, Stopwatch.GetTimestamp() - tEmit);
+                var fastChunk = new EventBatchWeighted(outWeights, outIters, new EventBatchData(outCols));
+                fastChunk.Rent(1);
+                return new BEpsilonChunkResult(fastChunk, 0, lastGroupContinues);
+            }
+
+            PullPickedRows(targetRows, alignChunksToKeyOrder, alignKeyOrder, out int pickCount, out long canceled, out bool continues);
+
+            if (pickCount == 0)
+            {
+                Interlocked.Add(ref BEpsilonStats.EmitTicks, Stopwatch.GetTimestamp() - tEmit);
+                return new BEpsilonChunkResult(null, canceled, false);
+            }
+
+            var cols = new IColumn[_columnCount];
+            PrimitiveList<int>? weights = null;
+            PrimitiveList<uint>? iters = null;
+            try
+            {
+                weights = new PrimitiveList<int>(_allocator, pickCount);
+                weights.MoveAtIndex(0, pickCount);
+                GatherAndCopyPicked(_pageBatches, pickCount, cols, weights.Span.Slice(0, pickCount));
+                iters = new PrimitiveList<uint>(_allocator, pickCount);
+                iters.InsertStaticRange(0, 0u, pickCount);
+            }
+            catch
+            {
+                for (int c = 0; c < _columnCount; c++) cols[c]?.Dispose();
+                weights?.Dispose();
+                iters?.Dispose();
+                throw;
+            }
+
+            Interlocked.Add(ref BEpsilonStats.EmitTicks, Stopwatch.GetTimestamp() - tEmit);
+            var chunk = new EventBatchWeighted(weights, iters, new EventBatchData(cols));
+            chunk.Rent(1);
+            return new BEpsilonChunkResult(chunk, canceled, continues);
+        }
+
+        private bool TryAdvanceStreamingInCurrentPage(int cursorIdx)
+        {
+            int nextPos = _cursors[cursorIdx].Pos + 1;
+            if (nextPos >= _cursors[cursorIdx].EndPos)
+            {
+                return false;
+            }
+            ref var c = ref _cursors[cursorIdx];
+            c.Pos = nextPos;
+            c.RowIndex = nextPos;
+            RefreshCursorKey0(ref c);
+            ReplayFrom(cursorIdx);
+            return true;
+        }
+
+        private Stack<int>? _freeChunkBatchSlots;
+
+        private void ReplaceChunkBatchSlot(int cursorIdx, BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer> nextPage, int reuseSlot)
+        {
+            _runCurrentPages![cursorIdx] = nextPage;
+            var batch = nextPage.Keys._data;
+            int newSlot;
+            if (reuseSlot >= 0 && reuseSlot < _chunkBatches!.Count)
+            {
+                _chunkBatches[reuseSlot] = batch;
+                newSlot = reuseSlot;
+            }
+            else if (_freeChunkBatchSlots != null && _freeChunkBatchSlots.Count > 0)
+            {
+                newSlot = _freeChunkBatchSlots.Pop();
+                if (newSlot >= 0 && newSlot < _chunkBatches!.Count)
+                {
+                    _chunkBatches[newSlot] = batch;
+                }
+                else
+                {
+                    newSlot = _chunkBatches!.Count;
+                    _chunkBatches.Add(batch);
+                }
+            }
+            else
+            {
+                newSlot = _chunkBatches!.Count;
+                _chunkBatches.Add(batch);
+            }
+            ref var c = ref _cursors[cursorIdx];
+            c.Batch = batch;
+            c.BatchSlot = newSlot;
+            c.DiskWeights = nextPage.Values;
+            c.Pos = 0;
+            c.EndPos = nextPage.Keys.Count;
+            c.RowIndex = 0;
+            c.Exhausted = false;
+            c.PageHasPicks = false;
+            InitCursorKey0(ref c);
+            ReplayFrom(cursorIdx);
+        }
+
+        private void ClearDisposedChunkBatchSlot(int deadSlot)
+        {
+            if (deadSlot < 0 || _chunkBatches == null || deadSlot >= _chunkBatches.Count)
+            {
+                return;
+            }
+            // Replace with a guaranteed-live batch (never leave a disposed batch for AppendGatheredFromBatches).
+            EventBatchData? live = null;
+            for (int i = 0; i < _cursorCount; i++)
+            {
+                var p = _runCurrentPages![i];
+                if (p.HasValue)
+                {
+                    live = p.Value.Keys._data;
+                    break;
+                }
+            }
+            if (live == null && _retiredPages != null && _retiredPages.Count > 0)
+            {
+                live = _retiredPages[0].Keys._data;
+            }
+            if (live != null)
+            {
+                _chunkBatches[deadSlot] = live;
+                (_freeChunkBatchSlots ??= new Stack<int>(8)).Push(deadSlot);
+            }
+            else
+            {
+                _chunkBatches.Clear();
+                _freeChunkBatchSlots?.Clear();
+            }
+        }
+
+        private async ValueTask AdvanceStreamingCursorAsync(int cursorIdx, bool keepPageForCurrentWinner, CancellationToken ct)
+        {
+            if (TryAdvanceStreamingInCurrentPage(cursorIdx))
+            {
+                return;
+            }
+
+            int oldBatchSlot = _cursors[cursorIdx].BatchSlot;
+            bool disposedDirectly = false;
+            var oldPage = _runCurrentPages![cursorIdx];
+            if (oldPage.HasValue)
+            {
+                _runCurrentPages[cursorIdx] = null;
+                if (_cursors[cursorIdx].PageHasPicks || keepPageForCurrentWinner)
+                {
+                    _retiredPages!.Add(oldPage.Value);
+                }
+                else
+                {
+                    oldPage.Value.Dispose();
+                    disposedDirectly = true;
+                }
+            }
+
+            var run = _runs![cursorIdx];
+            while (_runNextPageIdx![cursorIdx] < run.Count)
+            {
+                ct.ThrowIfCancellationRequested();
+                long tRead = Stopwatch.GetTimestamp();
+                var pr = run[_runNextPageIdx[cursorIdx]++];
+                var nextPage = await _stores![pr.StoreIdx].Staging.ReadAndFreeBufferPageDirectAsync(pr.PageId);
+                Interlocked.Add(ref BEpsilonStats.BufferPagesRead, 1);
+                Interlocked.Add(ref BEpsilonStats.BufferReadTicks, Stopwatch.GetTimestamp() - tRead);
+                if (nextPage.Keys.Count == 0)
+                {
+                    nextPage.Dispose();
+                    continue;
+                }
+                ReplaceChunkBatchSlot(cursorIdx, nextPage, disposedDirectly ? oldBatchSlot : -1);
+                return;
+            }
+
+            if (disposedDirectly)
+            {
+                ClearDisposedChunkBatchSlot(oldBatchSlot);
+            }
+            MarkStreamingCursorExhausted(cursorIdx);
+        }
+
+        private void MarkStreamingCursorExhausted(int cursorIdx)
+        {
+            ref var exhaustedCur = ref _cursors[cursorIdx];
+            exhaustedCur.Exhausted = true;
+            exhaustedCur.PageHasPicks = false;
+            exhaustedCur.BatchSlot = -1;
+            exhaustedCur.Batch = null!;
+            exhaustedCur.DiskWeights = null;
+            exhaustedCur.Key0IntPtr = 0;
+            exhaustedCur.Key0OffsetsPtr = 0;
+            _activeCount--;
+            ReplayFrom(cursorIdx);
+        }
+
+        private unsafe int GetPickWeight(int idx) => ((int*)_pickWeightsPtr)[idx];
+
+        private void CaptureCarriedStreamingRow(int slotIdx)
+        {
+            var (cBatchSlot, cRow) = GetPick(slotIdx);
+            int cWeight = GetPickWeight(slotIdx);
+            var cBatch = _chunkBatches![cBatchSlot];
+
+            _carriedPage = null;
+            _carriedRunCursor = -1;
+            if (_retiredPages != null)
+            {
+                for (int r = _retiredPages.Count - 1; r >= 0; r--)
+                {
+                    if (ReferenceEquals(_retiredPages[r].Keys._data, cBatch))
+                    {
+                        _carriedPage = _retiredPages[r];
+                        _retiredPages.RemoveAt(r);
+                        break;
+                    }
+                }
+            }
+            if (!_carriedPage.HasValue && _runCurrentPages != null)
+            {
+                for (int k = 0; k < _cursorCount; k++)
+                {
+                    var p = _runCurrentPages[k];
+                    if (p.HasValue && ReferenceEquals(p.Value.Keys._data, cBatch))
+                    {
+                        _carriedRunCursor = k;
+                        break;
+                    }
+                }
+            }
+
+            _carriedRowIndex = cRow;
+            _carriedWeight = cWeight;
+            _hasCarriedRow = true;
+        }
+
+        private async ValueTask<(int PickCount, long Canceled, bool LastGroupContinues)> PullPickedRowsStreamingAsync(
+            int targetRows,
+            bool alignChunksToKeyOrder,
+            IReadOnlyList<int>? alignKeyOrder,
+            CancellationToken ct,
+            int maxPageBytes = 0)
+        {
+            bool doAlign = alignChunksToKeyOrder && alignKeyOrder != null && alignKeyOrder.Count > 0;
+            int maxRows = doAlign
+                ? Math.Min((int.MaxValue - 1) / 2, targetRows) * 2
+                : targetRows;
+            EnsurePickBuffers(doAlign ? maxRows + 1 : maxRows);
+            int pickCount = 0;
+            long canceled = 0;
+            bool lastGroupContinues = false;
+            PageByteTracker pageBytes = maxPageBytes > 0
+                ? new PageByteTracker(
+                    _pageMaxFixedWidths ??= new int[_columnCount],
+                    _pageColTypes ??= new ArrowTypeId[_columnCount],
+                    _pageStructStates,
+                    _pageCollectionStates)
+                : default;
+
+            if (_hasCarriedRow)
+            {
+                int batchSlot;
+                if (_carriedPage.HasValue)
+                {
+                    var cp = _carriedPage.Value;
+                    _carriedPage = null;
+                    _retiredPages!.Add(cp);
+                    batchSlot = _chunkBatches!.Count;
+                    _chunkBatches.Add(cp.Keys._data);
+                }
+                else
+                {
+                    batchSlot = _cursors[_carriedRunCursor].BatchSlot;
+                    _cursors[_carriedRunCursor].PageHasPicks = true;
+                    _carriedRunCursor = -1;
+                }
+                SetPick(0, batchSlot, _carriedRowIndex, _carriedWeight);
+                pickCount = 1;
+                _hasCarriedRow = false;
+                if (maxPageBytes > 0)
+                {
+                    var carriedSizer = GetStreamingBatchSizer(batchSlot);
+                    pageBytes.AddRow(1, batchSlot, in carriedSizer, _carriedRowIndex);
+                }
+            }
+
+            while (pickCount < targetRows && GetTreeRoot() >= 0)
+            {
+                bool preChecked = false;
+                int preBatchSlot = -1;
+                int preRowIndex = 0;
+                BatchRowSizer preSizer = default;
+                long preNonInt = 0;
+                long preVar = 0;
+                long preMaxIntSum = 0;
+                long preCollectionBytesSum = 0;
+                bool preWidensInt = false;
+                bool preCollectionMerge = false;
+                if (maxPageBytes > 0 && pickCount > 0)
+                {
+                    if (pageBytes.ProjectedBytes(pickCount) >= maxPageBytes)
+                    {
+                        break;
+                    }
+                    int nextCursor = GetTreeRoot();
+                    preBatchSlot = _cursors[nextCursor].BatchSlot;
+                    preRowIndex = _cursors[nextCursor].RowIndex;
+                    preSizer = GetStreamingBatchSizer(preBatchSlot);
+                    long projected = pageBytes.PreviewAdd(
+                        pickCount + 1,
+                        preBatchSlot,
+                        in preSizer,
+                        preRowIndex,
+                        out preNonInt,
+                        out preVar,
+                        out preMaxIntSum,
+                        out preCollectionBytesSum,
+                        out preWidensInt,
+                        out preCollectionMerge);
+                    if (projected > maxPageBytes)
+                    {
+                        break;
+                    }
+                    preChecked = true;
+                }
+                int prevPickCount = pickCount;
+                (pickCount, canceled) = await PullSingleFoldedRowStreamingAsync(pickCount, canceled, ct);
+                if (maxPageBytes > 0 && pickCount > prevPickCount)
+                {
+                    if (preChecked)
+                    {
+                        pageBytes.CommitAdd(
+                            preBatchSlot,
+                            in preSizer,
+                            preRowIndex,
+                            preNonInt,
+                            preVar,
+                            preMaxIntSum,
+                            preCollectionBytesSum,
+                            preWidensInt,
+                            preCollectionMerge);
+                    }
+                    else
+                    {
+                        var (lastSlot, lastRow) = GetPick(pickCount - 1);
+                        var lastSizer = GetStreamingBatchSizer(lastSlot);
+                        pageBytes.AddRow(pickCount, lastSlot, in lastSizer, lastRow);
+                    }
+                }
+                if (pickCount == 0 && (_retiredPages!.Count > 0 || _chunkBatches!.Count > _cursorCount))
+                {
+                    ReleaseRetiredStreamingPages();
+                }
+                else if (pickCount > 0 && (_retiredPages!.Count >= MaxRetiredStreamingPages || _chunkBatches!.Count >= _cursorCount + MaxRetiredStreamingPages))
+                {
+                    break;
+                }
+            }
+            if (maxPageBytes > 0)
+            {
+                if (pageBytes.StructStates != null)
+                {
+                    _pageStructStates = pageBytes.StructStates;
+                }
+                if (pageBytes.CollectionStates != null)
+                {
+                    _pageCollectionStates = pageBytes.CollectionStates;
+                }
+            }
+
+            if (doAlign &&
+                pickCount > 0 &&
+                GetTreeRoot() >= 0)
+            {
+                var (lastBatchSlot, lastRow) = GetPick(pickCount - 1);
+                var lastBatch = _chunkBatches![lastBatchSlot];
+
+                while (GetTreeRoot() >= 0)
+                {
+                    int nextIdx = GetTreeRoot();
+                    if (!KeysEqualForAlignment(lastBatch, lastRow, _cursors[nextIdx].Batch, _cursors[nextIdx].RowIndex, alignKeyOrder!))
+                    {
+                        break;
+                    }
+                    if (pickCount >= maxRows ||
+                        _retiredPages!.Count >= MaxRetiredStreamingPages * 2 ||
+                        _chunkBatches!.Count >= _cursorCount + MaxRetiredStreamingPages * 2)
+                    {
+                        int beforePick = pickCount;
+                        (pickCount, canceled) = await PullSingleFoldedRowStreamingAsync(pickCount, canceled, ct);
+                        if (pickCount > beforePick)
+                        {
+                            CaptureCarriedStreamingRow(beforePick);
+                            pickCount = beforePick;
+                            lastGroupContinues = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    (pickCount, canceled) = await PullSingleFoldedRowStreamingAsync(pickCount, canceled, ct);
+                }
+            }
+
+            return (pickCount, canceled, lastGroupContinues);
+        }
+
+        private (int WinRow, int WinBatchSlot, EventBatchData WinBatch, int Weight, bool Key0IsInt64, long Key0Int64) ReadStreamingWinner(int winIdx)
+        {
+            ref var win = ref _cursors[winIdx];
+            int winRow = win.RowIndex;
+            var winBatch = win.Batch;
+            bool key0IsInt64 = win.Key0IsInt64;
+            if (!key0IsInt64)
+            {
+                winBatch.Columns[_keyCol0].GetValueAt(winRow, _savedKey0, default);
+            }
+            return (winRow, win.BatchSlot, winBatch, win.DiskWeights!.Get(winRow).Value, key0IsInt64, win.Key0Int64);
+        }
+
+        private bool TryMatchStreamingDuplicate(
+            int nextIdx,
+            EventBatchData winBatch,
+            int winRow,
+            ref bool key0IsInt64,
+            long key0Int64,
+            out int nextWeight)
+        {
+            ref var next = ref _cursors[nextIdx];
+            bool eq;
+            if (key0IsInt64 && next.Key0IsInt64)
+            {
+                eq = key0Int64 == next.Key0Int64 && EqualRemaining(winBatch, winRow, next.Batch, next.RowIndex);
+            }
+            else
+            {
+                if (key0IsInt64)
+                {
+                    winBatch.Columns[_keyCol0].GetValueAt(winRow, _savedKey0, default);
+                    key0IsInt64 = false;
+                }
+                if (next.Key0IsInt64)
+                {
+                    next.Batch.Columns[_keyCol0].GetValueAt(next.RowIndex, next.Key0, default);
+                }
+                eq = DataValueComparer.CompareTo(_savedKey0, next.Key0) == 0 && EqualRemaining(winBatch, winRow, next.Batch, next.RowIndex);
+            }
+            if (!eq)
+            {
+                nextWeight = 0;
+                return false;
+            }
+            nextWeight = next.DiskWeights!.Get(next.RowIndex).Value;
+            return true;
+        }
+
+        private async ValueTask<(int PickCount, long Canceled)> PullSingleFoldedRowStreamingAsync(
+            int pickCount,
+            long canceled,
+            CancellationToken ct)
+        {
+            int winIdx = GetTreeRoot();
+            var (winRow, winBatchSlot, winBatch, sumWeight, key0IsInt64, key0Int64) = ReadStreamingWinner(winIdx);
+
+            bool winHadPriorPicks = _cursors[winIdx].PageHasPicks;
+            int retiredBefore = _retiredPages!.Count;
+            await AdvanceStreamingCursorAsync(winIdx, keepPageForCurrentWinner: true, ct);
+            bool winPageRetired = _retiredPages.Count > retiredBefore;
+            int winRetiredIdx = winPageRetired ? _retiredPages.Count - 1 : -1;
+
+            int duplicates = 0;
+            while (GetTreeRoot() >= 0)
+            {
+                int nextIdx = GetTreeRoot();
+                if (!TryMatchStreamingDuplicate(nextIdx, winBatch, winRow, ref key0IsInt64, key0Int64, out int nextWeight))
+                {
+                    break;
+                }
+                sumWeight += nextWeight;
+                duplicates++;
+                await AdvanceStreamingCursorAsync(nextIdx, keepPageForCurrentWinner: nextIdx == winIdx, ct);
+            }
+
+            if (sumWeight != 0 || _keepZeroWeightTombstones)
+            {
+                if (!winPageRetired)
+                {
+                    _cursors[winIdx].PageHasPicks = true;
+                }
+                SetPick(pickCount, winBatchSlot, winRow, sumWeight);
+                pickCount++;
+                canceled += duplicates;
+            }
+            else
+            {
+                if (!winHadPriorPicks && winPageRetired)
+                {
+                    _retiredPages[winRetiredIdx].Dispose();
+                    _retiredPages.RemoveAt(winRetiredIdx);
+                    ClearDisposedChunkBatchSlot(winBatchSlot);
+                }
+                canceled += duplicates + 1;
+            }
+            return (pickCount, canceled);
+        }
+
+        private void ReleaseRetiredStreamingPages()
+        {
+            if (_retiredPages == null)
+            {
+                return;
+            }
+            for (int i = 0; i < _retiredPages.Count; i++)
+            {
+                _retiredPages[i].Dispose();
+            }
+            _retiredPages.Clear();
+            _freeChunkBatchSlots?.Clear();
+
+            _chunkBatches!.Clear();
+            for (int i = 0; i < _cursorCount; i++)
+            {
+                var p = _runCurrentPages![i];
+                if (p.HasValue)
+                {
+                    _cursors[i].BatchSlot = _chunkBatches.Count;
+                    _cursors[i].PageHasPicks = false;
+                    _chunkBatches.Add(p.Value.Keys._data);
+                }
+                else
+                {
+                    _cursors[i].BatchSlot = -1;
+                    _cursors[i].PageHasPicks = false;
+                }
+            }
+            if (_chunkBatchSizers != null)
+            {
+                for (int i = _chunkBatches.Count; i < _chunkBatchSizers.Count; i++)
+                {
+                    _chunkBatchSizers[i] = default;
+                }
+            }
+        }
+
+        public async ValueTask<BEpsilonChunkResult> ReadNextChunkAsync(
+            int targetRows,
+            bool alignChunksToKeyOrder,
+            IReadOnlyList<int>? alignKeyOrder,
+            CancellationToken ct,
+            int maxPageBytes = 0)
+        {
+            if (_runs == null)
+            {
+                return ReadNextChunk(targetRows, alignChunksToKeyOrder, alignKeyOrder);
+            }
+            if (!_hasCarriedRow && (_activeCount == 0 || GetTreeRoot() < 0))
+            {
+                return new BEpsilonChunkResult(null, 0, false);
+            }
+
+            long tEmit = Stopwatch.GetTimestamp();
+            try
+            {
+                var (pickCount, canceled, continues) = await PullPickedRowsStreamingAsync(targetRows, alignChunksToKeyOrder, alignKeyOrder, ct, maxPageBytes);
+                if (pickCount == 0)
+                {
+                    Interlocked.Add(ref BEpsilonStats.EmitTicks, Stopwatch.GetTimestamp() - tEmit);
+                    return new BEpsilonChunkResult(null, canceled, false);
+                }
+
+                var cols = new IColumn[_columnCount];
+                PrimitiveList<int>? weights = null;
+                PrimitiveList<uint>? iters = null;
+                try
+                {
+                    weights = new PrimitiveList<int>(_allocator, pickCount);
+                    weights.MoveAtIndex(0, pickCount);
+                    GatherAndCopyPicked(_chunkBatches!, pickCount, cols, weights.Span.Slice(0, pickCount));
+                    iters = new PrimitiveList<uint>(_allocator, pickCount);
+                    iters.InsertStaticRange(0, 0u, pickCount);
+                }
+                catch
+                {
+                    for (int c = 0; c < _columnCount; c++) cols[c]?.Dispose();
+                    weights?.Dispose();
+                    iters?.Dispose();
+                    throw;
+                }
+
+                Interlocked.Add(ref BEpsilonStats.EmitTicks, Stopwatch.GetTimestamp() - tEmit);
+                var chunk = new EventBatchWeighted(weights, iters, new EventBatchData(cols));
+                chunk.Rent(1);
+                return new BEpsilonChunkResult(chunk, canceled, continues);
+            }
+            finally
+            {
+                ReleaseRetiredStreamingPages();
+            }
+        }
+
+        /// <summary>
+        /// Streams multi-page runs directly into byte-bounded sorted temp FileCache pages without an intermediate chunk copy.
+        /// </summary>
+        public async ValueTask<(int PagesWritten, long TotalCanceled)> WriteSortedDiskPagesStreamingAsync(
+            MultiJoinTreeWriter store,
+            byte storeIdx,
+            int maxRowsPerPage,
+            int targetPageBytes,
+            List<BEpsilonBufferPageRef> outPages,
+            CancellationToken ct)
+        {
+            int pagesWritten = 0;
+            long totalCanceled = 0;
+            int target = Math.Max(1, maxRowsPerPage);
+
+            while (_hasCarriedRow || (_activeCount > 0 && GetTreeRoot() >= 0))
+            {
+                ct.ThrowIfCancellationRequested();
+                int pickCount;
+                long canceled;
+                bool retiredReleased = false;
+                try
+                {
+                    (pickCount, canceled, _) = await PullPickedRowsStreamingAsync(target, alignChunksToKeyOrder: false, alignKeyOrder: null, ct, targetPageBytes);
+                    totalCanceled += canceled;
+                    if (pickCount == 0)
+                    {
+                        if (canceled == 0)
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    var cols = new IColumn[_columnCount];
+                    FlowtideMemory wMem = default;
+                    bool wMemOwned = false;
+                    bool transferredToStore = false;
+                    try
+                    {
+                        wMem = _allocator.AllocateMemory(pickCount * sizeof(int));
+                        wMemOwned = true;
+                        GatherAndCopyPicked(_chunkBatches!, pickCount, cols, MemoryMarshal.Cast<byte, int>(wMem.Span));
+                        ReleaseRetiredStreamingPages();
+                        retiredReleased = true;
+                        var keyContainer = new ColumnKeyStorageContainer(_columnCount, new EventBatchData(cols), pickCount);
+                        var valContainer = new MultiJoinWeightContainer(wMem, pickCount, _allocator);
+                        wMemOwned = false;
+                        transferredToStore = true;
+
+                        long pageId = store.Staging.StoreBufferPageDirect(keyContainer, valContainer);
+                        outPages.Add(new BEpsilonBufferPageRef(pageId, storeIdx));
+                        pagesWritten++;
+                    }
+                    catch
+                    {
+                        if (!transferredToStore)
+                        {
+                            for (int c = 0; c < _columnCount; c++) cols[c]?.Dispose();
+                            if (wMemOwned) _allocator.Free(ref wMem);
+                        }
+                        throw;
+                    }
+                }
+                finally
+                {
+                    if (!retiredReleased)
+                    {
+                        ReleaseRetiredStreamingPages();
+                    }
+                }
+            }
+
+            return (pagesWritten, totalCanceled);
+        }
+
+        /// <summary>
+        /// Drains all cursors directly into sorted temp FileCache buffer pages (single pass, zero intermediate RunBuffer).
+        /// </summary>
+        public int WriteSortedDiskPages(
+            MultiJoinTreeWriter store,
+            byte storeIdx,
+            int maxRowsPerPage,
+            List<BEpsilonBufferPageRef> outPages,
+            out long totalCanceled,
+            CancellationToken ct = default)
+            => WriteSortedDiskPages(store, storeIdx, maxRowsPerPage, 0, outPages, out totalCanceled, out _, ct);
+
+        /// <summary>
+        /// Drains all cursors directly into byte-bounded sorted temp FileCache buffer pages and reports actual bytes written.
+        /// </summary>
+        public int WriteSortedDiskPages(
+            MultiJoinTreeWriter store,
+            byte storeIdx,
+            int maxRowsPerPage,
+            int targetPageBytes,
+            List<BEpsilonBufferPageRef> outPages,
+            out long totalCanceled,
+            out long totalActualBytes,
+            CancellationToken ct = default)
+        {
+            int pagesWritten = 0;
+            totalCanceled = 0;
+            totalActualBytes = 0;
+            int target = Math.Max(1, maxRowsPerPage);
+
+            while (GetTreeRoot() >= 0)
+            {
+                ct.ThrowIfCancellationRequested();
+                PullPickedRows(target, alignChunksToKeyOrder: false, alignKeyOrder: null, out int pickCount, out long canceled, out _, targetPageBytes);
+                totalCanceled += canceled;
+                if (pickCount == 0)
+                {
+                    break;
+                }
+
+                var cols = new IColumn[_columnCount];
+                FlowtideMemory wMem = default;
+                bool wMemOwned = false;
+                bool transferredToStore = false;
+                try
+                {
+                    wMem = _allocator.AllocateMemory(pickCount * sizeof(int));
+                    wMemOwned = true;
+                    GatherAndCopyPicked(_pageBatches, pickCount, cols, MemoryMarshal.Cast<byte, int>(wMem.Span));
+                    var keyContainer = new ColumnKeyStorageContainer(_columnCount, new EventBatchData(cols), pickCount);
+                    var valContainer = new MultiJoinWeightContainer(wMem, pickCount, _allocator);
+                    wMemOwned = false;
+                    transferredToStore = true;
+                    long pageBytes = Math.Max(16L, (long)keyContainer.GetByteSize() + (long)pickCount * sizeof(int));
+
+                    long pageId = store.Staging.StoreBufferPageDirect(keyContainer, valContainer);
+                    outPages.Add(new BEpsilonBufferPageRef(pageId, storeIdx));
+                    totalActualBytes += pageBytes;
+                    pagesWritten++;
+                }
+                catch
+                {
+                    if (!transferredToStore)
+                    {
+                        for (int c = 0; c < _columnCount; c++) cols[c]?.Dispose();
+                        if (wMemOwned) _allocator.Free(ref wMem);
+                    }
+                    throw;
+                }
+            }
+
+            return pagesWritten;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+
+            if (_carriedPage.HasValue)
+            {
+                _carriedPage.Value.Dispose();
+                _carriedPage = null;
+            }
+            _hasCarriedRow = false;
+            _carriedRunCursor = -1;
+
+            if (!_pickBatchIdsMem.IsNull)
+            {
+                _allocator.Free(ref _pickBatchIdsMem);
+                _pickBatchIdsPtr = 0;
+            }
+            if (!_pickRowIndicesMem.IsNull)
+            {
+                _allocator.Free(ref _pickRowIndicesMem);
+                _pickRowIndicesPtr = 0;
+            }
+            if (!_pickWeightsMem.IsNull)
+            {
+                _allocator.Free(ref _pickWeightsMem);
+                _pickWeightsPtr = 0;
+            }
+            _pickCapacity = 0;
+            if (!_treeMem.IsNull)
+            {
+                _allocator.Free(ref _treeMem);
+                _treePtr = 0;
+            }
+            if (_cursorCount > 0)
+            {
+                Array.Clear(_cursors, 0, _cursorCount);
+                ArrayPool<PageCursor>.Shared.Return(_cursors);
+            }
+            if (_retiredPages != null)
+            {
+                for (int i = 0; i < _retiredPages.Count; i++)
+                {
+                    _retiredPages[i].Dispose();
+                }
+                _retiredPages.Clear();
+                _freeChunkBatchSlots?.Clear();
+                _chunkBatchSizers?.Clear();
+            }
+            if (_runCurrentPages != null)
+            {
+                for (int i = 0; i < _runCurrentPages.Length; i++)
+                {
+                    _runCurrentPages[i]?.Dispose();
+                    _runCurrentPages[i] = null;
+                }
+            }
+            if (_runs != null && _stores != null && _runNextPageIdx != null)
+            {
+                for (int i = 0; i < _runs.Count; i++)
+                {
+                    var run = _runs[i];
+                    for (int j = _runNextPageIdx[i]; j < run.Count; j++)
+                    {
+                        var pr = run[j];
+                        _stores[pr.StoreIdx].Staging.FreeBufferPageDirect(pr.PageId);
+                    }
+                    run.Clear();
+                }
+            }
+            if (_pages != null)
+            {
+                for (int i = 0; i < _pages.Count; i++)
+                {
+                    _pages[i].Dispose();
+                }
+                _pages.Clear();
+            }
+        }
+    }
+}

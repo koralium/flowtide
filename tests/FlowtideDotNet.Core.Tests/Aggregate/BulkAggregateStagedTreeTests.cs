@@ -20,6 +20,7 @@ using FlowtideDotNet.Core.ColumnStore;
 using FlowtideDotNet.Core.ColumnStore.DataValues;
 using FlowtideDotNet.Core.Compute;
 using FlowtideDotNet.Core.Compute.Columnar.Functions.BulkAggregations;
+using FlowtideDotNet.Core.Compute.Columnar.Functions.BulkAggregations.Stateful;
 using FlowtideDotNet.Core.Operators;
 using FlowtideDotNet.Core.Operators.Aggregate.Bulk;
 using FlowtideDotNet.Storage;
@@ -3093,6 +3094,124 @@ namespace FlowtideDotNet.Core.Tests.Aggregate
             await CollectDirect(InvokeOnWatermark(stagedMulti, MakeWatermark(1)), multiStagedOut);
             Assert.Equal(multiDirectOut, multiStagedOut);
             Assert.True(stagedMulti.StagedSwapsCount >= 1);
+        }
+
+        [Fact]
+        public async Task StagedDirectFallbackNegativeBeforePositiveOrderProducesExactMinMax()
+        {
+            // F26: prove a real BulkAggregateOperator (GROUP BY c0, MIN(c1), MAX(c1)) handles genuine -1-before-+1
+            // delivery order when DirectLeafFallback (_directQueue) drains strictly ahead of a buffered L1 bucket (_buckets).
+            _pageSizeBytes = 256;
+            var relation = MakeAggregate(
+                inputColumns: 2,
+                groupExpressions: new List<Expression>() { Field(0) },
+                measures: new List<AggregateMeasure>() { MinMeasure(1), MaxMeasure(1) });
+            var directOp = await Start(relation, buffering: false, stageEveryBatch: false, deferEveryBatch: false);
+            var stagedOp = await Start(relation, buffering: true, stageEveryBatch: true, deferEveryBatch: false, minSwapBytes: 128, drainPages: 1);
+
+            var directOut = new Dictionary<string, long>();
+            var stagedOut = new Dictionary<string, long>();
+            string keyPad = new string('k', 40);
+            string targetGroup = $"g_0010_{keyPad}";
+
+            // Watermark 1: seed 1,000 string-keyed groups (~50 KB) so main tree reaches depth >= 2 (L1 internal routing nodes exist).
+            var seedRows = Enumerable.Range(0, 1000).Select(g => ((object?[])new object?[] { $"g_{g:D4}_{keyPad}", 500L }, 1)).ToList();
+            var seedD = CreateMessage(seedRows, 2);
+            var seedS = CreateMessage(seedRows, 2);
+            try { await DrainDirect(directOp.OnRecieve(seedD.Data, 1)); } finally { seedD.Data.Data.Return(); }
+            try { await DrainDirect(stagedOp.OnRecieve(seedS.Data, 1)); } finally { seedS.Data.Data.Return(); }
+            await CollectDirect(InvokeOnWatermark(directOp, MakeWatermark(1)), directOut);
+            await CollectDirect(InvokeOnWatermark(stagedOp, MakeWatermark(1)), stagedOut);
+            Assert.Equal(directOut, stagedOut);
+
+            // Watermark 2:
+            // Batch A (routed to L1 bucket below flush floor): inserts (targetGroup, val=1, +1), (targetGroup, 100, +1), (targetGroup, 200, +1).
+            // Batch B (forced via DirectLeafFallback into _directQueue): retracts (targetGroup, val=1, -1).
+            // On FlushAll, _directQueue drains BEFORE _buckets so the real BulkAggregateOperator receives
+            // (targetGroup, 1, -1) in chunk 1 strictly BEFORE (targetGroup, 1, +1) in chunk 2.
+            var batchARows = new (object?[] row, int weight)[]
+            {
+                (new object?[] { targetGroup, 1L }, 1),
+                (new object?[] { targetGroup, 100L }, 1),
+                (new object?[] { targetGroup, 200L }, 1),
+            };
+            var batchBRows = new (object?[] row, int weight)[]
+            {
+                (new object?[] { targetGroup, 1L }, -1),
+            };
+
+            // Inspect the real shared MIN/MAX B+ tree right before each drained chunk to assert -1 arrived strictly BEFORE +1.
+            var sharedTreesField = typeof(BulkAggregateOperator).GetField("_sharedTrees", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var sharedTreesDict = (System.Collections.IDictionary)sharedTreesField.GetValue(stagedOp)!;
+            SharedGroupValueTree? sharedTree = null;
+            foreach (var v in sharedTreesDict.Values)
+            {
+                sharedTree = (SharedGroupValueTree)v!;
+                break;
+            }
+            Assert.NotNull(sharedTree);
+
+            var observedVal1Weights = new List<(bool Found, int Weight)>();
+            stagedOp.StagedDrainChunkHookForTests = _ =>
+            {
+                var c0 = Column.Create(GlobalMemoryManager.Instance);
+                var c1 = Column.Create(GlobalMemoryManager.Instance);
+                c0.Add(new StringValue(targetGroup));
+                c1.Add(new Int64Value(1L));
+                using var probeBatch = new EventBatchData(new IColumn[] { c0, c1 });
+                var probeKey = new BulkGroupValueRowReference
+                {
+                    batch = probeBatch,
+                    index = 0
+                };
+                var (found, weight) = sharedTree!.Tree.GetValue(probeKey).AsTask().GetAwaiter().GetResult();
+                observedVal1Weights.Add((found, weight));
+            };
+
+            var aD = CreateMessage(batchARows, 2);
+            var aS = CreateMessage(batchARows, 2);
+            try { await DrainDirect(directOp.OnRecieve(aD.Data, 1)); } finally { aD.Data.Data.Return(); }
+            try { await DrainDirect(stagedOp.OnRecieve(aS.Data, 1)); } finally { aS.Data.Data.Return(); }
+
+            // Batch A must sit buffered in its L1 bucket (below L1FlushBytes), not drained yet.
+            Assert.Empty(observedVal1Weights);
+
+            // Force Batch B onto DirectLeafFallback (_directQueue) while Batch A sits buffered in its L1 bucket.
+            var coordField = typeof(BulkAggregateOperator).GetField("_stagedCoordinator", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var coordinator = (StagedTreeCoordinator)coordField.GetValue(stagedOp)!;
+            coordinator.SetKeyRouter(0, null);
+
+            var bD = CreateMessage(batchBRows, 2);
+            var bS = CreateMessage(batchBRows, 2);
+            try { await DrainDirect(directOp.OnRecieve(bD.Data, 1)); } finally { bD.Data.Data.Return(); }
+            try { await DrainDirect(stagedOp.OnRecieve(bS.Data, 1)); } finally { bS.Data.Data.Return(); }
+
+            await CollectDirect(InvokeOnWatermark(directOp, MakeWatermark(2)), directOut);
+            await CollectDirect(InvokeOnWatermark(stagedOp, MakeWatermark(2)), stagedOut);
+
+            // StagedDrainChunkHookForTests fires right BEFORE each chunk is applied:
+            // - observedVal1Weights[0] (before chunk 1): (targetGroup, 1) does not exist yet (Found=False).
+            // - observedVal1Weights[1] (after chunk 1, before chunk 2): (targetGroup, 1) has weight -1, proving -1 arrived strictly BEFORE +1.
+            // - After watermark 2: (targetGroup, 1) is canceled to weight 0 (deleted) and MIN=100, MAX=500.
+            Assert.True(observedVal1Weights.Count >= 2, $"Expected at least 2 drained chunks, got {observedVal1Weights.Count}");
+            Assert.False(observedVal1Weights[0].Found);
+            Assert.True(observedVal1Weights[1].Found && observedVal1Weights[1].Weight == -1,
+                $"Expected chunk 1 to apply ({targetGroup}, 1) with weight -1 before chunk 2 ran, got Found={observedVal1Weights[1].Found}, Weight={observedVal1Weights[1].Weight}");
+
+            var c0Final = Column.Create(GlobalMemoryManager.Instance);
+            var c1Final = Column.Create(GlobalMemoryManager.Instance);
+            c0Final.Add(new StringValue(targetGroup));
+            c1Final.Add(new Int64Value(1L));
+            using (var finalProbe = new EventBatchData(new IColumn[] { c0Final, c1Final }))
+            {
+                var (stillFound, finalW) = await sharedTree!.Tree.GetValue(new BulkGroupValueRowReference { batch = finalProbe, index = 0 });
+                Assert.False(stillFound, $"Expected ({targetGroup}, 1) to cancel to weight 0 and be deleted after chunk 2, got Weight={finalW}");
+            }
+
+            // Prove exact MIN=100, MAX=500 output matching unstaged direct execution.
+            Assert.Equal(directOut, stagedOut);
+            Assert.True(stagedOut.TryGetValue($"{targetGroup}|100|500", out long w) && w == 1L,
+                "Expected targetGroup to emit exact MIN=100, MAX=500 after -1-before-+1 cancellation of val=1.");
         }
     }
 }

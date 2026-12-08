@@ -32,7 +32,8 @@ namespace FlowtideDotNet.Core.ColumnStore
     {
         private readonly IColumn innerColumn;
         private readonly PrimitiveList<int> offsets;
-        private bool? _containsNull;
+        // 0 = unknown, 1 = false, 2 = true (single atomic byte prevents torn reads across operators).
+        private byte _containsNull;
 
         public const int NullValueIndex = -1;
 
@@ -61,6 +62,19 @@ namespace FlowtideDotNet.Core.ColumnStore
         public PrimitiveList<int> Offsets => offsets;
 
         public IColumn InnerColumn => innerColumn;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool HasNullOffsets_ReadOnly()
+        {
+            byte cached = Volatile.Read(ref _containsNull);
+            if (cached != 0)
+            {
+                return cached == 2;
+            }
+            bool hasNull = offsets.Span.ContainsAnyExceptInRange(0, int.MaxValue);
+            Volatile.Write(ref _containsNull, (byte)(hasNull ? 2 : 1));
+            return hasNull;
+        }
 
         public void Add<T>(in T value) where T : IDataValue
         {
@@ -587,11 +601,16 @@ namespace FlowtideDotNet.Core.ColumnStore
         /// </summary>
         private bool ContainsNull()
         {
-            _containsNull ??= offsets.Span.ContainsAnyExceptInRange(0, int.MaxValue);
-            // Appending after the state was read would leave this stale and misplace nulls
-            Debug.Assert(_containsNull == offsets.Span.ContainsAnyExceptInRange(0, int.MaxValue),
+            byte cached = Volatile.Read(ref _containsNull);
+            if (cached == 0)
+            {
+                bool hasNull = offsets.Span.ContainsAnyExceptInRange(0, int.MaxValue);
+                cached = hasNull ? (byte)2 : (byte)1;
+                Volatile.Write(ref _containsNull, cached);
+            }
+            Debug.Assert((cached == 2) == offsets.Span.ContainsAnyExceptInRange(0, int.MaxValue),
                 "Offsets changed after the column state was read");
-            return _containsNull.Value;
+            return cached == 2;
         }
 
         public unsafe void SetSelfComparePointers(ref SelfComparePointers selfComparePointers)

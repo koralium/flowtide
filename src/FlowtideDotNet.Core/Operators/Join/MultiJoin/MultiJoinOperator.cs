@@ -370,7 +370,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             _roundBatches ??= Metrics.CreateCounter<long>("round_batches");
             _parallelLookups ??= Metrics.CreateCounter<long>("parallel_lookups");
             // A message cut short by the failure may have left lookups or staged drains open
-            await _stagedCoordinator.InitializeOrRestore(stateManagerClient, MemoryAllocator, Metrics);
+            await _stagedCoordinator.InitializeOrRestore(stateManagerClient, MemoryAllocator, Metrics, CancellationToken);
             _storedLayout = await stateManagerClient.GetOrCreateObjectStateAsync<string>("layout");
             string layout = DescribeLayout();
             if (_storedLayout.Value == null)
@@ -381,9 +381,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             {
                 throw new InvalidOperationException("The rows this multi join has stored are ordered for other lookups than its plan now makes. The stream has to be started under a new version.");
             }
-            foreach (var input in _inputs)
+            for (int i = 0; i < _inputs.Length; i++)
             {
-                await input.Initialize(stateManagerClient, MemoryAllocator);
+                await _inputs[i].Initialize(stateManagerClient, MemoryAllocator);
+                _stagedCoordinator.SetKeyRouter(i, _inputs[i].PrimaryKeyRouter);
             }
             DisposeCursors();
             _cursors = new MultiJoinCursor[_inputs.Length];

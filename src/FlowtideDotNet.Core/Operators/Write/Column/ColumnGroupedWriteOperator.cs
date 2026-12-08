@@ -21,6 +21,7 @@ using FlowtideDotNet.Core.Operators.LateMaterialization;
 using FlowtideDotNet.Storage.Serializers;
 using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Storage.Tree;
+using FlowtideDotNet.Storage.Tree.Internal;
 using FlowtideDotNet.Substrait.Expressions;
 using FlowtideDotNet.Substrait.Relations;
 using System.Collections.Immutable;
@@ -58,6 +59,7 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
         private bool m_hasModified;
         // The output tree is written a batch at a time
         private IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>? _treeInserter;
+        private IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>? _stagedTreeInserter;
         private MergeJoinInsertComparer? _treeInsertComparer;
         private BatchSorter? _treeSorter;
         private IColumn[] _treeSortColumns = [];
@@ -327,6 +329,7 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
                 });
 
             _treeInserter = m_tree.CreateBulkInserter();
+            _stagedTreeInserter = null;
             _treeSorter = new BatchSorter(_treeInsertComparer.ColumnOrder.Count);
             _treeSortColumns = new IColumn[_treeInsertComparer.ColumnOrder.Count];
 
@@ -394,6 +397,10 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
                 ApplyCoordinatorOverrides(_stagedCoordinator);
             }
             await _stagedCoordinator.InitializeOrRestore(stateManagerClient, MemoryAllocator, Metrics, CancellationToken);
+            if (stagedSupported)
+            {
+                _stagedCoordinator.SetKeyRouter(0, m_tree as IBPlusTreeKeyRouter<ColumnRowReference>);
+            }
         }
 
         private void ApplyCoordinatorOverrides(StagedTreeCoordinator coordinator)
@@ -987,12 +994,16 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
                 return;
             }
             _currentBatchPreSorted = true;
+            var savedInserter = _treeInserter;
+            _treeInserter = _stagedTreeInserter ??=
+                ((IBPlusTreePrefetchBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>)savedInserter!).CreateLeafPrefetchWrapper();
             try
             {
                 await ProcessBatchAsync(new StreamEventBatch(chunk), 0, nullsMaterialized: true);
             }
             finally
             {
+                _treeInserter = savedInserter;
                 _currentBatchPreSorted = false;
             }
         }

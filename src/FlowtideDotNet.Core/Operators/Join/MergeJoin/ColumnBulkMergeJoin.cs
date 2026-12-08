@@ -83,6 +83,8 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
         protected IBPlusTree<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer>? _rightTree;
         private IBPlusTreeBulkInserter<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer>? _leftInserter;
         private IBPlusTreeBulkInserter<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer>? _rightInserter;
+        private IBPlusTreeBulkInserter<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer>? _stagedLeftInserter;
+        private IBPlusTreeBulkInserter<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer>? _stagedRightInserter;
         private IBplusTreeBulkSearch<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer, MergeJoinSearchComparer>? _rightSearcher;
         private IBplusTreeBulkSearch<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer, MergeJoinSearchComparer>? _leftSearcher;
 
@@ -523,6 +525,17 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                 return;
             }
             _currentBatchPreSorted = true;
+            var savedInserter = targetId == 0 ? _leftInserter : _rightInserter;
+            if (targetId == 0)
+            {
+                _leftInserter = _stagedLeftInserter ??=
+                    ((IBPlusTreePrefetchBulkInserter<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer>)savedInserter!).CreateLeafPrefetchWrapper();
+            }
+            else
+            {
+                _rightInserter = _stagedRightInserter ??=
+                    ((IBPlusTreePrefetchBulkInserter<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer>)savedInserter!).CreateLeafPrefetchWrapper();
+            }
             try
             {
                 var msg = new StreamEventBatch(chunk);
@@ -536,6 +549,14 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             }
             finally
             {
+                if (targetId == 0)
+                {
+                    _leftInserter = savedInserter;
+                }
+                else
+                {
+                    _rightInserter = savedInserter;
+                }
                 _currentBatchPreSorted = false;
             }
         }
@@ -1340,7 +1361,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             }
 
             // Release previous-generation drainers, searchers, and scratch before recreating per-generation resources
-            await _stagedCoordinator.InitializeOrRestore(stateManagerClient, MemoryAllocator, Metrics);
+            await _stagedCoordinator.InitializeOrRestore(stateManagerClient, MemoryAllocator, Metrics, CancellationToken);
             ReleaseNativeScratch();
 
             _leftTree = await stateManagerClient.GetOrCreateTree("left",
@@ -1353,6 +1374,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                     MemoryAllocator = MemoryAllocator
                 });
             _leftInserter = _leftTree.CreateBulkInserter();
+            _stagedLeftInserter = null;
             _leftSearcher = _leftTree.CreateBulkSearcher(_searchLeftComparer);
             _rightTree = await stateManagerClient.GetOrCreateTree("right",
                 new BPlusTreeOptions<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer>()
@@ -1364,7 +1386,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                     MemoryAllocator = MemoryAllocator
                 });
             _rightInserter = _rightTree.CreateBulkInserter();
+            _stagedRightInserter = null;
             _rightSearcher = _rightTree.CreateBulkSearcher(_searchRightComparer);
+            _stagedCoordinator.SetKeyRouter(0, _leftTree as IBPlusTreeKeyRouter<ColumnRowReference>);
+            _stagedCoordinator.SetKeyRouter(1, _rightTree as IBPlusTreeKeyRouter<ColumnRowReference>);
         }
 
         private int[] SortBatch(EventBatchData batchData, int keyLength, MergeJoinInsertComparer comparer, BatchSorter batchSorter, IColumn[] sortColumns)

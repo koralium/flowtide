@@ -47,5 +47,43 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
         bool TryGetCachedValue(in long key, out V? value);
 
         Task InitializeSerializerAsync();
+
+        long AllocateTempPageId() => GetNewPageId();
+        void WriteDirectToTempFileCache(in long key, V value) => throw new NotSupportedException();
+        ValueTask<V> ReadAndFreeFromTempFileCacheAsync(long key) => throw new NotSupportedException();
+        void FreeFromTempFileCache(in long key) => throw new NotSupportedException();
+        bool HasSpilledPages => false;
+
+        ValueTask FetchUncachedBatchAsync(ReadOnlyMemory<long> keys, V?[] results)
+            => FetchUncachedBatchDefaultAsync(keys, results);
+
+        private async ValueTask FetchUncachedBatchDefaultAsync(ReadOnlyMemory<long> keys, V?[] results)
+        {
+            int count = keys.Length;
+            if (count == 0)
+            {
+                return;
+            }
+            Array.Clear(results, 0, count);
+            try
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    results[i] = await GetValue(keys.Span[i]);
+                }
+            }
+            catch
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    if (results[i] is ICacheObject obj)
+                    {
+                        obj.Return();
+                    }
+                    results[i] = default;
+                }
+                throw;
+            }
+        }
     }
 }

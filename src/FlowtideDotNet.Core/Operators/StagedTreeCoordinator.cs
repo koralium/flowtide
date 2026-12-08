@@ -14,10 +14,14 @@ using FlowtideDotNet.Base.Metrics;
 using FlowtideDotNet.Base.Utils;
 using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.ColumnStore;
+using FlowtideDotNet.Core.ColumnStore.TreeStorage;
 using FlowtideDotNet.Core.Operators.Join.MultiJoin;
 using FlowtideDotNet.Storage.DataStructures;
+using FlowtideDotNet.Storage.Exceptions;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.StateManager;
+using FlowtideDotNet.Storage.Tree;
+using FlowtideDotNet.Storage.Tree.Internal;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
@@ -35,6 +39,8 @@ namespace FlowtideDotNet.Core.Operators
         public long MinSwapBytes = 32L * 1024 * 1024;
         public long MaxBytes;
         public int DrainPages = 32;
+        public long L1FlushBytes = 4L * 1024 * 1024;
+        public int BufferPageBytes = 240 * 1024;
         public bool StageEveryBatch;
         public bool DeferEveryBatch;
         public Action? L1LockContendedHookForTests;
@@ -144,7 +150,7 @@ namespace FlowtideDotNet.Core.Operators
     /// </summary>
     internal sealed class StagedTreeCoordinator : IAsyncDisposable
     {
-        private const int DrainChannelCapacity = 64;
+        private const int DrainChannelCapacity = 16;
 
         private sealed class L1LockToken
         {
@@ -158,6 +164,9 @@ namespace FlowtideDotNet.Core.Operators
         private readonly uint[]? _pendingIterations;
         private readonly DeferredInsertBuffer[] _defers;
         private readonly StagedTree[] _staged;
+        private readonly BEpsilonTreeStage?[] _bEpsilon;
+        private readonly IBPlusTreeKeyRouter<ColumnRowReference>?[] _keyRouters;
+        private readonly Func<EventBatchData, EventBatchData>?[] _projectRoutingBatches;
         private readonly bool[] _alignChunksToKeyOrder;
         private readonly long[] _countedDeferRows;
         private readonly StagedProcessDirectDelegate _processDirect;
@@ -165,11 +174,13 @@ namespace FlowtideDotNet.Core.Operators
         private readonly Action? _abandonLookups;
         private readonly Action<int>? _onChannelOutputYielded;
 
+        private IStateManagerClient? _stateManagerClient;
         private IMemoryAllocator? _allocator;
         private IMeter? _metrics;
         private SemaphoreSlim? _l1Lock;
         private readonly L1LockToken _l1LockToken = new L1LockToken();
         private readonly List<Task> _drainWaits = new List<Task>();
+        private List<Task>? _pendingSpillTasks;
         private CancellationTokenSource? _abandonCts;
         private int _stagedActiveCount;
         private int _drainingCount;
@@ -211,6 +222,18 @@ namespace FlowtideDotNet.Core.Operators
         private long EffectiveMinSwapBytes => StagedTreeMinSwapBytesOverride ?? _defaults.MinSwapBytes;
 
         private int EffectiveDrainPages => StagedTreeDrainPagesOverride ?? _defaults.DrainPages;
+
+        private int EffectiveEmitChunkRows => EffectiveDrainPages <= 2 ? Math.Max(8, EffectiveDrainPages * 8) : 4096;
+
+        public void SetKeyRouter(
+            int targetId,
+            IBPlusTreeKeyRouter<ColumnRowReference>? keyRouter,
+            Func<EventBatchData, EventBatchData>? projectRoutingBatch = null)
+        {
+            _keyRouters[targetId] = keyRouter;
+            _projectRoutingBatches[targetId] = projectRoutingBatch;
+            _bEpsilon[targetId]?.SetKeyRouter(keyRouter, projectRoutingBatch);
+        }
 
         public int InputCount => _staged.Length;
 
@@ -255,6 +278,8 @@ namespace FlowtideDotNet.Core.Operators
 
         internal Task? GetDrainTaskForTests(int targetId = 0) => _staged[targetId].DrainTask;
 
+        internal Task? LastPendingSpillTaskForTests => _pendingSpillTasks is { Count: > 0 } ? _pendingSpillTasks[^1] : null;
+
         public bool HasDeferredRows
         {
             get
@@ -266,7 +291,7 @@ namespace FlowtideDotNet.Core.Operators
                         return true;
                     }
                     var staged = _staged[i];
-                    if (staged.HasActiveData || staged.IsDraining || staged.DrainingIndex >= 0)
+                    if (staged.HasActiveData || staged.IsDraining || (_bEpsilon[i]?.HasData ?? false))
                     {
                         return true;
                     }
@@ -300,6 +325,9 @@ namespace FlowtideDotNet.Core.Operators
 
             _defers = new DeferredInsertBuffer[inputs.Count];
             _staged = new StagedTree[inputs.Count];
+            _bEpsilon = new BEpsilonTreeStage?[inputs.Count];
+            _keyRouters = new IBPlusTreeKeyRouter<ColumnRowReference>?[inputs.Count];
+            _projectRoutingBatches = new Func<EventBatchData, EventBatchData>?[inputs.Count];
             _alignChunksToKeyOrder = new bool[inputs.Count];
             _countedDeferRows = new long[inputs.Count];
             for (int i = 0; i < inputs.Count; i++)
@@ -315,6 +343,7 @@ namespace FlowtideDotNet.Core.Operators
 
         public async Task InitializeOrRestore(IStateManagerClient stateManagerClient, IMemoryAllocator allocator, IMeter metrics, CancellationToken vertexCancellation = default)
         {
+            _stateManagerClient = stateManagerClient;
             _allocator = allocator;
             _metrics = metrics;
             if (IsStagedEnabled)
@@ -768,12 +797,14 @@ namespace FlowtideDotNet.Core.Operators
                 }
 
                 var staged = _staged[targetId];
+                var beps = GetOrCreateBEpsilon(targetId);
                 _stagedInsertMs ??= _metrics!.CreateHistogram<float>("staged_insert_ms");
                 long started = Stopwatch.GetTimestamp();
-                await staged.AddBatch(msg.Data.EventBatchData, msg.Data.Weights, count, _allocator!);
+                long batchBytes = StagedTree.GetCopiedBatchByteSizeForCoordinator(msg.Data.EventBatchData, count) + (long)count * sizeof(int);
+                long batchCanceled = beps.AddBatch(msg.Data, batchBytes);
                 _hasStagedData = true;
                 _stagedInsertMs.Record((float)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
-                Interlocked.Add(ref _deferredRows, count);
+                Interlocked.Add(ref _deferredRows, count - batchCanceled);
 
                 // Drain any outputs already produced by background drainers
                 if (_drainingCount > 0)
@@ -793,38 +824,75 @@ namespace FlowtideDotNet.Core.Operators
                     }
                 }
 
-                // Incoming batch is now safely accepted and all pre/post-pump outputs were delivered;
-                // a scheduler failure in StartStagedDrain reverts the swap cleanly without losing data,
-                // while an early stop inside FinishStagedDrain latches _aborted directly.
                 completed = true;
 
-                long minSwapBytes = EffectiveMinSwapBytes;
-                long maxBytes = EffectiveMaxBytes;
-                if (staged.IsDraining)
+                if (staged.IsDraining && staged.DrainTask!.IsCompleted)
                 {
-                    if (staged.DrainTask!.IsCompleted)
+                    await foreach (var part in FinishStagedDrain(targetId))
                     {
-                        await foreach (var part in FinishStagedDrain(targetId))
-                        {
-                            yield return part;
-                        }
-                        if (staged.ActiveBytes >= minSwapBytes)
-                        {
-                            StartStagedDrain(targetId);
-                        }
-                    }
-                    else if (maxBytes > 0 && staged.ActiveBytes >= maxBytes)
-                    {
-                        await foreach (var part in FinishStagedDrain(targetId))
-                        {
-                            yield return part;
-                        }
-                        StartStagedDrain(targetId);
+                        yield return part;
                     }
                 }
-                else if (staged.ActiveBytes >= minSwapBytes)
+
+                if (beps.ShouldFlushRoot)
                 {
-                    StartStagedDrain(targetId);
+                    var ct = _abandonCts!.Token;
+
+                    // Deadlock-free backpressure: pump all active DrainChannels while waiting for buffer space.
+                    completed = false;
+                    while (beps.IsBufferBackpressured && staged.IsDraining)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        Interlocked.Increment(ref _finishStagedDrainEntries);
+                        await ThrowIfAnyDrainerFaulted();
+                        bool yieldedAny = false;
+                        while (TryTakeAvailableOutput(out var preReady))
+                        {
+                            yieldedAny = true;
+                            _onChannelOutputYielded?.Invoke(preReady!.Data.Weights.Count);
+                            try
+                            {
+                                yield return preReady!;
+                            }
+                            finally
+                            {
+                                preReady!.Return();
+                            }
+                        }
+                        if (!beps.IsBufferBackpressured)
+                        {
+                            break;
+                        }
+                        if (!yieldedAny)
+                        {
+                            await WaitAnyDrainChannelOrTask(beps.WaitForBufferSpaceAsync(ct));
+                        }
+                    }
+                    completed = true;
+
+                    await foreach (var part in FlushBEpsilonRootAsync(targetId, beps, isFinalWatermarkFlush: false, ct))
+                    {
+                        yield return part;
+                    }
+
+                    if (_drainingCount > 0)
+                    {
+                        completed = false;
+                        await ThrowIfAnyDrainerFaulted();
+                        while (TryTakeAvailableOutput(out var ready))
+                        {
+                            _onChannelOutputYielded?.Invoke(ready!.Data.Weights.Count);
+                            try
+                            {
+                                yield return ready!;
+                            }
+                            finally
+                            {
+                                ready!.Return();
+                            }
+                        }
+                        completed = true;
+                    }
                 }
             }
             finally
@@ -833,6 +901,199 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     _aborted = true;
                 }
+            }
+        }
+
+        private BEpsilonTreeStage GetOrCreateBEpsilon(int targetId)
+        {
+            var existing = _bEpsilon[targetId];
+            if (existing != null)
+            {
+                return existing;
+            }
+            var staged = _staged[targetId];
+            var created = new BEpsilonTreeStage(
+                _stateManagerClient ?? throw new InvalidOperationException("StagedTreeCoordinator used before InitializeOrRestore."),
+                _allocator ?? throw new InvalidOperationException("StagedTreeCoordinator used before InitializeOrRestore."),
+                staged.KeyOrder.ToList(),
+                staged.ColumnCount,
+                staged.NamePrefix,
+                staged.KeepZeroWeightTombstones,
+                _alignChunksToKeyOrder[targetId],
+                rootFlushBytes: EffectiveMinSwapBytes,
+                l1FlushBytes: _defaults.L1FlushBytes,
+                globalMaxBufferedBytes: EffectiveMaxBytes,
+                bufferPageTargetBytes: _defaults.BufferPageBytes,
+                scheduler: _scheduler,
+                emitChunkRows: EffectiveEmitChunkRows);
+            if (_keyRouters[targetId] != null)
+            {
+                created.SetKeyRouter(_keyRouters[targetId], _projectRoutingBatches[targetId]);
+            }
+            _bEpsilon[targetId] = created;
+            staged.BEpsilon = created;
+            return created;
+        }
+
+        private async IAsyncEnumerable<StreamEventBatch> FlushBEpsilonRootAsync(
+            int targetId,
+            BEpsilonTreeStage beps,
+            bool isFinalWatermarkFlush,
+            [EnumeratorCancellation] CancellationToken ct)
+        {
+            var staged = _staged[targetId];
+            BEpsilonTreeStage.RootFlushPlan plan = default;
+            bool planHandedOff = false;
+            bool flushCommitted = false;
+            try
+            {
+                plan = beps.DetachLiveBatchesToPlan();
+                if (plan.RootSlices != null && plan.RootSlices.Count > 0)
+                {
+                    if (beps.HasKeyRouter)
+                    {
+                        var l1Lock = _l1Lock!;
+                        bool routed = false;
+                        if (_drainingCount > 0)
+                        {
+                            // While a background drainer is active, never read cold routing nodes from
+                            // SyncStateClient concurrently with the drainer. Try non-blocking cache-only
+                            // routing under _l1Lock; on lock contention or cache miss, fall back immediately
+                            // to direct leaf spill.
+                            bool acquired = false;
+                            try
+                            {
+                                acquired = l1Lock.Wait(0);
+                                await ThrowIfAnyDrainerFaulted();
+                                if (acquired && beps.TryRoutePlanFromCache(ref plan, ct, out _))
+                                {
+                                    routed = true;
+                                }
+                            }
+                            finally
+                            {
+                                if (acquired)
+                                {
+                                    l1Lock.Release();
+                                }
+                            }
+                        }
+                        else
+                        {
+                            // No drainer is active: foreground has exclusive ownership of L1 and SyncStateClient,
+                            // so route level-by-level asynchronously in one pass without holding _l1Lock across I/O.
+                            try
+                            {
+                                plan = await beps.RoutePlanAsync(plan, ct);
+                                routed = true;
+                            }
+                            catch (FlowtidePersistentStorageException)
+                            {
+                                // Missing persistent routing node; fall back cleanly to direct leaf spill.
+                            }
+                        }
+                        if (!routed)
+                        {
+                            plan.DirectLeafFallback = true;
+                        }
+                    }
+                    else
+                    {
+                        plan.DirectLeafFallback = true;
+                    }
+                }
+
+                long spillCanceled;
+                if (_drainingCount > 0 &&
+                    plan.RootSlices != null &&
+                    plan.RootSlices.Count > 0)
+                {
+                    var capturedPlan = plan;
+                    var spillTask = Task.Factory.StartNew(
+                        () => beps.SpillAndCommitPlanAsync(capturedPlan, isFinalWatermarkFlush, _allocator!, ct).AsTask(),
+                        CancellationToken.None,
+                        TaskCreationOptions.None,
+                        _scheduler).Unwrap();
+                    planHandedOff = true;
+                    (_pendingSpillTasks ??= new List<Task>(2)).Add(spillTask);
+                    bool spillCompleted = false;
+                    try
+                    {
+                        while (!spillTask.IsCompleted)
+                        {
+                            await ThrowIfAnyDrainerFaulted();
+                            bool yieldedAny = false;
+                            while (TryTakeAvailableOutput(out var ready))
+                            {
+                                yieldedAny = true;
+                                _onChannelOutputYielded?.Invoke(ready!.Data.Weights.Count);
+                                try
+                                {
+                                    yield return ready!;
+                                }
+                                finally
+                                {
+                                    ready!.Return();
+                                }
+                            }
+                            if (spillTask.IsCompleted)
+                            {
+                                break;
+                            }
+                            if (!yieldedAny)
+                            {
+                                await WaitAnyDrainChannelOrTask(spillTask, invokeWaitHook: false);
+                            }
+                        }
+                        spillCanceled = await spillTask;
+                        spillCompleted = true;
+                    }
+                    finally
+                    {
+                        if (spillCompleted)
+                        {
+                            _pendingSpillTasks?.Remove(spillTask);
+                        }
+                        else
+                        {
+                            _aborted = true;
+                            _abandonCts?.Cancel();
+                            _ = spillTask.ContinueWith(static t => _ = t.Exception, TaskScheduler.Default);
+                        }
+                    }
+                }
+                else
+                {
+                    planHandedOff = true;
+                    spillCanceled = await beps.SpillAndCommitPlanAsync(plan, isFinalWatermarkFlush, _allocator!, ct);
+                }
+                if (spillCanceled != 0)
+                {
+                    Interlocked.Add(ref _deferredRows, -spillCanceled);
+                }
+                flushCommitted = true;
+            }
+            finally
+            {
+                if (!planHandedOff)
+                {
+                    beps.DisposePlan(ref plan);
+                }
+                if (!flushCommitted)
+                {
+                    _aborted = true;
+                }
+            }
+
+            if (!staged.IsDraining && beps.HasDrainableWork)
+            {
+                StartBEpsilonDrain(targetId, beps, countSwap: true);
+            }
+            else if (!isFinalWatermarkFlush)
+            {
+                _stagedSwaps ??= _metrics!.CreateCounter<long>("staged_swaps");
+                _stagedSwaps.Add(1);
+                Interlocked.Increment(ref _stagedSwapsCount);
             }
         }
 
@@ -847,6 +1108,7 @@ namespace FlowtideDotNet.Core.Operators
                 var task = _staged[i].DrainTask;
                 if (task != null && (task.IsFaulted || task.IsCanceled))
                 {
+                    _aborted = true;
                     _abandonCts?.Cancel();
                     return task;
                 }
@@ -873,7 +1135,7 @@ namespace FlowtideDotNet.Core.Operators
             return false;
         }
 
-        private Task WaitAnyDrainChannelOrTask(Task primary, int excludeInput = -1)
+        private Task WaitAnyDrainChannelOrTask(Task primary, int excludeInput = -1, bool invokeWaitHook = true)
         {
             _drainWaits.Clear();
             for (int i = 0; i < _staged.Length; i++)
@@ -950,7 +1212,10 @@ namespace FlowtideDotNet.Core.Operators
                 ? Task.WhenAny(_drainWaits[0], _drainWaits[1])
                 : Task.WhenAny(_drainWaits);
             _drainWaits.Clear();
-            (WaitDrainChannelHookForTests ?? _defaults.WaitDrainChannelHookForTests)?.Invoke();
+            if (invokeWaitHook)
+            {
+                (WaitDrainChannelHookForTests ?? _defaults.WaitDrainChannelHookForTests)?.Invoke();
+            }
             return wait;
         }
 
@@ -1126,18 +1391,12 @@ namespace FlowtideDotNet.Core.Operators
             }
         }
 
-        private void StartStagedDrain(int targetId)
+        private void StartBEpsilonDrain(int targetId, BEpsilonTreeStage beps, bool countSwap)
         {
             var staged = _staged[targetId];
-            if (!staged.HasActiveData)
-            {
-                return;
-            }
             var l1Lock = _l1Lock ?? throw new InvalidOperationException("StagedTreeCoordinator used before InitializeOrRestore.");
             var abandonCts = _abandonCts ?? throw new InvalidOperationException("StagedTreeCoordinator used before InitializeOrRestore.");
             var abandonToken = abandonCts.Token;
-            long previousBytes = staged.ActiveBytes;
-            var (draining, stagedRows) = staged.SwapForDrain();
             CancellationTokenSource? drainCts = null;
             Channel<StreamEventBatch> channel;
             Task drainTask;
@@ -1151,7 +1410,7 @@ namespace FlowtideDotNet.Core.Operators
                     FullMode = BoundedChannelFullMode.Wait
                 });
                 drainTask = Task.Factory.StartNew(
-                    () => DrainStagedTreeAsync(targetId, draining, stagedRows, channel.Writer, l1Lock, drainCts.Token, abandonToken),
+                    () => DrainBEpsilonAsync(targetId, beps, channel.Writer, l1Lock, drainCts.Token, abandonToken),
                     CancellationToken.None,
                     TaskCreationOptions.None,
                     _scheduler).Unwrap();
@@ -1159,120 +1418,147 @@ namespace FlowtideDotNet.Core.Operators
             catch
             {
                 drainCts?.Dispose();
-                staged.RevertSwap(previousBytes);
                 throw;
             }
             staged.DrainCts = drainCts;
             staged.DrainChannel = channel;
             staged.DrainTask = drainTask;
             _drainingCount++;
-            _stagedSwaps ??= _metrics!.CreateCounter<long>("staged_swaps");
-            _stagedSwaps.Add(1);
-            Interlocked.Increment(ref _stagedSwapsCount);
+            if (countSwap)
+            {
+                _stagedSwaps ??= _metrics!.CreateCounter<long>("staged_swaps");
+                _stagedSwaps.Add(1);
+                Interlocked.Increment(ref _stagedSwapsCount);
+            }
         }
 
-        private async Task DrainStagedTreeAsync(int targetId, MultiJoinTreeWriter draining, long stagedRows, ChannelWriter<StreamEventBatch> output, SemaphoreSlim l1Lock, CancellationToken ct, CancellationToken abandonToken)
+        private async Task DrainBEpsilonAsync(
+            int targetId,
+            BEpsilonTreeStage beps,
+            ChannelWriter<StreamEventBatch> output,
+            SemaphoreSlim l1Lock,
+            CancellationToken ct,
+            CancellationToken abandonToken)
         {
-            long drainedRows = 0;
-            bool reconciled = false;
             Exception? completionError = null;
+            Channel<BEpsilonChunkResult>? chunkChannel = null;
+            CancellationTokenSource? producerCts = null;
+            Task? producerTask = null;
+            bool holdingLock = false;
             try
             {
-                using (var iter = draining.Tree.CreateIterator())
+                chunkChannel = BEpsilonTreeStage.CreateContinuousChunkChannel();
+                producerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                producerTask = Task.Factory.StartNew(
+                    () => beps.RunContinuousElevatorProducerAsync(chunkChannel.Writer, _allocator!, producerCts.Token),
+                    CancellationToken.None,
+                    TaskCreationOptions.None,
+                    _scheduler).Unwrap();
+                try
                 {
-                    await iter.SeekFirst();
-                    await using var enumerator = iter.GetAsyncEnumerator(ct);
-                    int columnCount = _staged[targetId].ColumnCount;
-                    int drainPages = EffectiveDrainPages;
-                    bool alignToKeyOrder = _alignChunksToKeyOrder[targetId];
-                    var keyOrder = _staged[targetId].KeyOrder;
-                    var keyAlignedCursor = alignToKeyOrder ? new StagedTree.KeyAlignedCursor() : null;
-                    bool holdingLock = false;
-
-                    try
+                    await foreach (var item in chunkChannel.Reader.ReadAllAsync(ct))
                     {
-                        while (true)
+                        if (item.CanceledRows != 0)
                         {
-                            ct.ThrowIfCancellationRequested();
-                            var chunk = alignToKeyOrder
-                                ? await StagedTree.ReadKeyAlignedSortedChunk(enumerator, keyOrder, columnCount, drainPages, _allocator!, keyAlignedCursor!, ct)
-                                : await StagedTree.ReadSortedChunk(enumerator, columnCount, drainPages, _allocator!);
-                            if (chunk == null)
+                            Interlocked.Add(ref _deferredRows, -item.CanceledRows);
+                        }
+                        var chunk = item.Chunk;
+                        if (chunk == null)
+                        {
+                            if (item.ReleaseBytes > 0)
                             {
-                                break;
+                                beps.ReleaseInFlightBytes(item.ReleaseBytes);
                             }
-                            bool lastGroupContinues = alignToKeyOrder && keyAlignedCursor!.LastGroupContinues;
-                            var writer = new StagedDrainWriter(output, this, ct, lastGroupContinues);
+                            if (holdingLock && !item.LastGroupContinues)
+                            {
+                                holdingLock = false;
+                                l1Lock.Release();
+                            }
+                            continue;
+                        }
+
+                        bool lastGroupContinues = item.LastGroupContinues;
+                        var writer = new StagedDrainWriter(output, this, ct, lastGroupContinues);
+                        try
+                        {
+                            if (!holdingLock)
+                            {
+                                await l1Lock.WaitAsync(ct);
+                                holdingLock = true;
+                            }
+                            bool chunkCompleted = false;
                             try
                             {
-                                if (!holdingLock)
-                                {
-                                    await l1Lock.WaitAsync(ct);
-                                    holdingLock = true;
-                                }
-                                bool chunkCompleted = false;
-                                try
-                                {
-                                    StagedDrainChunkHookForTests?.Invoke(targetId);
-                                    await _processChunk(targetId, chunk, writer);
-                                    chunkCompleted = true;
-                                }
-                                finally
-                                {
-                                    if (!chunkCompleted)
-                                    {
-                                        _abandonLookups?.Invoke();
-                                    }
-                                }
-                                drainedRows += chunk.Count;
-                                Interlocked.Add(ref _deferredRows, -chunk.Count);
+                                StagedDrainChunkHookForTests?.Invoke(targetId);
+                                await _processChunk(targetId, chunk, writer);
+                                chunkCompleted = true;
                             }
                             finally
                             {
-                                chunk.Return();
-                                // Defense-in-depth safety net: keep l1Lock held while a split hot group continues into the
-                                // next chunk so even test-override paths toggling staging mid-drain cannot interleave a
-                                // foreground batch against transient weight-0 state.
-                                if (!lastGroupContinues && holdingLock)
+                                if (!chunkCompleted)
                                 {
-                                    holdingLock = false;
-                                    l1Lock.Release();
+                                    _abandonLookups?.Invoke();
                                 }
+                            }
+                            Interlocked.Add(ref _deferredRows, -chunk.Count);
+                        }
+                        finally
+                        {
+                            chunk.Return();
+                            if (!lastGroupContinues && holdingLock)
+                            {
+                                holdingLock = false;
+                                l1Lock.Release();
                             }
                         }
                     }
-                    finally
+                }
+                finally
+                {
+                    if (holdingLock)
                     {
-                        if (holdingLock)
-                        {
-                            holdingLock = false;
-                            l1Lock.Release();
-                        }
+                        holdingLock = false;
+                        l1Lock.Release();
                     }
                 }
-
-                long canceled = stagedRows - drainedRows;
-                if (canceled != 0)
-                {
-                    Interlocked.Add(ref _deferredRows, -canceled);
-                }
-                reconciled = true;
-                await _staged[targetId].ClearDraining();
+                await producerTask;
             }
             catch (OperationCanceledException ex) when (ct.IsCancellationRequested && !abandonToken.IsCancellationRequested)
             {
                 completionError = ex;
-                if (!reconciled)
+                producerCts?.Cancel();
+                if (chunkChannel != null)
                 {
-                    long remaining = stagedRows - drainedRows;
-                    if (remaining != 0)
+                    while (chunkChannel.Reader.TryRead(out var leftover))
                     {
-                        Interlocked.Add(ref _deferredRows, -remaining);
+                        leftover.Chunk?.Return();
                     }
+                }
+                if (producerTask != null)
+                {
+                    try
+                    {
+                        await producerTask;
+                    }
+                    catch
+                    {
+                    }
+                }
+                if (chunkChannel != null)
+                {
+                    while (chunkChannel.Reader.TryRead(out var leftover))
+                    {
+                        leftover.Chunk?.Return();
+                    }
+                }
+                long remaining = beps.TotalStagedRows;
+                if (remaining != 0)
+                {
+                    Interlocked.Add(ref _deferredRows, -remaining);
                 }
                 try
                 {
-                    await _staged[targetId].ClearDraining();
+                    await beps.ClearOnAbortAsync();
                 }
                 catch (Exception clearEx)
                 {
@@ -1284,10 +1570,38 @@ namespace FlowtideDotNet.Core.Operators
             catch (Exception ex)
             {
                 completionError = ex;
+                producerCts?.Cancel();
+                if (chunkChannel != null)
+                {
+                    while (chunkChannel.Reader.TryRead(out var leftover))
+                    {
+                        leftover.Chunk?.Return();
+                    }
+                }
+                if (producerTask != null)
+                {
+                    try
+                    {
+                        await producerTask;
+                    }
+                    catch
+                    {
+                    }
+                }
+                if (chunkChannel != null)
+                {
+                    while (chunkChannel.Reader.TryRead(out var leftover))
+                    {
+                        leftover.Chunk?.Return();
+                    }
+                }
                 throw;
             }
             finally
             {
+                producerCts?.Cancel();
+                producerCts?.Dispose();
+                beps.ClearInFlightBytes();
                 output.TryComplete(completionError);
             }
         }
@@ -1375,6 +1689,27 @@ namespace FlowtideDotNet.Core.Operators
                         drainCts?.Cancel();
                         await DrainAndClearChannel(channel, pendingWait);
                         await task.ContinueWith(static x => _ = x.Exception, TaskScheduler.Default);
+                        if (_pendingSpillTasks != null && _pendingSpillTasks.Count > 0)
+                        {
+                            var spills = _pendingSpillTasks.ToArray();
+                            _pendingSpillTasks.Clear();
+                            for (int s = 0; s < spills.Length; s++)
+                            {
+                                await spills[s].ContinueWith(static x => _ = x.Exception, TaskScheduler.Default);
+                            }
+                        }
+                        var abortedBeps = _bEpsilon[targetId];
+                        if (abortedBeps != null)
+                        {
+                            long remaining = abortedBeps.TotalStagedRows;
+                            if (remaining != 0)
+                            {
+                                Interlocked.Add(ref _deferredRows, -remaining);
+                            }
+                            await abortedBeps.DisposeAsync();
+                            _bEpsilon[targetId] = null;
+                            staged.BEpsilon = null;
+                        }
                         if (handedOut && task.IsFaulted)
                         {
                             _abandonCts?.Cancel();
@@ -1402,16 +1737,49 @@ namespace FlowtideDotNet.Core.Operators
         private async IAsyncEnumerable<StreamEventBatch> FlushStaged(int targetId)
         {
             var staged = _staged[targetId];
+            var beps = _bEpsilon[targetId];
+            if (beps != null && (beps.HasData || staged.IsDraining))
+            {
+                var ct = _abandonCts!.Token;
+
+                if (beps.LiveRawBytes > 0)
+                {
+                    await foreach (var part in FlushBEpsilonRootAsync(targetId, beps, isFinalWatermarkFlush: true, ct))
+                    {
+                        yield return part;
+                    }
+                }
+                else
+                {
+                    beps.MarkDrainingToWatermark();
+                    if (!staged.IsDraining && beps.HasDrainableWork)
+                    {
+                        StartBEpsilonDrain(targetId, beps, countSwap: true);
+                    }
+                }
+
+                if (staged.IsDraining)
+                {
+                    await foreach (var part in FinishStagedDrain(targetId))
+                    {
+                        yield return part;
+                    }
+                }
+
+                long rem = beps.TotalStagedRows;
+                if (rem != 0 || beps.HasData)
+                {
+                    _aborted = true;
+                    if (rem != 0)
+                    {
+                        Interlocked.Add(ref _deferredRows, -rem);
+                    }
+                }
+                beps.ResetForNextWatermark();
+            }
+
             if (staged.IsDraining)
             {
-                await foreach (var part in FinishStagedDrain(targetId))
-                {
-                    yield return part;
-                }
-            }
-            if (staged.HasActiveData)
-            {
-                StartStagedDrain(targetId);
                 await foreach (var part in FinishStagedDrain(targetId))
                 {
                     yield return part;
@@ -1424,6 +1792,15 @@ namespace FlowtideDotNet.Core.Operators
             _abandonCts?.Cancel();
             _drainWaits.Clear();
             List<Task>? pending = null;
+            if (_pendingSpillTasks != null && _pendingSpillTasks.Count > 0)
+            {
+                pending ??= new List<Task>();
+                for (int s = 0; s < _pendingSpillTasks.Count; s++)
+                {
+                    pending.Add(_pendingSpillTasks[s].ContinueWith(static x => _ = x.Exception, TaskScheduler.Default));
+                }
+                _pendingSpillTasks.Clear();
+            }
             List<CancellationTokenSource>? drainCtsList = null;
             for (int i = 0; i < _staged.Length; i++)
             {
@@ -1465,34 +1842,59 @@ namespace FlowtideDotNet.Core.Operators
                     cts.Dispose();
                 }
             }
+            Exception? firstDisposeError = null;
             for (int i = 0; i < _staged.Length; i++)
             {
+                if (_bEpsilon[i] != null)
+                {
+                    var bepsToDispose = _bEpsilon[i]!;
+                    _bEpsilon[i] = null;
+                    _staged[i].BEpsilon = null;
+                    try
+                    {
+                        await bepsToDispose.DisposeAsync();
+                    }
+                    catch (Exception ex)
+                    {
+                        firstDisposeError ??= ex;
+                    }
+                }
                 // Do not call Tree.Clear() on stale previous-client trees; fresh EnsureTrees clears new clients
                 _staged[i].ResetInMemory();
             }
             _stagedActiveCount = 0;
             _hasStagedData = false;
+            if (firstDisposeError != null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(firstDisposeError);
+            }
         }
 
         public async ValueTask DisposeAsync()
         {
-            await AbandonStagedDrainsAsync();
-            _abandonCts?.Dispose();
-            _abandonCts = null;
-            _abandonLookups?.Invoke();
-            for (int i = 0; i < _defers.Length; i++)
+            try
             {
-                _defers[i].ReturnPending();
-                _defers[i].ExitBuffering();
+                await AbandonStagedDrainsAsync();
             }
-            Array.Clear(_countedDeferRows);
-            if (_pendingIterations != null)
+            finally
             {
-                Array.Clear(_pendingIterations);
+                _abandonCts?.Dispose();
+                _abandonCts = null;
+                _abandonLookups?.Invoke();
+                for (int i = 0; i < _defers.Length; i++)
+                {
+                    _defers[i].ReturnPending();
+                    _defers[i].ExitBuffering();
+                }
+                Array.Clear(_countedDeferRows);
+                if (_pendingIterations != null)
+                {
+                    Array.Clear(_pendingIterations);
+                }
+                Volatile.Write(ref _deferredRows, 0);
+                _l1Lock?.Dispose();
+                _l1Lock = null;
             }
-            Volatile.Write(ref _deferredRows, 0);
-            _l1Lock?.Dispose();
-            _l1Lock = null;
         }
     }
 }
