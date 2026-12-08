@@ -6292,6 +6292,23 @@ references:
   fullName.vb: FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex(Of T).BeforeSaveCheckpoint
   nameWithType: MultipleInputRoundVertex<T>.BeforeSaveCheckpoint
   nameWithType.vb: MultipleInputRoundVertex(Of T).BeforeSaveCheckpoint
+- uid: FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex`1.CancellationToken
+  name: CancellationToken
+  href: api/FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex-1.html#FlowtideDotNet_Base_Vertices_MultipleInputRoundVertex_1_CancellationToken
+  commentId: P:FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex`1.CancellationToken
+  fullName: FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex<T>.CancellationToken
+  fullName.vb: FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex(Of T).CancellationToken
+  nameWithType: MultipleInputRoundVertex<T>.CancellationToken
+  nameWithType.vb: MultipleInputRoundVertex(Of T).CancellationToken
+- uid: FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex`1.CancellationToken*
+  name: CancellationToken
+  href: api/FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex-1.html#FlowtideDotNet_Base_Vertices_MultipleInputRoundVertex_1_CancellationToken_
+  commentId: Overload:FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex`1.CancellationToken
+  isSpec: "True"
+  fullName: FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex<T>.CancellationToken
+  fullName.vb: FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex(Of T).CancellationToken
+  nameWithType: MultipleInputRoundVertex<T>.CancellationToken
+  nameWithType.vb: MultipleInputRoundVertex(Of T).CancellationToken
 - uid: FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex`1.Compact
   name: Compact()
   href: api/FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex-1.html#FlowtideDotNet_Base_Vertices_MultipleInputRoundVertex_1_Compact
@@ -7138,6 +7155,23 @@ references:
   fullName.vb: FlowtideDotNet.Base.Vertices.MultipleInputVertex(Of T).BeforeSaveCheckpoint
   nameWithType: MultipleInputVertex<T>.BeforeSaveCheckpoint
   nameWithType.vb: MultipleInputVertex(Of T).BeforeSaveCheckpoint
+- uid: FlowtideDotNet.Base.Vertices.MultipleInputVertex`1.CancellationToken
+  name: CancellationToken
+  href: api/FlowtideDotNet.Base.Vertices.MultipleInputVertex-1.html#FlowtideDotNet_Base_Vertices_MultipleInputVertex_1_CancellationToken
+  commentId: P:FlowtideDotNet.Base.Vertices.MultipleInputVertex`1.CancellationToken
+  fullName: FlowtideDotNet.Base.Vertices.MultipleInputVertex<T>.CancellationToken
+  fullName.vb: FlowtideDotNet.Base.Vertices.MultipleInputVertex(Of T).CancellationToken
+  nameWithType: MultipleInputVertex<T>.CancellationToken
+  nameWithType.vb: MultipleInputVertex(Of T).CancellationToken
+- uid: FlowtideDotNet.Base.Vertices.MultipleInputVertex`1.CancellationToken*
+  name: CancellationToken
+  href: api/FlowtideDotNet.Base.Vertices.MultipleInputVertex-1.html#FlowtideDotNet_Base_Vertices_MultipleInputVertex_1_CancellationToken_
+  commentId: Overload:FlowtideDotNet.Base.Vertices.MultipleInputVertex`1.CancellationToken
+  isSpec: "True"
+  fullName: FlowtideDotNet.Base.Vertices.MultipleInputVertex<T>.CancellationToken
+  fullName.vb: FlowtideDotNet.Base.Vertices.MultipleInputVertex(Of T).CancellationToken
+  nameWithType: MultipleInputVertex<T>.CancellationToken
+  nameWithType.vb: MultipleInputVertex(Of T).CancellationToken
 - uid: FlowtideDotNet.Base.Vertices.MultipleInputVertex`1.Compact
   name: Compact()
   href: api/FlowtideDotNet.Base.Vertices.MultipleInputVertex-1.html#FlowtideDotNet_Base_Vertices_MultipleInputVertex_1_Compact
