@@ -11,10 +11,167 @@
 // limitations under the License.
 
 using FlowtideDotNet.Core.ColumnStore;
+using FlowtideDotNet.Core.ColumnStore.Comparers;
+using FlowtideDotNet.Core.ColumnStore.DataValues;
 using FlowtideDotNet.Storage.DataStructures;
 
 namespace FlowtideDotNet.Core.Operators
 {
+    /// <summary>
+    /// Extracts owned key bounds from sorted pages and tests sorted probe rows against [MinKey, MaxKey] without per-row allocations.
+    /// </summary>
+    internal static class BEpsilonKeyBounds
+    {
+        public static bool IsComparableScalarType(ArrowTypeId type)
+        {
+            switch (type)
+            {
+                case ArrowTypeId.Null:
+                case ArrowTypeId.Int64:
+                case ArrowTypeId.Double:
+                case ArrowTypeId.Boolean:
+                case ArrowTypeId.Decimal128:
+                case ArrowTypeId.Timestamp:
+                case ArrowTypeId.String:
+                case ArrowTypeId.Binary:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+        public static IDataValue[]? ExtractOwnedKey(EventBatchData data, int row, int[] keyCols, DataValueContainer scratch)
+        {
+            if (keyCols.Length <= 0)
+            {
+                return null;
+            }
+            var result = new IDataValue[keyCols.Length];
+            for (int c = 0; c < keyCols.Length; c++)
+            {
+                int colIdx = keyCols[c];
+                if ((uint)colIdx >= (uint)data.Columns.Count)
+                {
+                    return null;
+                }
+                data.Columns[colIdx].GetValueAt(row, scratch, default);
+                if (!TryCopyOwned(scratch, out var owned))
+                {
+                    return null;
+                }
+                result[c] = owned;
+            }
+            return result;
+        }
+
+        public static bool TryCopyOwned(DataValueContainer v, out IDataValue owned)
+        {
+            switch (v.Type)
+            {
+                case ArrowTypeId.Null:
+                    owned = NullValue.Instance;
+                    return true;
+                case ArrowTypeId.Int64:
+                    owned = new Int64Value(v.AsLong);
+                    return true;
+                case ArrowTypeId.Double:
+                    owned = new DoubleValue(v.AsDouble);
+                    return true;
+                case ArrowTypeId.Boolean:
+                    owned = new BoolValue(v.AsBool);
+                    return true;
+                case ArrowTypeId.Decimal128:
+                    owned = new DecimalValue(v.AsDecimal);
+                    return true;
+                case ArrowTypeId.Timestamp:
+                    owned = v.AsTimestamp;
+                    return true;
+                case ArrowTypeId.String:
+                    owned = new StringValue(v.AsString.Span.ToArray());
+                    return true;
+                case ArrowTypeId.Binary:
+                    owned = new BinaryValue(v.AsBinary.ToArray());
+                    return true;
+                default:
+                    owned = NullValue.Instance;
+                    return false;
+            }
+        }
+
+        public static int CompareKeys(IDataValue[] a, IDataValue[] b)
+        {
+            int len = Math.Min(a.Length, b.Length);
+            for (int i = 0; i < len; i++)
+            {
+                int cmp = DataValueComparer.CompareTo(a[i], b[i]);
+                if (cmp != 0)
+                {
+                    return cmp;
+                }
+            }
+            return a.Length.CompareTo(b.Length);
+        }
+
+        /// <summary>
+        /// Compares only the shared prefix so a shorter probe key (e.g. [k1]) matches any longer bucket bound ([k1, k2]).
+        /// </summary>
+        public static int CompareKeyPrefix(IDataValue[] a, IDataValue[] b)
+        {
+            int len = Math.Min(a.Length, b.Length);
+            for (int i = 0; i < len; i++)
+            {
+                int cmp = DataValueComparer.CompareTo(a[i], b[i]);
+                if (cmp != 0)
+                {
+                    return cmp;
+                }
+            }
+            return 0;
+        }
+
+        public static int CompareBatchRowToKeyPrefix(EventBatchData batch, int row, int[] keyCols, IDataValue[] boundKey, DataValueContainer scratch)
+        {
+            int len = Math.Min(keyCols.Length, boundKey.Length);
+            for (int i = 0; i < len; i++)
+            {
+                batch.Columns[keyCols[i]].GetValueAt(row, scratch, default);
+                int cmp = DataValueComparer.CompareTo(scratch, boundKey[i]);
+                if (cmp != 0)
+                {
+                    return cmp;
+                }
+            }
+            return 0;
+        }
+
+        public static bool AnySortedProbeRowOverlaps(
+            EventBatchData probeBatch,
+            int[] probeKeyCols,
+            ReadOnlySpan<int> sortedDistinctRows,
+            IDataValue[] minKey,
+            IDataValue[] maxKey,
+            DataValueContainer scratch)
+        {
+            int lo = 0;
+            int hi = sortedDistinctRows.Length - 1;
+            int firstGe = sortedDistinctRows.Length;
+            while (lo <= hi)
+            {
+                int mid = lo + ((hi - lo) >> 1);
+                if (CompareBatchRowToKeyPrefix(probeBatch, sortedDistinctRows[mid], probeKeyCols, minKey, scratch) >= 0)
+                {
+                    firstGe = mid;
+                    hi = mid - 1;
+                }
+                else
+                {
+                    lo = mid + 1;
+                }
+            }
+            return firstGe < sortedDistinctRows.Length
+                && CompareBatchRowToKeyPrefix(probeBatch, sortedDistinctRows[firstGe], probeKeyCols, maxKey, scratch) <= 0;
+        }
+    }
+
     /// <summary>
     /// Diagnostic counters for B-epsilon Tier-3 staging.
     /// </summary>
@@ -60,17 +217,41 @@ namespace FlowtideDotNet.Core.Operators
         }
     }
 
-    internal sealed class BEpsilonWorkItem
+    internal class BEpsilonWorkItem
     {
         public readonly List<BEpsilonBufferPageRef> Pages;
         public readonly long RowCount;
         public readonly long ByteSize;
 
-        public BEpsilonWorkItem(List<BEpsilonBufferPageRef> pages, long rowCount, long byteSize = 0)
+        public BEpsilonWorkItem(
+            List<BEpsilonBufferPageRef> pages,
+            long rowCount,
+            long byteSize = 0)
         {
             Pages = pages;
             RowCount = rowCount;
             ByteSize = byteSize;
+        }
+    }
+
+    internal sealed class BEpsilonBoundedWorkItem : BEpsilonWorkItem
+    {
+        public readonly IDataValue[]? MinKey;
+        public readonly IDataValue[]? MaxKey;
+        public readonly bool HasUnboundedKeys;
+
+        public BEpsilonBoundedWorkItem(
+            List<BEpsilonBufferPageRef> pages,
+            long rowCount,
+            long byteSize,
+            IDataValue[]? minKey,
+            IDataValue[]? maxKey,
+            bool hasUnboundedKeys)
+            : base(pages, rowCount, byteSize)
+        {
+            MinKey = minKey;
+            MaxKey = maxKey;
+            HasUnboundedKeys = hasUnboundedKeys;
         }
     }
 
@@ -148,6 +329,33 @@ namespace FlowtideDotNet.Core.Operators
         public long MemRows;
         public long TotalRows;
         public int PendingSpillCount;
+        public IDataValue[]? MinKey;
+        public IDataValue[]? MaxKey;
+        public bool HasUnboundedKeys;
+
+        public void MergeKeyRange(IDataValue[]? minKey, IDataValue[]? maxKey, bool unbounded)
+        {
+            if (unbounded || minKey == null || maxKey == null)
+            {
+                HasUnboundedKeys = true;
+                return;
+            }
+            if (MinKey == null || BEpsilonKeyBounds.CompareKeys(minKey, MinKey) < 0)
+            {
+                MinKey = minKey;
+            }
+            if (MaxKey == null || BEpsilonKeyBounds.CompareKeys(maxKey, MaxKey) > 0)
+            {
+                MaxKey = maxKey;
+            }
+        }
+
+        public void ClearKeyRange()
+        {
+            MinKey = null;
+            MaxKey = null;
+            HasUnboundedKeys = false;
+        }
     }
 
     internal readonly struct BEpsilonSpillWorkItem
@@ -170,8 +378,8 @@ namespace FlowtideDotNet.Core.Operators
     {
         public readonly EventBatchWeighted? Chunk;
         public readonly long CanceledRows;
-        public readonly bool LastGroupContinues;
         public readonly long ReleaseBytes;
+        public readonly bool LastGroupContinues;
 
         public BEpsilonChunkResult(EventBatchWeighted? chunk, long canceledRows, bool lastGroupContinues, long releaseBytes = 0)
         {

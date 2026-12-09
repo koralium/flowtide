@@ -136,6 +136,24 @@ namespace FlowtideDotNet.Core.Tests
             }
         }
 
+        // Restores the state manager to the last saved checkpoint (rolling back uncommitted pages)
+        public async Task RestoreStateManager()
+        {
+            if (_stateManager != null)
+            {
+                await _stateManager.InitializeAsync();
+            }
+        }
+
+        protected IStateManagerClient GetStateClient(string name = "1")
+        {
+            if (_stateManager == null)
+            {
+                throw new InvalidOperationException("State manager is not initialized");
+            }
+            return _stateManager.GetOrCreateClient(name);
+        }
+
         public void ClearCache()
         {
             if (_stateManager != null)

@@ -2671,6 +2671,108 @@ namespace FlowtideDotNet.Core.Operators
             return pagesWritten;
         }
 
+        /// <summary>
+        /// Drains all cursors directly into byte-bounded sorted temp FileCache buffer pages, reporting actual bytes written
+        /// and optionally extracting owned [minKey, maxKey] bounds over the leading <paramref name="keyBoundPrefixLength"/> columns.
+        /// </summary>
+        public int WriteSortedDiskPages(
+            MultiJoinTreeWriter store,
+            byte storeIdx,
+            int maxRowsPerPage,
+            int targetPageBytes,
+            List<BEpsilonBufferPageRef> outPages,
+            out long totalCanceled,
+            out long totalActualBytes,
+            int keyBoundPrefixLength,
+            out IDataValue[]? minKey,
+            out IDataValue[]? maxKey,
+            CancellationToken ct = default)
+        {
+            int pagesWritten = 0;
+            totalCanceled = 0;
+            totalActualBytes = 0;
+            minKey = null;
+            maxKey = null;
+            bool boundsInvalid = false;
+            int[]? boundCols = null;
+            DataValueContainer? boundScratch = null;
+            if (keyBoundPrefixLength > 0 && keyBoundPrefixLength <= 1 + _remainingCols.Length)
+            {
+                boundCols = new int[keyBoundPrefixLength];
+                boundCols[0] = _keyCol0;
+                for (int k = 1; k < keyBoundPrefixLength; k++)
+                {
+                    boundCols[k] = _remainingCols[k - 1];
+                }
+                boundScratch = new DataValueContainer();
+            }
+            int target = Math.Max(1, maxRowsPerPage);
+
+            while (GetTreeRoot() >= 0)
+            {
+                ct.ThrowIfCancellationRequested();
+                PullPickedRows(target, alignChunksToKeyOrder: false, alignKeyOrder: null, out int pickCount, out long canceled, out _, targetPageBytes);
+                totalCanceled += canceled;
+                if (pickCount == 0)
+                {
+                    break;
+                }
+
+                var cols = new IColumn[_columnCount];
+                FlowtideMemory wMem = default;
+                bool wMemOwned = false;
+                bool transferredToStore = false;
+                try
+                {
+                    wMem = _allocator.AllocateMemory(pickCount * sizeof(int));
+                    wMemOwned = true;
+                    GatherAndCopyPicked(_pageBatches, pickCount, cols, MemoryMarshal.Cast<byte, int>(wMem.Span));
+                    var batchData = new EventBatchData(cols);
+                    if (boundCols != null && !boundsInvalid)
+                    {
+                        if (pagesWritten == 0)
+                        {
+                            minKey = BEpsilonKeyBounds.ExtractOwnedKey(batchData, 0, boundCols, boundScratch!);
+                            if (minKey == null)
+                            {
+                                boundsInvalid = true;
+                            }
+                        }
+                        if (!boundsInvalid)
+                        {
+                            maxKey = BEpsilonKeyBounds.ExtractOwnedKey(batchData, pickCount - 1, boundCols, boundScratch!);
+                            if (maxKey == null)
+                            {
+                                minKey = null;
+                                boundsInvalid = true;
+                            }
+                        }
+                    }
+                    var keyContainer = new ColumnKeyStorageContainer(_columnCount, batchData, pickCount);
+                    var valContainer = new MultiJoinWeightContainer(wMem, pickCount, _allocator);
+                    wMemOwned = false;
+                    transferredToStore = true;
+                    long pageBytes = Math.Max(16L, (long)keyContainer.GetByteSize() + (long)pickCount * sizeof(int));
+
+                    long pageId = store.Staging.StoreBufferPageDirect(keyContainer, valContainer);
+                    outPages.Add(new BEpsilonBufferPageRef(pageId, storeIdx));
+                    totalActualBytes += pageBytes;
+                    pagesWritten++;
+                }
+                catch
+                {
+                    if (!transferredToStore)
+                    {
+                        for (int c = 0; c < _columnCount; c++) cols[c]?.Dispose();
+                        if (wMemOwned) _allocator.Free(ref wMem);
+                    }
+                    throw;
+                }
+            }
+
+            return pagesWritten;
+        }
+
         public void Dispose()
         {
             if (_disposed)
