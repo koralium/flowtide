@@ -548,7 +548,6 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             if (cols == null || weights == null)
             {
                 bool createdCols = cols == null;
-                bool createdWeights = weights == null;
                 cols ??= new Column[layout.Length];
                 try
                 {
@@ -569,10 +568,6 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                         {
                             cols[c]?.Dispose();
                         }
-                    }
-                    if (createdWeights)
-                    {
-                        weights?.Dispose();
                     }
                     RecordFault(ex);
                     throw;
