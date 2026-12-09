@@ -10,6 +10,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using FlowtideDotNet.Core.ColumnStore;
+using FlowtideDotNet.Core.ColumnStore.DataValues;
 using FlowtideDotNet.Core.Operators.Join.MultiJoin;
 
 namespace FlowtideDotNet.Core.Operators
@@ -23,18 +25,21 @@ namespace FlowtideDotNet.Core.Operators
     /// </summary>
     internal sealed class BEpsilonSiblingBuckets
     {
-        private const long MaxGroupFlushBytes = 12L * 1024 * 1024;
+        private const long DefaultMaxGroupFlushBytes = 12L * 1024 * 1024;
         private const long DefaultMaxTotalBufferedBytes = 6144L * 1024 * 1024;
 
         private readonly long _l1FlushBytes;
+        private readonly long _maxGroupFlushBytes;
         private readonly long _globalMaxBufferedBytes;
         private readonly int _bufferPageTargetBytes;
+        private readonly bool _trackKeyBounds;
 
         private readonly object _bufLock = new();
         private readonly Dictionary<long, BEpsilonBucket> _buckets = new();
         private readonly Dictionary<long, BEpsilonBucket> _childToGroup = new();
         private readonly List<long> _orderedGroupIds = new();
         private readonly Queue<BEpsilonWorkItem> _directQueue = new();
+        private List<BEpsilonWorkItem>? _inFlightItems;
 
         private long _nextGroupId = 1;
         private long _totalBufferedBytes;
@@ -44,17 +49,34 @@ namespace FlowtideDotNet.Core.Operators
         private bool _drainingToWatermark;
         private TaskCompletionSource<bool>? _drainWakeTcs;
         private TaskCompletionSource<bool>? _spaceWakeTcs;
+        private TaskCompletionSource<bool>? _inFlightDoneTcs;
+        private Queue<BEpsilonWorkItem>? _pendingCompletedItems;
 
-        public BEpsilonSiblingBuckets(long l1FlushBytes, long globalMaxBufferedBytes, int bufferPageTargetBytes)
+        public BEpsilonSiblingBuckets(long l1FlushBytes, long globalMaxBufferedBytes, int bufferPageTargetBytes, bool trackKeyBounds = false, long maxGroupFlushBytes = 0)
         {
             _l1FlushBytes = Math.Max(1, l1FlushBytes);
+            _maxGroupFlushBytes = maxGroupFlushBytes > 0 ? Math.Max(_l1FlushBytes, maxGroupFlushBytes) : Math.Max(_l1FlushBytes, DefaultMaxGroupFlushBytes);
             _globalMaxBufferedBytes = globalMaxBufferedBytes;
             _bufferPageTargetBytes = Math.Max(1024, bufferPageTargetBytes);
+            _trackKeyBounds = trackKeyBounds;
         }
 
         public long EffectiveMaxBufferedBytes => _globalMaxBufferedBytes > 0 ? _globalMaxBufferedBytes : DefaultMaxTotalBufferedBytes;
 
         public long TotalBufferedBytes => Volatile.Read(ref _totalBufferedBytes);
+
+        public long InFlightBytes => Volatile.Read(ref _inFlightBytes);
+
+        public int BucketCount
+        {
+            get
+            {
+                lock (_bufLock)
+                {
+                    return _buckets.Count;
+                }
+            }
+        }
 
         public bool IsBackpressured(long liveRawBytes)
         {
@@ -93,7 +115,7 @@ namespace FlowtideDotNet.Core.Operators
             {
                 lock (_bufLock)
                 {
-                    if (_directQueue.Count > 0 || _drainingToWatermark)
+                    if (_directQueue.Count > 0)
                     {
                         return true;
                     }
@@ -330,7 +352,9 @@ namespace FlowtideDotNet.Core.Operators
             List<BEpsilonBufferPageRef>[] writtenPages,
             long[] canceledPerWork,
             long[]? actualBytesPerWork,
-            bool isFinalWatermarkFlush)
+            bool isFinalWatermarkFlush,
+            IDataValue[]?[]? minKeysPerWork = null,
+            IDataValue[]?[]? maxKeysPerWork = null)
         {
             lock (_bufLock)
             {
@@ -348,6 +372,12 @@ namespace FlowtideDotNet.Core.Operators
                         _totalBufferedBytes = Math.Max(0, _totalBufferedBytes - w.MemBytes + actualBytes);
                         nb.DiskRows += Math.Max(0, w.MemRows - canceledPerWork[i]);
                         nb.TotalRows = nb.DiskRows + nb.MemRows;
+                        if (_trackKeyBounds)
+                        {
+                            var minK = minKeysPerWork != null ? minKeysPerWork[i] : null;
+                            var maxK = maxKeysPerWork != null ? maxKeysPerWork[i] : null;
+                            nb.MergeKeyRange(minK, maxK, minK == null || maxK == null);
+                        }
                         if (!_buckets.ContainsKey(nb.BucketId))
                         {
                             _buckets[nb.BucketId] = nb;
@@ -463,15 +493,46 @@ namespace FlowtideDotNet.Core.Operators
             }
         }
 
-        public void ReleaseInFlightBytes(long bytes)
+        public void EnqueuePendingCompletedItem(BEpsilonWorkItem item)
         {
-            if (bytes <= 0)
+            if (!_trackKeyBounds)
             {
                 return;
             }
             lock (_bufLock)
             {
-                _inFlightBytes = Math.Max(0, _inFlightBytes - bytes);
+                (_pendingCompletedItems ??= new Queue<BEpsilonWorkItem>(4)).Enqueue(item);
+            }
+        }
+
+        public void ReleaseInFlightBytes(long bytes, BEpsilonWorkItem? completedItem = null)
+        {
+            if (bytes <= 0 && completedItem == null)
+            {
+                return;
+            }
+            lock (_bufLock)
+            {
+                if (bytes > 0)
+                {
+                    _inFlightBytes = Math.Max(0, _inFlightBytes - bytes);
+                }
+                if (_inFlightItems != null)
+                {
+                    if (completedItem != null)
+                    {
+                        _inFlightItems.Remove(completedItem);
+                    }
+                    else if (_pendingCompletedItems != null && _pendingCompletedItems.Count > 0)
+                    {
+                        _inFlightItems.Remove(_pendingCompletedItems.Dequeue());
+                    }
+                    else if (_inFlightBytes == 0)
+                    {
+                        _inFlightItems.Clear();
+                    }
+                    SignalInFlightDoneLocked();
+                }
                 long inDrainer = _totalBufferedBytes + _inFlightBytes;
                 if (inDrainer == 0 || (inDrainer + _spaceWakeLiveBytes) < EffectiveMaxBufferedBytes)
                 {
@@ -486,7 +547,114 @@ namespace FlowtideDotNet.Core.Operators
             {
                 _inFlightBytes = 0;
                 _spaceWakeLiveBytes = 0;
+                _inFlightItems?.Clear();
+                _pendingCompletedItems?.Clear();
+                SignalInFlightDoneLocked();
                 SignalSpaceWakeLocked();
+            }
+        }
+
+        /// <summary>
+        /// Atomically steals direct-queue items and sibling buckets overlapping sorted probe rows.
+        /// </summary>
+        public bool TryStealOverlappingBuckets(
+            EventBatchData probeBatch,
+            int[] probeKeyCols,
+            ReadOnlySpan<int> sortedDistinctRows,
+            DataValueContainer scratch,
+            List<BEpsilonWorkItem> stolenOut,
+            out bool shouldFullFlush,
+            out Task? waitForInFlight)
+        {
+            shouldFullFlush = false;
+            waitForInFlight = null;
+            lock (_bufLock)
+            {
+                if (sortedDistinctRows.IsEmpty)
+                {
+                    shouldFullFlush = _buckets.Count > 0 || _directQueue.Count > 0 || _inFlightBytes > 0;
+                    return false;
+                }
+
+                // First check if any currently in-flight bucket overlaps the probe keys.
+                if (_inFlightBytes > 0)
+                {
+                    bool inFlightOverlaps = _inFlightItems == null || _inFlightItems.Count == 0;
+                    if (!inFlightOverlaps)
+                    {
+                        for (int i = 0; i < _inFlightItems!.Count; i++)
+                        {
+                            var bounded = _inFlightItems[i] as BEpsilonBoundedWorkItem;
+                            if (bounded == null || bounded.HasUnboundedKeys || bounded.MinKey == null || bounded.MaxKey == null ||
+                                BEpsilonKeyBounds.AnySortedProbeRowOverlaps(probeBatch, probeKeyCols, sortedDistinctRows, bounded.MinKey, bounded.MaxKey, scratch))
+                            {
+                                inFlightOverlaps = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (inFlightOverlaps)
+                    {
+                        _inFlightDoneTcs ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        waitForInFlight = _inFlightDoneTcs.Task;
+                        return false;
+                    }
+                }
+
+                int totalBucketsWithPages = 0;
+                List<BEpsilonBucket>? overlapping = null;
+                foreach (var kv in _buckets)
+                {
+                    var nb = kv.Value;
+                    if (nb.MemSlices.Count > 0 || nb.PendingSpillCount > 0)
+                    {
+                        shouldFullFlush = true;
+                        return false;
+                    }
+                    if (nb.Pages.Count == 0)
+                    {
+                        continue;
+                    }
+                    totalBucketsWithPages++;
+                    if (nb.HasUnboundedKeys || nb.MinKey == null || nb.MaxKey == null ||
+                        BEpsilonKeyBounds.AnySortedProbeRowOverlaps(probeBatch, probeKeyCols, sortedDistinctRows, nb.MinKey, nb.MaxKey, scratch))
+                    {
+                        (overlapping ??= new List<BEpsilonBucket>()).Add(nb);
+                    }
+                }
+
+                if (_directQueue.Count == 0 && (overlapping == null || overlapping.Count == 0))
+                {
+                    return false;
+                }
+
+                // If probe touches >= 25% of buckets (or there are very few buckets), a full sweep is cheaper.
+                if (overlapping != null && (totalBucketsWithPages <= 4 || overlapping.Count * 4 >= totalBucketsWithPages))
+                {
+                    shouldFullFlush = true;
+                    return false;
+                }
+
+                while (_directQueue.Count > 0)
+                {
+                    var direct = _directQueue.Dequeue();
+                    _totalBufferedBytes = Math.Max(0, _totalBufferedBytes - direct.ByteSize);
+                    _inFlightBytes += direct.ByteSize;
+                    if (_trackKeyBounds)
+                    {
+                        (_inFlightItems ??= new List<BEpsilonWorkItem>(4)).Add(direct);
+                    }
+                    stolenOut.Add(direct);
+                }
+
+                if (overlapping != null)
+                {
+                    for (int i = 0; i < overlapping.Count; i++)
+                    {
+                        stolenOut.Add(StealBucketPagesLocked(overlapping[i]));
+                    }
+                }
+                return stolenOut.Count > 0;
             }
         }
 
@@ -580,8 +748,11 @@ namespace FlowtideDotNet.Core.Operators
                 _totalBufferedBytes = 0;
                 _inFlightBytes = 0;
                 _spaceWakeLiveBytes = 0;
+                _inFlightItems?.Clear();
+                _pendingCompletedItems?.Clear();
                 _drainWakeTcs = null;
                 _spaceWakeTcs = null;
+                _inFlightDoneTcs = null;
             }
         }
 
@@ -619,6 +790,9 @@ namespace FlowtideDotNet.Core.Operators
                 _totalBufferedBytes = 0;
                 _inFlightBytes = 0;
                 _spaceWakeLiveBytes = 0;
+                _inFlightItems?.Clear();
+                _pendingCompletedItems?.Clear();
+                SignalInFlightDoneLocked();
                 SignalDrainWakeLocked();
                 SignalSpaceWakeLocked();
             }
@@ -634,7 +808,7 @@ namespace FlowtideDotNet.Core.Operators
         {
             long threshold = groupSize <= 1
                 ? _l1FlushBytes
-                : Math.Min(MaxGroupFlushBytes, _l1FlushBytes * groupSize);
+                : Math.Min(_maxGroupFlushBytes, _l1FlushBytes * groupSize);
 
             // Step 0: Prune any buckets emptied by the background elevator drain so contiguous L1s
             // cleanly re-pack into full groupSize buckets (prevents half-sized bucket bloat after splits).
@@ -664,7 +838,8 @@ namespace FlowtideDotNet.Core.Operators
                         prevGroup.MemberChildIds.Count + cur.MemberChildIds.Count <= groupSize &&
                         prevGroup.TotalBytes + cur.TotalBytes < threshold * 2)
                     {
-                        if (cur.Pages.Count > 0)
+                        bool curHadPages = cur.Pages.Count > 0;
+                        if (curHadPages)
                         {
                             prevGroup.Pages.AddRange(cur.Pages);
                             cur.Pages.Clear();
@@ -679,6 +854,11 @@ namespace FlowtideDotNet.Core.Operators
                         prevGroup.DiskRows += cur.DiskRows;
                         prevGroup.MemRows += cur.MemRows;
                         prevGroup.TotalRows += cur.TotalRows;
+                        if (_trackKeyBounds && (curHadPages || cur.DiskRows > 0 || cur.MinKey != null || cur.HasUnboundedKeys))
+                        {
+                            prevGroup.MergeKeyRange(cur.MinKey, cur.MaxKey, cur.HasUnboundedKeys);
+                        }
+                        cur.ClearKeyRange();
                         prevGroup.FlushThresholdBytes = threshold;
                         for (int m = 0; m < cur.MemberChildIds.Count; m++)
                         {
@@ -823,6 +1003,10 @@ namespace FlowtideDotNet.Core.Operators
                 var item = _directQueue.Dequeue();
                 _totalBufferedBytes = Math.Max(0, _totalBufferedBytes - item.ByteSize);
                 _inFlightBytes += item.ByteSize;
+                if (_trackKeyBounds)
+                {
+                    (_inFlightItems ??= new List<BEpsilonWorkItem>(4)).Add(item);
+                }
                 return item;
             }
 
@@ -961,16 +1145,37 @@ namespace FlowtideDotNet.Core.Operators
             nb.Pages = new List<BEpsilonBufferPageRef>();
             long stolenBytes = nb.DiskBytes;
             long stolenRows = nb.DiskRows;
+            var minKey = nb.MinKey;
+            var maxKey = nb.MaxKey;
+            bool unbounded = nb.HasUnboundedKeys;
             nb.DiskBytes = 0;
             nb.DiskRows = 0;
             nb.TotalRows = nb.MemRows;
+            nb.ClearKeyRange();
             _totalBufferedBytes = Math.Max(0, _totalBufferedBytes - stolenBytes);
             _inFlightBytes += stolenBytes;
             if (nb.Pages.Count == 0 && nb.MemSlices.Count == 0 && nb.PendingSpillCount == 0)
             {
                 RemoveBucketLocked(nb);
             }
-            return new BEpsilonWorkItem(stolen, stolenRows, stolenBytes);
+            BEpsilonWorkItem item = _trackKeyBounds
+                ? new BEpsilonBoundedWorkItem(stolen, stolenRows, stolenBytes, minKey, maxKey, unbounded)
+                : new BEpsilonWorkItem(stolen, stolenRows, stolenBytes);
+            if (_trackKeyBounds)
+            {
+                (_inFlightItems ??= new List<BEpsilonWorkItem>(4)).Add(item);
+            }
+            return item;
+        }
+
+        private void SignalInFlightDoneLocked()
+        {
+            var tcs = _inFlightDoneTcs;
+            if (tcs != null)
+            {
+                _inFlightDoneTcs = null;
+                tcs.TrySetResult(true);
+            }
         }
 
         private void SignalDrainWakeLocked()

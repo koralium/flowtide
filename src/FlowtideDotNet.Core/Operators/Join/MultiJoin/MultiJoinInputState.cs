@@ -20,6 +20,7 @@ using FlowtideDotNet.Storage.Serializers;
 using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Storage.Tree;
 using FlowtideDotNet.Storage.Tree.Internal;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using FlowtideDotNet.Substrait.Relations;
 
@@ -940,9 +941,209 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         internal IBPlusTreeKeyRouter<ColumnRowReference>? PrimaryKeyRouter => _primary?.Tree as IBPlusTreeKeyRouter<ColumnRowReference>;
         private int[]? _secondaryHits;
         private MultiJoinSecondaryIndex[] _secondaries = Array.Empty<MultiJoinSecondaryIndex>();
+        private MultiJoinSecondaryStage[] _secondaryStages = Array.Empty<MultiJoinSecondaryStage>();
         private sbyte[] _changes = Array.Empty<sbyte>();
         private int[] _changeDeltas = Array.Empty<int>();
         private PrimitiveList<int>? _changedRows;
+
+        internal bool HasStagedSecondaryData
+        {
+            get
+            {
+                var stages = _secondaryStages;
+                for (int i = 0; i < stages.Length; i++)
+                {
+                    if (stages[i].HasStagedData)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+
+        internal bool HasSecondaryFault
+        {
+            get
+            {
+                var stages = _secondaryStages;
+                for (int i = 0; i < stages.Length; i++)
+                {
+                    if (stages[i].HasFault)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+
+        internal long TotalSecondaryBufferedBytes
+        {
+            get
+            {
+                long total = 0;
+                var stages = _secondaryStages;
+                for (int i = 0; i < stages.Length; i++)
+                {
+                    total += stages[i].BufferedBytes;
+                }
+                return total;
+            }
+        }
+
+        internal int TotalSecondaryBucketCount
+        {
+            get
+            {
+                int total = 0;
+                var stages = _secondaryStages;
+                for (int i = 0; i < stages.Length; i++)
+                {
+                    total += stages[i].BucketCount;
+                }
+                return total;
+            }
+        }
+
+        internal bool IsSecondaryActiveForCoalescing(int secIdx)
+            => secIdx < _secondaryStages.Length && (_secondaryStages[secIdx].IsEscalated || _secondaryStages[secIdx].HasStagedData || _secondaryStages[secIdx].HasFault);
+
+        internal bool HasSecondaryStagedData(int secIdx)
+            => secIdx < _secondaryStages.Length && (_secondaryStages[secIdx].HasStagedData || _secondaryStages[secIdx].HasFault);
+
+        internal bool HasAnyActiveSecondary
+        {
+            get
+            {
+                var stages = _secondaryStages;
+                for (int i = 0; i < stages.Length; i++)
+                {
+                    if (stages[i].IsEscalated || stages[i].HasStagedData || stages[i].HasFault)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+
+        internal MultiJoinSecondaryStage GetSecondaryStageForTests(int secIdx) => _secondaryStages[secIdx];
+
+        internal int SecondaryStageCount => _secondaryStages.Length;
+
+        internal void ThrowIfSecondaryFaulted()
+        {
+            var stages = _secondaryStages;
+            for (int i = 0; i < stages.Length; i++)
+            {
+                stages[i].ThrowIfFaulted();
+            }
+        }
+
+        internal Task FlushSecondaryAllAsync(int secIdx, CancellationToken ct = default)
+        {
+            if (secIdx >= _secondaryStages.Length)
+            {
+                return Task.CompletedTask;
+            }
+            return _secondaryStages[secIdx].FlushAllAsync(ct);
+        }
+
+        internal Task<SemaphoreSlim?> FlushSecondaryForProbeAsync(int secIdx, EventBatchData probeBatch, int[] probeKeyCols, int probeRowCount, CancellationToken ct = default)
+        {
+            if (secIdx >= _secondaryStages.Length)
+            {
+                return Task.FromResult<SemaphoreSlim?>(null);
+            }
+            return _secondaryStages[secIdx].FlushOverlappingKeysAsync(probeBatch, probeKeyCols, probeRowCount, ct);
+        }
+
+        internal async Task FlushAllSecondaryStagesAsync(CancellationToken ct = default)
+        {
+            var stages = _secondaryStages;
+            if (stages.Length == 0)
+            {
+                return;
+            }
+            if (stages.Length == 1)
+            {
+                await stages[0].FlushAllAsync(ct);
+                return;
+            }
+            List<Task>? active = null;
+            for (int i = 0; i < stages.Length; i++)
+            {
+                if (stages[i].HasStagedData || stages[i].HasFault)
+                {
+                    (active ??= new List<Task>(stages.Length)).Add(stages[i].FlushAllAsync(ct));
+                }
+            }
+            if (active != null)
+            {
+                await Task.WhenAll(active);
+            }
+        }
+
+        internal void ClearSecondaryEscalationForWatermark()
+        {
+            var stages = _secondaryStages;
+            for (int i = 0; i < stages.Length; i++)
+            {
+                stages[i].ClearEscalationForWatermark();
+            }
+        }
+
+        internal async Task AbortSecondaryStagesAsync()
+        {
+            var stages = _secondaryStages;
+            Exception? firstError = null;
+            for (int i = 0; i < stages.Length; i++)
+            {
+                if (stages[i] == null)
+                {
+                    continue;
+                }
+                try
+                {
+                    await stages[i].AbortAsync();
+                }
+                catch (Exception ex)
+                {
+                    firstError ??= ex;
+                }
+            }
+            if (firstError != null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstError).Throw();
+            }
+        }
+
+        internal async ValueTask DisposeSecondaryStagesAsync()
+        {
+            var stages = _secondaryStages;
+            _secondaryStages = Array.Empty<MultiJoinSecondaryStage>();
+            Exception? firstError = null;
+            for (int i = 0; i < stages.Length; i++)
+            {
+                if (stages[i] == null)
+                {
+                    continue;
+                }
+                try
+                {
+                    await stages[i].DisposeAsync();
+                }
+                catch (Exception ex)
+                {
+                    firstError ??= ex;
+                }
+            }
+            if (firstError != null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstError).Throw();
+            }
+        }
 
         public MultiJoinInputState(MultiJoinInput plan, int index)
         {
@@ -982,31 +1183,76 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             };
         }
 
-        public async Task Initialize(IStateManagerClient client, IMemoryAllocator allocator)
+        public async Task Initialize(
+            IStateManagerClient client,
+            IMemoryAllocator allocator,
+            TaskScheduler? scheduler = null,
+            Action<float>? recordSecondaryInsertMs = null,
+            Action<float>? recordSecondaryBackpressureMs = null,
+            Action<float>? recordSecondaryRootFlushMs = null,
+            Action? onSecondaryActivated = null)
         {
+            await DisposeSecondaryStagesAsync();
             ReleaseScratch();
             _primary = await CreateWriter(client, $"p{_index}", Plan.PrimaryOrder, Plan.ColumnCount, allocator);
 
-            _secondaries = new MultiJoinSecondaryIndex[Plan.SecondaryLayouts.Count];
-            for (int s = 0; s < _secondaries.Length; s++)
+            var secondaries = new MultiJoinSecondaryIndex[Plan.SecondaryLayouts.Count];
+            var secondaryStages = new MultiJoinSecondaryStage[Plan.SecondaryLayouts.Count];
+            var effectiveScheduler = scheduler ?? TaskScheduler.Default;
+            try
             {
-                var layout = Plan.SecondaryLayouts[s];
-                var allColumns = new List<int>(layout.Length);
-                for (int i = 0; i < layout.Length; i++)
+                for (int s = 0; s < secondaries.Length; s++)
                 {
-                    allColumns.Add(i);
+                    var layout = Plan.SecondaryLayouts[s];
+                    var allColumns = new List<int>(layout.Length);
+                    for (int i = 0; i < layout.Length; i++)
+                    {
+                        allColumns.Add(i);
+                    }
+                    await MultiJoinSecondaryStage.CleanupEphemeralStoresAsync(client, $"stg{_index}_s{s}", allColumns, layout.Length, allocator);
+                    var writer = await CreateWriter(client, $"s{_index}_{s}", allColumns, layout.Length, allocator);
+                    var writeColumns = new IColumn[layout.Length];
+                    secondaries[s] = new MultiJoinSecondaryIndex()
+                    {
+                        Layout = layout,
+                        Writer = writer,
+                        AllColumns = allColumns,
+                        WriteColumns = writeColumns,
+                        WriteBatch = new EventBatchData(writeColumns)
+                    };
+                    secondaryStages[s] = new MultiJoinSecondaryStage(
+                        _index,
+                        s,
+                        secondaries[s],
+                        Plan.SecondaryKeyLengths[s],
+                        client,
+                        allocator,
+                        effectiveScheduler,
+                        recordSecondaryInsertMs,
+                        recordSecondaryBackpressureMs,
+                        recordSecondaryRootFlushMs,
+                        onSecondaryActivated);
                 }
-                var writer = await CreateWriter(client, $"s{_index}_{s}", allColumns, layout.Length, allocator);
-                var writeColumns = new IColumn[layout.Length];
-                _secondaries[s] = new MultiJoinSecondaryIndex()
-                {
-                    Layout = layout,
-                    Writer = writer,
-                    AllColumns = allColumns,
-                    WriteColumns = writeColumns,
-                    WriteBatch = new EventBatchData(writeColumns)
-                };
             }
+            catch
+            {
+                for (int s = 0; s < secondaryStages.Length; s++)
+                {
+                    if (secondaryStages[s] != null)
+                    {
+                        try
+                        {
+                            await secondaryStages[s].DisposeAsync();
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+                throw;
+            }
+            _secondaries = secondaries;
+            _secondaryStages = secondaryStages;
 
             // They read the trees of the start before this one
             _rangeLookups.Clear();
@@ -1116,7 +1362,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         /// <summary>
         /// Applies a batch to the stored rows and then to the secondary indexes.
         /// </summary>
-        public async ValueTask Insert(EventBatchData batch, PrimitiveList<int> weights, int count, IMemoryAllocator allocator, TaskScheduler? scheduler = null, bool preSorted = false, bool updateDeferSignal = true, bool stagedEnabled = true)
+        public async ValueTask Insert(EventBatchData batch, PrimitiveList<int> weights, int count, IMemoryAllocator allocator, TaskScheduler? scheduler = null, bool preSorted = false, bool updateDeferSignal = true, bool stagedEnabled = true, CancellationToken ct = default)
         {
             var primary = _primary!;
             if (_changes.Length < count)
@@ -1212,10 +1458,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                     {
                         for (int s = 0; s < tasks.Length; s++)
                         {
-                            var secondary = _secondaries[s];
+                            int secIdx = s;
                             int rows = changedCount;
                             tasks[s] = Task.Factory.StartNew(
-                                () => ApplySecondary(secondary, batch, changed, rows, count, allocator).AsTask(),
+                                () => ApplySecondaryAtIndex(secIdx, batch, changed, rows, count, allocator, preSorted, stagedEnabled, ct).AsTask(),
                                 CancellationToken.None,
                                 TaskCreationOptions.None,
                                 scheduler).Unwrap();
@@ -1246,7 +1492,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 {
                     for (int s = 0; s < _secondaries.Length; s++)
                     {
-                        hits[s] = await ApplySecondary(_secondaries[s], batch, changed, changedCount, count, allocator);
+                        hits[s] = await ApplySecondaryAtIndex(s, batch, changed, changedCount, count, allocator, preSorted, stagedEnabled, ct);
                     }
                 }
                 for (int s = 0; s < hits.Length; s++)
@@ -1277,6 +1523,106 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             {
                 values[rows[i]] = new MultiJoinWeight(deltas[i]);
             }
+        }
+
+        private ValueTask<int> ApplySecondaryAtIndex(
+            int secIdx,
+            EventBatchData batch,
+            PrimitiveList<int> changed,
+            int changedCount,
+            int batchCount,
+            IMemoryAllocator allocator,
+            bool fromStagedPrimaryDrain,
+            bool stagedEnabled,
+            CancellationToken ct)
+        {
+            if (stagedEnabled && MultiJoinSecondaryStage.SecondaryStagingEnabled && secIdx < _secondaryStages.Length)
+            {
+                var stage = _secondaryStages[secIdx];
+                if (stage.IsEscalated)
+                {
+                    return StageSecondaryDeltaAsync(stage, batch, changed, changedCount, batchCount, allocator, ct);
+                }
+                if (changedCount >= 32)
+                {
+                    bool trackedPrimary = fromStagedPrimaryDrain || Defer.Buffering;
+                    if (stage.ShouldSampleNextDirectApply(trackedPrimary))
+                    {
+                        return ApplySecondarySampled(_secondaries[secIdx], stage, batch, changed, changedCount, batchCount, allocator, fromStagedPrimaryDrain);
+                    }
+                    if (!trackedPrimary)
+                    {
+                        var vt = ApplySecondary(_secondaries[secIdx], batch, changed, changedCount, batchCount, allocator);
+                        if (vt.IsCompletedSuccessfully)
+                        {
+                            stage.MaybeArmNextSampleFromLeafHits(changedCount, vt.Result);
+                            return vt;
+                        }
+                        return CompleteSecondaryUnsampledAsync(vt, stage, changedCount);
+                    }
+                }
+            }
+
+            return ApplySecondary(_secondaries[secIdx], batch, changed, changedCount, batchCount, allocator);
+        }
+
+        private static async ValueTask<int> CompleteSecondaryUnsampledAsync(
+            ValueTask<int> applyTask,
+            MultiJoinSecondaryStage stage,
+            int changedCount)
+        {
+            int leafHits = await applyTask;
+            stage.MaybeArmNextSampleFromLeafHits(changedCount, leafHits);
+            return leafHits;
+        }
+
+        private async ValueTask<int> StageSecondaryDeltaAsync(
+            MultiJoinSecondaryStage stage,
+            EventBatchData batch,
+            PrimitiveList<int> changed,
+            int changedCount,
+            int batchCount,
+            IMemoryAllocator allocator,
+            CancellationToken ct)
+        {
+            await stage.StageChangedBatchAsync(batch, changed, _changeDeltas, changedCount, batchCount, allocator, ct);
+            return 0;
+        }
+
+        private ValueTask<int> ApplySecondarySampled(
+            MultiJoinSecondaryIndex secondary,
+            MultiJoinSecondaryStage stage,
+            EventBatchData batch,
+            PrimitiveList<int> changed,
+            int changedCount,
+            int batchCount,
+            IMemoryAllocator allocator,
+            bool fromStagedPrimaryDrain)
+        {
+            long missesBefore = secondary.Writer.Tree.CacheMisses;
+            var vt = ApplySecondary(secondary, batch, changed, changedCount, batchCount, allocator);
+            if (vt.IsCompletedSuccessfully)
+            {
+                int leafHits = vt.Result;
+                long missesDelta = secondary.Writer.Tree.CacheMisses - missesBefore;
+                stage.RecordDirectApply(changedCount, leafHits, missesDelta, fromStagedPrimaryDrain);
+                return vt;
+            }
+            return CompleteSecondarySampledAsync(vt, secondary.Writer, stage, changedCount, missesBefore, fromStagedPrimaryDrain);
+        }
+
+        private static async ValueTask<int> CompleteSecondarySampledAsync(
+            ValueTask<int> applyTask,
+            MultiJoinTreeWriter writer,
+            MultiJoinSecondaryStage stage,
+            int changedCount,
+            long missesBefore,
+            bool fromStagedPrimaryDrain)
+        {
+            int leafHits = await applyTask;
+            long missesDelta = writer.Tree.CacheMisses - missesBefore;
+            stage.RecordDirectApply(changedCount, leafHits, missesDelta, fromStagedPrimaryDrain);
+            return leafHits;
         }
 
         private async ValueTask<int> ApplySecondary(MultiJoinSecondaryIndex secondary, EventBatchData batch, PrimitiveList<int> changed, int changedCount, int batchCount, IMemoryAllocator allocator)

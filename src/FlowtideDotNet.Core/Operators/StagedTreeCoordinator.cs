@@ -40,7 +40,17 @@ namespace FlowtideDotNet.Core.Operators
         public long MaxBytes;
         public int DrainPages = 32;
         public long L1FlushBytes = 4L * 1024 * 1024;
+        public long MaxGroupFlushBytes = 12L * 1024 * 1024;
         public int BufferPageBytes = 240 * 1024;
+        public int RootFlushL1WaitMs;
+        public bool EnableWaveScheduling;
+        public int MaxPeerCoalesceMs = 150;
+        public long MaxPeerCoalesceBytes = 8L * 1024 * 1024;
+        public int WaveMinMs = 250;
+        public int WaveMaxMs = 1500;
+        public long WaveMaxBytes = 256L * 1024 * 1024;
+        public int OuterJoinWaveMaxMs = 250;
+        public long OuterJoinWaveMaxBytes = 64L * 1024 * 1024;
         public bool StageEveryBatch;
         public bool DeferEveryBatch;
         public Action? L1LockContendedHookForTests;
@@ -67,6 +77,7 @@ namespace FlowtideDotNet.Core.Operators
         public StagedTree? Staged { get; }
         public bool AlignChunksToKeyOrder { get; }
         public bool KeepZeroWeightTombstones { get; }
+        public bool IsOuterJoinNullableSide { get; }
 
         public StagedTreeInputSpec(
             List<int> keyOrder,
@@ -75,7 +86,8 @@ namespace FlowtideDotNet.Core.Operators
             DeferredInsertBuffer? defer = null,
             StagedTree? staged = null,
             bool alignChunksToKeyOrder = false,
-            bool keepZeroWeightTombstones = false)
+            bool keepZeroWeightTombstones = false,
+            bool isOuterJoinNullableSide = false)
         {
             KeyOrder = keyOrder;
             ColumnCount = columnCount;
@@ -84,6 +96,7 @@ namespace FlowtideDotNet.Core.Operators
             Staged = staged;
             AlignChunksToKeyOrder = alignChunksToKeyOrder;
             KeepZeroWeightTombstones = keepZeroWeightTombstones;
+            IsOuterJoinNullableSide = isOuterJoinNullableSide;
         }
     }
 
@@ -168,11 +181,41 @@ namespace FlowtideDotNet.Core.Operators
         private readonly IBPlusTreeKeyRouter<ColumnRowReference>?[] _keyRouters;
         private readonly Func<EventBatchData, EventBatchData>?[] _projectRoutingBatches;
         private readonly bool[] _alignChunksToKeyOrder;
+        private readonly bool[] _isOuterJoinNullableSide;
+        private readonly bool _hasOuterJoinNullableInputs;
         private readonly long[] _countedDeferRows;
+        private readonly long[] _peerCoalesceStartTicks;
+        private readonly bool _waveSchedulingEnabled;
+        private readonly int _rootFlushL1WaitMs;
+        private readonly long _l1FlushBytesOverride;
+        private readonly long _maxGroupFlushBytesOverride;
         private readonly StagedProcessDirectDelegate _processDirect;
         private readonly StagedProcessChunkDelegate _processChunk;
         private readonly Action? _abandonLookups;
         private readonly Action<int>? _onChannelOutputYielded;
+        private readonly Func<bool>? _hasExtraStagedData;
+        private readonly Func<CancellationToken, Task>? _flushExtraStagedDataAsync;
+        private readonly Action? _onWatermarkClearExtra;
+        private readonly Func<Task>? _onAbortExtraAsync;
+        private readonly Func<long>? _getExtraBufferedBytes;
+        private readonly Func<int>? _getExtraBucketCount;
+        private readonly Func<int, bool>? _shouldCoalesceTier2ForPeer;
+
+        // Wave drain scheduler state (used only when _waveSchedulingEnabled && _drainingCount > 1)
+        private readonly object _waveLock = new object();
+        private readonly bool[] _waveWaiting;
+        private readonly TaskCompletionSource<bool>?[] _waveWakeTcs;
+        private int _activeWaveOwner = -1;
+        private int _lastNonNullableWaveOwner = -1;
+        private int _lastNullableWaveOwner = -1;
+        private long _waveStartTicks;
+        private long _waveBytesDrained;
+        private long _lastBarrierMsBits;
+        private long _waveSwitches;
+        private int _peerCoalescedCount;
+
+        private const int FlagSecondaryActive = 1;
+        private const int FlagPeerCoalesced = 2;
 
         private IStateManagerClient? _stateManagerClient;
         private IMemoryAllocator? _allocator;
@@ -185,18 +228,24 @@ namespace FlowtideDotNet.Core.Operators
         private int _stagedActiveCount;
         private int _drainingCount;
         private bool _hasStagedData;
+        private int _secondaryExtensionFlags;
         private volatile bool _aborted;
         private long _lastReceiveTime;
         private long _deferredRows;
         private bool _deferredRowsGauge;
+        private bool _stagedObservablesRegistered;
         private ICounter<long>? _stagedSwaps;
         private IHistogram<float>? _stagedInsertMs;
+        private IHistogram<float>? _stagedBackpressureMs;
+        private IHistogram<float>? _stagedRootFlushMs;
 
         private long _stagedSwapsCount;
         private long _l1LockContentions;
         private long _stagedChannelWaitReuses;
         private long _finishStagedDrainEntries;
         private long _channelWritesBlocked;
+        private long _rootFlushL1WaitCount;
+        private long _routingTimeoutPumpedOutputs;
 
         // Per-instance test overrides (null falls back to the operator defaults)
         internal bool? StagedTreeBufferingOverride;
@@ -205,11 +254,25 @@ namespace FlowtideDotNet.Core.Operators
         internal long? StagedTreeMaxBytesOverride;
         internal long? StagedTreeMinSwapBytesOverride;
         internal int? StagedTreeDrainPagesOverride;
+        internal int? MaxPeerCoalesceMsOverride;
+        internal int? WaveMinMsOverride;
+        internal int? WaveMaxMsOverride;
+        internal long? WaveMaxBytesOverride;
+        internal int? OuterJoinWaveMaxMsOverride;
+        internal long? OuterJoinWaveMaxBytesOverride;
 
         internal Action? L1LockContendedHookForTests;
         internal Action? WaitDrainChannelHookForTests;
         internal Action? ChannelWriteBlockedHookForTests;
         internal Action<int>? StagedDrainChunkHookForTests;
+        internal Func<long>? TimestampProviderForTests;
+        internal Action<CancellationTokenSource>? OnRootFlushWaitCtsCreatedForTests;
+
+        private long GetTimestamp() => TimestampProviderForTests != null ? TimestampProviderForTests() : Stopwatch.GetTimestamp();
+
+        private double GetElapsedMs(long startTicks) => TimestampProviderForTests != null
+            ? Stopwatch.GetElapsedTime(startTicks, TimestampProviderForTests()).TotalMilliseconds
+            : Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds;
 
         public bool IsStagedEnabled => _stagedSupported && (StagedTreeBufferingOverride ?? _defaults.Buffering);
 
@@ -222,6 +285,18 @@ namespace FlowtideDotNet.Core.Operators
         private long EffectiveMinSwapBytes => StagedTreeMinSwapBytesOverride ?? _defaults.MinSwapBytes;
 
         private int EffectiveDrainPages => StagedTreeDrainPagesOverride ?? _defaults.DrainPages;
+
+        private int EffectiveMaxPeerCoalesceMs => MaxPeerCoalesceMsOverride ?? _defaults.MaxPeerCoalesceMs;
+
+        private int EffectiveWaveMinMs => WaveMinMsOverride ?? _defaults.WaveMinMs;
+
+        private int EffectiveWaveMaxMs => WaveMaxMsOverride ?? _defaults.WaveMaxMs;
+
+        private long EffectiveWaveMaxBytes => WaveMaxBytesOverride ?? _defaults.WaveMaxBytes;
+
+        private int EffectiveOuterJoinWaveMaxMs => OuterJoinWaveMaxMsOverride ?? _defaults.OuterJoinWaveMaxMs;
+
+        private long EffectiveOuterJoinWaveMaxBytes => OuterJoinWaveMaxBytesOverride ?? _defaults.OuterJoinWaveMaxBytes;
 
         private int EffectiveEmitChunkRows => EffectiveDrainPages <= 2 ? Math.Max(8, EffectiveDrainPages * 8) : 4096;
 
@@ -272,13 +347,64 @@ namespace FlowtideDotNet.Core.Operators
 
         public long ChannelWritesBlockedForTests => Volatile.Read(ref _channelWritesBlocked);
 
+        public long RootFlushL1WaitCountForTests => Volatile.Read(ref _rootFlushL1WaitCount);
+
+        public long RoutingTimeoutPumpedOutputsForTests => Volatile.Read(ref _routingTimeoutPumpedOutputs);
+
+        public long WaveSwitchesForTests => Volatile.Read(ref _waveSwitches);
+
+        public void SetSecondaryActive(bool active)
+        {
+            if (active)
+            {
+                Interlocked.Or(ref _secondaryExtensionFlags, FlagSecondaryActive);
+            }
+            else
+            {
+                Interlocked.And(ref _secondaryExtensionFlags, ~FlagSecondaryActive);
+            }
+        }
+
+        public bool HasSecondaryExtensionsActive => Volatile.Read(ref _secondaryExtensionFlags) != 0;
+
+        internal int ActiveWaveOwnerForTests => Volatile.Read(ref _activeWaveOwner);
+
+        internal bool IsWaveWaitingForTests(int targetId)
+        {
+            if (!_waveSchedulingEnabled)
+            {
+                return false;
+            }
+            lock (_waveLock)
+            {
+                return _waveWaiting[targetId];
+            }
+        }
+
         public bool L1LockAvailableForTests => _l1Lock != null && _l1Lock.CurrentCount == 1;
+
+        public void RecordBackpressureMs(float ms) => _stagedBackpressureMs?.Record(ms);
+
+        public void RecordRootFlushMs(float ms) => _stagedRootFlushMs?.Record(ms);
+
+        public void RecordBarrierDurationMs(double ms)
+        {
+            if (ms <= 0)
+            {
+                return;
+            }
+            double prev = BitConverter.Int64BitsToDouble(Volatile.Read(ref _lastBarrierMsBits));
+            double next = prev <= 0 ? ms : (prev * 0.7 + ms * 0.3);
+            Volatile.Write(ref _lastBarrierMsBits, BitConverter.DoubleToInt64Bits(next));
+        }
 
         internal bool IsAbortedForTests => _aborted;
 
         internal Task? GetDrainTaskForTests(int targetId = 0) => _staged[targetId].DrainTask;
 
         internal Task? LastPendingSpillTaskForTests => _pendingSpillTasks is { Count: > 0 } ? _pendingSpillTasks[^1] : null;
+
+        private bool HasExtraStagedData() => _hasExtraStagedData != null && _hasExtraStagedData();
 
         public bool HasDeferredRows
         {
@@ -296,7 +422,7 @@ namespace FlowtideDotNet.Core.Operators
                         return true;
                     }
                 }
-                return false;
+                return HasExtraStagedData();
             }
         }
 
@@ -311,17 +437,39 @@ namespace FlowtideDotNet.Core.Operators
             Action? abandonLookups = null,
             Action<int>? onChannelOutputYielded = null,
             bool stagedSupported = true,
-            bool separateTier2Iterations = false)
+            bool separateTier2Iterations = false,
+            Func<bool>? hasExtraStagedData = null,
+            Func<CancellationToken, Task>? flushExtraStagedDataAsync = null,
+            Action? onWatermarkClearExtra = null,
+            Func<Task>? onAbortExtraAsync = null,
+            Func<long>? getExtraBufferedBytes = null,
+            Func<int>? getExtraBucketCount = null,
+            Func<int, bool>? shouldCoalesceTier2ForPeer = null,
+            bool enableWaveScheduling = false,
+            int rootFlushL1WaitMs = 0,
+            long l1FlushBytesOverride = 0,
+            long maxGroupFlushBytesOverride = 0)
         {
             _defaults = defaults;
             _scheduler = scheduler;
             _stagedSupported = stagedSupported;
             _separateTier2Iterations = separateTier2Iterations;
             _pendingIterations = separateTier2Iterations ? new uint[inputs.Count] : null;
+            _waveSchedulingEnabled = enableWaveScheduling || defaults.EnableWaveScheduling;
+            _rootFlushL1WaitMs = rootFlushL1WaitMs > 0 ? rootFlushL1WaitMs : defaults.RootFlushL1WaitMs;
+            _l1FlushBytesOverride = l1FlushBytesOverride;
+            _maxGroupFlushBytesOverride = maxGroupFlushBytesOverride;
             _processDirect = processDirect;
             _processChunk = processChunk;
             _abandonLookups = abandonLookups;
             _onChannelOutputYielded = onChannelOutputYielded;
+            _hasExtraStagedData = hasExtraStagedData;
+            _flushExtraStagedDataAsync = flushExtraStagedDataAsync;
+            _onWatermarkClearExtra = onWatermarkClearExtra;
+            _onAbortExtraAsync = onAbortExtraAsync;
+            _getExtraBufferedBytes = getExtraBufferedBytes;
+            _getExtraBucketCount = getExtraBucketCount;
+            _shouldCoalesceTier2ForPeer = shouldCoalesceTier2ForPeer;
 
             _defers = new DeferredInsertBuffer[inputs.Count];
             _staged = new StagedTree[inputs.Count];
@@ -329,14 +477,22 @@ namespace FlowtideDotNet.Core.Operators
             _keyRouters = new IBPlusTreeKeyRouter<ColumnRowReference>?[inputs.Count];
             _projectRoutingBatches = new Func<EventBatchData, EventBatchData>?[inputs.Count];
             _alignChunksToKeyOrder = new bool[inputs.Count];
+            _isOuterJoinNullableSide = new bool[inputs.Count];
             _countedDeferRows = new long[inputs.Count];
+            _peerCoalesceStartTicks = shouldCoalesceTier2ForPeer != null ? new long[inputs.Count] : Array.Empty<long>();
+            _waveWaiting = _waveSchedulingEnabled ? new bool[inputs.Count] : Array.Empty<bool>();
+            _waveWakeTcs = _waveSchedulingEnabled ? new TaskCompletionSource<bool>?[inputs.Count] : Array.Empty<TaskCompletionSource<bool>?>();
+            bool anyNullable = false;
             for (int i = 0; i < inputs.Count; i++)
             {
                 var spec = inputs[i];
                 _defers[i] = spec.Defer ?? new DeferredInsertBuffer();
                 _staged[i] = spec.Staged ?? new StagedTree(spec.KeyOrder, spec.ColumnCount, spec.TreeNamePrefix, spec.KeepZeroWeightTombstones);
                 _alignChunksToKeyOrder[i] = spec.AlignChunksToKeyOrder;
+                _isOuterJoinNullableSide[i] = spec.IsOuterJoinNullableSide;
+                anyNullable |= spec.IsOuterJoinNullableSide;
             }
+            _hasOuterJoinNullableInputs = anyNullable;
         }
 
         internal StagedTreeDefaults Defaults => _defaults;
@@ -350,6 +506,17 @@ namespace FlowtideDotNet.Core.Operators
             {
                 _stagedSwaps ??= metrics.CreateCounter<long>("staged_swaps");
                 _stagedInsertMs ??= metrics.CreateHistogram<float>("staged_insert_ms");
+                if (_hasExtraStagedData != null)
+                {
+                    _stagedBackpressureMs ??= metrics.CreateHistogram<float>("staged_backpressure_ms");
+                    _stagedRootFlushMs ??= metrics.CreateHistogram<float>("staged_root_flush_ms");
+                    if (!_stagedObservablesRegistered)
+                    {
+                        _stagedObservablesRegistered = true;
+                        metrics.CreateObservableGauge<long>("staged_buffered_bytes", GetTotalBufferedBytes);
+                        metrics.CreateObservableGauge<long>("staged_buckets", GetTotalBucketCount);
+                    }
+                }
             }
             if (!_deferredRowsGauge)
             {
@@ -360,6 +527,9 @@ namespace FlowtideDotNet.Core.Operators
             // Release previous-generation drainers and lookups before recreating per-generation resources
             await AbandonStagedDrainsAsync();
             Array.Clear(_countedDeferRows);
+            Array.Clear(_peerCoalesceStartTicks);
+            _peerCoalescedCount = 0;
+            ResetWaveState();
             if (_pendingIterations != null)
             {
                 Array.Clear(_pendingIterations);
@@ -397,6 +567,42 @@ namespace FlowtideDotNet.Core.Operators
             }
         }
 
+        private long GetTotalBufferedBytes()
+        {
+            long total = 0;
+            for (int i = 0; i < _bEpsilon.Length; i++)
+            {
+                var beps = Volatile.Read(ref _bEpsilon[i]);
+                if (beps != null)
+                {
+                    total += beps.TotalTrackedBytes;
+                }
+            }
+            if (_getExtraBufferedBytes != null)
+            {
+                total += _getExtraBufferedBytes();
+            }
+            return total;
+        }
+
+        private long GetTotalBucketCount()
+        {
+            long total = 0;
+            for (int i = 0; i < _bEpsilon.Length; i++)
+            {
+                var beps = Volatile.Read(ref _bEpsilon[i]);
+                if (beps != null)
+                {
+                    total += beps.BucketCount;
+                }
+            }
+            if (_getExtraBucketCount != null)
+            {
+                total += _getExtraBucketCount();
+            }
+            return total;
+        }
+
         public bool ShouldBypassRound(IReadOnlyList<RoundMessage<StreamEventBatch>> messages)
         {
             if (_drainingCount != 0 || _hasStagedData || (EffectiveStageEveryBatch && IsStagedEnabled))
@@ -407,6 +613,24 @@ namespace FlowtideDotNet.Core.Operators
             {
                 int id = messages[i].TargetId;
                 if (_defers[id].Buffering || (_stagedActiveCount > 0 && _staged[id].Active))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private bool HasExpiredCoalescedPeer(int excludeTargetId)
+        {
+            int maxMs = EffectiveMaxPeerCoalesceMs;
+            for (int i = 0; i < _peerCoalesceStartTicks.Length; i++)
+            {
+                if (i == excludeTargetId)
+                {
+                    continue;
+                }
+                long start = _peerCoalesceStartTicks[i];
+                if (start != 0 && (maxMs <= 0 || GetElapsedMs(start) >= maxMs))
                 {
                     return true;
                 }
@@ -452,6 +676,110 @@ namespace FlowtideDotNet.Core.Operators
             return false;
         }
 
+        public bool TryRouteWithSecondaries(int targetId, StreamEventBatch msg, long time, [NotNullWhen(true)] out IAsyncEnumerable<StreamEventBatch>? routed)
+        {
+            _lastReceiveTime = time;
+            int excludeId = msg.Data.Weights.Count > 0 ? targetId : -1;
+            if (_peerCoalescedCount > 0 && HasExpiredCoalescedPeer(excludeId))
+            {
+                routed = FlushExpiredPeersAndRoute(targetId, msg, time, excludeId);
+                return true;
+            }
+            return TryRouteCoreWithSecondaryExtensions(targetId, msg, time, out routed);
+        }
+
+        private bool TryRouteCoreWithSecondaryExtensions(int targetId, StreamEventBatch msg, long time, [NotNullWhen(true)] out IAsyncEnumerable<StreamEventBatch>? routed)
+        {
+            bool iterationsChecked = false;
+            if (_hasStagedData || _drainingCount > 0 || HasExtraStagedData())
+            {
+                iterationsChecked = true;
+                if (HasNonZeroIterations(msg.Data.Iterations))
+                {
+                    routed = FlushAllAndProcess(targetId, msg, time);
+                    return true;
+                }
+            }
+            if (_stagedActiveCount > 0 && _staged[targetId].Active)
+            {
+                routed = StageBatch(targetId, msg, time, iterationsChecked);
+                return true;
+            }
+            if (EffectiveStageEveryBatch && IsStagedEnabled)
+            {
+                routed = StageBatch(targetId, msg, time, iterationsChecked);
+                return true;
+            }
+            if (_defers[targetId].Buffering || EffectiveDeferEveryBatch)
+            {
+                routed = BufferBatch(targetId, msg, peerCoalescing: false, forceFlush: false);
+                return true;
+            }
+            bool peerCoalesce = _shouldCoalesceTier2ForPeer != null && IsStagedEnabled && EffectiveMaxPeerCoalesceMs > 0 && _shouldCoalesceTier2ForPeer(targetId);
+            if (peerCoalesce || _defers[targetId].HasPending)
+            {
+                routed = BufferBatch(targetId, msg, peerCoalescing: peerCoalesce, forceFlush: !peerCoalesce);
+                return true;
+            }
+            if (_drainingCount > 0)
+            {
+                routed = ProcessWithL1Lock(targetId, msg, time);
+                return true;
+            }
+            routed = null;
+            return false;
+        }
+
+        private async IAsyncEnumerable<StreamEventBatch> FlushExpiredPeersAndRoute(int targetId, StreamEventBatch msg, long time, int excludeTargetId)
+        {
+            bool completed = false;
+            try
+            {
+                if ((_hasStagedData || _drainingCount > 0 || HasExtraStagedData()) && HasNonZeroIterations(msg.Data.Iterations))
+                {
+                    await foreach (var part in FlushAllAndProcess(targetId, msg, time))
+                    {
+                        yield return part;
+                    }
+                    completed = true;
+                    yield break;
+                }
+
+                int maxMs = EffectiveMaxPeerCoalesceMs;
+                for (int i = 0; i < _peerCoalesceStartTicks.Length; i++)
+                {
+                    if (i == excludeTargetId)
+                    {
+                        continue;
+                    }
+                    long start = _peerCoalesceStartTicks[i];
+                    if (start != 0 && (maxMs <= 0 || GetElapsedMs(start) >= maxMs))
+                    {
+                        await foreach (var part in FlushPendingSide(i))
+                        {
+                            yield return part;
+                        }
+                    }
+                }
+
+                var next = TryRouteCoreWithSecondaryExtensions(targetId, msg, time, out var routed)
+                    ? routed
+                    : _processDirect(targetId, msg, time);
+                await foreach (var part in next)
+                {
+                    yield return part;
+                }
+                completed = true;
+            }
+            finally
+            {
+                if (!completed)
+                {
+                    _aborted = true;
+                }
+            }
+        }
+
         public void RecordPrimaryBatch(int targetId, int rowCount, int leafHits, long primaryCacheMissesDelta, bool wasBuffering, bool hitByteCeiling)
         {
             RecordPrimaryBatch(targetId, rowCount, leafHits, rowCount, leafHits, primaryCacheMissesDelta, wasBuffering, hitByteCeiling);
@@ -480,7 +808,7 @@ namespace FlowtideDotNet.Core.Operators
 
         public IAsyncEnumerable<StreamEventBatch> OnWatermark()
         {
-            if (!_hasStagedData && _drainingCount == 0 && !HasAnyPendingTier2())
+            if (!_hasStagedData && _drainingCount == 0 && !HasAnyPendingTier2() && !HasExtraStagedData())
             {
                 for (int i = 0; i < _defers.Length; i++)
                 {
@@ -488,6 +816,7 @@ namespace FlowtideDotNet.Core.Operators
                     _staged[i].ClearEscalation();
                 }
                 _stagedActiveCount = 0;
+                _onWatermarkClearExtra?.Invoke();
                 return EmptyAsyncEnumerable<StreamEventBatch>.Instance;
             }
             return OnWatermarkSlow();
@@ -508,6 +837,7 @@ namespace FlowtideDotNet.Core.Operators
                     _staged[i].ClearEscalation();
                 }
                 _stagedActiveCount = 0;
+                _onWatermarkClearExtra?.Invoke();
                 completed = true;
             }
             finally
@@ -521,7 +851,7 @@ namespace FlowtideDotNet.Core.Operators
 
         public IAsyncEnumerable<StreamEventBatch> FlushAll()
         {
-            if (!_hasStagedData && _drainingCount == 0 && !HasAnyPendingTier2())
+            if (!_hasStagedData && _drainingCount == 0 && !HasAnyPendingTier2() && !HasExtraStagedData())
             {
                 return EmptyAsyncEnumerable<StreamEventBatch>.Instance;
             }
@@ -554,6 +884,10 @@ namespace FlowtideDotNet.Core.Operators
                         }
                     }
                 }
+                if (_flushExtraStagedDataAsync != null)
+                {
+                    await _flushExtraStagedDataAsync(_abandonCts?.Token ?? CancellationToken.None);
+                }
                 completed = true;
             }
             finally
@@ -578,6 +912,7 @@ namespace FlowtideDotNet.Core.Operators
                 _staged[i].ClearEscalation();
             }
             _stagedActiveCount = 0;
+            _onWatermarkClearExtra?.Invoke();
         }
 
         private void ActivateStaged(int targetId)
@@ -621,7 +956,7 @@ namespace FlowtideDotNet.Core.Operators
             }
         }
 
-        private async IAsyncEnumerable<StreamEventBatch> BufferBatch(int targetId, StreamEventBatch msg)
+        private async IAsyncEnumerable<StreamEventBatch> BufferBatch(int targetId, StreamEventBatch msg, bool peerCoalescing = false, bool forceFlush = false)
         {
             int count = msg.Data.Weights.Count;
             if (count == 0)
@@ -669,7 +1004,24 @@ namespace FlowtideDotNet.Core.Operators
                     }
                     _pendingIterations![targetId] = incomingIteration;
                 }
-                bool shouldFlush = buffer.Add(msg.Data);
+                if (peerCoalescing && _peerCoalesceStartTicks[targetId] == 0)
+                {
+                    long ts = GetTimestamp();
+                    _peerCoalesceStartTicks[targetId] = ts == 0 ? 1 : ts;
+                    if (++_peerCoalescedCount == 1)
+                    {
+                        Interlocked.Or(ref _secondaryExtensionFlags, FlagPeerCoalesced);
+                    }
+                }
+                bool shouldFlush = buffer.Add(msg.Data) || forceFlush;
+                if (!shouldFlush && peerCoalescing)
+                {
+                    if (buffer.PendingBytes >= _defaults.MaxPeerCoalesceBytes ||
+                        GetElapsedMs(_peerCoalesceStartTicks[targetId]) >= EffectiveMaxPeerCoalesceMs)
+                    {
+                        shouldFlush = true;
+                    }
+                }
                 if (IsStagedEnabled)
                 {
                     _countedDeferRows[targetId] += count;
@@ -695,6 +1047,14 @@ namespace FlowtideDotNet.Core.Operators
 
         private async IAsyncEnumerable<StreamEventBatch> FlushPendingSide(int targetId)
         {
+            if (_peerCoalesceStartTicks.Length > 0 && _peerCoalesceStartTicks[targetId] != 0)
+            {
+                _peerCoalesceStartTicks[targetId] = 0;
+                if (--_peerCoalescedCount == 0)
+                {
+                    Interlocked.And(ref _secondaryExtensionFlags, ~FlagPeerCoalesced);
+                }
+            }
             var buffer = _defers[targetId];
             if (!buffer.HasPending)
             {
@@ -759,7 +1119,7 @@ namespace FlowtideDotNet.Core.Operators
             {
                 if (!iterationsChecked && HasNonZeroIterations(msg.Data.Iterations))
                 {
-                    if (!_hasStagedData && _drainingCount == 0 && !HasAnyPendingTier2())
+                    if (!_hasStagedData && _drainingCount == 0 && !HasAnyPendingTier2() && !HasExtraStagedData())
                     {
                         // Nothing is staged, draining, or pending in Tier-2; preserve iteration directly and pause escalation
                         ClearStagedEscalation();
@@ -840,8 +1200,13 @@ namespace FlowtideDotNet.Core.Operators
 
                     // Deadlock-free backpressure: pump all active DrainChannels while waiting for buffer space.
                     completed = false;
+                    long bpStart = 0;
                     while (beps.IsBufferBackpressured && staged.IsDraining)
                     {
+                        if (bpStart == 0 && _stagedBackpressureMs != null)
+                        {
+                            bpStart = Stopwatch.GetTimestamp();
+                        }
                         ct.ThrowIfCancellationRequested();
                         Interlocked.Increment(ref _finishStagedDrainEntries);
                         await ThrowIfAnyDrainerFaulted();
@@ -867,6 +1232,10 @@ namespace FlowtideDotNet.Core.Operators
                         {
                             await WaitAnyDrainChannelOrTask(beps.WaitForBufferSpaceAsync(ct));
                         }
+                    }
+                    if (bpStart != 0)
+                    {
+                        _stagedBackpressureMs!.Record((float)Stopwatch.GetElapsedTime(bpStart).TotalMilliseconds);
                     }
                     completed = true;
 
@@ -921,16 +1290,17 @@ namespace FlowtideDotNet.Core.Operators
                 staged.KeepZeroWeightTombstones,
                 _alignChunksToKeyOrder[targetId],
                 rootFlushBytes: EffectiveMinSwapBytes,
-                l1FlushBytes: _defaults.L1FlushBytes,
+                l1FlushBytes: _l1FlushBytesOverride > 0 ? _l1FlushBytesOverride : _defaults.L1FlushBytes,
                 globalMaxBufferedBytes: EffectiveMaxBytes,
                 bufferPageTargetBytes: _defaults.BufferPageBytes,
                 scheduler: _scheduler,
-                emitChunkRows: EffectiveEmitChunkRows);
+                emitChunkRows: EffectiveEmitChunkRows,
+                maxGroupFlushBytes: _maxGroupFlushBytesOverride > 0 ? _maxGroupFlushBytesOverride : _defaults.MaxGroupFlushBytes);
             if (_keyRouters[targetId] != null)
             {
                 created.SetKeyRouter(_keyRouters[targetId], _projectRoutingBatches[targetId]);
             }
-            _bEpsilon[targetId] = created;
+            Volatile.Write(ref _bEpsilon[targetId], created);
             staged.BEpsilon = created;
             return created;
         }
@@ -942,6 +1312,7 @@ namespace FlowtideDotNet.Core.Operators
             [EnumeratorCancellation] CancellationToken ct)
         {
             var staged = _staged[targetId];
+            long rootFlushStart = _stagedRootFlushMs != null ? Stopwatch.GetTimestamp() : 0;
             BEpsilonTreeStage.RootFlushPlan plan = default;
             bool planHandedOff = false;
             bool flushCommitted = false;
@@ -956,24 +1327,33 @@ namespace FlowtideDotNet.Core.Operators
                         bool routed = false;
                         if (_drainingCount > 0)
                         {
-                            // While a background drainer is active, never read cold routing nodes from
-                            // SyncStateClient concurrently with the drainer. Try non-blocking cache-only
-                            // routing under _l1Lock; on lock contention or cache miss, fall back immediately
-                            // to direct leaf spill.
-                            bool acquired = false;
+                            var token = _l1LockToken;
+                            token.Held = false;
                             try
                             {
-                                acquired = l1Lock.Wait(0);
+                                if (l1Lock.Wait(0))
+                                {
+                                    token.Held = true;
+                                }
+                                else if (_rootFlushL1WaitMs > 0)
+                                {
+                                    Interlocked.Increment(ref _rootFlushL1WaitCount);
+                                    await foreach (var ready in AcquireL1LockAndDrain(token, countContention: false, timeoutMs: _rootFlushL1WaitMs))
+                                    {
+                                        yield return ready;
+                                    }
+                                }
                                 await ThrowIfAnyDrainerFaulted();
-                                if (acquired && beps.TryRoutePlanFromCache(ref plan, ct, out _))
+                                if (token.Held && beps.TryRoutePlanFromCache(ref plan, ct, out _))
                                 {
                                     routed = true;
                                 }
                             }
                             finally
                             {
-                                if (acquired)
+                                if (token.Held)
                                 {
+                                    token.Held = false;
                                     l1Lock.Release();
                                 }
                             }
@@ -1075,6 +1455,10 @@ namespace FlowtideDotNet.Core.Operators
             }
             finally
             {
+                if (_stagedRootFlushMs != null)
+                {
+                    _stagedRootFlushMs.Record((float)Stopwatch.GetElapsedTime(rootFlushStart).TotalMilliseconds);
+                }
                 if (!planHandedOff)
                 {
                     beps.DisposePlan(ref plan);
@@ -1257,13 +1641,20 @@ namespace FlowtideDotNet.Core.Operators
             await LetGoOfUnread(channel.Reader).ConfigureAwait(false);
         }
 
-        private async IAsyncEnumerable<StreamEventBatch> AcquireL1LockAndDrain(L1LockToken token)
+        private async IAsyncEnumerable<StreamEventBatch> AcquireL1LockAndDrain(L1LockToken token, bool countContention = true, int timeoutMs = -1)
         {
             var l1Lock = _l1Lock!;
-            Interlocked.Increment(ref _l1LockContentions);
-            (L1LockContendedHookForTests ?? _defaults.L1LockContendedHookForTests)?.Invoke();
+            if (countContention)
+            {
+                Interlocked.Increment(ref _l1LockContentions);
+                (L1LockContendedHookForTests ?? _defaults.L1LockContendedHookForTests)?.Invoke();
+            }
 
-            using var waitCts = new CancellationTokenSource();
+            using var waitCts = timeoutMs > 0 ? new CancellationTokenSource(timeoutMs) : new CancellationTokenSource();
+            if (timeoutMs > 0)
+            {
+                OnRootFlushWaitCtsCreatedForTests?.Invoke(waitCts);
+            }
             var waitTask = l1Lock.WaitAsync(waitCts.Token);
             try
             {
@@ -1271,9 +1662,13 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     await ThrowIfAnyDrainerFaulted();
                     bool drainedAny = false;
-                    while (TryTakeAvailableOutput(out var ready))
+                    while ((timeoutMs <= 0 || (!waitTask.IsCompleted && !waitCts.IsCancellationRequested)) && TryTakeAvailableOutput(out var ready))
                     {
                         drainedAny = true;
+                        if (timeoutMs > 0)
+                        {
+                            Interlocked.Increment(ref _routingTimeoutPumpedOutputs);
+                        }
                         _onChannelOutputYielded?.Invoke(ready!.Data.Weights.Count);
                         try
                         {
@@ -1284,13 +1679,28 @@ namespace FlowtideDotNet.Core.Operators
                             ready!.Return();
                         }
                     }
-                    if (waitTask.IsCompleted)
+                    if (waitTask.IsCompleted || (timeoutMs > 0 && waitCts.IsCancellationRequested))
                     {
                         break;
                     }
                     if (!drainedAny)
                     {
-                        await WaitAnyDrainChannelOrTask(waitTask);
+                        try
+                        {
+                            await WaitAnyDrainChannelOrTask(waitTask, invokeWaitHook: countContention);
+                        }
+                        catch (OperationCanceledException) when (timeoutMs > 0 && waitCts.IsCancellationRequested)
+                        {
+                            break;
+                        }
+                    }
+                }
+                if (timeoutMs > 0)
+                {
+                    var waitStatus = waitTask.Status;
+                    if (waitStatus != TaskStatus.RanToCompletion && waitStatus != TaskStatus.Faulted)
+                    {
+                        yield break;
                     }
                 }
                 await waitTask;
@@ -1400,6 +1810,7 @@ namespace FlowtideDotNet.Core.Operators
             CancellationTokenSource? drainCts = null;
             Channel<StreamEventBatch> channel;
             Task drainTask;
+            Interlocked.Increment(ref _drainingCount);
             try
             {
                 drainCts = CancellationTokenSource.CreateLinkedTokenSource(abandonToken);
@@ -1417,18 +1828,484 @@ namespace FlowtideDotNet.Core.Operators
             }
             catch
             {
+                Interlocked.Decrement(ref _drainingCount);
                 drainCts?.Dispose();
                 throw;
             }
             staged.DrainCts = drainCts;
             staged.DrainChannel = channel;
             staged.DrainTask = drainTask;
-            _drainingCount++;
             if (countSwap)
             {
                 _stagedSwaps ??= _metrics!.CreateCounter<long>("staged_swaps");
                 _stagedSwaps.Add(1);
                 Interlocked.Increment(ref _stagedSwapsCount);
+            }
+        }
+
+        private void ResetWaveState()
+        {
+            if (!_waveSchedulingEnabled)
+            {
+                return;
+            }
+            lock (_waveLock)
+            {
+                _activeWaveOwner = -1;
+                _lastNonNullableWaveOwner = -1;
+                _lastNullableWaveOwner = -1;
+                _waveStartTicks = 0;
+                _waveBytesDrained = 0;
+                Array.Clear(_waveWaiting);
+                for (int i = 0; i < _waveWakeTcs.Length; i++)
+                {
+                    var tcs = _waveWakeTcs[i];
+                    _waveWakeTcs[i] = null;
+                    tcs?.TrySetResult(true);
+                }
+            }
+        }
+
+        private ValueTask AcquireWaveTurnAsync(int targetId, CancellationToken ct)
+        {
+            if (!_waveSchedulingEnabled || (Volatile.Read(ref _drainingCount) <= 1 && Volatile.Read(ref _activeWaveOwner) < 0))
+            {
+                return ValueTask.CompletedTask;
+            }
+            return AcquireWaveTurnSlowAsync(targetId, ct);
+        }
+
+        private async ValueTask AcquireWaveTurnSlowAsync(int targetId, CancellationToken ct)
+        {
+            while (true)
+            {
+                Task<bool> waitTask;
+                lock (_waveLock)
+                {
+                    if (_activeWaveOwner == targetId)
+                    {
+                        _waveWaiting[targetId] = false;
+                        return;
+                    }
+                    if (_activeWaveOwner < 0)
+                    {
+                        if (Volatile.Read(ref _drainingCount) <= 1)
+                        {
+                            return;
+                        }
+                        _activeWaveOwner = targetId;
+                        if (_isOuterJoinNullableSide[targetId])
+                        {
+                            _lastNullableWaveOwner = targetId;
+                        }
+                        else
+                        {
+                            _lastNonNullableWaveOwner = targetId;
+                        }
+                        _waveStartTicks = Stopwatch.GetTimestamp();
+                        _waveBytesDrained = 0;
+                        _waveWaiting[targetId] = false;
+                        return;
+                    }
+                    _waveWaiting[targetId] = true;
+                    var tcs = _waveWakeTcs[targetId];
+                    if (tcs == null || tcs.Task.IsCompleted)
+                    {
+                        tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        _waveWakeTcs[targetId] = tcs;
+                    }
+                    waitTask = tcs.Task;
+                }
+
+                try
+                {
+                    await waitTask.WaitAsync(ct);
+                }
+                catch
+                {
+                    lock (_waveLock)
+                    {
+                        _waveWaiting[targetId] = false;
+                        if (_activeWaveOwner == targetId)
+                        {
+                            HandOffWaveLocked(targetId);
+                        }
+                    }
+                    throw;
+                }
+            }
+        }
+
+        private void RecordWaveBytesAndMaybeYield(int targetId, long chunkBytes)
+        {
+            if (!_waveSchedulingEnabled || Volatile.Read(ref _activeWaveOwner) != targetId)
+            {
+                return;
+            }
+            lock (_waveLock)
+            {
+                if (_activeWaveOwner != targetId)
+                {
+                    return;
+                }
+                _waveBytesDrained += chunkBytes;
+                if (!HasAnyOtherWaiterLocked(targetId))
+                {
+                    return;
+                }
+
+                double elapsedMs = Stopwatch.GetElapsedTime(_waveStartTicks).TotalMilliseconds;
+                bool thisIsPreserved = _hasOuterJoinNullableInputs && !_isOuterJoinNullableSide[targetId];
+                int maxWaveMs = thisIsPreserved ? EffectiveOuterJoinWaveMaxMs : EffectiveWaveMaxMs;
+                long maxWaveBytes = thisIsPreserved ? EffectiveOuterJoinWaveMaxBytes : EffectiveWaveMaxBytes;
+                int waveMinMs = EffectiveWaveMinMs;
+                double lastBarrierMs = BitConverter.Int64BitsToDouble(Volatile.Read(ref _lastBarrierMsBits));
+                double targetWaveMs = Math.Clamp(Math.Max(waveMinMs, 4.0 * lastBarrierMs), waveMinMs, Math.Max(waveMinMs, maxWaveMs));
+
+                bool peerBackpressured = HasWaitingHalfFullPeerLocked(targetId);
+                bool nullablePeerWaiting = thisIsPreserved && elapsedMs >= Math.Min(50, maxWaveMs) && HasWaitingNullablePeerLocked(targetId);
+                bool budgetReached = elapsedMs >= targetWaveMs || _waveBytesDrained >= maxWaveBytes;
+
+                if (peerBackpressured || nullablePeerWaiting || budgetReached)
+                {
+                    HandOffWaveLocked(targetId);
+                }
+            }
+        }
+
+        private void ReleaseWaveWhenIdle(int targetId)
+        {
+            if (!_waveSchedulingEnabled || Volatile.Read(ref _activeWaveOwner) != targetId)
+            {
+                return;
+            }
+            lock (_waveLock)
+            {
+                if (_activeWaveOwner == targetId)
+                {
+                    HandOffWaveLocked(targetId);
+                }
+            }
+        }
+
+        private void ReleaseWaveOnExit(int targetId)
+        {
+            if (!_waveSchedulingEnabled)
+            {
+                return;
+            }
+            lock (_waveLock)
+            {
+                _waveWaiting[targetId] = false;
+                if (_activeWaveOwner == targetId)
+                {
+                    HandOffWaveLocked(targetId);
+                }
+            }
+        }
+
+        private bool HasAnyOtherWaiterLocked(int excludeId)
+        {
+            for (int i = 0; i < _waveWaiting.Length; i++)
+            {
+                if (i != excludeId && _waveWaiting[i])
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private bool HasWaitingHalfFullPeerLocked(int excludeId)
+        {
+            for (int i = 0; i < _waveWaiting.Length; i++)
+            {
+                if (i != excludeId && _waveWaiting[i] && (Volatile.Read(ref _bEpsilon[i])?.IsHalfFull ?? false))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private bool HasWaitingNullablePeerLocked(int excludeId)
+        {
+            for (int i = 0; i < _waveWaiting.Length; i++)
+            {
+                if (i != excludeId && _waveWaiting[i] && _isOuterJoinNullableSide[i])
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void HandOffWaveLocked(int previousOwner)
+        {
+            int n = _waveWaiting.Length;
+            int chosen = -1;
+
+            // Priority 1: waiting peer under >= 50% backpressure (prefer nullable side on tie)
+            for (int step = 1; step <= n; step++)
+            {
+                int idx = (previousOwner + step) % n;
+                if (idx != previousOwner && _waveWaiting[idx] && (Volatile.Read(ref _bEpsilon[idx])?.IsHalfFull ?? false))
+                {
+                    if (chosen < 0 || (_isOuterJoinNullableSide[idx] && !_isOuterJoinNullableSide[chosen]))
+                    {
+                        chosen = idx;
+                    }
+                }
+            }
+
+            // Priority 2: when handing off from a non-nullable side, prefer the next waiting outer-join nullable-side peer
+            if (chosen < 0 && _hasOuterJoinNullableInputs && !_isOuterJoinNullableSide[previousOwner])
+            {
+                int start = _lastNullableWaveOwner >= 0 ? _lastNullableWaveOwner : previousOwner;
+                for (int step = 1; step <= n; step++)
+                {
+                    int idx = (start + step) % n;
+                    if (idx != previousOwner && _waveWaiting[idx] && _isOuterJoinNullableSide[idx])
+                    {
+                        chosen = idx;
+                        break;
+                    }
+                }
+            }
+
+            // Priority 3: when handing off from a nullable side, rotate fairly across waiting non-nullable peers
+            if (chosen < 0 && _hasOuterJoinNullableInputs && _isOuterJoinNullableSide[previousOwner])
+            {
+                int start = _lastNonNullableWaveOwner >= 0 ? _lastNonNullableWaveOwner : previousOwner;
+                for (int step = 1; step <= n; step++)
+                {
+                    int idx = (start + step) % n;
+                    if (idx != previousOwner && _waveWaiting[idx] && !_isOuterJoinNullableSide[idx])
+                    {
+                        chosen = idx;
+                        break;
+                    }
+                }
+            }
+
+            // Priority 4: round-robin any remaining waiting peer
+            if (chosen < 0)
+            {
+                for (int step = 1; step <= n; step++)
+                {
+                    int idx = (previousOwner + step) % n;
+                    if (idx != previousOwner && _waveWaiting[idx])
+                    {
+                        chosen = idx;
+                        break;
+                    }
+                }
+            }
+
+            if (chosen >= 0)
+            {
+                _activeWaveOwner = chosen;
+                if (_isOuterJoinNullableSide[chosen])
+                {
+                    _lastNullableWaveOwner = chosen;
+                }
+                else
+                {
+                    _lastNonNullableWaveOwner = chosen;
+                }
+                _waveStartTicks = Stopwatch.GetTimestamp();
+                _waveBytesDrained = 0;
+                _waveWaiting[chosen] = false;
+                Interlocked.Increment(ref _waveSwitches);
+                var tcs = _waveWakeTcs[chosen];
+                _waveWakeTcs[chosen] = null;
+                tcs?.TrySetResult(true);
+            }
+            else
+            {
+                _activeWaveOwner = -1;
+                _waveStartTicks = 0;
+                _waveBytesDrained = 0;
+            }
+        }
+
+        private async Task ConsumeDrainChunksAsync(
+            int targetId,
+            BEpsilonTreeStage beps,
+            Channel<BEpsilonChunkResult> chunkChannel,
+            ChannelWriter<StreamEventBatch> output,
+            SemaphoreSlim l1Lock,
+            CancellationToken ct)
+        {
+            bool holdingLock = false;
+            try
+            {
+                await foreach (var item in chunkChannel.Reader.ReadAllAsync(ct))
+                {
+                    if (item.CanceledRows != 0)
+                    {
+                        Interlocked.Add(ref _deferredRows, -item.CanceledRows);
+                    }
+                    var chunk = item.Chunk;
+                    if (chunk == null)
+                    {
+                        if (item.ReleaseBytes > 0)
+                        {
+                            beps.ReleaseInFlightBytes(item.ReleaseBytes);
+                        }
+                        if (holdingLock && !item.LastGroupContinues)
+                        {
+                            holdingLock = false;
+                            l1Lock.Release();
+                        }
+                        continue;
+                    }
+
+                    bool lastGroupContinues = item.LastGroupContinues;
+                    var writer = new StagedDrainWriter(output, this, ct, lastGroupContinues);
+                    try
+                    {
+                        if (!holdingLock)
+                        {
+                            await l1Lock.WaitAsync(ct);
+                            holdingLock = true;
+                        }
+                        bool chunkCompleted = false;
+                        try
+                        {
+                            StagedDrainChunkHookForTests?.Invoke(targetId);
+                            await _processChunk(targetId, chunk, writer);
+                            chunkCompleted = true;
+                        }
+                        finally
+                        {
+                            if (!chunkCompleted)
+                            {
+                                _abandonLookups?.Invoke();
+                            }
+                        }
+                        Interlocked.Add(ref _deferredRows, -chunk.Count);
+                    }
+                    finally
+                    {
+                        chunk.Return();
+                        if (!lastGroupContinues && holdingLock)
+                        {
+                            holdingLock = false;
+                            l1Lock.Release();
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (holdingLock)
+                {
+                    holdingLock = false;
+                    l1Lock.Release();
+                }
+            }
+        }
+
+        private async Task ConsumeDrainChunksWithWavesAsync(
+            int targetId,
+            BEpsilonTreeStage beps,
+            Channel<BEpsilonChunkResult> chunkChannel,
+            ChannelWriter<StreamEventBatch> output,
+            SemaphoreSlim l1Lock,
+            CancellationToken ct)
+        {
+            bool holdingLock = false;
+            try
+            {
+                while (true)
+                {
+                    if (!chunkChannel.Reader.TryRead(out var item))
+                    {
+                        if (!holdingLock)
+                        {
+                            ReleaseWaveWhenIdle(targetId);
+                        }
+                        if (!await chunkChannel.Reader.WaitToReadAsync(ct))
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    if (item.CanceledRows != 0)
+                    {
+                        Interlocked.Add(ref _deferredRows, -item.CanceledRows);
+                    }
+                    var chunk = item.Chunk;
+                    if (chunk == null)
+                    {
+                        if (item.ReleaseBytes > 0)
+                        {
+                            beps.ReleaseInFlightBytes(item.ReleaseBytes);
+                        }
+                        if (holdingLock && !item.LastGroupContinues)
+                        {
+                            holdingLock = false;
+                            l1Lock.Release();
+                        }
+                        continue;
+                    }
+
+                    bool lastGroupContinues = item.LastGroupContinues;
+                    var writer = new StagedDrainWriter(output, this, ct, lastGroupContinues);
+                    long chunkBytes = 0;
+                    try
+                    {
+                        if (!holdingLock)
+                        {
+                            await AcquireWaveTurnAsync(targetId, ct);
+                            await l1Lock.WaitAsync(ct);
+                            holdingLock = true;
+                        }
+                        if (!lastGroupContinues && Volatile.Read(ref _activeWaveOwner) == targetId)
+                        {
+                            chunkBytes = chunk.EventBatchData.GetByteSize() + (long)chunk.Count * sizeof(int);
+                        }
+                        bool chunkCompleted = false;
+                        try
+                        {
+                            StagedDrainChunkHookForTests?.Invoke(targetId);
+                            await _processChunk(targetId, chunk, writer);
+                            chunkCompleted = true;
+                        }
+                        finally
+                        {
+                            if (!chunkCompleted)
+                            {
+                                _abandonLookups?.Invoke();
+                            }
+                        }
+                        Interlocked.Add(ref _deferredRows, -chunk.Count);
+                    }
+                    finally
+                    {
+                        chunk.Return();
+                        if (!lastGroupContinues && holdingLock)
+                        {
+                            holdingLock = false;
+                            l1Lock.Release();
+                        }
+                    }
+                    if (!lastGroupContinues)
+                    {
+                        RecordWaveBytesAndMaybeYield(targetId, chunkBytes);
+                    }
+                }
+            }
+            finally
+            {
+                if (holdingLock)
+                {
+                    holdingLock = false;
+                    l1Lock.Release();
+                }
+                ReleaseWaveOnExit(targetId);
             }
         }
 
@@ -1444,7 +2321,6 @@ namespace FlowtideDotNet.Core.Operators
             Channel<BEpsilonChunkResult>? chunkChannel = null;
             CancellationTokenSource? producerCts = null;
             Task? producerTask = null;
-            bool holdingLock = false;
             try
             {
                 chunkChannel = BEpsilonTreeStage.CreateContinuousChunkChannel();
@@ -1454,72 +2330,13 @@ namespace FlowtideDotNet.Core.Operators
                     CancellationToken.None,
                     TaskCreationOptions.None,
                     _scheduler).Unwrap();
-                try
+                if (_waveSchedulingEnabled)
                 {
-                    await foreach (var item in chunkChannel.Reader.ReadAllAsync(ct))
-                    {
-                        if (item.CanceledRows != 0)
-                        {
-                            Interlocked.Add(ref _deferredRows, -item.CanceledRows);
-                        }
-                        var chunk = item.Chunk;
-                        if (chunk == null)
-                        {
-                            if (item.ReleaseBytes > 0)
-                            {
-                                beps.ReleaseInFlightBytes(item.ReleaseBytes);
-                            }
-                            if (holdingLock && !item.LastGroupContinues)
-                            {
-                                holdingLock = false;
-                                l1Lock.Release();
-                            }
-                            continue;
-                        }
-
-                        bool lastGroupContinues = item.LastGroupContinues;
-                        var writer = new StagedDrainWriter(output, this, ct, lastGroupContinues);
-                        try
-                        {
-                            if (!holdingLock)
-                            {
-                                await l1Lock.WaitAsync(ct);
-                                holdingLock = true;
-                            }
-                            bool chunkCompleted = false;
-                            try
-                            {
-                                StagedDrainChunkHookForTests?.Invoke(targetId);
-                                await _processChunk(targetId, chunk, writer);
-                                chunkCompleted = true;
-                            }
-                            finally
-                            {
-                                if (!chunkCompleted)
-                                {
-                                    _abandonLookups?.Invoke();
-                                }
-                            }
-                            Interlocked.Add(ref _deferredRows, -chunk.Count);
-                        }
-                        finally
-                        {
-                            chunk.Return();
-                            if (!lastGroupContinues && holdingLock)
-                            {
-                                holdingLock = false;
-                                l1Lock.Release();
-                            }
-                        }
-                    }
+                    await ConsumeDrainChunksWithWavesAsync(targetId, beps, chunkChannel, output, l1Lock, ct);
                 }
-                finally
+                else
                 {
-                    if (holdingLock)
-                    {
-                        holdingLock = false;
-                        l1Lock.Release();
-                    }
+                    await ConsumeDrainChunksAsync(targetId, beps, chunkChannel, output, l1Lock, ct);
                 }
                 await producerTask;
             }
@@ -1678,7 +2495,7 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     staged.DrainTask = null;
                     staged.DrainChannel = null;
-                    _drainingCount--;
+                    Interlocked.Decrement(ref _drainingCount);
                 }
                 try
                 {
@@ -1707,7 +2524,7 @@ namespace FlowtideDotNet.Core.Operators
                                 Interlocked.Add(ref _deferredRows, -remaining);
                             }
                             await abortedBeps.DisposeAsync();
-                            _bEpsilon[targetId] = null;
+                            Volatile.Write(ref _bEpsilon[targetId], null);
                             staged.BEpsilon = null;
                         }
                         if (handedOut && task.IsFaulted)
@@ -1752,14 +2569,14 @@ namespace FlowtideDotNet.Core.Operators
                 else
                 {
                     beps.MarkDrainingToWatermark();
-                    if (!staged.IsDraining && beps.HasDrainableWork)
+                }
+
+                while (staged.IsDraining || (!_aborted && beps.HasBufferedData && beps.HasDrainableWork))
+                {
+                    if (!staged.IsDraining)
                     {
                         StartBEpsilonDrain(targetId, beps, countSwap: true);
                     }
-                }
-
-                if (staged.IsDraining)
-                {
                     await foreach (var part in FinishStagedDrain(targetId))
                     {
                         yield return part;
@@ -1830,7 +2647,7 @@ namespace FlowtideDotNet.Core.Operators
                     (pending ??= new List<Task>()).Add(task.ContinueWith(static x => _ = x.Exception, TaskScheduler.Default));
                 }
             }
-            _drainingCount = 0;
+            Volatile.Write(ref _drainingCount, 0);
             if (pending != null)
             {
                 await Task.WhenAll(pending);
@@ -1848,7 +2665,7 @@ namespace FlowtideDotNet.Core.Operators
                 if (_bEpsilon[i] != null)
                 {
                     var bepsToDispose = _bEpsilon[i]!;
-                    _bEpsilon[i] = null;
+                    Volatile.Write(ref _bEpsilon[i], null);
                     _staged[i].BEpsilon = null;
                     try
                     {
@@ -1862,8 +2679,23 @@ namespace FlowtideDotNet.Core.Operators
                 // Do not call Tree.Clear() on stale previous-client trees; fresh EnsureTrees clears new clients
                 _staged[i].ResetInMemory();
             }
+            if (_onAbortExtraAsync != null)
+            {
+                try
+                {
+                    await _onAbortExtraAsync();
+                }
+                catch (Exception ex)
+                {
+                    firstDisposeError ??= ex;
+                }
+            }
+            ResetWaveState();
+            Array.Clear(_peerCoalesceStartTicks);
+            _peerCoalescedCount = 0;
             _stagedActiveCount = 0;
             _hasStagedData = false;
+            Volatile.Write(ref _secondaryExtensionFlags, 0);
             if (firstDisposeError != null)
             {
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(firstDisposeError);

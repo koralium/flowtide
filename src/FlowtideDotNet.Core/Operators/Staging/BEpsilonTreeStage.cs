@@ -11,6 +11,7 @@
 // limitations under the License.
 
 using FlowtideDotNet.Core.ColumnStore;
+using FlowtideDotNet.Core.ColumnStore.DataValues;
 using FlowtideDotNet.Core.ColumnStore.Sort;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
 using FlowtideDotNet.Core.Operators.Join.MergeJoin;
@@ -51,6 +52,7 @@ namespace FlowtideDotNet.Core.Operators
         private readonly long _rootFlushBytes;
         private readonly int _bufferPageTargetBytes;
         private readonly int _emitChunkRows;
+        private readonly int _keyBoundPrefixLength;
         private readonly TaskScheduler _scheduler;
         private readonly MergeJoinInsertComparer _comparer;
         private readonly int _keyCol0;
@@ -80,7 +82,9 @@ namespace FlowtideDotNet.Core.Operators
             long globalMaxBufferedBytes,
             int bufferPageTargetBytes,
             TaskScheduler scheduler,
-            int emitChunkRows = DefaultEmitChunkRows)
+            int emitChunkRows = DefaultEmitChunkRows,
+            int keyBoundPrefixLength = 0,
+            long maxGroupFlushBytes = 0)
         {
             _client = client;
             _allocator = allocator;
@@ -92,6 +96,7 @@ namespace FlowtideDotNet.Core.Operators
             _rootFlushBytes = Math.Max(1, rootFlushBytes);
             _bufferPageTargetBytes = Math.Max(1024, bufferPageTargetBytes);
             _emitChunkRows = Math.Max(1, emitChunkRows);
+            _keyBoundPrefixLength = Math.Max(0, keyBoundPrefixLength);
             _scheduler = scheduler;
             _comparer = new MergeJoinInsertComparer(keyOrder, columnCount);
             var order = _comparer.ColumnOrder;
@@ -108,16 +113,22 @@ namespace FlowtideDotNet.Core.Operators
             {
                 effectiveL1 = Math.Max(1L * 1024 * 1024, l1FlushBytes);
             }
-            _buckets = new BEpsilonSiblingBuckets(effectiveL1, globalMaxBufferedBytes, _bufferPageTargetBytes);
+            _buckets = new BEpsilonSiblingBuckets(effectiveL1, globalMaxBufferedBytes, _bufferPageTargetBytes, trackKeyBounds: _keyBoundPrefixLength > 0, maxGroupFlushBytes: maxGroupFlushBytes);
         }
 
         public long TotalStagedRows => Volatile.Read(ref _totalStagedRows);
-        public long LiveRawBytes => _liveRawBytes;
+        public long LiveRawBytes => Volatile.Read(ref _liveRawBytes);
         public long TotalBufferedBytes => _buckets.TotalBufferedBytes;
-        public bool ShouldFlushRoot => _liveRawBytes >= _rootFlushBytes;
-        public bool IsBufferBackpressured => _buckets.IsBackpressured(_liveRawBytes);
+        public long InFlightBytes => _buckets.InFlightBytes;
+        public long TotalTrackedBytes => Volatile.Read(ref _liveRawBytes) + _buckets.TotalBufferedBytes + _buckets.InFlightBytes;
+        public long EffectiveMaxBufferedBytes => _buckets.EffectiveMaxBufferedBytes;
+        public int BucketCount => _buckets.BucketCount;
+        public bool IsHalfFull => TotalTrackedBytes >= EffectiveMaxBufferedBytes / 2;
+        public bool ShouldFlushRoot => Volatile.Read(ref _liveRawBytes) >= _rootFlushBytes;
+        public bool IsBufferBackpressured => _buckets.IsBackpressured(Volatile.Read(ref _liveRawBytes));
         public bool HasDrainableWork => _buckets.HasDrainableWork;
         public bool HasData => _liveRawBatches.Count > 0 || _buckets.HasBufferedData;
+        public bool HasLiveRawBatches => _liveRawBatches.Count > 0;
 
         public bool HasBufferedData => _buckets.HasBufferedData;
         public bool HasKeyRouter => _keyRouter != null;
@@ -169,7 +180,7 @@ namespace FlowtideDotNet.Core.Operators
             var plan = default(RootFlushPlan);
             var rawBatches = _liveRawBatches;
             _liveRawBatches = new List<BEpsilonIncomingBatch>(rawBatches.Count);
-            _liveRawBytes = 0;
+            Volatile.Write(ref _liveRawBytes, 0);
 
             if (rawBatches.Count == 0)
             {
@@ -557,7 +568,13 @@ namespace FlowtideDotNet.Core.Operators
                     {
                         int maxRowsPerPage = ComputeMaxRowsPerPage(plan.RootBytes, plan.RootRows);
                         using var merger = new BEpsilonPageMerger(null, plan.RootSlices, _columnCount, _keyCol0, _remainingCols, _keepZeroWeightTombstones, allocator);
-                        int written = merger.WriteSortedDiskPages(stores[0], 0, maxRowsPerPage, _bufferPageTargetBytes, pages, out long canceled, out long actualBytes, ct);
+                        long canceled;
+                        long actualBytes;
+                        IDataValue[]? minKey = null;
+                        IDataValue[]? maxKey = null;
+                        int written = _keyBoundPrefixLength > 0
+                            ? merger.WriteSortedDiskPages(stores[0], 0, maxRowsPerPage, _bufferPageTargetBytes, pages, out canceled, out actualBytes, _keyBoundPrefixLength, out minKey, out maxKey, ct)
+                            : merger.WriteSortedDiskPages(stores[0], 0, maxRowsPerPage, _bufferPageTargetBytes, pages, out canceled, out actualBytes, ct);
                         Interlocked.Add(ref BEpsilonStats.BufferPagesWritten, written);
                         Interlocked.Add(ref BEpsilonStats.BufferWriteTicks, Stopwatch.GetTimestamp() - tWrite);
                         if (canceled != 0)
@@ -567,7 +584,10 @@ namespace FlowtideDotNet.Core.Operators
                         }
                         if (pages.Count > 0)
                         {
-                            _buckets.EnqueueDirectItem(new BEpsilonWorkItem(pages, plan.RootRows - canceled, actualBytes), isFinalWatermarkFlush);
+                            BEpsilonWorkItem directItem = _keyBoundPrefixLength > 0
+                                ? new BEpsilonBoundedWorkItem(pages, plan.RootRows - canceled, actualBytes, minKey, maxKey, minKey == null || maxKey == null)
+                                : new BEpsilonWorkItem(pages, plan.RootRows - canceled, actualBytes);
+                            _buckets.EnqueueDirectItem(directItem, isFinalWatermarkFlush);
                         }
                         else if (isFinalWatermarkFlush)
                         {
@@ -592,14 +612,16 @@ namespace FlowtideDotNet.Core.Operators
                     var writtenPages = new List<BEpsilonBufferPageRef>[spillWork.Count];
                     var canceledPerWork = new long[spillWork.Count];
                     var actualBytesPerWork = new long[spillWork.Count];
-                    long spillCanceled = await SpillWorkInlineAsync(spillWork, writtenPages, canceledPerWork, actualBytesPerWork, allocator, ct);
+                    var minKeysPerWork = _keyBoundPrefixLength > 0 ? new IDataValue[]?[spillWork.Count] : null;
+                    var maxKeysPerWork = _keyBoundPrefixLength > 0 ? new IDataValue[]?[spillWork.Count] : null;
+                    long spillCanceled = await SpillWorkInlineAsync(spillWork, writtenPages, canceledPerWork, actualBytesPerWork, minKeysPerWork, maxKeysPerWork, allocator, ct);
                     if (spillCanceled != 0)
                     {
                         Interlocked.Add(ref _totalStagedRows, -spillCanceled);
                         totalCanceled += spillCanceled;
                     }
 
-                    _buckets.CommitSpilledPages(spillWork, writtenPages, canceledPerWork, actualBytesPerWork, isFinalWatermarkFlush && !hasDirectFallback);
+                    _buckets.CommitSpilledPages(spillWork, writtenPages, canceledPerWork, actualBytesPerWork, isFinalWatermarkFlush && !hasDirectFallback, minKeysPerWork, maxKeysPerWork);
                     spillCommitted = true;
                     plan.PendingSpillBytes = 0;
                 }
@@ -613,7 +635,13 @@ namespace FlowtideDotNet.Core.Operators
                     {
                         int maxRowsPerPage = ComputeMaxRowsPerPage(plan.DirectFallbackBytes, plan.DirectFallbackRows);
                         using var merger = new BEpsilonPageMerger(null, plan.DirectFallbackSlices!, _columnCount, _keyCol0, _remainingCols, _keepZeroWeightTombstones, allocator);
-                        int written = merger.WriteSortedDiskPages(stores[0], 0, maxRowsPerPage, _bufferPageTargetBytes, pages, out long canceled, out long actualBytes, ct);
+                        long canceled;
+                        long actualBytes;
+                        IDataValue[]? minKey = null;
+                        IDataValue[]? maxKey = null;
+                        int written = _keyBoundPrefixLength > 0
+                            ? merger.WriteSortedDiskPages(stores[0], 0, maxRowsPerPage, _bufferPageTargetBytes, pages, out canceled, out actualBytes, _keyBoundPrefixLength, out minKey, out maxKey, ct)
+                            : merger.WriteSortedDiskPages(stores[0], 0, maxRowsPerPage, _bufferPageTargetBytes, pages, out canceled, out actualBytes, ct);
                         Interlocked.Add(ref BEpsilonStats.BufferPagesWritten, written);
                         if (canceled != 0)
                         {
@@ -622,7 +650,10 @@ namespace FlowtideDotNet.Core.Operators
                         }
                         if (pages.Count > 0)
                         {
-                            _buckets.EnqueueDirectItem(new BEpsilonWorkItem(pages, plan.DirectFallbackRows - canceled, actualBytes), isFinalWatermarkFlush);
+                            BEpsilonWorkItem fallbackItem = _keyBoundPrefixLength > 0
+                                ? new BEpsilonBoundedWorkItem(pages, plan.DirectFallbackRows - canceled, actualBytes, minKey, maxKey, minKey == null || maxKey == null)
+                                : new BEpsilonWorkItem(pages, plan.DirectFallbackRows - canceled, actualBytes);
+                            _buckets.EnqueueDirectItem(fallbackItem, isFinalWatermarkFlush);
                         }
                         else if (isFinalWatermarkFlush)
                         {
@@ -673,7 +704,7 @@ namespace FlowtideDotNet.Core.Operators
 
         public Task WaitForBufferSpaceAsync(CancellationToken ct) => _buckets.WaitForBufferSpaceAsync(_liveRawBytes, ct);
 
-        public void ReleaseInFlightBytes(long bytes) => _buckets.ReleaseInFlightBytes(bytes);
+        public void ReleaseInFlightBytes(long bytes, BEpsilonWorkItem? completedItem = null) => _buckets.ReleaseInFlightBytes(bytes, completedItem);
 
         public void ClearInFlightBytes() => _buckets.ClearInFlightBytes();
 
@@ -784,7 +815,7 @@ namespace FlowtideDotNet.Core.Operators
                 throw;
             }
             retainedBatch.Rent(1);
-            _liveRawBytes += accountedBytes;
+            Volatile.Write(ref _liveRawBytes, _liveRawBytes + accountedBytes);
             Interlocked.Add(ref _totalStagedRows, outCount);
             return canceled;
         }
@@ -856,17 +887,20 @@ namespace FlowtideDotNet.Core.Operators
             public readonly List<List<BEpsilonBufferPageRef>>? Runs;
             public readonly long Pass1Canceled;
             public readonly long ReleaseBytes;
+            public readonly BEpsilonWorkItem WorkItem;
 
             public PreparedBucket(
                 List<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>>? directPages,
                 List<List<BEpsilonBufferPageRef>>? runs,
                 long pass1Canceled,
-                long releaseBytes)
+                long releaseBytes,
+                BEpsilonWorkItem workItem)
             {
                 DirectPages = directPages;
                 Runs = runs;
                 Pass1Canceled = pass1Canceled;
                 ReleaseBytes = releaseBytes;
+                WorkItem = workItem;
             }
         }
 
@@ -893,12 +927,163 @@ namespace FlowtideDotNet.Core.Operators
             if (item.Pages.Count <= 1 || (item.Pages.Count <= MaxMergeRamPages && item.ByteSize <= maxDirectBytes))
             {
                 var loaded = await ReadPagesAsync(stores, item.Pages, ct);
-                return new PreparedBucket(loaded, null, 0, item.ByteSize);
+                return new PreparedBucket(loaded, null, 0, item.ByteSize, item);
             }
 
             int maxRowsPerPage = ComputeMaxRowsPerPage(item.ByteSize, item.RowCount);
             var (runs, pass1Canceled) = await CompactPagesToRunsAsync(stores, item.Pages, item.ByteSize, maxRowsPerPage, allocator, ct);
-            return new PreparedBucket(null, runs, pass1Canceled, item.ByteSize);
+            return new PreparedBucket(null, runs, pass1Canceled, item.ByteSize, item);
+        }
+
+        public bool TryStealOverlappingBuckets(
+            EventBatchData probeBatch,
+            int[] probeKeyCols,
+            ReadOnlySpan<int> sortedDistinctRows,
+            DataValueContainer scratch,
+            List<BEpsilonWorkItem> stolenOut,
+            out bool shouldFullFlush,
+            out Task? waitForInFlight)
+            => _buckets.TryStealOverlappingBuckets(probeBatch, probeKeyCols, sortedDistinctRows, scratch, stolenOut, out shouldFullFlush, out waitForInFlight);
+
+        public void AbandonStolenWorkItem(BEpsilonWorkItem item)
+        {
+            var stores = _bufferStores;
+            if (stores != null)
+            {
+                FreeRunPages(stores, item.Pages);
+            }
+            _buckets.ReleaseInFlightBytes(item.ByteSize, item);
+        }
+
+        public async Task DrainWorkItemDirectAsync(
+            BEpsilonWorkItem item,
+            Func<EventBatchWeighted, CancellationToken, Task> applyChunk,
+            IMemoryAllocator allocator,
+            CancellationToken ct)
+        {
+            MultiJoinTreeWriter[]? stores = null;
+            PreparedBucket prepared = default;
+            bool prepareEntered = false;
+            bool preparedReady = false;
+            bool preparedOwned = false;
+            try
+            {
+                stores = await EnsureBufferStoresAsync(allocator);
+                prepareEntered = true;
+                prepared = await PrepareBucketAsync(stores, item, allocator, ct);
+                preparedReady = true;
+                preparedOwned = true;
+                Interlocked.Increment(ref BEpsilonStats.L1NodeFlushes);
+
+                if (prepared.DirectPages != null)
+                {
+                    using var merger = new BEpsilonPageMerger(
+                        prepared.DirectPages,
+                        null,
+                        _columnCount,
+                        _keyCol0,
+                        _remainingCols,
+                        _keepZeroWeightTombstones,
+                        allocator);
+                    preparedOwned = false;
+                    while (true)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        var nextChunk = merger.ReadNextChunk(_emitChunkRows, _alignChunksToKeyOrder, _keyOrder);
+                        if (nextChunk.Chunk == null && nextChunk.CanceledRows == 0)
+                        {
+                            break;
+                        }
+                        if (nextChunk.CanceledRows != 0)
+                        {
+                            Interlocked.Add(ref _totalStagedRows, -nextChunk.CanceledRows);
+                        }
+                        if (nextChunk.Chunk != null)
+                        {
+                            Interlocked.Add(ref _totalStagedRows, -nextChunk.Chunk.Count);
+                            try
+                            {
+                                await applyChunk(nextChunk.Chunk, ct);
+                            }
+                            finally
+                            {
+                                nextChunk.Chunk.Return();
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    var runs = prepared.Runs!;
+                    if (prepared.Pass1Canceled != 0)
+                    {
+                        Interlocked.Add(ref _totalStagedRows, -prepared.Pass1Canceled);
+                    }
+                    using var merger = await BEpsilonPageMerger.CreateStreamingAsync(
+                        runs,
+                        stores,
+                        _columnCount,
+                        _keyCol0,
+                        _remainingCols,
+                        _keepZeroWeightTombstones,
+                        allocator,
+                        ct);
+                    preparedOwned = false;
+                    while (true)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        var nextChunk = await merger.ReadNextChunkAsync(_emitChunkRows, _alignChunksToKeyOrder, _keyOrder, ct);
+                        if (nextChunk.Chunk == null && nextChunk.CanceledRows == 0)
+                        {
+                            break;
+                        }
+                        if (nextChunk.CanceledRows != 0)
+                        {
+                            Interlocked.Add(ref _totalStagedRows, -nextChunk.CanceledRows);
+                        }
+                        if (nextChunk.Chunk != null)
+                        {
+                            Interlocked.Add(ref _totalStagedRows, -nextChunk.Chunk.Count);
+                            try
+                            {
+                                await applyChunk(nextChunk.Chunk, ct);
+                            }
+                            finally
+                            {
+                                nextChunk.Chunk.Return();
+                            }
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (!preparedReady)
+                {
+                    if (!prepareEntered && stores != null)
+                    {
+                        FreeRunPages(stores, item.Pages);
+                    }
+                }
+                else if (preparedOwned)
+                {
+                    if (prepared.DirectPages != null)
+                    {
+                        for (int k = 0; k < prepared.DirectPages.Count; k++)
+                        {
+                            prepared.DirectPages[k].Dispose();
+                        }
+                    }
+                    if (prepared.Runs != null && stores != null)
+                    {
+                        for (int r = 0; r < prepared.Runs.Count; r++)
+                        {
+                            FreeRunPages(stores, prepared.Runs[r]);
+                        }
+                    }
+                }
+                _buckets.ReleaseInFlightBytes(item.ByteSize, item);
+            }
         }
 
         /// <summary>
@@ -1048,15 +1233,19 @@ namespace FlowtideDotNet.Core.Operators
                             }
                         }
 
-                        if (releaseBytesForCurrent > 0)
+                        if (releaseBytesForCurrent > 0 || current.WorkItem != null)
                         {
                             if (emittedAny)
                             {
+                                if (_keyBoundPrefixLength > 0 && current.WorkItem != null)
+                                {
+                                    _buckets.EnqueuePendingCompletedItem(current.WorkItem);
+                                }
                                 await chunkWriter.WriteAsync(new BEpsilonChunkResult(null, 0, false, releaseBytesForCurrent), ct);
                             }
                             else
                             {
-                                _buckets.ReleaseInFlightBytes(releaseBytesForCurrent);
+                                _buckets.ReleaseInFlightBytes(releaseBytesForCurrent, current.WorkItem);
                             }
                         }
                     }
@@ -1322,7 +1511,7 @@ namespace FlowtideDotNet.Core.Operators
                 _liveRawBatches[i].Dispose();
             }
             _liveRawBatches.Clear();
-            _liveRawBytes = 0;
+            Volatile.Write(ref _liveRawBytes, 0);
             var stores = _bufferStores;
             _bufferStores = null;
             _buckets.FreeAllPages(stores);
@@ -1449,6 +1638,8 @@ namespace FlowtideDotNet.Core.Operators
             List<BEpsilonBufferPageRef>[] writtenPages,
             long[] canceledPerWork,
             long[] actualBytesPerWork,
+            IDataValue[]?[]? minKeysPerWork,
+            IDataValue[]?[]? maxKeysPerWork,
             IMemoryAllocator allocator,
             CancellationToken ct)
         {
@@ -1468,7 +1659,37 @@ namespace FlowtideDotNet.Core.Operators
                     var localPages = new List<BEpsilonBufferPageRef>(2);
                     writtenPages[i] = localPages;
                     using var merger = new BEpsilonPageMerger(null, w.Slices, _columnCount, _keyCol0, _remainingCols, _keepZeroWeightTombstones, allocator);
-                    pagesWritten += merger.WriteSortedDiskPages(stores[storeIdx], storeIdx, maxRowsPerPage, _bufferPageTargetBytes, localPages, out long canceled, out long actualBytes, ct);
+                    long canceled;
+                    long actualBytes;
+                    if (_keyBoundPrefixLength > 0)
+                    {
+                        pagesWritten += merger.WriteSortedDiskPages(
+                            stores[storeIdx],
+                            storeIdx,
+                            maxRowsPerPage,
+                            _bufferPageTargetBytes,
+                            localPages,
+                            out canceled,
+                            out actualBytes,
+                            _keyBoundPrefixLength,
+                            out var minKey,
+                            out var maxKey,
+                            ct);
+                        minKeysPerWork![i] = minKey;
+                        maxKeysPerWork![i] = maxKey;
+                    }
+                    else
+                    {
+                        pagesWritten += merger.WriteSortedDiskPages(
+                            stores[storeIdx],
+                            storeIdx,
+                            maxRowsPerPage,
+                            _bufferPageTargetBytes,
+                            localPages,
+                            out canceled,
+                            out actualBytes,
+                            ct);
+                    }
                     canceledPerWork[i] = canceled;
                     actualBytesPerWork[i] = actualBytes;
                     totalCanceled += canceled;
