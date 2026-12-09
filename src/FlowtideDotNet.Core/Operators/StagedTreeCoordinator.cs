@@ -1014,13 +1014,11 @@ namespace FlowtideDotNet.Core.Operators
                     }
                 }
                 bool shouldFlush = buffer.Add(msg.Data) || forceFlush;
-                if (!shouldFlush && peerCoalescing)
+                if (!shouldFlush && peerCoalescing &&
+                    (buffer.PendingBytes >= _defaults.MaxPeerCoalesceBytes ||
+                     GetElapsedMs(_peerCoalesceStartTicks[targetId]) >= EffectiveMaxPeerCoalesceMs))
                 {
-                    if (buffer.PendingBytes >= _defaults.MaxPeerCoalesceBytes ||
-                        GetElapsedMs(_peerCoalesceStartTicks[targetId]) >= EffectiveMaxPeerCoalesceMs)
-                    {
-                        shouldFlush = true;
-                    }
+                    shouldFlush = true;
                 }
                 if (IsStagedEnabled)
                 {

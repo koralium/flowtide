@@ -391,6 +391,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 cts = _drainCts;
                 _drainCts = null;
             }
+            using var disposeCts = cts;
             try
             {
                 await task;
@@ -399,10 +400,6 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             {
                 RecordFault(ex);
                 throw;
-            }
-            finally
-            {
-                cts?.Dispose();
             }
         }
 
@@ -421,6 +418,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 spillCts = _spillCts;
                 _spillCts = null;
             }
+            using var disposeSpillCts = spillCts;
             try
             {
                 await spillTask.WaitAsync(ct);
@@ -446,10 +444,6 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             {
                 RecordFault(ex);
                 throw;
-            }
-            finally
-            {
-                spillCts?.Dispose();
             }
         }
 
@@ -551,24 +545,35 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             var layout = _secondary.Layout;
             var cols = _accumCols;
             var weights = _accumWeights;
-            if (cols == null)
+            if (cols == null || weights == null)
             {
-                cols = new Column[layout.Length];
+                bool createdCols = cols == null;
+                bool createdWeights = weights == null;
+                cols ??= new Column[layout.Length];
                 try
                 {
-                    for (int c = 0; c < layout.Length; c++)
+                    if (createdCols)
                     {
-                        cols[c] = Column.Create(_allocator);
+                        for (int c = 0; c < layout.Length; c++)
+                        {
+                            cols[c] = Column.Create(_allocator);
+                        }
                     }
-                    weights = new PrimitiveList<int>(_allocator);
+                    weights ??= new PrimitiveList<int>(_allocator);
                 }
                 catch (Exception ex)
                 {
-                    for (int c = 0; c < cols.Length; c++)
+                    if (createdCols)
                     {
-                        cols[c]?.Dispose();
+                        for (int c = 0; c < cols.Length; c++)
+                        {
+                            cols[c]?.Dispose();
+                        }
                     }
-                    weights?.Dispose();
+                    if (createdWeights)
+                    {
+                        weights?.Dispose();
+                    }
                     RecordFault(ex);
                     throw;
                 }
@@ -578,7 +583,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
 
             try
             {
-                int oldRowCount = weights!.Count;
+                int oldRowCount = weights.Count;
                 long beforeBytes = (long)oldRowCount * sizeof(int);
                 for (int c = 0; c < layout.Length; c++)
                 {

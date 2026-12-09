@@ -320,9 +320,8 @@ namespace FlowtideDotNet.Core.Operators
                     }
                 }
 
-                foreach (var kv in _buckets)
+                foreach (var nb in _buckets.Values)
                 {
-                    var nb = kv.Value;
                     if (nb.MemSlices.Count > 0)
                     {
                         var slicesCopy = new List<BEpsilonMemSlice>(nb.MemSlices);
@@ -442,9 +441,8 @@ namespace FlowtideDotNet.Core.Operators
             {
                 long discardedBytes = 0;
                 List<BEpsilonBucket>? toRemove = null;
-                foreach (var kv in _buckets)
+                foreach (var nb in _buckets.Values)
                 {
-                    var nb = kv.Value;
                     if (nb.MemSlices.Count > 0)
                     {
                         discardedBytes += nb.MemBytes;
@@ -603,9 +601,8 @@ namespace FlowtideDotNet.Core.Operators
 
                 int totalBucketsWithPages = 0;
                 List<BEpsilonBucket>? overlapping = null;
-                foreach (var kv in _buckets)
+                foreach (var nb in _buckets.Values)
                 {
-                    var nb = kv.Value;
                     if (nb.MemSlices.Count > 0 || nb.PendingSpillCount > 0)
                     {
                         shouldFullFlush = true;
@@ -1019,9 +1016,8 @@ namespace FlowtideDotNet.Core.Operators
             if (!isWatermark)
             {
                 BEpsilonBucket? hotBest = null;
-                foreach (var kv in _buckets)
+                foreach (var nb in _buckets.Values)
                 {
-                    var nb = kv.Value;
                     if (nb.HeightAboveLeaves != 1 || nb.Pages.Count == 0)
                     {
                         continue;
@@ -1092,9 +1088,8 @@ namespace FlowtideDotNet.Core.Operators
             {
                 BEpsilonBucket? heaviest = null;
                 long maxDisk = 0;
-                foreach (var kv in _buckets)
+                foreach (var nb in _buckets.Values)
                 {
-                    var nb = kv.Value;
                     if (nb.HeightAboveLeaves == 1 && nb.Pages.Count > 0 && nb.DiskBytes > maxDisk)
                     {
                         maxDisk = nb.DiskBytes;
