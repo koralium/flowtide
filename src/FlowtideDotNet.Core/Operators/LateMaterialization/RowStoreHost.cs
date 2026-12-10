@@ -41,12 +41,29 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
         private readonly IBPlusTree<ColumnRowReference, ColumnRowReference, NormalizeKeyStorage, NormalizeValueStorage>? _tree;
         private readonly IBPlusTreeBulkInserter<ColumnRowReference, ColumnRowReference, NormalizeKeyStorage, NormalizeValueStorage>? _inserter;
         private readonly IBplusTreeBulkSearch<ColumnRowReference, ColumnRowReference, NormalizeKeyStorage, NormalizeValueStorage, RowStoreHostKeyComparer>? _searcher;
-        private readonly RowStore _store;
-        private readonly RowHeapReader _reader;
+        // Null when no column is stored: no heap is opened then
+        private readonly RowStore? _store;
+        private readonly RowHeapReader? _reader;
+        private readonly string _name;
         private readonly SemaphoreSlim _lock = new SemaphoreSlim(1, 1);
         private readonly bool _zeroWeightDeletes;
         private readonly int[] _heapColumns;
         private readonly int _referenceIndex;
+        // Nothing stored: key and kept columns, no reference
+        private readonly bool _keptOnly;
+        // Columns whose equal values share one reference, null without them
+        private readonly RowContentStore? _content;
+        // The kept column that holds the content reference in the tree
+        private readonly int _contentKept = -1;
+        private readonly int _contentSlot = -1;
+        private ulong[] _oldContent = Array.Empty<ulong>();
+        private ulong[] _newContent = Array.Empty<ulong>();
+        private bool[] _oldContentNull = Array.Empty<bool>();
+        private bool[] _newContentNull = Array.Empty<bool>();
+        // The key was stored when the batch came
+        private bool[] _existing = Array.Empty<bool>();
+        private bool[] _contentSame = Array.Empty<bool>();
+        private bool _verifyContent;
         private readonly int _hashIndex;
         private readonly BatchSorter _sorter;
         private readonly DataValueContainer _left = new DataValueContainer();
@@ -84,11 +101,20 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             RowStoreHostLayout layout,
             IMemoryAllocator memoryAllocator,
             IBPlusTree<ColumnRowReference, ColumnRowReference, NormalizeKeyStorage, NormalizeValueStorage>? tree,
-            RowStore store,
-            RowHeapReader reader,
-            bool zeroWeightDeletes)
+            RowStore? store,
+            RowHeapReader? reader,
+            bool zeroWeightDeletes,
+            string name,
+            RowContentStore? content = null)
         {
             _layout = layout;
+            _name = name;
+            if (content != null)
+            {
+                _content = content;
+                _contentSlot = layout.ContentColumns![0];
+                _contentKept = layout.KeptColumns.IndexOf(_contentSlot);
+            }
             _memoryAllocator = memoryAllocator;
             _tree = tree;
             _store = store;
@@ -96,6 +122,7 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             _zeroWeightDeletes = zeroWeightDeletes;
             _referenceIndex = layout.KeptColumns.Count;
             _hashIndex = layout.KeptColumns.Count + 1;
+            _keptOnly = layout.DeferredColumns.Count == 0;
             _sorter = new BatchSorter(Math.Max(1, layout.KeyColumns.Count));
             _heapColumns = new int[layout.DeferredColumns.Count];
             for (int i = 0; i < _heapColumns.Length; i++)
@@ -115,7 +142,15 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
         // Test hook, replaces the hash of the stored columns
         internal Func<ulong, ulong>? HashHookForTests { get; set; }
 
-        public RowStore Store => _store;
+        public RowStore Store => _store ?? throw new InvalidOperationException($"Row store '{_name}' keeps no column of its own, nothing is fetched from it.");
+
+        // The content columns' store, fetched from by name
+        public RowContentStore? Content => _content;
+
+        // Rows whose content went to its store, or came back
+        internal long ContentAcquired { get; private set; }
+
+        internal long ContentReleased { get; private set; }
 
         // Calls that wait for the lock right now
         internal int WaitersForTests => Volatile.Read(ref _waiters);
@@ -138,7 +173,7 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
         public long VerifyReads => _verifyReads;
 
         // Pages loaded from storage, for verifies and lookups
-        public long ColdLoads => _reader.ColdLoads;
+        public long ColdLoads => _reader?.ColdLoads ?? 0;
 
         private static List<int> StoredOrder(int count)
         {
@@ -159,7 +194,7 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             IMemoryAllocator memoryAllocator,
             bool zeroWeightDeletes = false)
         {
-            if (layout.DeferredColumns.Count == 0)
+            if (layout.DeferredColumns.Count == 0 && !(layout.KeptOnly && options.Mode == RowStoreMode.Keyed))
             {
                 throw new InvalidOperationException($"Row store '{storeName}' has no column to store, a host needs at least one.");
             }
@@ -174,7 +209,9 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                 throw new InvalidOperationException(
                     $"Row store '{storeName}' is stored in mode {(RowStoreMode)stored.Mode} with {stored.ColumnCount} columns, key columns [{string.Join(", ", stored.KeyColumns)}], kept columns [{string.Join(", ", stored.KeptColumns)}] " +
                     $"and stored columns [{string.Join(", ", stored.DeferredColumns)}] at output positions [{string.Join(", ", stored.DeferredPositions ?? [])}], the stream asks for mode {options.Mode} with {layout.ColumnCount} columns, [{string.Join(", ", layout.KeyColumns)}], " +
-                    $"[{string.Join(", ", layout.KeptColumns)}] and [{string.Join(", ", layout.DeferredColumns)}] at [{string.Join(", ", layout.DeferredPositions ?? [])}].");
+                    $"[{string.Join(", ", layout.KeptColumns)}] and [{string.Join(", ", layout.DeferredColumns)}] at [{string.Join(", ", layout.DeferredPositions ?? [])}]." +
+                    // Named only when a side has content columns
+                    (stored.ContentColumns == null && layout.ContentColumns == null ? "" : $" Content columns stored: [{string.Join(", ", stored.ContentColumns ?? [])}], asked for: [{string.Join(", ", layout.ContentColumns ?? [])}]."));
             }
             IBPlusTree<ColumnRowReference, ColumnRowReference, NormalizeKeyStorage, NormalizeValueStorage>? tree = null;
             if (options.Mode == RowStoreMode.Keyed)
@@ -190,19 +227,48 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                         MemoryAllocator = memoryAllocator
                     });
             }
-            var store = await RowStore.CreateAsync(stateManagerClient, storeName, layout.DeferredColumns.Count, options, memoryAllocator);
-            RowHeapReader reader;
-            try
+            // Kept only: no heap and no window on the cache
+            RowStore? store = null;
+            RowHeapReader? reader = null;
+            if (layout.DeferredColumns.Count > 0)
             {
-                reader = store.CreateReader();
+                store = await RowStore.CreateAsync(stateManagerClient, storeName, layout.DeferredColumns.Count, options, memoryAllocator);
+                try
+                {
+                    reader = store.CreateReader();
+                }
+                catch
+                {
+                    // A store without its reader is closed again
+                    store.Dispose();
+                    throw;
+                }
             }
-            catch
+            RowContentStore? content = null;
+            if (layout.ContentColumns != null)
             {
-                // A store without its reader is closed again
-                store.Dispose();
-                throw;
+                if (layout.KeptColumns.IndexOf(layout.ContentColumns[0]) < 0)
+                {
+                    reader?.Dispose();
+                    store?.Dispose();
+                    throw new InvalidOperationException($"Row store '{storeName}' has content columns and keeps no column for their reference.");
+                }
+                try
+                {
+                    var contentLayout = new RowStoreHostLayout(layout.ColumnCount, new List<int>(), new List<int>(), layout.ContentColumns)
+                    {
+                        StoredColumnOfPosition = Enumerable.Range(0, layout.ContentColumns.Count).ToList()
+                    };
+                    content = await RowContentStore.CreateAsync(stateManagerClient, treeName + "_content", storeName + "_content", contentLayout, options.Heap, memoryAllocator);
+                }
+                catch
+                {
+                    reader?.Dispose();
+                    store?.Dispose();
+                    throw;
+                }
             }
-            var host = new RowStoreHost(layout, memoryAllocator, tree, store, reader, zeroWeightDeletes);
+            var host = new RowStoreHost(layout, memoryAllocator, tree, store, reader, zeroWeightDeletes, storeName, content);
             if (stored == null)
             {
                 record.Value = RowStoreHostLayoutRecord.From(layout, options.Mode);
@@ -217,7 +283,7 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             {
                 if (_tree == null)
                 {
-                    throw new InvalidOperationException($"Row store '{_store.Name}' is append-only, its rows are not known by key.");
+                    throw new InvalidOperationException($"Row store '{_name}' is append-only, its rows are not known by key.");
                 }
                 return _tree;
             }
@@ -244,7 +310,7 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             if (_failed)
             {
                 _lock.Release();
-                throw new InvalidOperationException($"Row store '{_store.Name}' failed in an earlier call, it is opened anew from the last checkpoint.");
+                throw new InvalidOperationException($"Row store '{_name}' failed in an earlier call, it is opened anew from the last checkpoint.");
             }
         }
 
@@ -262,7 +328,10 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                     await ApplyOwnedAsync(batch, weights, filter, zeroWeightIsRow, count, result).ConfigureAwait(false);
                 }
                 long mark = System.Diagnostics.Stopwatch.GetTimestamp();
-                await _store.CompactAsync().ConfigureAwait(false);
+                if (_store != null)
+                {
+                    await _store.CompactAsync().ConfigureAwait(false);
+                }
                 StepTicks[5] += System.Diagnostics.Stopwatch.GetTimestamp() - mark;
                 // The batch is the caller's again
                 Array.Clear(_keys, 0, Math.Min(count, _keys.Length));
@@ -290,7 +359,7 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             {
                 if (weights[i] < 0)
                 {
-                    throw new InvalidOperationException($"Row {i} of the batch has weight {weights[i]}, row store '{_store.Name}' is append-only and takes no row back.");
+                    throw new InvalidOperationException($"Row {i} of the batch has weight {weights[i]}, row store '{_name}' is append-only and takes no row back.");
                 }
                 bool isRow = weights[i] > 0 || zeroWeightIsRow;
                 if (isRow && (filter == null || filter(input, i)))
@@ -303,9 +372,18 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                 return;
             }
             await AppendAsync(batch, append, null).ConfigureAwait(false);
+            if (_content != null)
+            {
+                // Rows are only added: each takes its content
+                await AcquireContentAsync(batch, append, null).ConfigureAwait(false);
+            }
             for (int i = 0; i < append; i++)
             {
                 result.AddInsert(_rows[i], _newReferences[_rows[i]]);
+                if (_content != null)
+                {
+                    result.AddContent(_newContent[_rows[i]], _newContentNull[_rows[i]]);
+                }
             }
         }
 
@@ -320,6 +398,15 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                 _states = new byte[size];
                 _keptEqual = new bool[size];
                 _removed = new bool[size];
+                if (_content != null)
+                {
+                    _oldContent = new ulong[size];
+                    _newContent = new ulong[size];
+                    _oldContentNull = new bool[size];
+                    _newContentNull = new bool[size];
+                    _existing = new bool[size];
+                    _contentSame = new bool[size];
+                }
                 _rows = new int[size];
                 _scratch = new int[size];
                 _rowOrder = new int[size];
@@ -472,6 +559,11 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             {
                 int weight = weights[i];
                 _removed[i] = false;
+                if (_content != null)
+                {
+                    _existing[i] = false;
+                    _contentSame[i] = false;
+                }
                 bool isRow = weight > 0 || (weight == 0 && zeroWeightIsRow);
                 if (isRow && (filter == null || filter(input, i)))
                 {
@@ -510,6 +602,16 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             }
             valueColumns[_referenceIndex] = referenceColumn;
             valueColumns[_hashIndex] = hashColumn;
+            // The content reference takes the first content column's place
+            using var contentColumn = _content != null ? Column.Create(_memoryAllocator) : null;
+            if (contentColumn != null)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    contentColumn.Add(new RowRefValue(0));
+                }
+                valueColumns[_contentKept] = contentColumn;
+            }
             var valueBatch = new EventBatchData(valueColumns);
             for (int i = 0; i < count; i++)
             {
@@ -526,6 +628,10 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             if (verify > 0)
             {
                 await VerifyAsync(batch, count, verify).ConfigureAwait(false);
+            }
+            if (contentColumn != null)
+            {
+                await ContentAsync(batch, count, contentColumn).ConfigureAwait(false);
             }
             now = System.Diagnostics.Stopwatch.GetTimestamp();
             StepTicks[2] += now - mark;
@@ -576,11 +682,19 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                     if (state == Insert || state == NewVersion || state == KeptChanged)
                     {
                         result.AddInsert(i, _newReferences[i]);
+                        if (_content != null)
+                        {
+                            result.AddContent(_newContent[i], _newContentNull[i]);
+                        }
                     }
-                    if (state == NewVersion || (state == Remove && _removed[i]))
+                    if (!_keptOnly && (state == NewVersion || (state == Remove && _removed[i])))
                     {
-                        await _store.RetireAsync(_oldReferences[i]).ConfigureAwait(false);
+                        await _store!.RetireAsync(_oldReferences[i]).ConfigureAwait(false);
                     }
+                }
+                if (_content != null)
+                {
+                    await ReleaseContentAsync(count).ConfigureAwait(false);
                 }
             }
             StepTicks[4] += System.Diagnostics.Stopwatch.GetTimestamp() - mark;
@@ -629,14 +743,29 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                         continue;
                     }
                     int row = results[r].KeyIndex;
+                    if (_content != null)
+                    {
+                        // What the key holds now, to compare and to give back
+                        stored.Columns[_contentKept].GetValueAt(at, _left, default);
+                        _oldContentNull[row] = _left.IsNull;
+                        _oldContent[row] = _left.IsNull ? 0 : (ulong)_left.AsLong;
+                    }
                     if (_removed[row])
                     {
                         _states[row] = Remove;
+                        if (_content != null)
+                        {
+                            _existing[row] = true;
+                        }
                         continue;
                     }
                     if (_states[row] != Insert)
                     {
                         continue;
+                    }
+                    if (_content != null)
+                    {
+                        _existing[row] = true;
                     }
                     references.GetValueAt(at, _left, default);
                     _oldReferences[row] = (ulong)_left.AsLong;
@@ -659,6 +788,11 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             var kept = _layout.KeptColumns;
             for (int k = 0; k < kept.Count; k++)
             {
+                if (k == _contentKept)
+                {
+                    // The tree holds a reference there, compared on its own
+                    continue;
+                }
                 batch.Columns[kept[k]].GetValueAt(row, _left, default);
                 stored.Columns[k].GetValueAt(at, _right, default);
                 if (DataValueComparer.Instance.Compare(_left, _right) != 0)
@@ -669,9 +803,205 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             return true;
         }
 
+        // Decides each stored row's content reference, unchanged content keeps its own
+        private async ValueTask ContentAsync(EventBatchData batch, int count, Column contentColumn)
+        {
+            var content = _layout.ContentColumns!;
+            using var references = Column.Create(_memoryAllocator);
+            int compare = 0;
+            for (int i = 0; i < count; i++)
+            {
+                byte state = _states[i];
+                if (state == Remove || !_existing[i] || (state == Skip && _removed[i]))
+                {
+                    continue;
+                }
+                if (_oldContentNull[i])
+                {
+                    // A null reference stands for a row of nulls
+                    _contentSame[i] = AllNull(batch, content, i);
+                    continue;
+                }
+                _rows[compare++] = i;
+                references.Add(new RowRefValue(_oldContent[i]));
+            }
+            if (compare > 0)
+            {
+                _verifyBatch = batch;
+                _verifyContent = true;
+                try
+                {
+                    await _content!.VisitAsync(references, compare, _rowOrder, this).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _verifyContent = false;
+                    _verifyBatch = null;
+                }
+            }
+            int acquire = 0;
+            for (int i = 0; i < count; i++)
+            {
+                byte state = _states[i];
+                bool known = _existing[i] && state != Remove;
+                if (known && _contentSame[i])
+                {
+                    _newContent[i] = _oldContent[i];
+                    _newContentNull[i] = _oldContentNull[i];
+                    if (_oldContentNull[i])
+                    {
+                        contentColumn.UpdateAt(i, NullValue.Instance);
+                    }
+                    else
+                    {
+                        contentColumn.UpdateAt(i, new RowRefValue(_oldContent[i]));
+                    }
+                    continue;
+                }
+                if (known && state == Skip)
+                {
+                    // Only the content changed: the row is written again
+                    _states[i] = KeptChanged;
+                    state = KeptChanged;
+                }
+                if (state == Insert || state == NewVersion || state == KeptChanged)
+                {
+                    _rows[acquire++] = i;
+                }
+            }
+            if (acquire > 0)
+            {
+                await AcquireContentAsync(batch, acquire, contentColumn).ConfigureAwait(false);
+            }
+        }
+
+        private static bool AllNull(EventBatchData batch, List<int> columns, int row)
+        {
+            for (int k = 0; k < columns.Count; k++)
+            {
+                if (batch.Columns[columns[k]].GetTypeAt(row, default) != ArrowTypeId.Null)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // Finds or stores the content of the rows in _rows
+        private async ValueTask AcquireContentAsync(EventBatchData batch, int acquire, Column? contentColumn)
+        {
+            var content = _layout.ContentColumns!;
+            using var weights = new PrimitiveList<int>(_memoryAllocator);
+            for (int i = 0; i < acquire; i++)
+            {
+                weights.Add(1);
+            }
+            using var references = Column.Create(_memoryAllocator);
+            var columns = new IColumn[_layout.ColumnCount];
+            Array.Fill(columns, AlwaysNullColumn.Instance);
+            var copies = new Column?[content.Count];
+            try
+            {
+                bool together = acquire == batch.Count && _rows[0] == 0 && _rows[acquire - 1] == acquire - 1;
+                for (int k = 0; k < content.Count; k++)
+                {
+                    var source = batch.Columns[content[k]];
+                    if (together)
+                    {
+                        // Every row of the batch, in its order: no copy
+                        columns[content[k]] = source;
+                        continue;
+                    }
+                    var copy = Column.Create(_memoryAllocator);
+                    copies[k] = copy;
+                    for (int i = 0; i < acquire; i++)
+                    {
+                        source.GetValueAt(_rows[i], _left, default);
+                        copy.Add(_left);
+                    }
+                    columns[content[k]] = copy;
+                }
+                await _content!.AcquireAsync(new EventBatchData(columns), weights, references).ConfigureAwait(false);
+                ContentAcquired += acquire;
+            }
+            finally
+            {
+                for (int k = 0; k < copies.Length; k++)
+                {
+                    copies[k]?.Dispose();
+                }
+            }
+            for (int i = 0; i < acquire; i++)
+            {
+                int row = _rows[i];
+                references.GetValueAt(i, _left, default);
+                _newContentNull[row] = _left.IsNull;
+                _newContent[row] = _left.IsNull ? 0 : (ulong)_left.AsLong;
+                if (contentColumn == null)
+                {
+                    continue;
+                }
+                if (_left.IsNull)
+                {
+                    contentColumn.UpdateAt(row, NullValue.Instance);
+                }
+                else
+                {
+                    contentColumn.UpdateAt(row, new RowRefValue(_newContent[row]));
+                }
+            }
+        }
+
+        // Gives back the content of gone or changed keys
+        private async ValueTask ReleaseContentAsync(int count)
+        {
+            using var references = Column.Create(_memoryAllocator);
+            int release = 0;
+            for (int i = 0; i < count; i++)
+            {
+                if (!_existing[i])
+                {
+                    continue;
+                }
+                byte state = _states[i];
+                bool gone = state == Remove && _removed[i];
+                bool replaced = (state == NewVersion || state == KeptChanged) && !_contentSame[i];
+                if (!gone && !replaced)
+                {
+                    continue;
+                }
+                if (_oldContentNull[i])
+                {
+                    references.Add(NullValue.Instance);
+                }
+                else
+                {
+                    references.Add(new RowRefValue(_oldContent[i]));
+                }
+                release++;
+            }
+            if (release > 0)
+            {
+                await _content!.ReleaseAsync(references, release).ConfigureAwait(false);
+                ContentReleased += release;
+            }
+        }
+
         // Compares rows of equal hash with the stored rows, in place
         private async ValueTask VerifyAsync(EventBatchData batch, int count, int verify)
         {
+            if (_keptOnly)
+            {
+                // Nothing stored to compare, the kept columns decide
+                for (int i = 0; i < count; i++)
+                {
+                    if (_states[i] == Verify)
+                    {
+                        _states[i] = _keptEqual[i] ? Skip : KeptChanged;
+                    }
+                }
+                return;
+            }
             using var references = Column.Create(_memoryAllocator);
             int n = 0;
             for (int i = 0; i < count; i++)
@@ -685,7 +1015,7 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             _verifyBatch = batch;
             try
             {
-                await _reader.VisitAsync(references, verify, _rowOrder, this).ConfigureAwait(false);
+                await _reader!.VisitAsync(references, verify, _rowOrder, this).ConfigureAwait(false);
             }
             finally
             {
@@ -697,6 +1027,23 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
         void IRowHeapVisitor.VisitRows(EventBatchData page, int[] pageRows, int first, int length)
         {
             var batch = _verifyBatch!;
+            if (_verifyContent)
+            {
+                var content = _layout.ContentColumns!;
+                for (int j = 0; j < length; j++)
+                {
+                    int row = _rows[_rowOrder[first + j]];
+                    bool same = true;
+                    for (int k = 0; k < content.Count && same; k++)
+                    {
+                        batch.Columns[content[k]].GetValueAt(row, _left, default);
+                        page.Columns[k].GetValueAt(pageRows[j], _right, default);
+                        same = DataValueComparer.Instance.Compare(_left, _right) == 0;
+                    }
+                    _contentSame[row] = same;
+                }
+                return;
+            }
             var deferred = _layout.DeferredColumns;
             _verifyReads++;
             for (int j = 0; j < length; j++)
@@ -723,6 +1070,15 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
         // Stores the rows in _rows and notes their references
         private async ValueTask AppendAsync(EventBatchData batch, int append, Column? referenceColumn)
         {
+            if (_keptOnly)
+            {
+                // No stored row, the tree keeps a reference of zero
+                for (int i = 0; i < append; i++)
+                {
+                    _newReferences[_rows[i]] = 0;
+                }
+                return;
+            }
             var deferred = _layout.DeferredColumns;
             var payload = new IColumn[deferred.Count];
             using var references = Column.Create(_memoryAllocator);
@@ -733,7 +1089,7 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                 {
                     payload[k] = batch.Columns[deferred[k]];
                 }
-                await _store.AppendAsync(new EventBatchData(payload), _rows[0], append, references).ConfigureAwait(false);
+                await _store!.AppendAsync(new EventBatchData(payload), _rows[0], append, references).ConfigureAwait(false);
             }
             else
             {
@@ -752,7 +1108,7 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                         }
                         payload[k] = copy;
                     }
-                    await _store.AppendAsync(new EventBatchData(payload), 0, append, references).ConfigureAwait(false);
+                    await _store!.AppendAsync(new EventBatchData(payload), 0, append, references).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -883,7 +1239,7 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_failed)
             {
-                throw new InvalidOperationException($"Row store '{_store.Name}' failed in an earlier call, it is opened anew from the last checkpoint.");
+                throw new InvalidOperationException($"Row store '{_name}' failed in an earlier call, it is opened anew from the last checkpoint.");
             }
             return KeyTree.CreateIterator();
         }
@@ -893,6 +1249,8 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
         {
             // Asking an append-only store by key is refused, not a failure
             _ = KeyTree;
+            // Every delete in the result is released below
+            System.Diagnostics.Debug.Assert(result.DeleteRows.Count == 0);
             await EnterAsync().ConfigureAwait(false);
             try
             {
@@ -921,10 +1279,16 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                 }
                 for (int i = 0; i < count; i++)
                 {
-                    if (_removed[i])
+                    if (_removed[i] && !_keptOnly)
                     {
-                        await _store.RetireAsync(_oldReferences[i]).ConfigureAwait(false);
+                        await _store!.RetireAsync(_oldReferences[i]).ConfigureAwait(false);
                     }
+                }
+                if (_content != null && result.DeleteRows.Count > 0)
+                {
+                    // Every removed key gives its content back
+                    await _content.ReleaseAsync(result.DeleteKeptColumns[_contentKept], result.DeleteRows.Count).ConfigureAwait(false);
+                    ContentReleased += result.DeleteRows.Count;
                 }
             }
             catch
@@ -1002,6 +1366,68 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                 for (int k = 0; k < single.Length; k++)
                 {
                     single[k]?.Dispose();
+                }
+            }
+        }
+
+        // A looked up row gets its content values back
+        private async ValueTask FillContentAsync(Column[] output, int found)
+        {
+            var content = _layout.ContentColumns!;
+            var slot = output[_contentSlot];
+            using var references = Column.Create(_memoryAllocator);
+            var at = new int[found];
+            int stored = 0;
+            for (int i = 0; i < found; i++)
+            {
+                if (slot.GetTypeAt(i, default) == ArrowTypeId.Null)
+                {
+                    at[i] = -1;
+                    continue;
+                }
+                slot.GetValueAt(i, _left, default);
+                references.Add(_left);
+                at[i] = stored++;
+            }
+            var values = new Column[content.Count];
+            try
+            {
+                for (int k = 0; k < values.Length; k++)
+                {
+                    values[k] = Column.Create(_memoryAllocator);
+                }
+                var position = new int[stored];
+                if (stored > 0)
+                {
+                    var order = new int[stored];
+                    await _content!.GatherAsync(references, stored, values, order).ConfigureAwait(false);
+                    for (int j = 0; j < stored; j++)
+                    {
+                        position[order[j]] = j;
+                    }
+                }
+                for (int k = 0; k < values.Length; k++)
+                {
+                    var filled = Column.Create(_memoryAllocator);
+                    for (int i = 0; i < found; i++)
+                    {
+                        if (at[i] < 0)
+                        {
+                            filled.Add(NullValue.Instance);
+                            continue;
+                        }
+                        values[k].GetValueAt(position[at[i]], _left, default);
+                        filled.Add(_left);
+                    }
+                    output[content[k]].Dispose();
+                    output[content[k]] = filled;
+                }
+            }
+            finally
+            {
+                for (int k = 0; k < values.Length; k++)
+                {
+                    values[k]?.Dispose();
                 }
             }
         }
@@ -1094,7 +1520,18 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                 {
                     _rowOrder = new int[found];
                 }
-                await _reader.GatherAsync(references, found, _heapColumns, heapColumns, _rowOrder).ConfigureAwait(false);
+                if (_keptOnly)
+                {
+                    // Nothing to read back, rows stay in lookup order
+                    for (int i = 0; i < found; i++)
+                    {
+                        _rowOrder[i] = i;
+                    }
+                }
+                else
+                {
+                    await _reader!.GatherAsync(references, found, _heapColumns, heapColumns, _rowOrder).ConfigureAwait(false);
+                }
                 // The gather sorts by reference, the rest follows its order
                 for (int i = 0; i < found; i++)
                 {
@@ -1122,6 +1559,10 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                             target.Add(_left);
                         }
                     }
+                }
+                if (_content != null)
+                {
+                    await FillContentAsync(output, found).ConfigureAwait(false);
                 }
                 for (int c = 0; c < output.Length; c++)
                 {
@@ -1213,6 +1654,81 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             return new RowStoreHostLayout(columnCount, keyColumns, kept, deferred) { DeferredPositions = positions, StoredColumnOfPosition = storedColumns };
         }
 
+        // Layout and emit list of a read with a content store
+        public static (RowStoreHostLayout Layout, List<int> EmitList) ReadLayouts(RowStoreDefinition? rowStore, RowStoreDefinition content, string table, int columnCount, List<int> keyColumns, List<int> emitList)
+        {
+            if (content.StoredColumns.Count == 0)
+            {
+                throw new InvalidOperationException($"Content store '{content.Name}' stores no column.");
+            }
+            var columns = new List<int>();
+            foreach (var position in content.StoredColumns)
+            {
+                if (position < 0 || position >= emitList.Count)
+                {
+                    throw new InvalidOperationException($"Content store '{content.Name}' stores output column {position}, the read of '{table}' has {emitList.Count}.");
+                }
+                int column = emitList[position];
+                if (keyColumns.Contains(column))
+                {
+                    throw new InvalidOperationException($"Content store '{content.Name}' stores output column {position}, a key column is not stored behind a reference.");
+                }
+                if (columns.Contains(column))
+                {
+                    throw new InvalidOperationException($"Content store '{content.Name}' names the same column twice, at output column {position}.");
+                }
+                if (rowStore != null && rowStore.StoredColumns.Contains(position))
+                {
+                    throw new InvalidOperationException($"Output column {position} of the read of '{table}' is in row store '{rowStore.Name}' and in content store '{content.Name}'.");
+                }
+                columns.Add(column);
+            }
+            // The other positions keep their order, the reference follows them
+            var hostEmit = new List<int>();
+            var moved = new int[emitList.Count];
+            for (int i = 0; i < emitList.Count; i++)
+            {
+                if (content.StoredColumns.Contains(i))
+                {
+                    moved[i] = -1;
+                    continue;
+                }
+                if (columns.Contains(emitList[i]))
+                {
+                    throw new InvalidOperationException($"Output column {i} of the read of '{table}' sends a column that content store '{content.Name}' holds, a column is stored or sent, not both.");
+                }
+                moved[i] = hostEmit.Count;
+                hostEmit.Add(emitList[i]);
+            }
+            hostEmit.Add(columns[0]);
+            if (rowStore != null)
+            {
+                var stored = new RowStoreDefinition() { Name = rowStore.Name, StoredColumns = rowStore.StoredColumns.Select(x => x >= 0 && x < moved.Length ? moved[x] : x).ToList() };
+                var keyed = ReadLayout(stored, columnCount, keyColumns, hostEmit)!;
+                return (new RowStoreHostLayout(columnCount, keyColumns, keyed.KeptColumns, keyed.DeferredColumns)
+                {
+                    DeferredPositions = keyed.DeferredPositions,
+                    StoredColumnOfPosition = keyed.StoredColumnOfPosition,
+                    ContentColumns = columns
+                }, hostEmit);
+            }
+            var kept = new List<int>();
+            foreach (var column in hostEmit)
+            {
+                if (!keyColumns.Contains(column) && !kept.Contains(column))
+                {
+                    kept.Add(column);
+                }
+            }
+            return (new RowStoreHostLayout(columnCount, keyColumns, kept, new List<int>())
+            {
+                KeptOnly = true,
+                DeferredPositions = new List<int>(),
+                StoredColumnOfPosition = new List<int>(),
+                ContentColumns = columns
+            }, hostEmit);
+        }
+
         // True when an output position is behind the reference
         private bool IsDeferred(int position, int column)
         {
@@ -1228,7 +1744,8 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
         {
             EventBatchWeighted? inserts = null;
             EventBatchWeighted? deletes = null;
-            int width = 1;
+            // Kept only: no reference column is sent
+            int width = _keptOnly ? 0 : 1;
             for (int i = 0; i < emitList.Count; i++)
             {
                 if (!IsDeferred(i, emitList[i]))
@@ -1247,10 +1764,23 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                     {
                         continue;
                     }
+                    if (emitList[i] == _contentSlot)
+                    {
+                        // One reference a row, the batch owns the column
+                        columns[at++] = result.TakeContent()!;
+                        continue;
+                    }
                     columns[at++] = OutputColumn(batch.Columns[emitList[i]], result.InsertRows, out var used);
                     offsetsUsed |= used;
                 }
-                columns[at] = result.InsertReferences;
+                if (_keptOnly)
+                {
+                    result.InsertReferences.Dispose();
+                }
+                else
+                {
+                    columns[at] = result.InsertReferences;
+                }
                 inserts = new EventBatchWeighted(Weights(result.InsertRows.Count, 1), Iterations(result.InsertRows.Count), new EventBatchData(columns));
                 if (!offsetsUsed)
                 {
@@ -1291,7 +1821,14 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                         offsetsUsed |= used;
                     }
                 }
-                columns[at] = result.DeleteReferences;
+                if (_keptOnly)
+                {
+                    result.DeleteReferences.Dispose();
+                }
+                else
+                {
+                    columns[at] = result.DeleteReferences;
+                }
                 deletes = new EventBatchWeighted(Weights(result.DeleteRows.Count, -1), Iterations(result.DeleteRows.Count), new EventBatchData(columns));
                 if (!offsetsUsed)
                 {
@@ -1352,7 +1889,14 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                     keptUsed[kept] = true;
                 }
             }
-            columns.Add(result.DeleteReferences);
+            if (_keptOnly)
+            {
+                result.DeleteReferences.Dispose();
+            }
+            else
+            {
+                columns.Add(result.DeleteReferences);
+            }
             for (int k = 0; k < keptUsed.Length; k++)
             {
                 if (!keptUsed[k])
@@ -1399,7 +1943,14 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                     await _newRecord.Commit().ConfigureAwait(false);
                     _newRecord = null;
                 }
-                await _store.BeginCheckpointAsync().ConfigureAwait(false);
+                if (_store != null)
+                {
+                    await _store.BeginCheckpointAsync().ConfigureAwait(false);
+                }
+                if (_content != null)
+                {
+                    await _content.BeginCheckpointAsync().ConfigureAwait(false);
+                }
             }
             catch
             {
@@ -1418,7 +1969,14 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             await EnterAsync().ConfigureAwait(false);
             try
             {
-                await _store.CheckpointAsync().ConfigureAwait(false);
+                if (_store != null)
+                {
+                    await _store.CheckpointAsync().ConfigureAwait(false);
+                }
+                if (_content != null)
+                {
+                    await _content.CheckpointAsync().ConfigureAwait(false);
+                }
             }
             catch
             {
@@ -1446,9 +2004,23 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                     return;
                 }
                 _disposed = true;
-                _searcher?.Dispose();
-                _reader.Dispose();
-                _store.Dispose();
+                // Each part closes, whatever the one before it did
+                try
+                {
+                    _searcher?.Dispose();
+                    _reader?.Dispose();
+                }
+                finally
+                {
+                    try
+                    {
+                        _store?.Dispose();
+                    }
+                    finally
+                    {
+                        _content?.Dispose();
+                    }
+                }
             }
             finally
             {

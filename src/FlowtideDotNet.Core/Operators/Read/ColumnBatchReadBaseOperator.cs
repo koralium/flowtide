@@ -65,6 +65,18 @@ namespace FlowtideDotNet.Core.Operators.Read
         private WatermarkOutputMode _watermarkOutputMode;
         // Set when the relation stores columns behind references
         private RowStoreHost? _host;
+        // Set with a content store, fetched from by name
+        private RowStoreHandle? _contentStoreHandle;
+        // The host's emit list: content columns as one reference
+        private List<int>? _hostEmitList;
+        // The output position of each entry of the other columns
+        private List<int>? _otherPositions;
+        // True for a column some output position sends
+        private bool[]? _emitted;
+        // True for the first entry of each of the other columns
+        private bool[]? _otherFirst;
+        // True for the first output position of each column
+        private bool[]? _emitFirst;
         private RowStoreKeySet? _hostedTempKeys;
         private RowStoreKeySet? _hostedDeleteKeys;
 
@@ -198,6 +210,7 @@ namespace FlowtideDotNet.Core.Operators.Read
 
             _primaryKeyColumns = await GetPrimaryKeyColumns();
             _otherColumns = [];
+            _otherPositions = [];
             _emitList = [];
             _deleteTreeToPersistentColumns = new IColumn[_readRelation.BaseSchema.Names.Count];
             _deleteTreeTopersistentBatch = new EventBatchData(_deleteTreeToPersistentColumns);
@@ -212,7 +225,7 @@ namespace FlowtideDotNet.Core.Operators.Read
                     if (!_primaryKeyColumns.Contains(_readRelation.Emit[i]))
                     {
                         _otherColumns.Add(_readRelation.Emit[i]);
-                        _deleteTreeToPersistentColumns[i] = new AlwaysNullColumn();
+                        _otherPositions.Add(i);
                     }
                 }
             }
@@ -225,8 +238,32 @@ namespace FlowtideDotNet.Core.Operators.Read
                     if (!_primaryKeyColumns.Contains(i))
                     {
                         _otherColumns.Add(i);
-                        _deleteTreeToPersistentColumns[i] = new AlwaysNullColumn();
+                        _otherPositions.Add(i);
                     }
+                }
+            }
+
+            _emitted = new bool[_readRelation.BaseSchema.Names.Count];
+            _emitFirst = new bool[_emitList.Count];
+            for (int i = 0; i < _emitList.Count; i++)
+            {
+                // Found once here, not for every row
+                _emitFirst[i] = !_emitted[_emitList[i]];
+                _emitted[_emitList[i]] = true;
+            }
+            _otherFirst = new bool[_otherColumns.Count];
+            var seen = new bool[_emitted.Length];
+            for (int i = 0; i < _otherColumns.Count; i++)
+            {
+                _otherFirst[i] = !seen[_otherColumns[i]];
+                seen[_otherColumns[i]] = true;
+            }
+            // By column, not by output position: an emit may repeat one
+            for (int i = 0; i < _deleteTreeToPersistentColumns.Length; i++)
+            {
+                if (!_primaryKeyColumns.Contains(i))
+                {
+                    _deleteTreeToPersistentColumns[i] = new AlwaysNullColumn();
                 }
             }
 
@@ -241,22 +278,50 @@ namespace FlowtideDotNet.Core.Operators.Read
                 // A fetch that is reading the store ends first
                 await _rowStoreHandle.CloseAsync();
             }
+            if (_contentStoreHandle != null)
+            {
+                await _contentStoreHandle.CloseAsync();
+            }
             _host?.Dispose();
             _host = null;
             _hostedTempKeys = null;
             _hostedDeleteKeys = null;
-            var hostLayout = RowStoreHost.ReadLayout(_readRelation.RowStore, _readRelation.BaseSchema.Names.Count, _primaryKeyColumns, _emitList);
+            _hostEmitList = _emitList;
+            RowStoreHostLayout? hostLayout;
+            if (_readRelation.ContentStore != null)
+            {
+                if (AppendOnly && _readRelation.RowStore == null)
+                {
+                    throw new InvalidOperationException($"Source '{_readRelation.NamedTable.DotSeperated}' is append-only and has content store '{_readRelation.ContentStore.Name}' alone, its rows are not kept by key. Give it a row store too, or none.");
+                }
+                if (_primaryKeyColumns.Count == 0)
+                {
+                    throw new InvalidOperationException($"Source '{_readRelation.NamedTable.DotSeperated}' has content store '{_readRelation.ContentStore.Name}' and no key column, its rows are kept by key.");
+                }
+                (hostLayout, _hostEmitList) = RowStoreHost.ReadLayouts(_readRelation.RowStore, _readRelation.ContentStore, _readRelation.NamedTable.DotSeperated, _readRelation.BaseSchema.Names.Count, _primaryKeyColumns, _emitList);
+            }
+            else
+            {
+                hostLayout = RowStoreHost.ReadLayout(_readRelation.RowStore, _readRelation.BaseSchema.Names.Count, _primaryKeyColumns, _emitList);
+            }
             if (hostLayout != null)
             {
                 // Rows are stored behind references, every tree call is a batch
-                _host = await RowStoreHost.CreateAsync(stateManagerClient, "persistent_keyed", "rows", hostLayout, new RowStoreOptions() { Mode = AppendOnly ? RowStoreMode.Append : RowStoreMode.Keyed, Heap = RowHeapOptions ?? new RowHeapOptions() { WriteQueueCapacity = _rowStoreHandle?.WriteQueuePages ?? 16 } }, MemoryAllocator);
+                _host = await RowStoreHost.CreateAsync(stateManagerClient, "persistent_keyed", "rows", hostLayout, new RowStoreOptions() { Mode = AppendOnly ? RowStoreMode.Append : RowStoreMode.Keyed, Heap = RowHeapOptions ?? new RowHeapOptions() { WriteQueueCapacity = (_rowStoreHandle ?? _contentStoreHandle)?.WriteQueuePages ?? 16 } }, MemoryAllocator);
                 if (!_host.AppendOnly)
                 {
                     _hostedTempKeys = await RowStoreKeySet.CreateAsync(stateManagerClient, "full_load_temp", _primaryKeyColumns.Count, MemoryAllocator);
                     _hostedDeleteKeys = await RowStoreKeySet.CreateAsync(stateManagerClient, "delete_keys", _primaryKeyColumns.Count, MemoryAllocator);
                 }
-                // Fetches may read the store from here on
-                _rowStoreHandle?.Open(_host);
+                // Fetches may read the stores from here on
+                if (_host.Content != null)
+                {
+                    _contentStoreHandle?.Open(_host.Content);
+                }
+                if (_readRelation.RowStore != null)
+                {
+                    _rowStoreHandle?.Open(_host);
+                }
                 return;
             }
             _fullLoadTempTree = await stateManagerClient.GetOrCreateTree("full_load_temp",
@@ -321,6 +386,10 @@ namespace FlowtideDotNet.Core.Operators.Read
             {
                 await _rowStoreHandle.CloseAsync();
             }
+            if (_contentStoreHandle != null)
+            {
+                await _contentStoreHandle.CloseAsync();
+            }
             _host?.Dispose();
             _host = null;
             await base.DisposeAsync();
@@ -331,6 +400,15 @@ namespace FlowtideDotNet.Core.Operators.Read
 
         void IRowStoreHostVertex.AttachRowStoreHandle(RowStoreHandle handle)
         {
+            if (_readRelation.ContentStore != null && handle.Name == _readRelation.ContentStore.Name)
+            {
+                _contentStoreHandle = handle;
+                return;
+            }
+            if (_readRelation.ContentStore != null && (_readRelation.RowStore == null || handle.Name != _readRelation.RowStore.Name))
+            {
+                throw new InvalidOperationException($"The read of '{_readRelation.NamedTable.DotSeperated}' is given a handle for row store '{handle.Name}', it hosts no store of that name.");
+            }
             _rowStoreHandle = handle;
         }
 
@@ -343,7 +421,7 @@ namespace FlowtideDotNet.Core.Operators.Read
             var result = await _host.ApplyAsync(data.EventBatchData, data.Weights, _filter, zeroWeightIsRow);
             try
             {
-                var (inserts, deletes) = _host.CreateBatches(data.EventBatchData, result, _emitList);
+                var (inserts, deletes) = _host.CreateBatches(data.EventBatchData, result, _hostEmitList!);
                 return await SendBoth(output, inserts, deletes);
             }
             catch
@@ -643,7 +721,7 @@ namespace FlowtideDotNet.Core.Operators.Read
                         try
                         {
                             await _host.RemoveAsync(new EventBatchData(keys), count, result);
-                            deletes = _host.CreateDeleteBatch(keys, result, _emitList);
+                            deletes = _host.CreateDeleteBatch(keys, result, _hostEmitList!);
                         }
                         catch
                         {
@@ -872,12 +950,12 @@ namespace FlowtideDotNet.Core.Operators.Read
                         }
                         bool shouldDisposeOffsets = true;
                         IColumn[] deleteColumns = new IColumn[_emitList.Count];
-                        for (int i = 0; i < _primaryKeyColumns.Count; i++)
+                        // Every position that sends a key, also a repeated one
+                        for (int p = 0; p < _emitList.Count; p++)
                         {
-                            var emitIndex = _emitList.IndexOf(_primaryKeyColumns[i]);
-                            if (emitIndex >= 0)
+                            if (_primaryKeyColumns.Contains(_emitList[p]))
                             {
-                                deleteColumns[emitIndex] = ColumnWithOffset.CreateFlattened(e.BatchData.EventBatchData.Columns[_primaryKeyColumns[i]], deleteBatchKeyOffsets, MemoryAllocator, out var offsetUsed);
+                                deleteColumns[p] = ColumnWithOffset.CreateFlattened(e.BatchData.EventBatchData.Columns[_emitList[p]], deleteBatchKeyOffsets, MemoryAllocator, out var offsetUsed);
                                 if (offsetUsed)
                                 {
                                     shouldDisposeOffsets = false;
@@ -890,11 +968,8 @@ namespace FlowtideDotNet.Core.Operators.Read
                         }
                         for (int i = 0; i < _otherColumns.Count; i++)
                         {
-                            var emitIndex = _emitList.IndexOf(_otherColumns[i]);
-                            if (emitIndex >= 0)
-                            {
-                                deleteColumns[emitIndex] = deleteBatchColumns[i];
-                            }
+                            // Each entry goes to the position it was sent at
+                            deleteColumns[_otherPositions![i]] = deleteBatchColumns[i];
                         }
                         var outputBatch = new StreamEventBatch(new EventBatchWeighted(deleteWeights, deleteIterations, new EventBatchData(deleteColumns)));
                         _eventsCounter.Add(deleteWeights.Count);
@@ -927,15 +1002,10 @@ namespace FlowtideDotNet.Core.Operators.Read
                 return;
             }
 
-            for (int k = 0, sortIndex = 0; k < batchData.Columns.Count; k++)
+            // By membership: an emit may send a column twice
+            for (int k = 0; k < batchData.Columns.Count; k++)
             {
-                // Go through sorted emit list and check if the column is in the emit list, if not, we need to dispose it
-                // Since its sorted we do a merge check
-                if (sortIndex < _sortedEmitList.Count && _sortedEmitList[sortIndex] == k)
-                {
-                    sortIndex++;
-                }
-                else
+                if (_emitted == null || k >= _emitted.Length || !_emitted[k])
                 {
                     batchData.Columns[k].Dispose();
                 }
@@ -1139,12 +1209,12 @@ namespace FlowtideDotNet.Core.Operators.Read
                         }
                         bool shouldDisposeOffsets = true;
                         IColumn[] deleteColumns = new IColumn[_emitList.Count];
-                        for (int i = 0; i < _primaryKeyColumns.Count; i++)
+                        // Every position that sends a key, also a repeated one
+                        for (int p = 0; p < _emitList.Count; p++)
                         {
-                            var emitIndex = _emitList.IndexOf(_primaryKeyColumns[i]);
-                            if (emitIndex >= 0)
+                            if (_primaryKeyColumns.Contains(_emitList[p]))
                             {
-                                deleteColumns[emitIndex] = ColumnWithOffset.CreateFlattened(columnReadEvent.BatchData.EventBatchData.Columns[_primaryKeyColumns[i]], deleteBatchKeyOffsets, MemoryAllocator, out var offsetUsed);
+                                deleteColumns[p] = ColumnWithOffset.CreateFlattened(columnReadEvent.BatchData.EventBatchData.Columns[_emitList[p]], deleteBatchKeyOffsets, MemoryAllocator, out var offsetUsed);
                                 if (offsetUsed)
                                 {
                                     shouldDisposeOffsets = false;
@@ -1157,11 +1227,8 @@ namespace FlowtideDotNet.Core.Operators.Read
                         }
                         for (int i = 0; i < _otherColumns.Count; i++)
                         {
-                            var emitIndex = _emitList.IndexOf(_otherColumns[i]);
-                            if (emitIndex >= 0)
-                            {
-                                deleteColumns[emitIndex] = deleteBatchColumns[i];
-                            }
+                            // Each entry goes to the position it was sent at
+                            deleteColumns[_otherPositions![i]] = deleteBatchColumns[i];
                         }
 
                         _eventsCounter.Add(deleteWeights.Count);
@@ -1250,6 +1317,19 @@ namespace FlowtideDotNet.Core.Operators.Read
             }
         }
 
+        // The buffers in output order, a repeated column gets a copy
+        private IColumn[] DeletedOutput(IColumn[] buffers)
+        {
+            Debug.Assert(_emitList != null);
+            var columns = new IColumn[_emitList.Count];
+            for (int k = 0; k < _emitList.Count; k++)
+            {
+                int column = _emitList[k];
+                columns[k] = _emitFirst![k] ? buffers[column] : ((Column)buffers[column]).Copy(MemoryAllocator);
+            }
+            return columns;
+        }
+
         private async Task<bool> OutputDeletedRowsFromFullLoad(IngressOutput<StreamEventBatch> output)
         {
             Debug.Assert(_deleteTree != null);
@@ -1300,7 +1380,8 @@ namespace FlowtideDotNet.Core.Operators.Read
                             // Output delete event
                             for (int k = 0; k < _otherColumns.Count; k++)
                             {
-                                if (isEmitted[_otherColumns[k]])
+                                // One buffer a column: a repeated one is added once
+                                if (isEmitted[_otherColumns[k]] && _otherFirst![k])
                                 {
                                     deleteBatchColumns[_otherColumns[k]].Add(current.referenceBatch.Columns[k].GetValueAt(current.RowIndex, default));
                                 }
@@ -1325,12 +1406,7 @@ namespace FlowtideDotNet.Core.Operators.Read
                     }
                     if (weights.Count >= 1000)
                     {
-                        IColumn[] columns = new IColumn[_emitList.Count];
-
-                        for (int k = 0; k < _emitList.Count; k++)
-                        {
-                            columns[k] = deleteBatchColumns[_emitList[k]];
-                        }
+                        IColumn[] columns = DeletedOutput(deleteBatchColumns);
 
                         _eventsCounter.Add(weights.Count);
                         await output.SendAsync(new StreamEventBatch(new EventBatchWeighted(weights, iterations, new EventBatchData(columns))));
@@ -1346,12 +1422,7 @@ namespace FlowtideDotNet.Core.Operators.Read
 
             if (weights.Count > 0)
             {
-                IColumn[] columns = new IColumn[_emitList.Count];
-
-                for (int k = 0; k < _emitList.Count; k++)
-                {
-                    columns[k] = deleteBatchColumns[_emitList[k]];
-                }
+                IColumn[] columns = DeletedOutput(deleteBatchColumns);
                 _eventsCounter.Add(weights.Count);
                 await output.SendAsync(new StreamEventBatch(new EventBatchWeighted(weights, iterations, new EventBatchData(columns))));
                 sentData = true;

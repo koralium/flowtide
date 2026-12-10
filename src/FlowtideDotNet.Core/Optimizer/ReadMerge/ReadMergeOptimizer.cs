@@ -106,7 +106,7 @@ namespace FlowtideDotNet.Core.Optimizer.ReadMerge
 
         private static bool CanShare(ReadRelation read)
         {
-            if (read.RowStore != null || read.BaseSchema.Struct == null ||
+            if (read.RowStore != null || read.ContentStore != null || read.BaseSchema.Struct == null ||
                 read.BaseSchema.Struct.Types.Count != read.BaseSchema.Names.Count)
             {
                 return false;

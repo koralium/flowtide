@@ -371,6 +371,86 @@ namespace FlowtideDotNet.Core.Tests.Operators.Read
             Assert.Equal(third, afterRestart[0].reference);
         }
 
+        // The text is content: equal texts share a reference
+        private static ReadRelation ContentRelation()
+        {
+            var relation = Relation(false);
+            relation.ContentStore = new RowStoreDefinition() { Name = "texts", StoredColumns = [2] };
+            return relation;
+        }
+
+        [Fact]
+        public async Task ASourceWithAContentStoreSharesReferencesThroughLoadsDeltasAndARestart()
+        {
+            using var storage = new ReservoirPersistentStorage(new ReservoirStorageOptions() { FileProvider = new MemoryFileProvider() });
+            var name = "content-read-" + Guid.NewGuid().ToString("N");
+            int checkpoints;
+            var table = new List<Row>() { new Row(1, 10, "a"), new Row(2, 20, "a"), new Row(3, 30, "c") };
+            ulong shared;
+            ulong changed;
+
+            var source = new Source(ContentRelation(), table);
+            var sink = new Sink();
+            await using (var stream = Build(name, storage, source, sink))
+            {
+                await stream.StartAsync();
+                var loaded = await Take(sink, 3, 0);
+                Assert.Equal(["1: 1|10|ref", "1: 2|20|ref", "1: 3|30|ref"], loaded.Select(x => x.row));
+                shared = loaded[0].reference;
+                Assert.Equal(shared, loaded[1].reference);
+                Assert.NotEqual(shared, loaded[2].reference);
+                // A lookup gives the text back, not its reference
+                Assert.Equal("10|a", await source.Lookup(1));
+
+                source.Deltas.Enqueue([new Row(2, 20, "changed"), new Row(3, 0, "", -1)]);
+                checkpoints = sink.Checkpoints;
+                await stream.CallTrigger("delta_load", null);
+                var delta = await Take(sink, 3, checkpoints);
+                Assert.Equal(["-1: 2|20|ref", "-1: 3|30|ref", "1: 2|20|ref"], delta.Select(x => x.row));
+                Assert.Equal(shared, delta[0].reference);
+                Assert.Equal(loaded[2].reference, delta[1].reference);
+                changed = delta[2].reference;
+                Assert.NotEqual(shared, changed);
+                Assert.Equal("20|changed", await source.Lookup(2));
+
+                // A reload drops key 1, key 4 brings its text
+                lock (table)
+                {
+                    table.Clear();
+                    table.Add(new Row(2, 21, "changed"));
+                    table.Add(new Row(4, 40, "a"));
+                }
+                checkpoints = sink.Checkpoints;
+                await stream.CallTrigger("full_load", null);
+                var reloaded = await Take(sink, 4, checkpoints);
+                Assert.Equal(["-1: 1|10|ref", "-1: 2|20|ref", "1: 2|21|ref", "1: 4|40|ref"], reloaded.Select(x => x.row));
+                Assert.Equal(shared, reloaded[0].reference);
+                Assert.Equal(changed, reloaded[1].reference);
+                Assert.Equal(changed, reloaded[2].reference);
+                // Key 4 took the text while key 1 still held it
+                Assert.Equal(shared, reloaded[3].reference);
+
+                await stream.StopAsync().WaitAsync(TimeSpan.FromSeconds(20));
+            }
+
+            var restartedSource = new Source(ContentRelation(), table);
+            var restartedSink = new Sink();
+            await using var restarted = Build(name, storage, restartedSource, restartedSink);
+            await restarted.StartAsync();
+            await WaitUntil(() => restarted.State == StreamStateValue.Running);
+            Assert.Equal("21|changed", await restartedSource.Lookup(2));
+            Assert.Equal("40|a", await restartedSource.Lookup(4));
+            Assert.Null(await restartedSource.Lookup(1));
+
+            lock (table)
+            {
+                table.RemoveAll(x => x.Key == 4);
+            }
+            var afterRestart = await TriggerAndTake(restarted, "full_load", restartedSink, 1);
+            Assert.Equal(["-1: 4|40|ref"], afterRestart.Select(x => x.row));
+            Assert.Equal(shared, afterRestart[0].reference);
+        }
+
         [Fact]
         public async Task AFetchGivesBackTheRowsAPlainSourceSends()
         {

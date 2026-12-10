@@ -59,6 +59,15 @@ message StoreDataColumnsRelation {
     reserved 2;
 }
 
+// The stores of a named-table ReadRel that has a content store.
+// Its enhancement in place of a lone RowStoreDefinition.
+message ReadRowStores {
+    // Rows known by the table's key, may be absent.
+    RowStoreDefinition row_store = 1;
+    // Rows known by their stored values: equal values, one reference.
+    RowStoreDefinition content_store = 2;
+}
+
 message BufferRelation {
 
 }

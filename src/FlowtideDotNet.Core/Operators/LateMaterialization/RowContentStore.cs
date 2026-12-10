@@ -254,6 +254,167 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             }
         }
 
+        private int[] _releaseOrder = [];
+        private readonly DataValueContainer _releaseValue = new DataValueContainer();
+        // A release only takes back what is held
+        private bool _releasing;
+
+        private InvalidOperationException NotHeld()
+        {
+            return new InvalidOperationException($"Row store '{_store.Name}' is asked to take back a row it does not hold, its counts and its host's rows disagree.");
+        }
+
+        // Appends the referenced rows' columns; row i is reference rowOrder[i]
+        public async ValueTask GatherAsync(IColumn references, int count, Column[] output, int[] rowOrder)
+        {
+            await EnterAsync().ConfigureAwait(false);
+            try
+            {
+                var heapColumns = new int[output.Length];
+                for (int k = 0; k < heapColumns.Length; k++)
+                {
+                    heapColumns[k] = k;
+                }
+                await _reader.GatherAsync(references, count, heapColumns, output, rowOrder).ConfigureAwait(false);
+            }
+            finally
+            {
+                _lock.Release();
+            }
+        }
+
+        // Shows the stored rows to a visitor, page by page
+        public async ValueTask VisitAsync(IColumn references, int count, int[] rowOrder, IRowHeapVisitor visitor)
+        {
+            await EnterAsync().ConfigureAwait(false);
+            try
+            {
+                await _reader.VisitAsync(references, count, rowOrder, visitor).ConfigureAwait(false);
+            }
+            finally
+            {
+                _lock.Release();
+            }
+        }
+
+        // As ApplyAsync for a batch whose stored columns hold real rows
+        public async ValueTask AcquireAsync(EventBatchData batch, PrimitiveList<int> weights, Column references)
+        {
+            await EnterAsync().ConfigureAwait(false);
+            try
+            {
+                await ApplyCoreAsync(batch, weights, references).ConfigureAwait(false);
+                await _store.CompactAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                _failed = true;
+                throw;
+            }
+            finally
+            {
+                _lock.Release();
+            }
+        }
+
+        // Takes one row back per reference, reading its stored values
+        public async ValueTask ReleaseAsync(IColumn references, int count)
+        {
+            await EnterAsync().ConfigureAwait(false);
+            var deferred = _layout.DeferredColumns;
+            var gathered = new Column[deferred.Count];
+            Column? stored = null;
+            Column? unused = null;
+            PrimitiveList<int>? weights = null;
+            try
+            {
+                stored = Column.Create(_memoryAllocator);
+                int nulls = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    if (references.GetTypeAt(i, default) == ArrowTypeId.Null)
+                    {
+                        // A row of nulls: counted under its values
+                        nulls++;
+                    }
+                    else
+                    {
+                        references.GetValueAt(i, _releaseValue, default);
+                        stored.Add(_releaseValue);
+                    }
+                }
+                int found = stored.Count;
+                var heapColumns = new int[deferred.Count];
+                for (int k = 0; k < gathered.Length; k++)
+                {
+                    gathered[k] = Column.Create(_memoryAllocator);
+                    heapColumns[k] = k;
+                }
+                if (found > 0)
+                {
+                    if (_releaseOrder.Length < found)
+                    {
+                        _releaseOrder = new int[found];
+                    }
+                    // Sorted by reference inside, a page is read once
+                    await _reader.GatherAsync(stored, found, heapColumns, gathered, _releaseOrder).ConfigureAwait(false);
+                }
+                var columns = new IColumn[_layout.ColumnCount];
+                Array.Fill(columns, AlwaysNullColumn.Instance);
+                weights = new PrimitiveList<int>(_memoryAllocator);
+                for (int k = 0; k < gathered.Length; k++)
+                {
+                    for (int i = 0; i < nulls; i++)
+                    {
+                        gathered[k].Add(NullValue.Instance);
+                    }
+                    columns[deferred[k]] = gathered[k];
+                }
+                for (int i = 0; i < found + nulls; i++)
+                {
+                    weights.Add(-1);
+                }
+                unused = Column.Create(_memoryAllocator);
+                _releasing = true;
+                try
+                {
+                    await ApplyCoreAsync(new EventBatchData(columns), weights, unused).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _releasing = false;
+                }
+                for (int i = 0; i < found; i++)
+                {
+                    // The copy that was matched must be the one given back
+                    stored.GetValueAt(_releaseOrder[i], _releaseValue, default);
+                    long given = _releaseValue.AsLong;
+                    unused.GetValueAt(i, _releaseValue, default);
+                    if (_releaseValue.Type == ArrowTypeId.Null || _releaseValue.AsLong != given)
+                    {
+                        throw NotHeld();
+                    }
+                }
+                await _store.CompactAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                _failed = true;
+                throw;
+            }
+            finally
+            {
+                for (int k = 0; k < gathered.Length; k++)
+                {
+                    gathered[k]?.Dispose();
+                }
+                stored?.Dispose();
+                unused?.Dispose();
+                weights?.Dispose();
+                _lock.Release();
+            }
+        }
+
         // One call at a time: a checkpoint's save runs next to new batches
         private async ValueTask EnterAsync()
         {
@@ -326,6 +487,11 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             await FindEntriesAsync(entries).ConfigureAwait(false);
             await MatchAsync(batch).ConfigureAwait(false);
             int append = Resolve(entries, referenceColumn, weightColumn);
+            if (_releasing && append > 0)
+            {
+                // A content that is not stored cannot be given back
+                throw NotHeld();
+            }
             if (append > 0)
             {
                 await AppendAsync(batch, append).ConfigureAwait(false);
@@ -604,6 +770,10 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                 else if (simple && _match[entry] == 0)
                 {
                     long weight = _weights[entry] + net;
+                    if (_releasing && weight < 0)
+                    {
+                        throw NotHeld();
+                    }
                     _references[entry] = _storedReferences[entry];
                     if (weight == 0)
                     {
@@ -651,6 +821,10 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             }
             for (int k = stored.Count - 1; k >= 0; k--)
             {
+                if (_releasing && stored[k].Weight < 0)
+                {
+                    throw NotHeld();
+                }
                 if (stored[k].Weight == 0)
                 {
                     // The last copy left, the row is freed

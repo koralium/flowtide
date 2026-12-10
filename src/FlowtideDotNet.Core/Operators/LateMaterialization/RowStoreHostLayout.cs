@@ -45,6 +45,10 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
 
         // The stored column of each of those positions, in their order
         public List<int>? StoredColumnOfPosition { get; init; }
+        // Asked for on purpose: rows by key with no stored column
+        public bool KeptOnly { get; init; }
+        // Content store columns; the first is kept, it carries the reference
+        public List<int>? ContentColumns { get; init; }
     }
 
     // The layout a host was stored with, another one is refused
@@ -62,6 +66,8 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
 
         public List<int>? DeferredPositions { get; set; }
 
+        public List<int>? ContentColumns { get; set; }
+
         public static RowStoreHostLayoutRecord From(RowStoreHostLayout layout, RowStoreMode mode)
         {
             return new RowStoreHostLayoutRecord()
@@ -71,7 +77,8 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                 KeyColumns = new List<int>(layout.KeyColumns),
                 KeptColumns = new List<int>(layout.KeptColumns),
                 DeferredColumns = new List<int>(layout.DeferredColumns),
-                DeferredPositions = layout.DeferredPositions == null ? null : new List<int>(layout.DeferredPositions)
+                DeferredPositions = layout.DeferredPositions == null ? null : new List<int>(layout.DeferredPositions),
+                ContentColumns = layout.ContentColumns == null ? null : new List<int>(layout.ContentColumns)
             };
         }
 
@@ -91,7 +98,8 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                 KeyColumns.SequenceEqual(layout.KeyColumns) &&
                 KeptColumns.SequenceEqual(layout.KeptColumns) &&
                 DeferredColumns.SequenceEqual(layout.DeferredColumns) &&
-                SamePositions(DeferredPositions, layout.DeferredPositions);
+                SamePositions(DeferredPositions, layout.DeferredPositions) &&
+                SamePositions(ContentColumns, layout.ContentColumns);
         }
     }
 
@@ -120,6 +128,9 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
 
         public Column InsertReferences { get; }
 
+        // The content reference of each inserted row, with a content store
+        public Column? InsertContentReferences { get; private set; }
+
         // Input rows whose key is sent with weight -1
         public PrimitiveList<int> DeleteRows { get; }
 
@@ -132,6 +143,28 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
         {
             InsertRows.Add(row);
             InsertReferences.Add(new RowRefValue(reference));
+        }
+
+        // Follows AddInsert: null for a row whose content is all null
+        internal void AddContent(ulong reference, bool isNull)
+        {
+            InsertContentReferences ??= Column.Create(_memoryAllocator);
+            if (isNull)
+            {
+                InsertContentReferences.Add(NullValue.Instance);
+            }
+            else
+            {
+                InsertContentReferences.Add(new RowRefValue(reference));
+            }
+        }
+
+        // Taken by the batch that sends it
+        internal Column? TakeContent()
+        {
+            var column = InsertContentReferences;
+            InsertContentReferences = null;
+            return column;
         }
 
         internal void AddDelete(int row, ColumnRowReference stored, int referenceIndex)
@@ -160,6 +193,8 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
                 InsertRows.Dispose();
                 InsertReferences.Dispose();
             }
+            InsertContentReferences?.Dispose();
+            InsertContentReferences = null;
             DeleteRows.Dispose();
             DeleteReferences.Dispose();
             for (int i = 0; i < DeleteKeptColumns.Length; i++)

@@ -2746,6 +2746,7 @@ supported_relations:
       imports_projection_mask: false
       enhancement_types:
         - type.googleapis.com/flowtide.RowStoreDefinition
+        - type.googleapis.com/flowtide.ReadRowStores
       notes: Named tables resolve through configured source connectors. Supply a base_schema with column names and
         types. A STRUCT column, or a LIST or MAP column whose element, key or value is a STRUCT, lists the struct's
         field names after the column's name, depth first, map keys before values, as NamedStruct defines; they
@@ -2755,8 +2756,14 @@ supported_relations:
         into. Projection masks are not imported, so express output selection with common.emit or PROJECT. Local-file,
         extension-table and Iceberg ReadRel forms are not implemented. A named-table read can carry the flowtide.RowStoreDefinition
         advanced-extension enhancement; the read then keeps the listed output columns in a row store and its output
-        is the other columns in their order followed by one reference column. Other enhancement message types
-        are ignored. The enhancement of a virtual table is not read.
+        is the other columns in their order followed by one reference column. The flowtide.ReadRowStores
+        enhancement names a content store, with or without a row store beside it. The read keeps the content
+        store's columns in a store that knows rows by their values, so rows with equal values there share one
+        reference; its reference column follows the other columns and stands before the row store's. A column
+        is in one of the two stores at most, a content store's column is not sent at another position too, and a key
+        column is in neither. The source keeps its rows by key and needs a key for a content store; an
+        append-only source takes one only beside a row store. A message without a content store is refused.
+        Other enhancement message types are ignored. The enhancement of a virtual table is not read.
   - relation: FILTER
     metadata:
       notes: A condition expression is required. Rows whose condition evaluates to true pass through; false and

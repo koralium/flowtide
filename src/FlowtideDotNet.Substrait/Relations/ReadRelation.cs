@@ -29,7 +29,14 @@ namespace FlowtideDotNet.Substrait.Relations
         public RowStoreDefinition? RowStore { get; set; }
 
         /// <summary>
-        /// The output length before the row store is applied.
+        /// Set when columns are kept in a content store:
+        /// rows with equal values there share one reference.
+        /// Its reference column stands before the row store's.
+        /// </summary>
+        public RowStoreDefinition? ContentStore { get; set; }
+
+        /// <summary>
+        /// The output length before the row stores are applied.
         /// </summary>
         public int OutputLengthWithoutRowStore => EmitSet ? Emit.Count : BaseSchema.Names.Count;
 
@@ -38,8 +45,42 @@ namespace FlowtideDotNet.Substrait.Relations
             get
             {
                 int length = OutputLengthWithoutRowStore;
+                // Each store gives its columns back as one reference
+                length -= ContentStore != null ? ContentStore.StoredColumns.Count - 1 : 0;
                 return RowStore != null ? RowStore.OutputLength(length) : length;
             }
+        }
+
+        /// <summary>
+        /// An output column's position without the stores.
+        /// -1 for the row store's reference, -2 for the content store's.
+        /// </summary>
+        public int PositionWithoutRowStore(int outputPosition)
+        {
+            int length = OutputLengthWithoutRowStore;
+            int kept = 0;
+            for (int i = 0; i < length; i++)
+            {
+                if ((RowStore != null && RowStore.StoredColumns.Contains(i)) || (ContentStore != null && ContentStore.StoredColumns.Contains(i)))
+                {
+                    continue;
+                }
+                if (kept == outputPosition)
+                {
+                    return i;
+                }
+                kept++;
+            }
+            if (ContentStore != null && outputPosition == kept)
+            {
+                return -2;
+            }
+            kept += ContentStore != null ? 1 : 0;
+            if (RowStore != null && outputPosition == kept)
+            {
+                return -1;
+            }
+            throw new ArgumentOutOfRangeException(nameof(outputPosition), $"The read of '{NamedTable.DotSeperated}' gives {OutputLength} output columns, got position {outputPosition}.");
         }
 
         public override TReturn Accept<TReturn, TState>(RelationVisitor<TReturn, TState> visitor, TState state)
@@ -60,7 +101,8 @@ namespace FlowtideDotNet.Substrait.Relations
                 Equals(BaseSchema, other.BaseSchema) &&
                 Equals(NamedTable, other.NamedTable) &&
                 Equals(Filter, other.Filter) &&
-                Equals(RowStore, other.RowStore);
+                Equals(RowStore, other.RowStore) &&
+                Equals(ContentStore, other.ContentStore);
         }
 
         public override int GetHashCode()
@@ -71,6 +113,7 @@ namespace FlowtideDotNet.Substrait.Relations
             code.Add(NamedTable);
             code.Add(Filter);
             code.Add(RowStore);
+            code.Add(ContentStore);
 
             return code.ToHashCode();
         }
@@ -109,6 +152,7 @@ namespace FlowtideDotNet.Substrait.Relations
                 Filter = Filter,
                 Emit = Emit,
                 RowStore = RowStore?.Clone(),
+                ContentStore = ContentStore?.Clone(),
                 Hint = Hint.Clone()
             };
         }

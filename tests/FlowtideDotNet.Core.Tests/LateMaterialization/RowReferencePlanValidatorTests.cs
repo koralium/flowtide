@@ -76,6 +76,61 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
             return new AggregateRelation() { Input = input, Groupings = [new AggregateGrouping() { GroupingExpressions = [grouping] }] };
         }
 
+        private static ReadRelation Contented(string? rowStore, int[] rowStored, string contentStore, params int[] contentStored)
+        {
+            var read = Read("t", rowStore, rowStored);
+            read.ContentStore = new RowStoreDefinition() { Name = contentStore, StoredColumns = contentStored.ToList() };
+            return read;
+        }
+
+        [Fact]
+        public void AReadsContentStoreIsFetchedAndGroupedOn()
+        {
+            // a, then the content reference: fetched before the sink
+            RowReferencePlanValidator.Validate([Write(Fetch(Contented(null, [], "texts", 1, 2), 1, "texts", [0, 1], [0, 2, 3]))]);
+
+            // Both stores: the content reference stands before the row reference
+            var both = new FetchRequiredColumnsRelation()
+            {
+                Input = Contented("rows", [2], "texts", 1),
+                Fetches =
+                [
+                    new RowStoreFetch() { ReferenceColumn = 1, StoreName = "texts", Columns = [0] },
+                    new RowStoreFetch() { ReferenceColumn = 2, StoreName = "rows", Columns = [0] }
+                ],
+                Emit = [0, 3, 4]
+            };
+            RowReferencePlanValidator.Validate([Write(both)]);
+
+            // Equal values, one reference: an aggregate may group on it
+            RowReferencePlanValidator.Validate([Write(Fetch(GroupedBy(Contented(null, [], "texts", 1, 2), 1), 0, "texts", [0, 1], [1, 2]))]);
+            // The row store's reference beside it is still one a row
+            var message = Refused(Write(Fetch(GroupedBy(Contented("rows", [2], "texts", 1), 2), 0, "rows", [0], [1])));
+            Assert.Contains("which a source holds by its key", message);
+        }
+
+        [Theory]
+        [InlineData(0, "names its row store and its content store")]
+        [InlineData(1, "is in row store")]
+        [InlineData(2, "stores no column")]
+        [InlineData(3, "the relation has 3")]
+        [InlineData(4, "twice")]
+        [InlineData(5, "gets row references of row store 'texts'")]
+        public void AContentStoreThatCannotWorkIsRefused(int shape, string reason)
+        {
+            Relation relation = shape switch
+            {
+                0 => Fetch(Contented("rows", [2], "rows", 1), 1, "rows", [0], [0, 3]),
+                1 => Fetch(Contented("rows", [1], "texts", 1), 1, "texts", [0], [0, 3]),
+                2 => Contented(null, [], "texts"),
+                3 => Contented(null, [], "texts", 3),
+                4 => Contented(null, [], "texts", 1, 1),
+                // The reference of the content store reaches the sink unfetched
+                _ => Contented(null, [], "texts", 1, 2)
+            };
+            Assert.Contains(reason, Refused(Write(relation)));
+        }
+
         [Fact]
         public void AnAggregateMayNotGroupOnAKeyedStoresReference()
         {

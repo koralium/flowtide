@@ -69,6 +69,10 @@ namespace FlowtideDotNet.Core.Optimizer.CheckExtraction
             {
                 return readRelation;
             }
+            if (readRelation.ContentStore != null)
+            {
+                throw new InvalidOperationException($"The read of '{readRelation.NamedTable.DotSeperated}' has content store '{readRelation.ContentStore.Name}' and a check in its filter, the check cannot be moved above the store's reference.");
+            }
             if (readRelation.RowStore != null)
             {
                 throw new InvalidOperationException($"The read of '{readRelation.NamedTable.DotSeperated}' has row store '{readRelation.RowStore.Name}' and a check in its filter, the check cannot be moved out of it.");

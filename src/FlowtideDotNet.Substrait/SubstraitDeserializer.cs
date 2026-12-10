@@ -1894,19 +1894,29 @@ namespace FlowtideDotNet.Substrait
                 };
             }
 
-            private static RowStoreDefinition? ReadRowStoreEnhancement(Protobuf.ReadRel readRel)
+            // A read's row store and content store, either may miss
+            private static (RowStoreDefinition? RowStore, RowStoreDefinition? ContentStore) ReadRowStoreEnhancement(Protobuf.ReadRel readRel)
             {
                 if (readRel.AdvancedExtension?.Enhancement == null)
                 {
-                    return null;
+                    return (null, null);
                 }
                 var typeName = Google.Protobuf.WellKnownTypes.Any.GetTypeName(readRel.AdvancedExtension.Enhancement.TypeUrl);
+                if (typeName == CustomProtobuf.ReadRowStores.Descriptor.FullName)
+                {
+                    var stores = readRel.AdvancedExtension.Enhancement.Unpack<CustomProtobuf.ReadRowStores>();
+                    if (stores.ContentStore == null)
+                    {
+                        throw new InvalidOperationException("The row stores of a read name no content store, a row store alone is written as a row store definition.");
+                    }
+                    return (stores.RowStore != null ? ReadRowStore(stores.RowStore) : null, ReadRowStore(stores.ContentStore));
+                }
                 if (typeName != CustomProtobuf.RowStoreDefinition.Descriptor.FullName)
                 {
                     // Another engine's enhancement, ignored as before
-                    return null;
+                    return (null, null);
                 }
-                return ReadRowStore(readRel.AdvancedExtension.Enhancement.Unpack<CustomProtobuf.RowStoreDefinition>());
+                return (ReadRowStore(readRel.AdvancedExtension.Enhancement.Unpack<CustomProtobuf.RowStoreDefinition>()), null);
             }
 
             private Relation VisitRead(Protobuf.ReadRel readRel)
@@ -1919,6 +1929,7 @@ namespace FlowtideDotNet.Substrait
                 {
                     List<string> namedTable = new List<string>();
                     namedTable.AddRange(readRel.NamedTable.Names);
+                    var (rowStore, contentStore) = ReadRowStoreEnhancement(readRel);
 
                     return new ReadRelation()
                     {
@@ -1928,7 +1939,8 @@ namespace FlowtideDotNet.Substrait
                             Names = namedTable
                         },
                         Filter = readRel.Filter != null ? expressionDeserializer.VisitExpression(readRel.Filter) : null,
-                        RowStore = ReadRowStoreEnhancement(readRel),
+                        RowStore = rowStore,
+                        ContentStore = contentStore,
                         Emit = GetEmit(readRel.Common)
                     };
                 }
