@@ -114,6 +114,24 @@ Set on <a class="xref" href="FlowtideDotNet.Storage.StateManager.StateManagerOpt
 Give each state manager its own, a shared one mixes trees.</p>
 </dd>
     </dl>
+    <dl class="jumplist">
+      <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.Diagnostics.TreeFetches.html">TreeFetches</a></dt>
+      <dd><p>Page fetches of one tree since listed or reset.
+A census walk fetches pages too and is counted.
+Asked for twice in one batch: one read, one shared hit.
+A leaf a search holds ahead counts when it is held.
+Reads of staging buffer pages are not fetches, not counted.</p>
+</dd>
+    </dl>
+    <h3 id="structs">
+Structs
+</h3>
+    <dl class="jumplist">
+      <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.Diagnostics.TreeFetchCounts.html">TreeFetchCounts</a></dt>
+      <dd><p>Where the fetches of one kind of page were answered.
+A fetch from the client's own table is not counted here.</p>
+</dd>
+    </dl>
 
 
 </article>

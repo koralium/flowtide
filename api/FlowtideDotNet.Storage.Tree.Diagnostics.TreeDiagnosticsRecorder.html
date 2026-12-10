@@ -159,7 +159,7 @@ Give each state manager its own, a shared one mixes trees.</p>
 
   <h3 id="FlowtideDotNet_Storage_Tree_Diagnostics_TreeDiagnosticsRecorder_TreeNames" data-uid="FlowtideDotNet.Storage.Tree.Diagnostics.TreeDiagnosticsRecorder.TreeNames">
     <span dir="auto">TreeNames</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/Diagnostics/TreeDiagnosticsRecorder.cs/#L62"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/Diagnostics/TreeDiagnosticsRecorder.cs/#L93"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -190,11 +190,72 @@ Give each state manager its own, a shared one mixes trees.</p>
 </h2>
 
 
+  <a id="FlowtideDotNet_Storage_Tree_Diagnostics_TreeDiagnosticsRecorder_GetFetches_" data-uid="FlowtideDotNet.Storage.Tree.Diagnostics.TreeDiagnosticsRecorder.GetFetches*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Storage_Tree_Diagnostics_TreeDiagnosticsRecorder_GetFetches" data-uid="FlowtideDotNet.Storage.Tree.Diagnostics.TreeDiagnosticsRecorder.GetFetches">
+    <span dir="auto">GetFetches()</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/Diagnostics/TreeDiagnosticsRecorder.cs/#L69"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>Page fetches of every known tree since listed or reset.
+Counted while the trees run, read at any time.
+A census taken in between adds its own fetches.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public IReadOnlyList&lt;TreeFetches&gt; GetFetches()</code></pre>
+  </div>
+
+
+  <h4 class="section">Returns</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.collections.generic.ireadonlylist-1">IReadOnlyList</a>&lt;<a class="xref" href="FlowtideDotNet.Storage.Tree.Diagnostics.TreeFetches.html">TreeFetches</a>&gt;</dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
+  <a id="FlowtideDotNet_Storage_Tree_Diagnostics_TreeDiagnosticsRecorder_ResetFetches_" data-uid="FlowtideDotNet.Storage.Tree.Diagnostics.TreeDiagnosticsRecorder.ResetFetches*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Storage_Tree_Diagnostics_TreeDiagnosticsRecorder_ResetFetches" data-uid="FlowtideDotNet.Storage.Tree.Diagnostics.TreeDiagnosticsRecorder.ResetFetches">
+    <span dir="auto">ResetFetches()</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/Diagnostics/TreeDiagnosticsRecorder.cs/#L82"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>Starts the fetch counts of every known tree at zero.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public void ResetFetches()</code></pre>
+  </div>
+
+
+
+
+
+
+
+
+
+
+
+
+
   <a id="FlowtideDotNet_Storage_Tree_Diagnostics_TreeDiagnosticsRecorder_TakeCensusAsync_" data-uid="FlowtideDotNet.Storage.Tree.Diagnostics.TreeDiagnosticsRecorder.TakeCensusAsync*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Storage_Tree_Diagnostics_TreeDiagnosticsRecorder_TakeCensusAsync_System_String_System_Threading_CancellationToken_" data-uid="FlowtideDotNet.Storage.Tree.Diagnostics.TreeDiagnosticsRecorder.TakeCensusAsync(System.String,System.Threading.CancellationToken)">
     <span dir="auto">TakeCensusAsync(string, CancellationToken)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/Diagnostics/TreeDiagnosticsRecorder.cs/#L97"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/Diagnostics/TreeDiagnosticsRecorder.cs/#L128"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Walks one tree by its name, under the same rules.</p>
@@ -233,7 +294,7 @@ Give each state manager its own, a shared one mixes trees.</p>
 
   <h3 id="FlowtideDotNet_Storage_Tree_Diagnostics_TreeDiagnosticsRecorder_TakeCensusAsync_System_Threading_CancellationToken_" data-uid="FlowtideDotNet.Storage.Tree.Diagnostics.TreeDiagnosticsRecorder.TakeCensusAsync(System.Threading.CancellationToken)">
     <span dir="auto">TakeCensusAsync(CancellationToken)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/Diagnostics/TreeDiagnosticsRecorder.cs/#L78"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/Diagnostics/TreeDiagnosticsRecorder.cs/#L109"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Walks every known tree.
