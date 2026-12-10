@@ -193,6 +193,40 @@
 
 
 
+  <a id="FlowtideDotNet_Substrait_Relations_ReadRelation_ContentStore_" data-uid="FlowtideDotNet.Substrait.Relations.ReadRelation.ContentStore*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Substrait_Relations_ReadRelation_ContentStore" data-uid="FlowtideDotNet.Substrait.Relations.ReadRelation.ContentStore">
+    <span dir="auto">ContentStore</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Substrait/Relations/ReadRelation.cs/#L36"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>Set when columns are kept in a content store:
+rows with equal values there share one reference.
+Its reference column stands before the row store's.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public RowStoreDefinition? ContentStore { get; set; }</code></pre>
+  </div>
+
+
+
+
+
+  <h4 class="section">Property Value</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="FlowtideDotNet.Substrait.Relations.RowStoreDefinition.html">RowStoreDefinition</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
   <a id="FlowtideDotNet_Substrait_Relations_ReadRelation_Filter_" data-uid="FlowtideDotNet.Substrait.Relations.ReadRelation.Filter*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Substrait_Relations_ReadRelation_Filter" data-uid="FlowtideDotNet.Substrait.Relations.ReadRelation.Filter">
@@ -259,7 +293,7 @@
 
   <h3 id="FlowtideDotNet_Substrait_Relations_ReadRelation_OutputLength" data-uid="FlowtideDotNet.Substrait.Relations.ReadRelation.OutputLength">
     <span dir="auto">OutputLength</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Substrait/Relations/ReadRelation.cs/#L36"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Substrait/Relations/ReadRelation.cs/#L43"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -290,10 +324,10 @@
 
   <h3 id="FlowtideDotNet_Substrait_Relations_ReadRelation_OutputLengthWithoutRowStore" data-uid="FlowtideDotNet.Substrait.Relations.ReadRelation.OutputLengthWithoutRowStore">
     <span dir="auto">OutputLengthWithoutRowStore</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Substrait/Relations/ReadRelation.cs/#L34"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Substrait/Relations/ReadRelation.cs/#L41"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>The output length before the row store is applied.</p>
+  <div class="markdown level1 summary"><p>The output length before the row stores are applied.</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
@@ -358,7 +392,7 @@
 
   <h3 id="FlowtideDotNet_Substrait_Relations_ReadRelation_Accept__2_FlowtideDotNet_Substrait_Relations_RelationVisitor___0___1____1_" data-uid="FlowtideDotNet.Substrait.Relations.ReadRelation.Accept``2(FlowtideDotNet.Substrait.Relations.RelationVisitor{``0,``1},``1)">
     <span dir="auto">Accept&lt;TReturn, TState&gt;(RelationVisitor&lt;TReturn, TState&gt;, TState)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Substrait/Relations/ReadRelation.cs/#L45"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Substrait/Relations/ReadRelation.cs/#L86"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -403,7 +437,7 @@
 
   <h3 id="FlowtideDotNet_Substrait_Relations_ReadRelation_Copy" data-uid="FlowtideDotNet.Substrait.Relations.ReadRelation.Copy">
     <span dir="auto">Copy()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Substrait/Relations/ReadRelation.cs/#L88"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Substrait/Relations/ReadRelation.cs/#L131"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -434,7 +468,7 @@
 
   <h3 id="FlowtideDotNet_Substrait_Relations_ReadRelation_Equals_FlowtideDotNet_Substrait_Relations_ReadRelation_" data-uid="FlowtideDotNet.Substrait.Relations.ReadRelation.Equals(FlowtideDotNet.Substrait.Relations.ReadRelation)">
     <span dir="auto">Equals(ReadRelation?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Substrait/Relations/ReadRelation.cs/#L56"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Substrait/Relations/ReadRelation.cs/#L97"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Indicates whether the current object is equal to another object of the same type.</p>
@@ -473,7 +507,7 @@
 
   <h3 id="FlowtideDotNet_Substrait_Relations_ReadRelation_Equals_System_Object_" data-uid="FlowtideDotNet.Substrait.Relations.ReadRelation.Equals(System.Object)">
     <span dir="auto">Equals(object?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Substrait/Relations/ReadRelation.cs/#L50"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Substrait/Relations/ReadRelation.cs/#L91"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Determines whether the specified object is equal to the current object.</p>
@@ -512,7 +546,7 @@
 
   <h3 id="FlowtideDotNet_Substrait_Relations_ReadRelation_GetHashCode" data-uid="FlowtideDotNet.Substrait.Relations.ReadRelation.GetHashCode">
     <span dir="auto">GetHashCode()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Substrait/Relations/ReadRelation.cs/#L66"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Substrait/Relations/ReadRelation.cs/#L108"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Serves as the default hash function.</p>
@@ -541,6 +575,44 @@
 
 
 
+  <a id="FlowtideDotNet_Substrait_Relations_ReadRelation_PositionWithoutRowStore_" data-uid="FlowtideDotNet.Substrait.Relations.ReadRelation.PositionWithoutRowStore*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Substrait_Relations_ReadRelation_PositionWithoutRowStore_System_Int32_" data-uid="FlowtideDotNet.Substrait.Relations.ReadRelation.PositionWithoutRowStore(System.Int32)">
+    <span dir="auto">PositionWithoutRowStore(int)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Substrait/Relations/ReadRelation.cs/#L58"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>An output column's position without the stores.
+-1 for the row store's reference, -2 for the content store's.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public int PositionWithoutRowStore(int outputPosition)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>outputPosition</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></dt>
+    <dd></dd>
+  </dl>
+
+  <h4 class="section">Returns</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
   <h2 class="section" id="operators">Operators
 </h2>
 
@@ -549,7 +621,7 @@
 
   <h3 id="FlowtideDotNet_Substrait_Relations_ReadRelation_op_Equality_FlowtideDotNet_Substrait_Relations_ReadRelation_FlowtideDotNet_Substrait_Relations_ReadRelation_" data-uid="FlowtideDotNet.Substrait.Relations.ReadRelation.op_Equality(FlowtideDotNet.Substrait.Relations.ReadRelation,FlowtideDotNet.Substrait.Relations.ReadRelation)">
     <span dir="auto">operator ==(ReadRelation?, ReadRelation?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Substrait/Relations/ReadRelation.cs/#L78"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Substrait/Relations/ReadRelation.cs/#L121"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -587,7 +659,7 @@
 
   <h3 id="FlowtideDotNet_Substrait_Relations_ReadRelation_op_Inequality_FlowtideDotNet_Substrait_Relations_ReadRelation_FlowtideDotNet_Substrait_Relations_ReadRelation_" data-uid="FlowtideDotNet.Substrait.Relations.ReadRelation.op_Inequality(FlowtideDotNet.Substrait.Relations.ReadRelation,FlowtideDotNet.Substrait.Relations.ReadRelation)">
     <span dir="auto">operator !=(ReadRelation?, ReadRelation?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Substrait/Relations/ReadRelation.cs/#L83"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Substrait/Relations/ReadRelation.cs/#L126"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
