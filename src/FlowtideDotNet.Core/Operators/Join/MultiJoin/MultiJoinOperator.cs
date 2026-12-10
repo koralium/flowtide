@@ -331,7 +331,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 getExtraBucketCount: hasSecondaries ? GetTotalSecondaryBucketCount : null,
                 shouldCoalesceTier2ForPeer: hasSecondaries ? HasAnyActiveProbedSecondary : null,
                 enableWaveScheduling: hasSecondaries,
-                rootFlushL1WaitMs: hasSecondaries ? 100 : 0,
+                rootFlushL1WaitMs: hasSecondaries ? 100 : -1,
                 l1FlushBytesOverride: hasSecondaries ? 16L * 1024 * 1024 : 0,
                 maxGroupFlushBytesOverride: hasSecondaries ? 48L * 1024 * 1024 : 0);
             _tables = new MultiJoinPadTable[plan.PadTables.Count];

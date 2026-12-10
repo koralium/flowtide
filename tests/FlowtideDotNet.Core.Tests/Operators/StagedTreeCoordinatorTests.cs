@@ -3441,29 +3441,343 @@ namespace FlowtideDotNet.Core.Tests.Operators
         }
 
         [Fact]
-        public async Task FlushBEpsilonRoot_DoesNotCallWarmKeyRouterNodeWhileDrainerIsActive()
+        public async Task FlushBEpsilonRoot_RoutesColdNodeUnderL1LockWithoutUnlockedWarmWhileDrainerIsActive()
         {
-            // Red test for F39 regression: when a background drainer is active (_drainingCount > 0),
-            // FlushBEpsilonRootAsync must NOT release _l1Lock and call WarmKeyRouterNodeAsync (which calls
-            // SyncStateClient.GetValue concurrently with the drainer's B+ tree mutations).
+            // When a background drainer is active (_drainingCount > 0) and a cold internal routing node misses cache,
+            // FlushBEpsilonRootAsync must NOT release _l1Lock to call WarmKeyRouterNodeAsync concurrently with drainer
+            // mutations; instead it suspends inside single-pass RoutePlanAsync while exclusively holding _l1Lock so no
+            // competing drainer chunk can execute concurrently and the batch routes into L1 buckets with zero fallbacks.
             var client = _stateManager!.GetOrCreateClient($"op_r2_warm_race_{Guid.NewGuid():N}");
             var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_r2_warm_race_{Guid.NewGuid():N}", () => "");
 
-            var warmEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var releaseWarm = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            releaseWarm.TrySetResult();
-            int warmCalls = 0;
+            int directWarmCalls = 0;
+            int asyncRouteCalls = 0;
+            int chunksWhileRoutingSuspended = 0;
+            int routingSuspended = 0;
+            bool lockHeldDuringAsyncRoute = false;
+            var asyncRouteEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseAsyncRoute = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            StagedTreeCoordinator? coordRef = null;
 
-            var router = new CountingColdKeyRouter(() =>
+            var router = new CountingColdKeyRouter(
+                onDirectWarm: () =>
+                {
+                    Interlocked.Increment(ref directWarmCalls);
+                    return Task.CompletedTask;
+                },
+                onAsyncRoute: async () =>
+                {
+                    Interlocked.Increment(ref asyncRouteCalls);
+                    if (coordRef != null && !coordRef.L1LockAvailableForTests)
+                    {
+                        lockHeldDuringAsyncRoute = true;
+                    }
+                    Volatile.Write(ref routingSuspended, 1);
+                    asyncRouteEntered.TrySetResult();
+                    try
+                    {
+                        await releaseAsyncRoute.Task;
+                    }
+                    finally
+                    {
+                        Volatile.Write(ref routingSuspended, 0);
+                    }
+                });
+
+            var chunk1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var waitQueued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseChunk1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var chunk2Done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int chunkSeq = 0;
+            int chunksCompleted = 0;
+            await using var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "r2_warm_race") },
+                new StagedTreeDefaults(),
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (_, chunk, writer) =>
+                {
+                    int seq = Interlocked.Increment(ref chunkSeq);
+                    if (seq == 1)
+                    {
+                        chunk1Entered.TrySetResult();
+                        await releaseChunk1.Task;
+                    }
+                    else if (Volatile.Read(ref routingSuspended) != 0)
+                    {
+                        Interlocked.Increment(ref chunksWhileRoutingSuspended);
+                    }
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                    Interlocked.Increment(ref chunksCompleted);
+                    if (seq >= 2)
+                    {
+                        chunk2Done.TrySetResult();
+                    }
+                },
+                rootFlushL1WaitMs: 5000);
+            coordRef = coordinator;
+            coordinator.OnRootFlushL1WaitQueuedForTests = () => waitQueued.TrySetResult();
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.SetKeyRouter(0, router);
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 64;
+            coordinator.StagedTreeDrainPagesOverride = 1; // 8-row chunks so 16-row b1 produces chunk 2 behind chunk 1
+
+            var b1 = CreateBatch(Enumerable.Range(0, 16).Select(i => ((long)i, $"v_{i}", 1)).ToList());
+            var b2 = CreateBatch(Enumerable.Range(100, 16).Select(i => ((long)i, $"v_{i}", 1)).ToList());
+            var totals = new Dictionary<(long, string, uint), long>();
+            try
             {
-                Interlocked.Increment(ref warmCalls);
-                warmEntered.TrySetResult();
-                return releaseWarm.Task;
+                Assert.True(coordinator.TryRoute(0, b1, 0, out var r1));
+                await Drain(r1!, totals);
+                await chunk1Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.True(coordinator.IsStagedDraining(0), "Expected background drainer to be active before cold route.");
+                Volatile.Write(ref directWarmCalls, 0);
+                Volatile.Write(ref asyncRouteCalls, 0);
+                lockHeldDuringAsyncRoute = false;
+                router.SetCold();
+
+                // Wait until b2 is actually queued at the head of _l1Lock's FIFO waiter queue before releasing chunk 1,
+                // so _l1Lock hands off deterministically to b2 before the drainer can acquire _l1Lock for chunk 2.
+                Assert.True(coordinator.TryRoute(0, b2, 0, out var r2));
+                var drainTask = Drain(r2!, totals);
+                await waitQueued.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                releaseChunk1.TrySetResult();
+
+                // Confirm routing actually suspended across the async storage read while holding _l1Lock and blocking chunk 2.
+                await asyncRouteEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(coordinator.L1LockAvailableForTests, "Expected _l1Lock to remain held while RoutePlanAsync is suspended.");
+                Assert.False(drainTask.IsCompleted, "Expected root flush to await suspended cold route.");
+                Assert.Equal(1, Volatile.Read(ref chunksCompleted));
+                Assert.Equal(0, Volatile.Read(ref chunksWhileRoutingSuspended));
+                releaseAsyncRoute.TrySetResult();
+
+                await drainTask.WaitAsync(TimeSpan.FromSeconds(5));
+                await chunk2Done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.Equal(0, Volatile.Read(ref directWarmCalls));
+                Assert.True(router.CacheMissCount >= 1, "Expected cache-first routing to hit the cold-node cache miss path under _l1Lock.");
+                Assert.Equal(1, Volatile.Read(ref asyncRouteCalls));
+                Assert.True(lockHeldDuringAsyncRoute, "Expected RoutePlanAsync to execute while foreground exclusively holds _l1Lock.");
+                Assert.Equal(0, Volatile.Read(ref chunksWhileRoutingSuspended));
+                Assert.Equal(0, coordinator.StagedDirectFallbacksCountForTests);
+
+                await Drain(coordinator.FlushAll(), totals);
+                Assert.Equal(32, totals.Count);
+            }
+            finally
+            {
+                releaseChunk1.TrySetResult();
+                releaseAsyncRoute.TrySetResult();
+                b1.Return();
+                b2.Return();
+            }
+        }
+
+        [Fact]
+        public async Task FlushBEpsilonRoot_ColdRoutePersistentStorageFailure_FallsBackCleanlyAndIncrementsMetric()
+        {
+            string streamName = $"cold_fail_{Guid.NewGuid():N}";
+            string expectedMeterPrefix = $"flowtide.{streamName}.";
+            var dedicatedStreamMetrics = new StreamMetrics(streamName);
+            var client = _stateManager!.GetOrCreateClient($"op_{streamName}");
+            var metrics = dedicatedStreamMetrics.GetOrCreateVertexMeter($"v_{streamName}", () => "");
+
+            long directFallbackMetric = 0;
+            using var listener = new System.Diagnostics.Metrics.MeterListener();
+            listener.InstrumentPublished = (instrument, l) =>
+            {
+                if (instrument.Meter.Name.StartsWith(expectedMeterPrefix, StringComparison.Ordinal) &&
+                    instrument.Name == "flowtide_staged_direct_fallbacks")
+                {
+                    l.EnableMeasurementEvents(instrument);
+                }
+            };
+            listener.SetMeasurementEventCallback<long>((instrument, value, _, _) =>
+            {
+                if (instrument.Meter.Name.StartsWith(expectedMeterPrefix, StringComparison.Ordinal) &&
+                    instrument.Name == "flowtide_staged_direct_fallbacks")
+                {
+                    Interlocked.Add(ref directFallbackMetric, value);
+                }
             });
+            listener.Start();
+
+            int asyncRouteEnteredCount = 0;
+            bool lockHeldDuringFailure = false;
+            var failEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseFail = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            StagedTreeCoordinator? coordRef = null;
+
+            var router = new CountingColdKeyRouter(
+                onDirectWarm: () => Task.CompletedTask,
+                onAsyncRoute: async () =>
+                {
+                    Interlocked.Increment(ref asyncRouteEnteredCount);
+                    if (coordRef != null && !coordRef.L1LockAvailableForTests)
+                    {
+                        lockHeldDuringFailure = true;
+                    }
+                    failEntered.TrySetResult();
+                    await releaseFail.Task;
+                    throw new FlowtideDotNet.Storage.Exceptions.FlowtidePersistentStorageException("simulated storage read failure");
+                });
+
+            var chunk1Done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var chunk2Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int chunkCount = 0;
+            await using var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "cold_fail") },
+                new StagedTreeDefaults(),
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (_, chunk, writer) =>
+                {
+                    int n = Interlocked.Increment(ref chunkCount);
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                    if (n == 1) chunk1Done.TrySetResult();
+                    else if (n >= 2) chunk2Entered.TrySetResult();
+                });
+            coordRef = coordinator;
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.SetKeyRouter(0, router);
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 64;
+
+            var b1 = CreateBatch(Enumerable.Range(0, 16).Select(i => ((long)i, $"v_{i}", 1)).ToList());
+            var b2 = CreateBatch(Enumerable.Range(100, 16).Select(i => ((long)i, $"v_{i}", 1)).ToList());
+            var totals = new Dictionary<(long, string, uint), long>();
+            try
+            {
+                Assert.True(coordinator.TryRoute(0, b1, 0, out var r1));
+                await Drain(r1!, totals);
+                await chunk1Done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                using (var lockDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+                {
+                    while (!coordinator.L1LockAvailableForTests)
+                    {
+                        lockDeadline.Token.ThrowIfCancellationRequested();
+                        await Task.Yield();
+                    }
+                }
+
+                Assert.True(coordinator.IsStagedDraining(0), "Expected background drainer active before b2.");
+                router.SetCold();
+                Assert.True(coordinator.TryRoute(0, b2, 0, out var r2));
+                var drainR2 = Drain(r2!, totals);
+
+                await failEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(coordinator.L1LockAvailableForTests, "Expected _l1Lock held while async route is suspended.");
+                releaseFail.TrySetResult();
+
+                await drainR2.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.True(router.CacheMissCount >= 1);
+                Assert.Equal(1, Volatile.Read(ref asyncRouteEnteredCount));
+                Assert.True(lockHeldDuringFailure, "Expected failed cold route to have run under exclusive _l1Lock.");
+                Assert.Equal(1, coordinator.StagedDirectFallbacksCountForTests);
+                listener.RecordObservableInstruments();
+                Assert.Equal(1, Volatile.Read(ref directFallbackMetric));
+
+                // Proves _l1Lock was released after the caught FlowtidePersistentStorageException:
+                // the background drainer can immediately acquire _l1Lock to drain the direct fallback chunk.
+                await chunk2Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await Drain(coordinator.FlushAll(), totals).WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(coordinator.L1LockAvailableForTests);
+                Assert.Equal(32, totals.Count);
+            }
+            finally
+            {
+                releaseFail.TrySetResult();
+                b1.Return();
+                b2.Return();
+            }
+        }
+
+        [Fact]
+        public async Task FlushBEpsilonRoot_Depth3ColdL2Miss_SinglePassDoesNotRerouteRoot()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_d3_cold_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_d3_cold_{Guid.NewGuid():N}", () => "");
+
+            var router = new Depth3ColdL2KeyRouter();
+            var chunk1Done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "d3_cold") },
+                new StagedTreeDefaults(),
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (_, chunk, writer) =>
+                {
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                    chunk1Done.TrySetResult();
+                });
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.SetKeyRouter(0, router);
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 64;
+
+            var b1 = CreateBatch(Enumerable.Range(0, 64).Select(i => ((long)i, $"v_{i}_" + new string('a', 64), 1)).ToList());
+            var b2 = CreateBatch(Enumerable.Range(0, 16).Select(i => ((long)(i * 20), $"w_{i}", 1)).ToList());
+            var totals = new Dictionary<(long, string, uint), long>();
+            try
+            {
+                Assert.True(coordinator.TryRoute(0, b1, 0, out var r1));
+                await Drain(r1!, totals);
+                await chunk1Done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                using (var lockDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+                {
+                    while (!coordinator.L1LockAvailableForTests)
+                    {
+                        lockDeadline.Token.ThrowIfCancellationRequested();
+                        await Task.Yield();
+                    }
+                }
+
+                Assert.True(coordinator.IsStagedDraining(0), "Expected background drainer active before depth-3 cold route.");
+                // Mark only one L2 child cold while root remains cached.
+                router.ResetCounters();
+                router.SetColdChild(201);
+
+                Assert.True(coordinator.TryRoute(0, b2, 0, out var r2));
+                await Drain(r2!, totals);
+
+                Assert.Equal(1, router.RootSyncCalls);
+                Assert.Equal(0, router.RootAsyncCalls);
+                Assert.Equal(1, router.ColdChildAsyncCalls);
+                Assert.Equal(0, coordinator.StagedDirectFallbacksCountForTests);
+
+                await Drain(coordinator.FlushAll(), totals);
+                Assert.Equal(80, totals.Count);
+            }
+            finally
+            {
+                b1.Return();
+                b2.Return();
+            }
+        }
+
+        [Fact]
+        public async Task FlushBEpsilonRoot_NonPersistentExceptionUnderL1Lock_ReleasesLockAndPropagates()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_nonpersist_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_nonpersist_{Guid.NewGuid():N}", () => "");
+
+            var router = new CountingColdKeyRouter(
+                onDirectWarm: () => Task.CompletedTask,
+                onAsyncRoute: async () =>
+                {
+                    await Task.Yield();
+                    throw new InvalidOperationException("unexpected router error");
+                });
 
             var chunk1Done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             await using var coordinator = new StagedTreeCoordinator(
-                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "r2_warm_race") },
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "nonpersist") },
                 new StagedTreeDefaults(),
                 TaskScheduler.Default,
                 PassThroughDirect,
@@ -3483,8 +3797,6 @@ namespace FlowtideDotNet.Core.Tests.Operators
             var totals = new Dictionary<(long, string, uint), long>();
             try
             {
-                // Flush 1 starts the background drainer (_drainingCount becomes 1) and processes chunk 1,
-                // then releases _l1Lock while the drainer remains active awaiting more buckets.
                 Assert.True(coordinator.TryRoute(0, b1, 0, out var r1));
                 await Drain(r1!, totals);
                 await chunk1Done.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -3497,17 +3809,13 @@ namespace FlowtideDotNet.Core.Tests.Operators
                     }
                 }
 
-                // Now reset warmCalls and mark router cold again while _drainingCount == 1 and _l1Lock is free.
-                Volatile.Write(ref warmCalls, 0);
+                Assert.True(coordinator.IsStagedDraining(0), "Expected background drainer active before non-persistent router failure.");
                 router.SetCold();
-
                 Assert.True(coordinator.TryRoute(0, b2, 0, out var r2));
-                await Drain(r2!, totals);
-
-                Assert.True(Volatile.Read(ref warmCalls) == 0, "A root flush read a cold routing node from storage while a drainer was active.");
-                Assert.True(router.CacheMissCount >= 1, "Expected TryRoutePlanFromCache to actually hit the cold-node cache miss path under _l1Lock.");
-
-                await Drain(coordinator.FlushAll(), totals);
+                var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => Drain(r2!, totals));
+                Assert.Contains("unexpected router error", ex.Message);
+                Assert.True(coordinator.L1LockAvailableForTests, "Expected _l1Lock released on non-persistent routing exception.");
+                Assert.True(coordinator.IsAbortedForTests);
             }
             finally
             {
@@ -3516,13 +3824,1223 @@ namespace FlowtideDotNet.Core.Tests.Operators
             }
         }
 
+        [Fact]
+        public async Task FlushBEpsilonRoot_WaitTimeout_IncrementsDirectFallbackMetricAndPreservesRows()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_wait_to_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_wait_to_{Guid.NewGuid():N}", () => "");
+
+            var chunk1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var releaseChunk1 = new ManualResetEventSlim(false);
+            int chunk1Held = 0;
+
+            await using var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "wait_to") },
+                new StagedTreeDefaults(),
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (_, chunk, writer) =>
+                {
+                    if (Interlocked.Exchange(ref chunk1Held, 1) == 0)
+                    {
+                        chunk1Entered.TrySetResult();
+                        releaseChunk1.Wait(TimeSpan.FromSeconds(5));
+                    }
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                },
+                rootFlushL1WaitMs: 25);
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.SetKeyRouter(0, new MultiBucketKeyRouter(bucketCount: 4));
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 64;
+
+            var b1 = CreateBatch(Enumerable.Range(0, 64).Select(i => ((long)i, $"v_{i}_" + new string('b', 64), 1)).ToList());
+            var b2 = CreateBatch(Enumerable.Range(100, 16).Select(i => ((long)i, $"v_{i}", 1)).ToList());
+            var totals = new Dictionary<(long, string, uint), long>();
+            try
+            {
+                Assert.True(coordinator.TryRoute(0, b1, 0, out var r1));
+                await Drain(r1!, totals);
+                await chunk1Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.True(coordinator.TryRoute(0, b2, 0, out var r2));
+                await Drain(r2!, totals);
+
+                Assert.Equal(1, coordinator.RootFlushL1WaitCountForTests);
+                Assert.Equal(1, coordinator.StagedDirectFallbacksCountForTests);
+
+                releaseChunk1.Set();
+                await Drain(coordinator.FlushAll(), totals);
+                Assert.Equal(80, totals.Count);
+            }
+            finally
+            {
+                releaseChunk1.Set();
+                b1.Return();
+                b2.Return();
+            }
+        }
+
+        [Fact]
+        public async Task BEpsilon_ParallelSpillAndDirectStringBinarySizing_MatchesExactReference()
+        {
+            // Exercises parallel SpillWorkInlineAsync (>= 8 buckets with verified concurrent worker overlap),
+            // > 64 non-null batches per root flush (BinaryList.AppendGathered / Unsafe.CopyBlockUnaligned with 0 fallbacks),
+            // plus nullable String/Binary batches with retractions and exact parity.
+            var client = _stateManager!.GetOrCreateClient($"op_par_spill_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_par_spill_{Guid.NewGuid():N}", () => "");
+
+            var expected = new Dictionary<(long k, string? s, string? b), long>();
+            var actual = new Dictionary<(long k, string? s, string? b), long>();
+
+            // Small BufferPageBytes/L1FlushBytes ensures 12 children remain >= 8 distinct sibling buckets (work.Count >= 4).
+            var defaults = new StagedTreeDefaults
+            {
+                BufferPageBytes = 4 * 1024,
+                L1FlushBytes = 16 * 1024,
+                MaxGroupFlushBytes = 32 * 1024
+            };
+            var budget = new BEpsilonTreeStage.SpillWorkerBudget(4);
+            using var secondArrived = new ManualResetEventSlim(false);
+            int inFlight = 0;
+            int gatedCount = 0;
+            int concurrentOverlapObserved = 0;
+            int trackOverlap = 1;
+            var itemFallbacksBefore = new long[32];
+            long spillFallbacks = 0;
+
+            await using var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 3, "par_spill") },
+                defaults,
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (_, chunk, writer) =>
+                {
+                    var d = chunk.EventBatchData;
+                    var w = chunk.Weights;
+                    var sv = new FlowtideDotNet.Core.ColumnStore.DataValueContainer();
+                    var bv = new FlowtideDotNet.Core.ColumnStore.DataValueContainer();
+                    for (int i = 0; i < w.Count; i++)
+                    {
+                        long k = d.Columns[0].GetValueAt(i, default).AsLong;
+                        d.Columns[1].GetValueAt(i, sv, default);
+                        d.Columns[2].GetValueAt(i, bv, default);
+                        string? s = sv.IsNull ? null : sv.AsString.ToString();
+                        string? b = bv.IsNull ? null : Convert.ToHexString(bv.AsBinary);
+                        var key = (k, s, b);
+                        lock (actual)
+                        {
+                            actual[key] = actual.GetValueOrDefault(key) + w[i];
+                            if (actual[key] == 0) actual.Remove(key);
+                        }
+                    }
+                    await Task.CompletedTask;
+                });
+            coordinator.SpillWorkerBudgetForTests = budget;
+            coordinator.OnSpillWorkItemForTests = idx =>
+            {
+                if ((uint)idx < (uint)itemFallbacksBefore.Length)
+                {
+                    itemFallbacksBefore[idx] = Column.GatherFallbackCallsForTests;
+                }
+                int active = Interlocked.Increment(ref inFlight);
+                if (Volatile.Read(ref trackOverlap) != 0 && Environment.ProcessorCount > 1)
+                {
+                    if (active >= 2)
+                    {
+                        Interlocked.Exchange(ref concurrentOverlapObserved, 1);
+                    }
+                    int slot = Interlocked.Increment(ref gatedCount);
+                    if (slot == 1)
+                    {
+                        if (secondArrived.Wait(TimeSpan.FromSeconds(5)))
+                        {
+                            Interlocked.Exchange(ref concurrentOverlapObserved, 1);
+                        }
+                    }
+                    else if (slot == 2)
+                    {
+                        if (Volatile.Read(ref inFlight) >= 2)
+                        {
+                            Interlocked.Exchange(ref concurrentOverlapObserved, 1);
+                        }
+                        secondArrived.Set();
+                    }
+                }
+            };
+            coordinator.OnSpillWorkItemAfterWriteForTests = idx =>
+            {
+                if ((uint)idx < (uint)itemFallbacksBefore.Length)
+                {
+                    Interlocked.Add(ref spillFallbacks, Column.GatherFallbackCallsForTests - itemFallbacksBefore[idx]);
+                }
+                Interlocked.Decrement(ref inFlight);
+            };
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.SetKeyRouter(0, new MultiBucketKeyRouter(bucketCount: 12));
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 512 * 1024;
+
+            var rng = new Random(1337);
+            const int rowsPerBatch = 24;
+
+            async Task IngestBatchesAsync(int startIdx, int count, bool allowNulls)
+            {
+                for (int bIdx = startIdx; bIdx < startIdx + count; bIdx++)
+                {
+                    var c0 = Column.Create(GlobalMemoryManager.Instance);
+                    var c1 = Column.Create(GlobalMemoryManager.Instance);
+                    var c2 = Column.Create(GlobalMemoryManager.Instance);
+                    var weights = new PrimitiveList<int>(GlobalMemoryManager.Instance, rowsPerBatch);
+                    var iters = new PrimitiveList<uint>(GlobalMemoryManager.Instance, rowsPerBatch);
+                    for (int r = 0; r < rowsPerBatch; r++)
+                    {
+                        long k = (r * 100L + rng.Next(0, 100)) % 1200;
+                        bool nullStr = allowNulls && (r % 9 == 0);
+                        bool nullBin = allowNulls && (r % 11 == 0);
+                        string? s = nullStr ? null : $"str_{k % 37}_{new string('a', (r % 5) * 8 + 16)}";
+                        byte[]? raw = nullBin ? null : System.Text.Encoding.UTF8.GetBytes($"bin_{k % 29}_{new string('b', (r % 4) * 6 + 12)}");
+                        string? bHex = raw == null ? null : Convert.ToHexString(raw);
+                        int wt = (bIdx % 5 == 0 && r % 7 == 0) ? -1 : 1;
+
+                        c0.Add(new Int64Value(k));
+                        if (s == null) c1.Add(NullValue.Instance);
+                        else c1.Add(new StringValue(s));
+                        if (raw == null) c2.Add(NullValue.Instance);
+                        else c2.Add(new BinaryValue(raw));
+                        weights.Add(wt);
+                        iters.Add(0);
+
+                        var key = (k, s, bHex);
+                        expected[key] = expected.GetValueOrDefault(key) + wt;
+                        if (expected[key] == 0) expected.Remove(key);
+                    }
+                    var batch = new StreamEventBatch(new EventBatchWeighted(weights, iters, new EventBatchData(new IColumn[] { c0, c1, c2 })));
+                    batch.Rent(1);
+                    try
+                    {
+                        Assert.True(coordinator.TryRoute(0, batch, 0, out var routed));
+                        await foreach (var _ in routed!) { }
+                    }
+                    finally
+                    {
+                        batch.Return();
+                    }
+                }
+            }
+
+            // Phase 1: 68 strictly non-null String/Binary batches flushed together -> proves parallel overlap AND
+            // that every parallel spill worker executes typed BinaryList.AppendGathered with zero fallback calls.
+            await IngestBatchesAsync(0, 68, allowNulls: false);
+            await foreach (var _ in coordinator.FlushAll()) { }
+
+            Assert.True(coordinator.LastSpillWorkCountForTests(0) >= 4, $"Expected >= 4 spill work items, got {coordinator.LastSpillWorkCountForTests(0)}");
+            Assert.True(coordinator.LastSpillWorkCountForTests(0) <= itemFallbacksBefore.Length);
+            Assert.Equal(0, Volatile.Read(ref spillFallbacks));
+            if (Environment.ProcessorCount > 1)
+            {
+                Assert.True(coordinator.ParallelSpillCountForTests(0) >= 1, "Expected parallel spill path to execute");
+                Assert.Equal(1, Volatile.Read(ref concurrentOverlapObserved));
+            }
+            Assert.Equal(0, budget.Active);
+
+            // Phase 2: 40 nullable String/Binary batches with retractions -> proves fallback detector fires on nulls and exact final parity.
+            Volatile.Write(ref trackOverlap, 0);
+            Interlocked.Exchange(ref spillFallbacks, 0);
+            await IngestBatchesAsync(68, 40, allowNulls: true);
+            await foreach (var _ in coordinator.FlushAll()) { }
+
+            Assert.True(Volatile.Read(ref spillFallbacks) > 0, "Expected nullable String/Binary batches to exercise fallback counter.");
+            Assert.Equal(0, budget.Active);
+            Assert.Equal(0, coordinator.StagedDirectFallbacksCountForTests);
+            Assert.Equal(expected.Count, actual.Count);
+            foreach (var kv in expected)
+            {
+                Assert.True(actual.TryGetValue(kv.Key, out long got), $"Missing key {kv.Key}");
+                Assert.Equal(kv.Value, got);
+            }
+        }
+
+        [Fact]
+        public async Task BEpsilon_ParallelSpill_WorkerFaultWaitsForActiveSiblingCancelsOthersAndSurfacesRealFault()
+        {
+            if (Environment.ProcessorCount <= 1) return;
+
+            var client = _stateManager!.GetOrCreateClient($"op_par_fault_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_par_fault_{Guid.NewGuid():N}", () => "");
+
+            var budget = new BEpsilonTreeStage.SpillWorkerBudget(4);
+            var worker0AfterWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cancelObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var rollbackStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseWorker0 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int itemsStarted = 0;
+            int faultThrown = 0;
+
+            var defaults = new StagedTreeDefaults
+            {
+                BufferPageBytes = 4 * 1024,
+                L1FlushBytes = 16 * 1024,
+                MaxGroupFlushBytes = 32 * 1024
+            };
+            await using var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "par_fault") },
+                defaults,
+                new FixedConcurrencyTaskScheduler(2),
+                PassThroughDirect,
+                (_, _, _) => Task.CompletedTask);
+            coordinator.SpillWorkerBudgetForTests = budget;
+            coordinator.OnParallelSpillCancelForTests = () => cancelObserved.TrySetResult();
+            coordinator.OnSpillRollbackStartForTests = () => rollbackStarted.TrySetResult();
+            coordinator.OnSpillWorkItemForTests = idx =>
+            {
+                int n = Interlocked.Increment(ref itemsStarted);
+                if (n == 2 && Interlocked.Exchange(ref faultThrown, 1) == 0)
+                {
+                    worker0AfterWrite.Task.Wait(TimeSpan.FromSeconds(5));
+                    throw new IOException("simulated parallel spill I/O failure");
+                }
+            };
+            coordinator.OnSpillWorkItemAfterWriteForTests = idx =>
+            {
+                if (worker0AfterWrite.TrySetResult())
+                {
+                    releaseWorker0.Task.Wait(TimeSpan.FromSeconds(5));
+                }
+            };
+
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.SetKeyRouter(0, new MultiBucketKeyRouter(bucketCount: 12));
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 256 * 1024;
+
+            var batches = new List<StreamEventBatch>();
+            try
+            {
+                for (int b = 0; b < 12; b++)
+                {
+                    var rows = Enumerable.Range(0, 24).Select(i => ((long)((i * 100 + b) % 1200), new string('z', 120), 1)).ToList();
+                    var batch = CreateBatch(rows);
+                    batches.Add(batch);
+                    Assert.True(coordinator.TryRoute(0, batch, 0, out var r));
+                    await foreach (var _ in r!) { }
+                }
+
+                var flushTask = Task.Run(async () =>
+                {
+                    await foreach (var _ in coordinator.FlushAll()) { }
+                });
+
+                await worker0AfterWrite.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await cancelObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                // Bounded negative wait: rollback cleanup must not begin until worker 0 exits Task.WhenAll(workers).
+                Assert.False(rollbackStarted.Task.Wait(TimeSpan.FromMilliseconds(50)), "Rollback started before active sibling worker exited.");
+                Assert.False(flushTask.IsCompleted, "Cleanup must wait for active sibling worker before returning.");
+                releaseWorker0.TrySetResult();
+
+                var ex = await Assert.ThrowsAsync<IOException>(() => flushTask.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.Contains("simulated parallel spill I/O failure", ex.Message);
+                Assert.True(rollbackStarted.Task.IsCompleted);
+                Assert.True(coordinator.LastSpillWorkCountForTests(0) >= 4);
+                Assert.True(coordinator.ParallelSpillCountForTests(0) >= 1);
+                Assert.True(Volatile.Read(ref itemsStarted) < coordinator.LastSpillWorkCountForTests(0), "Faulting worker must cancel sibling work before all items run.");
+                Assert.True(coordinator.SpillRollbackFreedPagesForTests(0) >= 1, "Rollback catch must free pages already written by worker 0.");
+                Assert.Equal(0, budget.Active);
+                Assert.True(coordinator.IsAbortedForTests);
+                Assert.Equal(0, coordinator.TotalBufferedBytesForTests);
+            }
+            finally
+            {
+                releaseWorker0.TrySetResult();
+                foreach (var b in batches) b.Return();
+            }
+        }
+
+        [Fact]
+        public async Task BEpsilon_ParallelSpill_PartialSchedulerLaunchFailure_WaitsForStartedWorkersAndCleansUp()
+        {
+            if (Environment.ProcessorCount <= 1) return;
+
+            var client = _stateManager!.GetOrCreateClient($"op_par_launch_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_par_launch_{Guid.NewGuid():N}", () => "");
+
+            var budget = new BEpsilonTreeStage.SpillWorkerBudget(4);
+            var worker0AfterWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cancelObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var rollbackStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseWorker0 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int itemsStarted = 0;
+            StagedTreeCoordinator? coordRef = null;
+            var scheduler = new RejectNthTaskScheduler(
+                beforeReject: () => worker0AfterWrite.Task.Wait(TimeSpan.FromSeconds(5)),
+                shouldCount: () => coordRef != null && coordRef.ParallelSpillCountForTests(0) > 0);
+
+            var defaults = new StagedTreeDefaults
+            {
+                BufferPageBytes = 4 * 1024,
+                L1FlushBytes = 16 * 1024,
+                MaxGroupFlushBytes = 32 * 1024
+            };
+            await using var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "par_launch") },
+                defaults,
+                scheduler,
+                PassThroughDirect,
+                (_, _, _) => Task.CompletedTask);
+            coordRef = coordinator;
+            coordinator.SpillWorkerBudgetForTests = budget;
+            coordinator.OnParallelSpillCancelForTests = () => cancelObserved.TrySetResult();
+            coordinator.OnSpillRollbackStartForTests = () => rollbackStarted.TrySetResult();
+            coordinator.OnSpillWorkItemForTests = _ => Interlocked.Increment(ref itemsStarted);
+            coordinator.OnSpillWorkItemAfterWriteForTests = _ =>
+            {
+                if (worker0AfterWrite.TrySetResult())
+                {
+                    releaseWorker0.Task.Wait(TimeSpan.FromSeconds(5));
+                }
+            };
+
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.SetKeyRouter(0, new MultiBucketKeyRouter(bucketCount: 12));
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 256 * 1024;
+
+            var batches = new List<StreamEventBatch>();
+            try
+            {
+                for (int b = 0; b < 12; b++)
+                {
+                    var rows = Enumerable.Range(0, 24).Select(i => ((long)((i * 100 + b) % 1200), new string('q', 120), 1)).ToList();
+                    var batch = CreateBatch(rows);
+                    batches.Add(batch);
+                    Assert.True(coordinator.TryRoute(0, batch, 0, out var r));
+                    await foreach (var _ in r!) { }
+                }
+
+                scheduler.ArmRejection(rejectAtQueueNumber: 2);
+                var flushTask = Task.Run(async () =>
+                {
+                    await foreach (var _ in coordinator.FlushAll()) { }
+                });
+
+                await worker0AfterWrite.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await cancelObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                // Bounded negative wait: rollback cleanup must not begin until worker 0 exits Task.WhenAll(workers).
+                Assert.False(rollbackStarted.Task.Wait(TimeSpan.FromMilliseconds(50)), "Rollback started before already-started worker 0 exited.");
+                Assert.False(flushTask.IsCompleted, "Partial launch failure must wait for already-started worker 0.");
+                releaseWorker0.TrySetResult();
+
+                var ex = await Assert.ThrowsAsync<TaskSchedulerException>(() => flushTask.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.IsType<InvalidOperationException>(ex.InnerException);
+                Assert.Contains("Simulated scheduler rejection", ex.InnerException!.Message);
+                Assert.True(rollbackStarted.Task.IsCompleted);
+                Assert.Equal(1, Volatile.Read(ref itemsStarted));
+                Assert.True(coordinator.ParallelSpillCountForTests(0) >= 1);
+                Assert.True(coordinator.SpillRollbackFreedPagesForTests(0) >= 1, "Partial launch rollback must free pages written by worker 0.");
+                Assert.Equal(0, budget.Active);
+                Assert.True(coordinator.IsAbortedForTests);
+                Assert.Equal(0, coordinator.TotalBufferedBytesForTests);
+            }
+            finally
+            {
+                releaseWorker0.TrySetResult();
+                foreach (var b in batches) b.Return();
+            }
+        }
+
+        [Fact]
+        public async Task BEpsilon_ParallelSpill_PreCanceledToken_ThrowsOperationCanceledInsteadOfSilentlyDroppingData()
+        {
+            if (Environment.ProcessorCount <= 1) return;
+
+            var client = _stateManager!.GetOrCreateClient($"op_par_precancel_{Guid.NewGuid():N}");
+            var budget = new BEpsilonTreeStage.SpillWorkerBudget(4);
+            await using var stage = new BEpsilonTreeStage(
+                client,
+                GlobalMemoryManager.Instance,
+                new List<int> { 0 },
+                2,
+                "par_precancel",
+                keepZeroWeightTombstones: false,
+                alignChunksToKeyOrder: false,
+                rootFlushBytes: 256 * 1024,
+                l1FlushBytes: 16 * 1024,
+                globalMaxBufferedBytes: 4 * 1024 * 1024,
+                bufferPageTargetBytes: 4 * 1024,
+                scheduler: TaskScheduler.Default,
+                maxGroupFlushBytes: 32 * 1024);
+            stage.SpillWorkerBudgetForTests = budget;
+            stage.SetKeyRouter(new MultiBucketKeyRouter(bucketCount: 12));
+
+            var batches = new List<StreamEventBatch>();
+            try
+            {
+                for (int b = 0; b < 12; b++)
+                {
+                    var rows = Enumerable.Range(0, 24).Select(i => ((long)((i * 100 + b) % 1200), new string('p', 120), 1)).ToList();
+                    var batch = CreateBatch(rows);
+                    batches.Add(batch);
+                    long estBytes = StagedTree.GetCopiedBatchByteSizeForCoordinator(batch.Data.EventBatchData, batch.Data.Count) + batch.Data.Count * sizeof(int);
+                    stage.AddBatch(batch.Data, estBytes);
+                }
+
+                var plan = stage.DetachLiveBatchesToPlan();
+                plan = await stage.RoutePlanAsync(plan, CancellationToken.None);
+                Assert.NotNull(plan.SpillWork);
+                Assert.True(plan.SpillWork!.Count >= 4);
+
+                using var canceled = new CancellationTokenSource();
+                canceled.Cancel();
+
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                    () => stage.SpillAndCommitPlanAsync(plan, isFinalWatermarkFlush: true, GlobalMemoryManager.Instance, canceled.Token).AsTask());
+
+                Assert.Equal(0, stage.ParallelSpillCountForTests);
+                Assert.Equal(0, budget.Active);
+                Assert.Equal(0, stage.TotalBufferedBytes);
+            }
+            finally
+            {
+                foreach (var batch in batches) batch.Return();
+            }
+        }
+
+        [Fact]
+        public async Task BEpsilon_ParallelSpill_CanceledBeforeWorkersRun_ThrowsInsteadOfCommittingEmptyResults()
+        {
+            if (Environment.ProcessorCount <= 1) return;
+
+            using var vertexCancellation = new CancellationTokenSource();
+            var scheduler = new CancelBeforeExecutionTaskScheduler(vertexCancellation);
+            var budget = new BEpsilonTreeStage.SpillWorkerBudget(4);
+            var client = _stateManager!.GetOrCreateClient($"op_par_cancel_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_par_cancel_{Guid.NewGuid():N}", () => "");
+            var defaults = new StagedTreeDefaults
+            {
+                BufferPageBytes = 4 * 1024,
+                L1FlushBytes = 16 * 1024,
+                MaxGroupFlushBytes = 32 * 1024
+            };
+            int itemsStarted = 0;
+            await using var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "par_cancel") },
+                defaults,
+                scheduler,
+                PassThroughDirect,
+                (_, _, _) => Task.CompletedTask);
+            coordinator.SpillWorkerBudgetForTests = budget;
+            coordinator.OnSpillWorkItemForTests = _ => Interlocked.Increment(ref itemsStarted);
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics, vertexCancellation.Token);
+            coordinator.SetKeyRouter(0, new MultiBucketKeyRouter(bucketCount: 12));
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 256 * 1024;
+
+            var batches = new List<StreamEventBatch>();
+            try
+            {
+                for (int b = 0; b < 12; b++)
+                {
+                    var rows = Enumerable.Range(0, 24).Select(i => ((long)((i * 100 + b) % 1200), new string('c', 120), 1)).ToList();
+                    var batch = CreateBatch(rows);
+                    batches.Add(batch);
+                    Assert.True(coordinator.TryRoute(0, batch, 0, out var routed));
+                    await foreach (var _ in routed!) { }
+                }
+
+                scheduler.ArmCancellation();
+                var error = await Record.ExceptionAsync(async () =>
+                {
+                    await foreach (var _ in coordinator.FlushAll()) { }
+                });
+
+                Assert.True(coordinator.LastSpillWorkCountForTests(0) >= 4);
+                Assert.True(coordinator.ParallelSpillCountForTests(0) >= 1);
+                Assert.True(vertexCancellation.IsCancellationRequested);
+                Assert.Equal(0, Volatile.Read(ref itemsStarted));
+                Assert.IsAssignableFrom<OperationCanceledException>(error);
+                Assert.Equal(0, budget.Active);
+                Assert.True(coordinator.IsAbortedForTests);
+                Assert.Equal(0, coordinator.TotalBufferedBytesForTests);
+            }
+            finally
+            {
+                foreach (var batch in batches) batch.Return();
+            }
+        }
+
+        [Fact]
+        public async Task BEpsilon_ParallelSpill_MidSpillExternalCancellation_ThrowsAndRollsBack()
+        {
+            if (Environment.ProcessorCount <= 1) return;
+
+            using var vertexCancellation = new CancellationTokenSource();
+            var scheduler = new FixedConcurrencyTaskScheduler(2);
+            var budget = new BEpsilonTreeStage.SpillWorkerBudget(4);
+            var client = _stateManager!.GetOrCreateClient($"op_par_midcancel_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_par_midcancel_{Guid.NewGuid():N}", () => "");
+            var defaults = new StagedTreeDefaults
+            {
+                BufferPageBytes = 4 * 1024,
+                L1FlushBytes = 16 * 1024,
+                MaxGroupFlushBytes = 32 * 1024
+            };
+            int afterWriteParked = 0;
+            var releaseWorkers = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "par_midcancel") },
+                defaults,
+                scheduler,
+                PassThroughDirect,
+                (_, _, _) => Task.CompletedTask);
+            coordinator.SpillWorkerBudgetForTests = budget;
+            coordinator.OnSpillWorkItemAfterWriteForTests = _ =>
+            {
+                int parked = Interlocked.Increment(ref afterWriteParked);
+                if (parked == 2)
+                {
+                    vertexCancellation.Cancel();
+                    releaseWorkers.TrySetResult();
+                }
+                else if (parked == 1)
+                {
+                    releaseWorkers.Task.Wait(TimeSpan.FromSeconds(5));
+                }
+            };
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics, vertexCancellation.Token);
+            coordinator.SetKeyRouter(0, new MultiBucketKeyRouter(bucketCount: 12));
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 256 * 1024;
+
+            var batches = new List<StreamEventBatch>();
+            try
+            {
+                for (int b = 0; b < 12; b++)
+                {
+                    var rows = Enumerable.Range(0, 24).Select(i => ((long)((i * 100 + b) % 1200), new string('m', 120), 1)).ToList();
+                    var batch = CreateBatch(rows);
+                    batches.Add(batch);
+                    Assert.True(coordinator.TryRoute(0, batch, 0, out var routed));
+                    await foreach (var _ in routed!) { }
+                }
+
+                var error = await Record.ExceptionAsync(async () =>
+                {
+                    await foreach (var _ in coordinator.FlushAll()) { }
+                });
+
+                Assert.True(coordinator.LastSpillWorkCountForTests(0) >= 4);
+                Assert.True(coordinator.ParallelSpillCountForTests(0) >= 1);
+                Assert.True(vertexCancellation.IsCancellationRequested);
+                Assert.Equal(2, Volatile.Read(ref afterWriteParked));
+                Assert.IsAssignableFrom<OperationCanceledException>(error);
+                Assert.True(coordinator.SpillRollbackFreedPagesForTests(0) >= 2, "Cancellation rollback must free partial pages written by both workers.");
+                Assert.Equal(0, budget.Active);
+                Assert.True(coordinator.IsAbortedForTests);
+                Assert.Equal(0, coordinator.TotalBufferedBytesForTests);
+            }
+            finally
+            {
+                releaseWorkers.TrySetResult();
+                foreach (var batch in batches) batch.Return();
+            }
+        }
+
+        [Fact]
+        public async Task BEpsilon_ParallelSpill_GlobalWorkerBudget_CapsWorkersAndReleasesOnSuccessAndFault()
+        {
+            if (Environment.ProcessorCount <= 1) return;
+
+            var budget = new BEpsilonTreeStage.SpillWorkerBudget(3);
+            var defaults = new StagedTreeDefaults
+            {
+                BufferPageBytes = 4 * 1024,
+                L1FlushBytes = 16 * 1024,
+                MaxGroupFlushBytes = 32 * 1024
+            };
+
+            async Task RunSpillAsync(StagedTreeCoordinator coord)
+            {
+                var batches = new List<StreamEventBatch>();
+                try
+                {
+                    for (int b = 0; b < 12; b++)
+                    {
+                        var rows = Enumerable.Range(0, 24).Select(i => ((long)((i * 100 + b) % 1200), new string('g', 120), 1)).ToList();
+                        var batch = CreateBatch(rows);
+                        batches.Add(batch);
+                        Assert.True(coord.TryRoute(0, batch, 0, out var routed));
+                        await foreach (var _ in routed!) { }
+                    }
+                    await foreach (var _ in coord.FlushAll()) { }
+                }
+                finally
+                {
+                    foreach (var batch in batches) batch.Return();
+                }
+            }
+
+            // 1. Pre-acquire 2 of 3 extra slots -> spill is capped to 2 workers (1 inline + 1 extra) and restores Active == 2.
+            Assert.Equal(2, budget.TryAcquire(2));
+            try
+            {
+                await using var coord1 = new StagedTreeCoordinator(
+                    new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "budget_cap") },
+                    defaults,
+                    new FixedConcurrencyTaskScheduler(4),
+                    PassThroughDirect,
+                    (_, _, _) => Task.CompletedTask);
+                coord1.SpillWorkerBudgetForTests = budget;
+                await coord1.InitializeOrRestore(
+                    _stateManager!.GetOrCreateClient($"op_budget1_{Guid.NewGuid():N}"),
+                    GlobalMemoryManager.Instance,
+                    _streamMetrics!.GetOrCreateVertexMeter($"v_budget1_{Guid.NewGuid():N}", () => ""));
+                coord1.SetKeyRouter(0, new MultiBucketKeyRouter(bucketCount: 12));
+                coord1.StagedTreeBufferingOverride = true;
+                coord1.StageEveryBatchOverride = true;
+                coord1.StagedTreeMinSwapBytesOverride = 256 * 1024;
+
+                await RunSpillAsync(coord1);
+                Assert.True(coord1.LastSpillWorkCountForTests(0) >= 4);
+                Assert.Equal(2, coord1.LastSpillWorkerCountForTests(0));
+                Assert.Equal(1, coord1.ParallelSpillCountForTests(0));
+                Assert.Equal(2, budget.Active);
+
+                // 2. Acquire the final slot (3/3 exhausted) -> spill falls back to 1 worker (inline) without incrementing ParallelSpillCount.
+                Assert.Equal(1, budget.TryAcquire(1));
+                await RunSpillAsync(coord1);
+                Assert.True(coord1.LastSpillWorkCountForTests(0) >= 4);
+                Assert.Equal(1, coord1.LastSpillWorkerCountForTests(0));
+                Assert.Equal(1, coord1.ParallelSpillCountForTests(0));
+                Assert.Equal(3, budget.Active);
+            }
+            finally
+            {
+                budget.Release(budget.Active);
+            }
+            Assert.Equal(0, budget.Active);
+
+            // 3. Faulting parallel spill must release all acquired budget slots.
+            int faulted = 0;
+            await using var coord2 = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "budget_fault") },
+                defaults,
+                new FixedConcurrencyTaskScheduler(4),
+                PassThroughDirect,
+                (_, _, _) => Task.CompletedTask);
+            coord2.SpillWorkerBudgetForTests = budget;
+            coord2.OnSpillWorkItemForTests = idx =>
+            {
+                if (idx == 1 && Interlocked.Exchange(ref faulted, 1) == 0)
+                {
+                    throw new IOException("budget fault test");
+                }
+            };
+            await coord2.InitializeOrRestore(
+                _stateManager!.GetOrCreateClient($"op_budget2_{Guid.NewGuid():N}"),
+                GlobalMemoryManager.Instance,
+                _streamMetrics!.GetOrCreateVertexMeter($"v_budget2_{Guid.NewGuid():N}", () => ""));
+            coord2.SetKeyRouter(0, new MultiBucketKeyRouter(bucketCount: 12));
+            coord2.StagedTreeBufferingOverride = true;
+            coord2.StageEveryBatchOverride = true;
+            coord2.StagedTreeMinSwapBytesOverride = 256 * 1024;
+
+            await Assert.ThrowsAsync<IOException>(() => RunSpillAsync(coord2));
+            Assert.Equal(1, coord2.ParallelSpillCountForTests(0));
+            Assert.Equal(0, budget.Active);
+        }
+
+        [Fact]
+        public async Task BEpsilon_ParallelSpill_SingleConcurrencyScheduler_RunsInline()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_seq_sched_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_seq_sched_{Guid.NewGuid():N}", () => "");
+
+            var defaults = new StagedTreeDefaults
+            {
+                BufferPageBytes = 4 * 1024,
+                L1FlushBytes = 16 * 1024,
+                MaxGroupFlushBytes = 32 * 1024
+            };
+            await using var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "seq_sched") },
+                defaults,
+                new SingleConcurrencyTaskScheduler(),
+                PassThroughDirect,
+                (_, _, _) => Task.CompletedTask);
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.SetKeyRouter(0, new MultiBucketKeyRouter(bucketCount: 12));
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 256 * 1024;
+
+            var batches = new List<StreamEventBatch>();
+            try
+            {
+                for (int b = 0; b < 12; b++)
+                {
+                    var rows = Enumerable.Range(0, 24).Select(i => ((long)((i * 100 + b) % 1200), new string('s', 120), 1)).ToList();
+                    var batch = CreateBatch(rows);
+                    batches.Add(batch);
+                    Assert.True(coordinator.TryRoute(0, batch, 0, out var r));
+                    await foreach (var _ in r!) { }
+                }
+
+                await foreach (var _ in coordinator.FlushAll()) { }
+
+                Assert.True(coordinator.LastSpillWorkCountForTests(0) >= 4);
+                Assert.Equal(0, coordinator.ParallelSpillCountForTests(0));
+            }
+            finally
+            {
+                foreach (var b in batches) b.Return();
+            }
+        }
+
+        [Fact]
+        public void TryGetBinaryOffsetPointer_AndBatchRowSizer_ExactParityAndEdgeCases()
+        {
+            var alloc = GlobalMemoryManager.Instance;
+            using var emptyCol = Column.Create(alloc);
+            Assert.False(emptyCol.TryGetBinaryOffsetPointer(out _));
+
+            using var allNullCol = Column.Create(alloc);
+            allNullCol.Add(NullValue.Instance);
+            allNullCol.Add(NullValue.Instance);
+            Assert.False(allNullCol.TryGetBinaryOffsetPointer(out _));
+
+            using var intCol = Column.Create(alloc);
+            intCol.Add(new Int64Value(1));
+            intCol.Add(new Int64Value(2));
+            intCol.Add(new Int64Value(3));
+            Assert.False(intCol.TryGetBinaryOffsetPointer(out _));
+
+            using var strCol = Column.Create(alloc);
+            strCol.Add(new StringValue("hello"));
+            strCol.Add(NullValue.Instance);
+            strCol.Add(new StringValue("flowtide_bepsilon"));
+            Assert.True(strCol.TryGetBinaryOffsetPointer(out nint strPtr));
+            Assert.NotEqual((nint)0, strPtr);
+
+            using var binCol = Column.Create(alloc);
+            binCol.Add(new BinaryValue(new byte[] { 1, 2, 3, 4 }));
+            binCol.Add(new BinaryValue(Array.Empty<byte>()));
+            binCol.Add(NullValue.Instance);
+            Assert.True(binCol.TryGetBinaryOffsetPointer(out nint binPtr));
+            Assert.NotEqual((nint)0, binPtr);
+
+            using var offsets = new PrimitiveList<int>(alloc, 3);
+            offsets.Add(2);
+            offsets.Add(0);
+            offsets.Add(1);
+            var wrappedStr = new ColumnWithOffset(strCol, offsets);
+
+            var batch = new EventBatchData(new IColumn[] { intCol, strCol, binCol, wrappedStr });
+            var sizer = BEpsilonPageMerger.BatchRowSizer.Create(batch, 4);
+            Assert.Equal(sizeof(int), sizer.BaseRowBytes); // Nullable String/Binary must not add +1 validity byte to BaseRowBytes
+            Assert.NotNull(sizer.FastOffsetPtrs);
+            Assert.Equal(2, sizer.FastOffsetPtrs!.Length); // direct strCol + direct binCol
+            Assert.NotNull(sizer.VarCols);
+            Assert.Single(sizer.VarCols!); // ColumnWithOffset falls back cleanly to VarCols
+
+            using var nonNullStr = Column.Create(alloc);
+            nonNullStr.Add(new StringValue("a"));
+            nonNullStr.Add(new StringValue("bb"));
+            nonNullStr.Add(new StringValue("ccc"));
+            using var nonNullBin = Column.Create(alloc);
+            nonNullBin.Add(new BinaryValue(new byte[] { 1 }));
+            nonNullBin.Add(new BinaryValue(new byte[] { 2, 3 }));
+            nonNullBin.Add(new BinaryValue(new byte[] { 4, 5, 6 }));
+            var nonNullSizer = BEpsilonPageMerger.BatchRowSizer.Create(new EventBatchData(new IColumn[] { intCol, nonNullStr, nonNullBin, wrappedStr }), 4);
+            Assert.Equal(nonNullSizer.BaseRowBytes, sizer.BaseRowBytes);
+
+            for (int r = 0; r < 3; r++)
+            {
+                long expectedVar =
+                    Math.Max(0, strCol.GetByteSize(r, r) - sizeof(int)) +
+                    Math.Max(0, binCol.GetByteSize(r, r) - sizeof(int)) +
+                    Math.Max(0, wrappedStr.GetByteSize(r, r) - sizeof(int));
+                Assert.Equal(expectedVar, sizer.GetVarColBytes(r));
+            }
+        }
+
+        [Fact]
+        public async Task BEpsilonPageMerger_WriteSortedDiskPages_EnforcesByteBoundsAcrossOver128Batches()
+        {
+            var alloc = GlobalMemoryManager.Instance;
+            var client = _stateManager!.GetOrCreateClient($"op_sizer128_{Guid.NewGuid():N}");
+            const int colCount = 11; // key + 8 Int64 payload cols + String + Binary
+            var store = await FlowtideDotNet.Core.Operators.Join.MultiJoin.MultiJoinInputState.CreateWriter(
+                client,
+                $"sizer128_pages_{Guid.NewGuid():N}",
+                new List<int> { 0 },
+                colCount,
+                alloc,
+                ephemeral: true,
+                pageSizeBytes: 2048);
+
+            // 132 heterogeneous batches interleaving narrow 1-byte integer slots (0..63) with wide 8-byte integer slots
+            // (64..127 and 128..131) on the SAME pages so aliasing _seenBatchesMask1 to _seenBatchesMask0 (bit 0: 0 vs 64,
+            // bit 63: 63 vs 127) or mishandling slot >= 128 causes retroactive 1->8 byte widening that overflows targetPageBytes.
+            const int batchCount = 132;
+            const int targetPageBytes = 2048;
+            var rawBatches = new List<BEpsilonIncomingBatch>(batchCount);
+            var slices = new List<BEpsilonMemSlice>(batchCount);
+            var outPages = new List<BEpsilonBufferPageRef>();
+            long expectedTotalRows = 0;
+            try
+            {
+                var keysPerBatch = new List<long>[batchCount];
+                for (int b = 0; b < batchCount; b++) keysPerBatch[b] = new List<long>();
+
+                // Wave 1 (bit 0 alias: batch 0 seen, then batch 64 widens 8 int cols from 1B -> 8B across all rows on the page):
+                for (int b = 0; b < 56; b++) keysPerBatch[b].Add(b);
+                keysPerBatch[64].Add(56);
+
+                // Wave 2 (bit 63 alias: batch 63 seen, then batch 127 widens 8 int cols from 1B -> 8B):
+                for (int i = 0; i < 56; i++) keysPerBatch[8 + i].Add(1000 + i);
+                keysPerBatch[127].Add(1056);
+
+                // Wave 3 (slot >= 128 guard: narrow slot 65 sets bit 1 of _seenBatchesMask1 on the same page where wide slot 129 arrives,
+                // so omitting (uint)batchSlot < 128 causes 1UL << (129 - 64) to wrap to bit 1 of _seenBatchesMask1 and miss 1->8B widening):
+                for (int b = 0; b < 55; b++) keysPerBatch[b].Add(2000 + b);
+                keysPerBatch[65].Add(2055);
+                for (int b = 128; b < 132; b++) keysPerBatch[b].Add(2056 + (b - 128));
+
+                // Remaining slots 66..126 get varied string/binary rows to exercise TryGetBinaryOffsetPointer across >128 batches.
+                for (int b = 66; b <= 126; b++) keysPerBatch[b].Add(3000 + b);
+
+                for (int b = 0; b < batchCount; b++)
+                {
+                    var batchKeys = keysPerBatch[b];
+                    batchKeys.Sort();
+                    int rowCount = batchKeys.Count;
+                    expectedTotalRows += rowCount;
+                    var cols = new Column[colCount];
+                    for (int c = 0; c < colCount; c++) cols[c] = Column.Create(alloc);
+                    var weights = new PrimitiveList<int>(alloc, rowCount);
+                    var iters = new PrimitiveList<uint>(alloc, rowCount);
+                    var foldedIdx = new PrimitiveList<int>(alloc, rowCount);
+                    var foldedW = new PrimitiveList<int>(alloc, rowCount);
+
+                    bool wideInts = b >= 64 && b != 65;
+                    for (int r = 0; r < rowCount; r++)
+                    {
+                        long key = batchKeys[r];
+                        cols[0].Add(new Int64Value(key));
+                        for (int c = 1; c <= 8; c++)
+                        {
+                            long iv = wideInts ? ((1L << 42) + b * 100L + c) : (b % 7 + c);
+                            cols[c].Add(new Int64Value(iv));
+                        }
+                        int strLen = wideInts && b >= 65 && b <= 126 ? 64 + (b % 64) : 4;
+                        cols[9].Add(new StringValue(new string((char)('a' + (b % 26)), strLen)));
+                        if (b % 7 == 0 && r == 0) cols[10].Add(NullValue.Instance);
+                        else cols[10].Add(new BinaryValue(System.Text.Encoding.UTF8.GetBytes($"b{b}_r{r}")));
+                        weights.Add(1);
+                        iters.Add(0);
+                        foldedIdx.Add(r);
+                        foldedW.Add(1);
+                    }
+
+                    var ebw = new EventBatchWeighted(weights, iters, new EventBatchData(cols));
+                    ebw.Rent(1);
+                    long estBytes = StagedTree.GetCopiedBatchByteSizeForCoordinator(ebw.EventBatchData, rowCount) + rowCount * sizeof(int);
+                    var entry = new BEpsilonIncomingBatch(ebw, ebw.EventBatchData, foldedIdx, foldedW, rowCount, estBytes);
+                    entry.CachedRowSizer = BEpsilonPageMerger.BatchRowSizer.Create(ebw.EventBatchData, colCount);
+                    rawBatches.Add(entry);
+                    slices.Add(new BEpsilonMemSlice(entry, 0, rowCount));
+                }
+
+                int written;
+                using (var merger = new BEpsilonPageMerger(null, slices, colCount, 0, Enumerable.Range(1, colCount - 1).ToArray(), keepZeroWeightTombstones: false, alloc))
+                {
+                    written = merger.WriteSortedDiskPages(store, 0, maxRowsPerPage: 256, targetPageBytes: targetPageBytes, outPages, out long canceled, out long totalActualBytes);
+                    Assert.Equal(0, canceled);
+                    Assert.True(totalActualBytes > targetPageBytes * 3);
+                }
+
+                Assert.True(written >= 6, $"Expected byte-bounded cuts into >= 6 pages, got {written}");
+                long totalRowsRead = 0;
+                for (int p = 0; p < outPages.Count; p++)
+                {
+                    using var page = await store.Staging.ReadAndFreeBufferPageDirectAsync(outPages[p].PageId);
+                    long pageBytes = (long)page.Keys.GetByteSize() + (long)page.Keys.Count * sizeof(int);
+                    if (page.Keys.Count > 1)
+                    {
+                        Assert.True(pageBytes <= targetPageBytes + 256, $"Page {p} exceeded targetPageBytes ({pageBytes} > {targetPageBytes})");
+                    }
+                    totalRowsRead += page.Keys.Count;
+                }
+                Assert.Equal(expectedTotalRows, totalRowsRead);
+            }
+            finally
+            {
+                for (int i = 0; i < rawBatches.Count; i++)
+                {
+                    rawBatches[i].Dispose();
+                    Assert.Null(rawBatches[i].CachedRowSizer);
+                }
+            }
+        }
+
+        private sealed class Depth3ColdL2KeyRouter : FlowtideDotNet.Storage.Tree.Internal.IBPlusTreeKeyRouter<FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference>
+        {
+            private long _coldChildId = -1;
+            private int _rootSyncCalls;
+            private int _rootAsyncCalls;
+            private int _coldChildAsyncCalls;
+
+            public int RootSyncCalls => Volatile.Read(ref _rootSyncCalls);
+            public int RootAsyncCalls => Volatile.Read(ref _rootAsyncCalls);
+            public int ColdChildAsyncCalls => Volatile.Read(ref _coldChildAsyncCalls);
+            public void SetColdChild(long childId) => Volatile.Write(ref _coldChildId, childId);
+            public void ResetCounters()
+            {
+                Volatile.Write(ref _rootSyncCalls, 0);
+                Volatile.Write(ref _rootAsyncCalls, 0);
+                Volatile.Write(ref _coldChildAsyncCalls, 0);
+            }
+
+            public bool TryRouteSingleLevelBatchFromCache(
+                long nodeId,
+                ReadOnlySpan<(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference BatchRepKey, ReadOnlyMemory<byte> SortedIndicesBytes, int Offset, int Length)> inputSlices,
+                List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> outputSlices,
+                List<long>? orderedChildren,
+                out long resolvedNodeId,
+                out int depth,
+                out int childCount,
+                out long missingPageId)
+            {
+                outputSlices.Clear();
+                orderedChildren?.Clear();
+                if (nodeId < 0)
+                {
+                    Interlocked.Increment(ref _rootSyncCalls);
+                    resolvedNodeId = 1;
+                    depth = 3;
+                    childCount = 2;
+                    missingPageId = -1;
+                    orderedChildren?.Add(200);
+                    orderedChildren?.Add(201);
+                    RouteBySplit(inputSlices, splitKey: 100, leftChild: 200, rightChild: 201, outputSlices);
+                    return true;
+                }
+                resolvedNodeId = nodeId;
+                if (nodeId == Volatile.Read(ref _coldChildId))
+                {
+                    depth = 0;
+                    childCount = 0;
+                    missingPageId = nodeId;
+                    return false;
+                }
+                depth = 2;
+                childCount = 2;
+                missingPageId = -1;
+                long baseLeaf = nodeId == 200 ? 300 : 400;
+                long split = nodeId == 200 ? 50 : 200;
+                orderedChildren?.Add(baseLeaf);
+                orderedChildren?.Add(baseLeaf + 1);
+                RouteBySplit(inputSlices, split, baseLeaf, baseLeaf + 1, outputSlices);
+                return true;
+            }
+
+            public async ValueTask<(long NodeId, int Depth, int ChildCount)> RouteSingleLevelBatchAsync(
+                long nodeId,
+                ReadOnlyMemory<(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference BatchRepKey, ReadOnlyMemory<byte> SortedIndicesBytes, int Offset, int Length)> inputSlices,
+                List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> outputSlices,
+                List<long>? orderedChildren = null)
+            {
+                if (nodeId < 0)
+                {
+                    Interlocked.Increment(ref _rootAsyncCalls);
+                }
+                else if (nodeId == Volatile.Read(ref _coldChildId))
+                {
+                    Interlocked.Increment(ref _coldChildAsyncCalls);
+                    await Task.Yield();
+                    Volatile.Write(ref _coldChildId, -1);
+                }
+                TryRouteSingleLevelBatchFromCache(nodeId, inputSlices.Span, outputSlices, orderedChildren, out long resolved, out int depth, out int childCount, out _);
+                return (resolved, depth, childCount);
+            }
+
+            private static void RouteBySplit(
+                ReadOnlySpan<(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference BatchRepKey, ReadOnlyMemory<byte> SortedIndicesBytes, int Offset, int Length)> inputSlices,
+                long splitKey,
+                long leftChild,
+                long rightChild,
+                List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> outputSlices)
+            {
+                for (int s = 0; s < inputSlices.Length; s++)
+                {
+                    var slice = inputSlices[s];
+                    var idxSpan = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, int>(slice.SortedIndicesBytes.Span);
+                    var col0 = slice.BatchRepKey.referenceBatch.Columns[0];
+                    int leftLen = 0;
+                    while (leftLen < slice.Length && col0.GetValueAt(idxSpan[slice.Offset + leftLen], default).AsLong < splitKey)
+                    {
+                        leftLen++;
+                    }
+                    if (leftLen > 0) outputSlices.Add((s, leftChild, -1, 0, leftLen));
+                    if (leftLen < slice.Length) outputSlices.Add((s, rightChild, -1, leftLen, slice.Length - leftLen));
+                }
+            }
+        }
+
+        private sealed class RejectNthTaskScheduler : TaskScheduler
+        {
+            private readonly Action? _beforeReject;
+            private readonly Func<bool>? _shouldCount;
+            private int _rejectAt;
+            private int _count;
+            public RejectNthTaskScheduler(int rejectAtQueueNumber = 0, Action? beforeReject = null, Func<bool>? shouldCount = null)
+            {
+                _rejectAt = rejectAtQueueNumber;
+                _beforeReject = beforeReject;
+                _shouldCount = shouldCount;
+            }
+            public void ArmRejection(int rejectAtQueueNumber)
+            {
+                Volatile.Write(ref _count, 0);
+                Volatile.Write(ref _rejectAt, rejectAtQueueNumber);
+            }
+            public override int MaximumConcurrencyLevel => 4;
+            protected override IEnumerable<Task> GetScheduledTasks() => Array.Empty<Task>();
+            protected override void QueueTask(Task task)
+            {
+                int rejectAt = Volatile.Read(ref _rejectAt);
+                if (rejectAt > 0 && (_shouldCount == null || _shouldCount()) && Interlocked.Increment(ref _count) == rejectAt)
+                {
+                    _beforeReject?.Invoke();
+                    throw new InvalidOperationException("Simulated scheduler rejection");
+                }
+                ThreadPool.UnsafeQueueUserWorkItem(_ => TryExecuteTask(task), null);
+            }
+            protected override bool TryExecuteTaskInline(Task task, bool taskWasPreviouslyQueued) => false;
+        }
+
+        private sealed class SingleConcurrencyTaskScheduler : TaskScheduler
+        {
+            public override int MaximumConcurrencyLevel => 1;
+            protected override IEnumerable<Task> GetScheduledTasks() => Array.Empty<Task>();
+            protected override void QueueTask(Task task) => ThreadPool.UnsafeQueueUserWorkItem(_ => TryExecuteTask(task), null);
+            protected override bool TryExecuteTaskInline(Task task, bool taskWasPreviouslyQueued) => false;
+        }
+
+        private sealed class FixedConcurrencyTaskScheduler : TaskScheduler
+        {
+            private readonly int _maxConcurrency;
+            public FixedConcurrencyTaskScheduler(int maxConcurrency) => _maxConcurrency = maxConcurrency;
+            public override int MaximumConcurrencyLevel => _maxConcurrency;
+            protected override IEnumerable<Task> GetScheduledTasks() => Array.Empty<Task>();
+            protected override void QueueTask(Task task) => ThreadPool.UnsafeQueueUserWorkItem(_ => TryExecuteTask(task), null);
+            protected override bool TryExecuteTaskInline(Task task, bool taskWasPreviouslyQueued) => false;
+        }
+
+        private sealed class CancelBeforeExecutionTaskScheduler : TaskScheduler
+        {
+            private readonly CancellationTokenSource _cancellation;
+            private int _armed;
+
+            public CancelBeforeExecutionTaskScheduler(CancellationTokenSource cancellation) => _cancellation = cancellation;
+            public void ArmCancellation() => Volatile.Write(ref _armed, 1);
+            public override int MaximumConcurrencyLevel => 4;
+            protected override IEnumerable<Task> GetScheduledTasks() => Array.Empty<Task>();
+            protected override void QueueTask(Task task)
+            {
+                if (Interlocked.Exchange(ref _armed, 0) != 0) _cancellation.Cancel();
+                ThreadPool.UnsafeQueueUserWorkItem(_ => TryExecuteTask(task), null);
+            }
+            protected override bool TryExecuteTaskInline(Task task, bool taskWasPreviouslyQueued) => false;
+        }
+
+        private sealed class MultiBucketKeyRouter : FlowtideDotNet.Storage.Tree.Internal.IBPlusTreeKeyRouter<FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference>
+        {
+            private readonly int _bucketCount;
+            public MultiBucketKeyRouter(int bucketCount) => _bucketCount = bucketCount;
+
+            public bool TryRouteSingleLevelBatchFromCache(
+                long nodeId,
+                ReadOnlySpan<(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference BatchRepKey, ReadOnlyMemory<byte> SortedIndicesBytes, int Offset, int Length)> inputSlices,
+                List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> outputSlices,
+                List<long>? orderedChildren,
+                out long resolvedNodeId,
+                out int depth,
+                out int childCount,
+                out long missingPageId)
+            {
+                outputSlices.Clear();
+                orderedChildren?.Clear();
+                resolvedNodeId = 1;
+                depth = 2;
+                childCount = _bucketCount;
+                missingPageId = -1;
+                for (int b = 0; b < _bucketCount; b++)
+                {
+                    orderedChildren?.Add(100 + b);
+                }
+                for (int s = 0; s < inputSlices.Length; s++)
+                {
+                    var slice = inputSlices[s];
+                    var idxSpan = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, int>(slice.SortedIndicesBytes.Span);
+                    var col0 = slice.BatchRepKey.referenceBatch.Columns[0];
+                    int runStart = 0;
+                    long curChild = -1;
+                    for (int rel = 0; rel < slice.Length; rel++)
+                    {
+                        long k = col0.GetValueAt(idxSpan[slice.Offset + rel], default).AsLong;
+                        long child = 100 + Math.Clamp((int)(k / 100), 0, _bucketCount - 1);
+                        if (rel == 0)
+                        {
+                            curChild = child;
+                            runStart = 0;
+                        }
+                        else if (child != curChild)
+                        {
+                            outputSlices.Add((s, curChild, -1, runStart, rel - runStart));
+                            curChild = child;
+                            runStart = rel;
+                        }
+                    }
+                    if (slice.Length > 0)
+                    {
+                        outputSlices.Add((s, curChild, -1, runStart, slice.Length - runStart));
+                    }
+                }
+                return true;
+            }
+
+            public ValueTask WarmRoutingNodeAsync(long pageId) => ValueTask.CompletedTask;
+
+            public ValueTask<(long NodeId, int Depth, int ChildCount)> RouteSingleLevelBatchAsync(
+                long nodeId,
+                ReadOnlyMemory<(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference BatchRepKey, ReadOnlyMemory<byte> SortedIndicesBytes, int Offset, int Length)> inputSlices,
+                List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> outputSlices,
+                List<long>? orderedChildren = null)
+            {
+                TryRouteSingleLevelBatchFromCache(nodeId, inputSlices.Span, outputSlices, orderedChildren, out long resolved, out int depth, out int childCount, out _);
+                return ValueTask.FromResult((resolved, depth, childCount));
+            }
+        }
+
         private sealed class CountingColdKeyRouter : FlowtideDotNet.Storage.Tree.Internal.IBPlusTreeKeyRouter<FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference>
         {
-            private readonly Func<Task> _onWarm;
+            private readonly Func<Task> _onDirectWarm;
+            private readonly Func<Task>? _onAsyncRoute;
             private bool _warmed = true;
             private int _cacheMissCount;
 
-            public CountingColdKeyRouter(Func<Task> onWarm) => _onWarm = onWarm;
+            public CountingColdKeyRouter(Func<Task> onDirectWarm, Func<Task>? onAsyncRoute = null)
+            {
+                _onDirectWarm = onDirectWarm;
+                _onAsyncRoute = onAsyncRoute;
+            }
             public int CacheMissCount => Volatile.Read(ref _cacheMissCount);
             public void SetCold() => Volatile.Write(ref _warmed, false);
 
@@ -3560,7 +5078,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
 
             public async ValueTask WarmRoutingNodeAsync(long pageId)
             {
-                await _onWarm();
+                await _onDirectWarm();
                 Volatile.Write(ref _warmed, true);
             }
 
@@ -3570,10 +5088,13 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> outputSlices,
                 List<long>? orderedChildren = null)
             {
-                // A cold async route reads storage, so it counts as a warm
                 if (!Volatile.Read(ref _warmed))
                 {
-                    await WarmRoutingNodeAsync(nodeId);
+                    if (_onAsyncRoute != null)
+                    {
+                        await _onAsyncRoute();
+                    }
+                    Volatile.Write(ref _warmed, true);
                 }
                 TryRouteSingleLevelBatchFromCache(nodeId, inputSlices.Span, outputSlices, orderedChildren, out long resolved, out int depth, out int childCount, out _);
                 return (resolved, depth, childCount);

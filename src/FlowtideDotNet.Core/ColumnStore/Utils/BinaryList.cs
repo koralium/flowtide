@@ -617,7 +617,8 @@ namespace FlowtideDotNet.Core.ColumnStore.Utils
                 int len = offs[r + 1] - start;
                 if (len > 0)
                 {
-                    Buffer.MemoryCopy(((byte*)srcDataPtrs[b]) + start, dstData + pos, (long)_memory.Length - pos, len);
+                    Debug.Assert((long)pos + len <= _memory.Length);
+                    Unsafe.CopyBlockUnaligned(dstData + pos, ((byte*)srcDataPtrs[b]) + start, (uint)len);
                     pos += len;
                 }
                 dstOffs[oldDataCount + 1 + i] = pos;

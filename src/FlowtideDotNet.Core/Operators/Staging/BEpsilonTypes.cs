@@ -268,6 +268,7 @@ namespace FlowtideDotNet.Core.Operators
         public readonly int OutCount;
         public readonly long EstimatedBytes;
         public readonly long AvgRowBytes;
+        internal BEpsilonPageMerger.BatchRowSizer? CachedRowSizer;
         private bool _disposed;
 
         public BEpsilonIncomingBatch(
@@ -292,6 +293,7 @@ namespace FlowtideDotNet.Core.Operators
             if (!_disposed)
             {
                 _disposed = true;
+                CachedRowSizer = null;
                 FoldedIdx.Dispose();
                 FoldedW.Dispose();
                 Batch.Return();

@@ -969,7 +969,9 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 new StagedTreeDefaults(),
                 TaskScheduler.Default,
                 (_, _, _) => FlowtideDotNet.Base.Utils.EmptyAsyncEnumerable<StreamEventBatch>.Instance,
-                (targetId, chunk, writer) => Task.CompletedTask);
+                (targetId, chunk, writer) => Task.CompletedTask,
+                rootFlushL1WaitMs: 0);
+            Assert.Equal(0, coordinator.RootFlushL1WaitMsForTests);
             coordinator.StageEveryBatchOverride = true;
             coordinator.StagedTreeMinSwapBytesOverride = 1024;
             coordinator.StagedTreeDrainPagesOverride = 1;
@@ -1013,7 +1015,8 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 msg0b.Data.Data.Return();
             }
 
-            // Positive control: opt-in rootFlushL1WaitMs > 0 enters AcquireL1LockAndDrain on contention
+            // Positive control: default StagedTreeDefaults.RootFlushL1WaitMs > 0 (and explicit > 0) enters AcquireL1LockAndDrain on contention
+            Assert.Equal(500, new StagedTreeDefaults().RootFlushL1WaitMs);
             var optEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             using var relOpt = new ManualResetEventSlim(false);
             int optHeld = 0;
@@ -1024,6 +1027,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 (_, _, _) => FlowtideDotNet.Base.Utils.EmptyAsyncEnumerable<StreamEventBatch>.Instance,
                 (_, _, _) => Task.CompletedTask,
                 rootFlushL1WaitMs: 30);
+            Assert.Equal(30, optInCoord.RootFlushL1WaitMsForTests);
             optInCoord.StageEveryBatchOverride = true;
             optInCoord.StagedTreeMinSwapBytesOverride = 1024;
             optInCoord.StagedTreeDrainPagesOverride = 1;
@@ -1065,10 +1069,17 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         [Fact]
         public async Task DefaultStagedCoordinatorDoesNotEngageWaveSchedulerForTwoDrainers()
         {
-            var registeredMetrics = new List<string>();
+            string coordStream = $"def_wave_{Guid.NewGuid():N}";
+            string? activeMeterPrefix = $"flowtide.{coordStream}.";
+            var registeredMetrics = new HashSet<string>(StringComparer.Ordinal);
             using var listener = new MeterListener();
             listener.InstrumentPublished = (instrument, _) =>
             {
+                string? prefix = Volatile.Read(ref activeMeterPrefix);
+                if (prefix != null && !instrument.Meter.Name.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    return;
+                }
                 if (instrument.Name.StartsWith("flowtide_staged_", StringComparison.Ordinal) ||
                     instrument.Name.StartsWith("flowtide_secondary_", StringComparison.Ordinal))
                 {
@@ -1095,7 +1106,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             using var stateManager = new StateManagerSync<StreamState>(smOpts, NullLoggerFactory.Instance, meter, "stream", GlobalMemoryManager.Instance);
             await stateManager.InitializeAsync();
             var client = stateManager.GetOrCreateClient("def_wave");
-            var streamMetrics = new FlowtideDotNet.Base.Metrics.StreamMetrics("stream");
+            var streamMetrics = new FlowtideDotNet.Base.Metrics.StreamMetrics(coordStream);
 
             var specs = new[]
             {
@@ -1113,7 +1124,9 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 new StagedTreeDefaults(),
                 TaskScheduler.Default,
                 (_, _, _) => FlowtideDotNet.Base.Utils.EmptyAsyncEnumerable<StreamEventBatch>.Instance,
-                (targetId, chunk, writer) => Task.CompletedTask);
+                (targetId, chunk, writer) => Task.CompletedTask,
+                rootFlushL1WaitMs: 0);
+            Assert.Equal(0, coordinator.RootFlushL1WaitMsForTests);
             coordinator.StageEveryBatchOverride = true;
             coordinator.StagedTreeMinSwapBytesOverride = 1024;
             coordinator.StagedTreeDrainPagesOverride = 1;
@@ -1172,7 +1185,13 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 msg1.Data.Data.Return();
             }
 
-            // Also verify 0-secondary MultiJoin keeps default 4MB/12MB sizing and does not register secondary metrics
+            // Also verify 0-secondary MultiJoin keeps default 4MB/12MB sizing, registers staged metrics on its own meter,
+            // and does not register secondary metrics.
+            lock (registeredMetrics)
+            {
+                registeredMetrics.Clear();
+            }
+            Volatile.Write(ref activeMeterPrefix, "flowtide.stream.");
             var threeWay = await Start(ThreeWayNoSecondaries(), new OperatorConfig { Buffering = true, StageEvery = false });
             Assert.Equal(4L * 1024 * 1024, MultiJoinOperator.StagedDefaults.L1FlushBytes);
             Assert.Equal(12L * 1024 * 1024, MultiJoinOperator.StagedDefaults.MaxGroupFlushBytes);
@@ -1181,8 +1200,11 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             {
                 Assert.DoesNotContain("flowtide_secondary_insert_ms", registeredMetrics);
                 Assert.DoesNotContain("flowtide_secondary_barrier_ms", registeredMetrics);
-                Assert.DoesNotContain("flowtide_staged_backpressure_ms", registeredMetrics);
-                Assert.DoesNotContain("flowtide_staged_root_flush_ms", registeredMetrics);
+                Assert.Contains("flowtide_staged_backpressure_ms", registeredMetrics);
+                Assert.Contains("flowtide_staged_root_flush_ms", registeredMetrics);
+                Assert.Contains("flowtide_staged_direct_fallbacks", registeredMetrics);
+                Assert.Contains("flowtide_staged_buffered_bytes", registeredMetrics);
+                Assert.Contains("flowtide_staged_buckets", registeredMetrics);
             }
         }
 

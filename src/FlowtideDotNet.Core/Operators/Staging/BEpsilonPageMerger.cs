@@ -58,7 +58,7 @@ namespace FlowtideDotNet.Core.Operators
 
         private const int MaxRetiredStreamingPages = 8;
 
-        private sealed class StructFieldLayout
+        internal sealed class StructFieldLayout
         {
             public readonly StructHeader Header;
             public readonly int[] ChildWidths;
@@ -217,7 +217,7 @@ namespace FlowtideDotNet.Core.Operators
             hasVar = true;
         }
 
-        private sealed class CollectionColLayout
+        internal sealed class CollectionColLayout
         {
             public readonly int ColIndex;
             public readonly IColumn SourceCol;
@@ -381,13 +381,14 @@ namespace FlowtideDotNet.Core.Operators
             }
         }
 
-        private readonly struct BatchRowSizer
+        internal readonly struct BatchRowSizer
         {
             public readonly long BaseRowBytes;
             public readonly int[]? FixedColWidths;
             public readonly ArrowTypeId[]? ColTypes;
             public readonly StructFieldLayout?[]? StructLayouts;
             public readonly CollectionColLayout[]? CollectionCols;
+            public readonly nint[]? FastOffsetPtrs;
             public readonly (IColumn Col, int SubtractFixed)[]? VarCols;
 
             public BatchRowSizer(
@@ -396,6 +397,7 @@ namespace FlowtideDotNet.Core.Operators
                 ArrowTypeId[]? colTypes,
                 StructFieldLayout?[]? structLayouts,
                 CollectionColLayout[]? collectionCols,
+                nint[]? fastOffsetPtrs,
                 (IColumn Col, int SubtractFixed)[]? varCols)
             {
                 BaseRowBytes = baseRowBytes;
@@ -403,6 +405,7 @@ namespace FlowtideDotNet.Core.Operators
                 ColTypes = colTypes;
                 StructLayouts = structLayouts;
                 CollectionCols = collectionCols;
+                FastOffsetPtrs = fastOffsetPtrs;
                 VarCols = varCols;
             }
 
@@ -415,6 +418,8 @@ namespace FlowtideDotNet.Core.Operators
                 ArrowTypeId[]? colTypes = null;
                 StructFieldLayout?[]? structLayouts = null;
                 List<CollectionColLayout>? collectionCols = null;
+                nint[]? fastOffsetBuf = null;
+                int fastOffsetCount = 0;
                 List<(IColumn Col, int SubtractFixed)>? varCols = null;
                 for (int c = 0; c < colCount; c++)
                 {
@@ -489,7 +494,14 @@ namespace FlowtideDotNet.Core.Operators
                         // Variable-width offset-backed columns (String, Binary) materialize a 4-byte offset per row.
                         (fixedColWidths ??= new int[colCount])[c] = sizeof(int);
                         (colTypes ??= new ArrowTypeId[colCount])[c] = concrete.Type;
-                        (varCols ??= new List<(IColumn, int)>(2)).Add((col, sizeof(int)));
+                        if (ReferenceEquals(col, concrete) && concrete.TryGetBinaryOffsetPointer(out nint binOffPtr))
+                        {
+                            (fastOffsetBuf ??= new nint[colCount - c])[fastOffsetCount++] = binOffPtr;
+                        }
+                        else
+                        {
+                            (varCols ??= new List<(IColumn, int)>(2)).Add((col, sizeof(int)));
+                        }
                     }
                     else
                     {
@@ -502,24 +514,49 @@ namespace FlowtideDotNet.Core.Operators
                         }
                     }
                 }
-                return new BatchRowSizer(baseRowBytes, fixedColWidths, colTypes, structLayouts, collectionCols?.ToArray(), varCols?.ToArray());
+                nint[]? fastOffsetPtrs = null;
+                if (fastOffsetCount > 0)
+                {
+                    if (fastOffsetCount == fastOffsetBuf!.Length)
+                    {
+                        fastOffsetPtrs = fastOffsetBuf;
+                    }
+                    else
+                    {
+                        fastOffsetPtrs = new nint[fastOffsetCount];
+                        Array.Copy(fastOffsetBuf, fastOffsetPtrs, fastOffsetCount);
+                    }
+                }
+                return new BatchRowSizer(baseRowBytes, fixedColWidths, colTypes, structLayouts, collectionCols?.ToArray(), fastOffsetPtrs, varCols?.ToArray());
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public long GetVarColBytes(int row)
+            public unsafe long GetVarColBytes(int row)
             {
-                var varCols = VarCols;
-                if (varCols == null)
-                {
-                    return 0;
-                }
                 long bytes = 0;
-                for (int i = 0; i < varCols.Length; i++)
+                var fastPtrs = FastOffsetPtrs;
+                if (fastPtrs != null)
                 {
-                    int colBytes = varCols[i].Col.GetByteSize(row, row) - varCols[i].SubtractFixed;
-                    if (colBytes > 0)
+                    for (int i = 0; i < fastPtrs.Length; i++)
                     {
-                        bytes += colBytes;
+                        int* offs = (int*)fastPtrs[i];
+                        int len = offs[row + 1] - offs[row];
+                        if (len > 0)
+                        {
+                            bytes += len;
+                        }
+                    }
+                }
+                var varCols = VarCols;
+                if (varCols != null)
+                {
+                    for (int i = 0; i < varCols.Length; i++)
+                    {
+                        int colBytes = varCols[i].Col.GetByteSize(row, row) - varCols[i].SubtractFixed;
+                        if (colBytes > 0)
+                        {
+                            bytes += colBytes;
+                        }
                     }
                 }
                 return bytes;
@@ -537,7 +574,8 @@ namespace FlowtideDotNet.Core.Operators
             private long _collectionElemBytesSum;
             private long _baseRowSum;
             private long _varBytesSum;
-            private ulong _seenBatchesMask;
+            private ulong _seenBatchesMask0;
+            private ulong _seenBatchesMask1;
 
             public PageByteTracker(
                 int[] maxFixedWidths,
@@ -569,7 +607,8 @@ namespace FlowtideDotNet.Core.Operators
                 _collectionElemBytesSum = 0;
                 _baseRowSum = 0;
                 _varBytesSum = 0;
-                _seenBatchesMask = 0;
+                _seenBatchesMask0 = 0;
+                _seenBatchesMask1 = 0;
             }
 
             public StructMergeState[]? StructStates => _structStates;
@@ -821,7 +860,9 @@ namespace FlowtideDotNet.Core.Operators
             {
                 nextBaseRow = sizer.BaseRowBytes;
                 nextVar = sizer.GetVarColBytes(row);
-                bool batchSeen = (uint)batchSlot < 64 && (_seenBatchesMask & (1UL << batchSlot)) != 0;
+                bool batchSeen = (uint)batchSlot < 64
+                    ? (_seenBatchesMask0 & (1UL << batchSlot)) != 0
+                    : (uint)batchSlot < 128 && (_seenBatchesMask1 & (1UL << (batchSlot - 64))) != 0;
                 var widths = sizer.FixedColWidths;
                 var types = sizer.ColTypes;
                 if (widths == null || types == null || batchSeen)
@@ -1007,7 +1048,11 @@ namespace FlowtideDotNet.Core.Operators
                 }
                 if ((uint)batchSlot < 64)
                 {
-                    _seenBatchesMask |= 1UL << batchSlot;
+                    _seenBatchesMask0 |= 1UL << batchSlot;
+                }
+                else if ((uint)batchSlot < 128)
+                {
+                    _seenBatchesMask1 |= 1UL << (batchSlot - 64);
                 }
             }
 
@@ -1039,6 +1084,7 @@ namespace FlowtideDotNet.Core.Operators
         }
 
         private readonly List<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>>? _pages;
+        private readonly List<BEpsilonMemSlice>? _memSlices;
         private readonly EventBatchData[] _pageBatches;
         private BatchRowSizer[]? _pageBatchSizers;
         private List<(EventBatchData? Batch, BatchRowSizer Sizer)>? _chunkBatchSizers;
@@ -1130,6 +1176,7 @@ namespace FlowtideDotNet.Core.Operators
             IMemoryAllocator allocator)
         {
             _pages = pages;
+            _memSlices = memSlices;
             _columnCount = columnCount;
             _keyCol0 = keyCol0;
             _remainingCols = remainingCols;
@@ -1660,19 +1707,28 @@ namespace FlowtideDotNet.Core.Operators
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private BatchRowSizer GetPageBatchSizer(int batchSlot)
+        private ref readonly BatchRowSizer GetPageBatchSizer(int batchSlot)
         {
             var sizers = _pageBatchSizers;
             if (sizers == null)
             {
                 sizers = new BatchRowSizer[_pageBatches.Length];
-                for (int i = 0; i < _pageBatches.Length; i++)
+                int pageCount = _pages?.Count ?? 0;
+                for (int i = 0; i < pageCount; i++)
                 {
                     sizers[i] = BatchRowSizer.Create(_pageBatches[i], _columnCount);
                 }
+                if (_memSlices != null)
+                {
+                    for (int i = 0; i < _memSlices.Count; i++)
+                    {
+                        var cached = _memSlices[i].Entry.CachedRowSizer;
+                        sizers[pageCount + i] = cached ?? BatchRowSizer.Create(_pageBatches[pageCount + i], _columnCount);
+                    }
+                }
                 _pageBatchSizers = sizers;
             }
-            return sizers[batchSlot];
+            return ref sizers[batchSlot];
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1726,7 +1782,7 @@ namespace FlowtideDotNet.Core.Operators
                 _hasCarriedRow = false;
                 if (maxPageBytes > 0)
                 {
-                    var carriedSizer = GetPageBatchSizer(_carriedBatchSlot);
+                    ref readonly var carriedSizer = ref GetPageBatchSizer(_carriedBatchSlot);
                     pageBytes.AddRow(1, _carriedBatchSlot, in carriedSizer, _carriedRowIndex);
                 }
             }
@@ -1736,7 +1792,6 @@ namespace FlowtideDotNet.Core.Operators
                 bool preChecked = false;
                 int preBatchSlot = -1;
                 int preRowIndex = 0;
-                BatchRowSizer preSizer = default;
                 long preNonInt = 0;
                 long preVar = 0;
                 long preMaxIntSum = 0;
@@ -1751,7 +1806,7 @@ namespace FlowtideDotNet.Core.Operators
                     }
                     preBatchSlot = tree[0];
                     preRowIndex = _cursors[preBatchSlot].RowIndex;
-                    preSizer = GetPageBatchSizer(preBatchSlot);
+                    ref readonly var preSizer = ref GetPageBatchSizer(preBatchSlot);
                     long projected = pageBytes.PreviewAdd(
                         pickCount + 1,
                         preBatchSlot,
@@ -1775,9 +1830,10 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     if (preChecked)
                     {
+                        ref readonly var commitSizer = ref GetPageBatchSizer(preBatchSlot);
                         pageBytes.CommitAdd(
                             preBatchSlot,
-                            in preSizer,
+                            in commitSizer,
                             preRowIndex,
                             preNonInt,
                             preVar,
@@ -1790,7 +1846,7 @@ namespace FlowtideDotNet.Core.Operators
                     {
                         int last = pickCount - 1;
                         int lastSlot = ((int*)_pickBatchIdsPtr)[last];
-                        var lastSizer = GetPageBatchSizer(lastSlot);
+                        ref readonly var lastSizer = ref GetPageBatchSizer(lastSlot);
                         pageBytes.AddRow(pickCount, lastSlot, in lastSizer, ((int*)_pickRowIndicesPtr)[last]);
                     }
                 }
