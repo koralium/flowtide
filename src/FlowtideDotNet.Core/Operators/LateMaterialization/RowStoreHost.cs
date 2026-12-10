@@ -194,7 +194,7 @@ namespace FlowtideDotNet.Core.Operators.LateMaterialization
             IMemoryAllocator memoryAllocator,
             bool zeroWeightDeletes = false)
         {
-            if (layout.DeferredColumns.Count == 0 && !(layout.KeptOnly && options.Mode == RowStoreMode.Keyed))
+            if (layout.DeferredColumns.Count == 0 && !layout.KeptOnly)
             {
                 throw new InvalidOperationException($"Row store '{storeName}' has no column to store, a host needs at least one.");
             }

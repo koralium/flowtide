@@ -71,7 +71,7 @@ namespace FlowtideDotNet.Core.Optimizer.LateMaterialization
             if (mode == LateMaterializationMode.Auto && report.Admitted > 0 && report.Skipped.Length == 0)
             {
                 LateMaterializationPass.Place(plan, report);
-                LateMaterializationPass.Run(plan, connectorManager, functions, parallelism, report.Selection(), report.OwnStores(), report.Unions, report.GroupKeys, report.Narrowed());
+                LateMaterializationPass.Run(plan, connectorManager, functions, parallelism, report.Selection(), report.OwnStores(), report.Unions, report.GroupKeys, report.Narrowed(), report.ContentStores());
             }
             return report;
         }
@@ -104,7 +104,7 @@ namespace FlowtideDotNet.Core.Optimizer.LateMaterialization
             try
             {
                 LateMaterializationPass.Place(copy, decided);
-                LateMaterializationPass.Run(copy, connectorManager, functions, parallelism, decided.Selection(), decided.OwnStores(), decided.Unions, decided.GroupKeys, decided.Narrowed());
+                LateMaterializationPass.Run(copy, connectorManager, functions, parallelism, decided.Selection(), decided.OwnStores(), decided.Unions, decided.GroupKeys, decided.Narrowed(), decided.ContentStores());
                 SubstraitSerializer.SerializeToJson(copy, includeHints: false);
             }
             catch (Exception e) when (e is not RowStoreKeyLookupException)

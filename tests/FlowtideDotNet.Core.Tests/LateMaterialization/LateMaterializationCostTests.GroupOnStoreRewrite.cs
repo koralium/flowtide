@@ -86,7 +86,7 @@ public partial class LateMaterializationCostTests
         Assert.Single(report.GroupKeys);
 
         LateMaterializationPass.Place(plan, report);
-        LateMaterializationPass.Run(plan, connectors, functions, 1, report.Selection(), report.OwnStores(), report.Unions, report.GroupKeys, report.Narrowed());
+        LateMaterializationPass.Run(plan, connectors, functions, 1, report.Selection(), report.OwnStores(), report.Unions, report.GroupKeys, report.Narrowed(), report.ContentStores());
 
         // The check at build marks it, hints or not
         RowReferencePlanValidator.Validate(plan.Relations, functions, 1);

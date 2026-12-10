@@ -66,6 +66,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         public List<int> WithoutAt { get; } = new List<int>();
         // Per proposed place: the columns it stores, empty for all
         public List<List<int>> NarrowAt { get; } = new List<List<int>>();
+        // Per proposed place: true when its source hosts the store
+        public List<bool> HostedAt { get; } = new List<bool>();
 
         // Sources without a store, a place keeps their values
         public List<string> Without { get; } = new List<string>();
@@ -134,12 +136,32 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             var own = new Dictionary<Relation, List<int>>(ReferenceEqualityComparer.Instance);
             foreach (var place in MidPlan)
             {
+                // A hosted place too, built if its source cannot host
                 if (place.Admitted && place.Relation != null)
                 {
                     own[place.Relation] = place.Positions;
                 }
             }
             return own;
+        }
+
+        // Sources that host a content store, with the positions it holds
+        internal Dictionary<Relation, List<int>> ContentStores()
+        {
+            var stores = new Dictionary<Relation, List<int>>(ReferenceEqualityComparer.Instance);
+            for (int i = 0; i < Proposed.Count && i < HostedAt.Count; i++)
+            {
+                if (!HostedAt[i])
+                {
+                    continue;
+                }
+                var place = MidPlan.FirstOrDefault(x => x.Admitted && ReferenceEquals(x.Relation, Proposed[i].Place));
+                if (place != null && place.Positions.Count > 0)
+                {
+                    stores[Proposed[i].Target] = place.Positions;
+                }
+            }
+            return stores;
         }
 
         public override string ToString()
@@ -160,7 +182,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             }
             if (Proposed.Count > 0 && Skipped.Length == 0)
             {
-                text.Append("; ").Append(Proposed.Count).Append(Proposed.Count == 1 ? " store placed behind " : " stores placed behind ").AppendJoin(", ", Proposed.Select(x => x.Target.GetType().Name));
+                text.Append("; ").Append(Proposed.Count).Append(Proposed.Count == 1 ? " store placed behind " : " stores placed behind ").AppendJoin(", ", Proposed.Select((x, i) => x.Target.GetType().Name + (i < HostedAt.Count && HostedAt[i] ? " (hosted by its source)" : "")));
             }
             if (Without.Count > 0 && Skipped.Length == 0)
             {

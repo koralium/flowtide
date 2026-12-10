@@ -139,6 +139,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             private readonly Dictionary<Relation, HashSet<int>> _narrow;
             // Sources tried without a store, their values are stored later
             private readonly HashSet<Relation> _without;
+            // Columns a source keeps in its content store
+            private readonly Dictionary<Relation, HashSet<int>> _content;
             // Columns that reach a join from both sides, as two references
             private readonly HashSet<Origin> _split = new HashSet<Origin>(ReferenceEqualityComparer.Instance);
             // Relations a first look gave a store of their own
@@ -151,6 +153,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             {
                 _proposed = trial?.Proposed ?? new HashSet<Relation>(ReferenceEqualityComparer.Instance);
                 _narrow = trial?.Narrow ?? new Dictionary<Relation, HashSet<int>>(ReferenceEqualityComparer.Instance);
+                _content = trial?.Content ?? new Dictionary<Relation, HashSet<int>>(ReferenceEqualityComparer.Instance);
                 _without = trial?.Without ?? new HashSet<Relation>(ReferenceEqualityComparer.Instance);
                 _own = trial?.Own ?? new HashSet<Relation>(ReferenceEqualityComparer.Instance);
                 _sourceKeys = trial?.SourceKeys ?? new Dictionary<Relation, IReadOnlyList<string>?>(ReferenceEqualityComparer.Instance);
@@ -1298,7 +1301,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     }
                 }
                 // A source's own columns: a store there could serve
-                foreach (var host in here.Where(x => x is { Host: true, Inner: null, From: null, Twice: false, Producer: ReadRelation }).GroupBy(x => x.Producer, (IEqualityComparer<Relation>)ReferenceEqualityComparer.Instance))
+                foreach (var host in here.Where(x => x is { Inner: null, From: null, Twice: false, Producer: ReadRelation }).GroupBy(x => x.Producer, (IEqualityComparer<Relation>)ReferenceEqualityComparer.Instance))
                 {
                     var positions = host.Select(x => x.Position).ToHashSet();
                     if (GroupedHosts.TryGetValue(host.Key, out var earlier))
@@ -1479,7 +1482,9 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     {
                         continue;
                     }
-                    origins[i] = Make(read, i, keys != null, Width(read, column), column);
+                    // A content column is the place's, not the row store's
+                    bool hosted = keys != null && !(_content.TryGetValue(read, out var content) && content.Contains(i));
+                    origins[i] = Make(read, i, hosted, Width(read, column), column);
                 }
                 return origins;
             }
@@ -2185,6 +2190,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             public HashSet<Relation> Rejected { get; init; } = new HashSet<Relation>(ReferenceEqualityComparer.Instance);
             // Places that store only these of their input's columns
             public Dictionary<Relation, HashSet<int>> Narrow { get; init; } = new Dictionary<Relation, HashSet<int>>(ReferenceEqualityComparer.Instance);
+            // Sources and the positions their content store holds
+            public Dictionary<Relation, HashSet<int>> Content { get; init; } = new Dictionary<Relation, HashSet<int>>(ReferenceEqualityComparer.Instance);
         }
 
         // Looks at one plan until its own stores are settled
@@ -2215,8 +2222,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 // Those that carry the most bytes through copies first
                 .OrderByDescending(x => analysis.OutputOf(x).Where(y => y != null).Distinct().Sum(y => (double)y!.Width * y.Copies)).Take(MaxTried).ToList();
             // A grouped table: a store of those columns on it
+            // Sources that hold stores first, the others last
             var grouping = analysis.GroupedHosts.Where(x => x.Value.Count > 0 && CanStandAlone(x.Key) && !analysis.AskedHosts.Contains(x.Key)).ToDictionary(x => x.Key, x => x.Value, (IEqualityComparer<Relation>)ReferenceEqualityComparer.Instance);
-            points.InsertRange(0, grouping.Keys);
+            points.InsertRange(0, grouping.Keys.Where(x => keys.SourceKeys.TryGetValue(x, out var named) && named != null));
+            points.AddRange(grouping.Keys.Where(x => !keys.SourceKeys.TryGetValue(x, out var named) || named == null));
             points = points.Take(MaxTried).ToList();
             // A large plan gets few tries, each is long
             keys.Left = trialBudget / Math.Max(1, analysis.Work);
@@ -2224,7 +2233,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             var without = new HashSet<Relation>(ReferenceEqualityComparer.Instance);
             while (chosen.Count < MaxProposed && keys.Left > 0)
             {
-                (Relation Target, StoreDataColumnsRelation Place, HashSet<Relation> Without, LateMaterializationReport Report, HashSet<int>? Narrow)? best = null;
+                (Relation Target, StoreDataColumnsRelation Place, HashSet<Relation> Without, LateMaterializationReport Report, HashSet<int>? Narrow, bool Hosted)? best = null;
                 foreach (var point in points)
                 {
                     if (chosen.Any(x => ReferenceEquals(x.Target, point)))
@@ -2238,7 +2247,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         var tried = Try(plan, connectorManager, functions, parallelism, keys, chosen, point, place, without, values, groupedColumns);
                         if (tried != null && Total(tried.Value.Report) > Total(best?.Report ?? report))
                         {
-                            best = (point, place, tried.Value.Without, tried.Value.Report, tried.Value.Narrow);
+                            best = (point, place, tried.Value.Without, tried.Value.Report, tried.Value.Narrow, tried.Value.Hosted);
                         }
                     }
                 }
@@ -2252,20 +2261,25 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 if (best.Value.Narrow != null)
                 {
                     keys.Narrow[best.Value.Place] = best.Value.Narrow;
+                    if (best.Value.Hosted)
+                    {
+                        keys.Content[best.Value.Target] = best.Value.Narrow;
+                    }
                 }
             }
-            Record(plan, report, chosen, without, keys.Narrow);
+            Record(plan, report, chosen, without, keys.Narrow, keys.Content);
             return report;
         }
 
         // Where the places and the left-out sources are, by walk order
-        private static void Record(Plan plan, LateMaterializationReport report, List<(Relation Target, StoreDataColumnsRelation Place)> chosen, HashSet<Relation> without, Dictionary<Relation, HashSet<int>> narrow)
+        private static void Record(Plan plan, LateMaterializationReport report, List<(Relation Target, StoreDataColumnsRelation Place)> chosen, HashSet<Relation> without, Dictionary<Relation, HashSet<int>> narrow, Dictionary<Relation, HashSet<int>> content)
         {
             var walk = RowStorePlaces.Walk(plan.Relations);
             report.Proposed.AddRange(chosen);
             report.ProposedAt.AddRange(chosen.Select(x => walk.FindIndex(y => ReferenceEquals(x.Target, y))));
             // Empty for a place that stores whatever passes it
             report.NarrowAt.AddRange(chosen.Select(x => narrow.TryGetValue(x.Place, out var only) ? only.Order().ToList() : new List<int>()));
+            report.HostedAt.AddRange(chosen.Select(x => content.ContainsKey(x.Target)));
             report.WithoutAt.AddRange(without.Select(x => walk.FindIndex(y => ReferenceEquals(x, y))).Order());
             report.Without.AddRange(without.Select(x => x is ReadRelation read ? read.NamedTable.DotSeperated : x is NormalizationRelation { Input: ReadRelation under } ? under.NamedTable.DotSeperated : "normalization").Order(StringComparer.Ordinal));
         }
@@ -2295,6 +2309,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 if (like.NarrowAt[i].Count > 0)
                 {
                     trial.Narrow[chosen[i].Place] = like.NarrowAt[i].ToHashSet();
+                    if (i < like.HostedAt.Count && like.HostedAt[i])
+                    {
+                        trial.Content[chosen[i].Target] = like.NarrowAt[i].ToHashSet();
+                    }
                 }
             }
             RowStorePlaces.Insert(copy.Relations, chosen);
@@ -2307,7 +2325,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             {
                 RowStorePlaces.Take(copy.Relations, chosen.Select(x => x.Place).ToList());
             }
-            Record(copy, report, chosen, without, trial.Narrow);
+            Record(copy, report, chosen, without, trial.Narrow, trial.Content);
             return report;
         }
 
@@ -2318,17 +2336,46 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         }
 
         // One more place: over the stores under it, or their values
-        private static (LateMaterializationReport Report, HashSet<Relation> Without, HashSet<int>? Narrow)? Try(Plan plan, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, Trial keys,
+        private static (LateMaterializationReport Report, HashSet<Relation> Without, HashSet<int>? Narrow, bool Hosted)? Try(Plan plan, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, Trial keys,
             List<(Relation Target, StoreDataColumnsRelation Place)> chosen, Relation point, StoreDataColumnsRelation place, HashSet<Relation> without, bool values, HashSet<int>? onSource = null)
+        {
+            // A source that can hold stores hosts the grouped columns itself
+            if (onSource != null && !without.Contains(point) && keys.SourceKeys.TryGetValue(point, out var names) && names != null)
+            {
+                var hosted = TryCore(plan, connectorManager, functions, parallelism, keys, chosen, point, place, without, values, onSource, true);
+                // Taken only when the trial saw the source host
+                if (hosted != null && hosted.Value.Report.Hosts.Any(x => ReferenceEquals(x.Host, point)))
+                {
+                    return hosted;
+                }
+                if (keys.Left <= 0)
+                {
+                    return null;
+                }
+            }
+            return TryCore(plan, connectorManager, functions, parallelism, keys, chosen, point, place, without, values, onSource, false);
+        }
+
+        private static (LateMaterializationReport Report, HashSet<Relation> Without, HashSet<int>? Narrow, bool Hosted)? TryCore(Plan plan, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, Trial keys,
+            List<(Relation Target, StoreDataColumnsRelation Place)> chosen, Relation point, StoreDataColumnsRelation place, HashSet<Relation> without, bool values, HashSet<int>? onSource, bool hostedBySource)
         {
             var places = chosen.Append((Target: point, Place: place)).ToList();
             var left = new HashSet<Relation>(without, ReferenceEqualityComparer.Instance);
             var narrowing = keys.Narrow;
+            var content = keys.Content;
             if (onSource != null)
             {
-                // The place holds these columns in the source's stead
-                left.Add(point);
                 narrowing = new Dictionary<Relation, HashSet<int>>(keys.Narrow, ReferenceEqualityComparer.Instance) { [place] = onSource };
+                if (hostedBySource)
+                {
+                    // The source keeps its row store for its other columns
+                    content = new Dictionary<Relation, HashSet<int>>(keys.Content, ReferenceEqualityComparer.Instance) { [point] = onSource };
+                }
+                else
+                {
+                    // The place holds these columns in the source's stead
+                    left.Add(point);
+                }
             }
             RowStorePlaces.Insert(plan.Relations, places);
             try
@@ -2337,7 +2384,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 for (int round = 0; round < 4 && keys.Left > 0; round++)
                 {
                     keys.Left--;
-                    var trial = new Trial() { Without = left, SourceKeys = keys.SourceKeys, SinkKeys = keys.SinkKeys, MinimumSaving = keys.MinimumSaving, Narrow = narrowing };
+                    var trial = new Trial() { Without = left, SourceKeys = keys.SourceKeys, SinkKeys = keys.SinkKeys, MinimumSaving = keys.MinimumSaving, Narrow = narrowing, Content = content };
                     trial.Proposed.UnionWith(places.Select(x => x.Place));
                     var (report, analysis) = Analyze(plan, connectorManager, functions, parallelism, false, trial);
                     // Every further look is an analysis the budget pays for
@@ -2356,23 +2403,23 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                         // holding just those lets it group on the reference
                         if (onSource != null)
                         {
-                            return pays ? (report, left, onSource) : null;
+                            return pays ? (report, left, onSource, hostedBySource) : null;
                         }
                         if (keys.Left > 0 && analysis.GroupedAt.TryGetValue(place, out var only) && only.Count > 0 && !analysis.GroupsOn(place))
                         {
                             keys.Left--;
                             var narrow = new Dictionary<Relation, HashSet<int>>(keys.Narrow, ReferenceEqualityComparer.Instance) { [place] = only };
-                            var narrowed = new Trial() { Without = left, SourceKeys = keys.SourceKeys, SinkKeys = keys.SinkKeys, MinimumSaving = keys.MinimumSaving, Narrow = narrow };
+                            var narrowed = new Trial() { Without = left, SourceKeys = keys.SourceKeys, SinkKeys = keys.SinkKeys, MinimumSaving = keys.MinimumSaving, Narrow = narrow, Content = content };
                             narrowed.Proposed.UnionWith(places.Select(x => x.Place));
                             var (other, otherAnalysis) = Analyze(plan, connectorManager, functions, parallelism, false, narrowed);
                             keys.Left -= otherAnalysis?.Looks ?? 0;
                             bool otherPays = otherAnalysis != null && other.Skipped.Length == 0 && places.All(x => other.MidPlan.Any(y => ReferenceEquals(y.Relation, x.Place) && y.Admitted));
                             if (otherPays && (!pays || Total(other) > Total(report)))
                             {
-                                return (other, left, only);
+                                return (other, left, only, false);
                             }
                         }
-                        return pays ? (report, left, null) : null;
+                        return pays ? (report, left, null, false) : null;
                     }
                     left.UnionWith(declined);
                 }
@@ -2629,7 +2676,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     Looks = looks + 1,
                     MinimumSaving = trial.MinimumSaving,
                     Rejected = rejected,
-                    Narrow = trial.Narrow
+                    Narrow = trial.Narrow,
+                    Content = trial.Content
                 };
                 without.Proposed.UnionWith(trial.Proposed);
                 return Analyze(plan, connectorManager, functions, parallelism, everyPlace, without);
@@ -2652,7 +2700,8 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                     Looks = looks + 1,
                     MinimumSaving = trial?.MinimumSaving ?? Cost.Threshold,
                     Rejected = trial?.Rejected ?? new HashSet<Relation>(ReferenceEqualityComparer.Instance),
-                    Narrow = trial?.Narrow ?? new Dictionary<Relation, HashSet<int>>(ReferenceEqualityComparer.Instance)
+                    Narrow = trial?.Narrow ?? new Dictionary<Relation, HashSet<int>>(ReferenceEqualityComparer.Instance),
+                    Content = trial?.Content ?? new Dictionary<Relation, HashSet<int>>(ReferenceEqualityComparer.Instance)
                 };
                 if (trial != null)
                 {
