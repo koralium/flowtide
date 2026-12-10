@@ -42,7 +42,7 @@ namespace FlowtideDotNet.Core.Operators
         public long L1FlushBytes = 4L * 1024 * 1024;
         public long MaxGroupFlushBytes = 12L * 1024 * 1024;
         public int BufferPageBytes = 240 * 1024;
-        public int RootFlushL1WaitMs;
+        public int RootFlushL1WaitMs = 500;
         public bool EnableWaveScheduling;
         public int MaxPeerCoalesceMs = 150;
         public long MaxPeerCoalesceBytes = 8L * 1024 * 1024;
@@ -235,11 +235,13 @@ namespace FlowtideDotNet.Core.Operators
         private bool _deferredRowsGauge;
         private bool _stagedObservablesRegistered;
         private ICounter<long>? _stagedSwaps;
+        private ICounter<long>? _stagedDirectFallbacks;
         private IHistogram<float>? _stagedInsertMs;
         private IHistogram<float>? _stagedBackpressureMs;
         private IHistogram<float>? _stagedRootFlushMs;
 
         private long _stagedSwapsCount;
+        private long _stagedDirectFallbacksCount;
         private long _l1LockContentions;
         private long _stagedChannelWaitReuses;
         private long _finishStagedDrainEntries;
@@ -265,8 +267,14 @@ namespace FlowtideDotNet.Core.Operators
         internal Action? WaitDrainChannelHookForTests;
         internal Action? ChannelWriteBlockedHookForTests;
         internal Action<int>? StagedDrainChunkHookForTests;
+        internal Action<int>? OnSpillWorkItemForTests;
+        internal Action<int>? OnSpillWorkItemAfterWriteForTests;
+        internal Action? OnParallelSpillCancelForTests;
+        internal Action? OnSpillRollbackStartForTests;
+        internal BEpsilonTreeStage.SpillWorkerBudget? SpillWorkerBudgetForTests;
         internal Func<long>? TimestampProviderForTests;
         internal Action<CancellationTokenSource>? OnRootFlushWaitCtsCreatedForTests;
+        internal Action? OnRootFlushL1WaitQueuedForTests;
 
         private long GetTimestamp() => TimestampProviderForTests != null ? TimestampProviderForTests() : Stopwatch.GetTimestamp();
 
@@ -338,6 +346,22 @@ namespace FlowtideDotNet.Core.Operators
         public bool IsStagedDraining(int input) => _staged[input].IsDraining;
 
         public long StagedSwapsCount => Volatile.Read(ref _stagedSwapsCount);
+
+        internal long StagedDirectFallbacksCountForTests => Volatile.Read(ref _stagedDirectFallbacksCount);
+
+        internal long TotalBufferedBytesForTests => GetTotalBufferedBytes();
+
+        internal long TotalBucketCountForTests => GetTotalBucketCount();
+
+        internal long ParallelSpillCountForTests(int input) => Volatile.Read(ref _bEpsilon[input])?.ParallelSpillCountForTests ?? 0;
+
+        internal int LastSpillWorkCountForTests(int input) => Volatile.Read(ref _bEpsilon[input])?.LastSpillWorkCountForTests ?? 0;
+
+        internal int LastSpillWorkerCountForTests(int input) => Volatile.Read(ref _bEpsilon[input])?.LastSpillWorkerCountForTests ?? 0;
+
+        internal long SpillRollbackFreedPagesForTests(int input) => Volatile.Read(ref _bEpsilon[input])?.SpillRollbackFreedPagesForTests ?? 0;
+
+        internal int RootFlushL1WaitMsForTests => _rootFlushL1WaitMs;
 
         public long L1LockContentionsForTests => Volatile.Read(ref _l1LockContentions);
 
@@ -446,7 +470,7 @@ namespace FlowtideDotNet.Core.Operators
             Func<int>? getExtraBucketCount = null,
             Func<int, bool>? shouldCoalesceTier2ForPeer = null,
             bool enableWaveScheduling = false,
-            int rootFlushL1WaitMs = 0,
+            int rootFlushL1WaitMs = -1,
             long l1FlushBytesOverride = 0,
             long maxGroupFlushBytesOverride = 0)
         {
@@ -456,7 +480,7 @@ namespace FlowtideDotNet.Core.Operators
             _separateTier2Iterations = separateTier2Iterations;
             _pendingIterations = separateTier2Iterations ? new uint[inputs.Count] : null;
             _waveSchedulingEnabled = enableWaveScheduling || defaults.EnableWaveScheduling;
-            _rootFlushL1WaitMs = rootFlushL1WaitMs > 0 ? rootFlushL1WaitMs : defaults.RootFlushL1WaitMs;
+            _rootFlushL1WaitMs = rootFlushL1WaitMs >= 0 ? rootFlushL1WaitMs : defaults.RootFlushL1WaitMs;
             _l1FlushBytesOverride = l1FlushBytesOverride;
             _maxGroupFlushBytesOverride = maxGroupFlushBytesOverride;
             _processDirect = processDirect;
@@ -505,17 +529,15 @@ namespace FlowtideDotNet.Core.Operators
             if (IsStagedEnabled)
             {
                 _stagedSwaps ??= metrics.CreateCounter<long>("staged_swaps");
+                _stagedDirectFallbacks ??= metrics.CreateCounter<long>("staged_direct_fallbacks");
                 _stagedInsertMs ??= metrics.CreateHistogram<float>("staged_insert_ms");
-                if (_hasExtraStagedData != null)
+                _stagedBackpressureMs ??= metrics.CreateHistogram<float>("staged_backpressure_ms");
+                _stagedRootFlushMs ??= metrics.CreateHistogram<float>("staged_root_flush_ms");
+                if (!_stagedObservablesRegistered)
                 {
-                    _stagedBackpressureMs ??= metrics.CreateHistogram<float>("staged_backpressure_ms");
-                    _stagedRootFlushMs ??= metrics.CreateHistogram<float>("staged_root_flush_ms");
-                    if (!_stagedObservablesRegistered)
-                    {
-                        _stagedObservablesRegistered = true;
-                        metrics.CreateObservableGauge<long>("staged_buffered_bytes", GetTotalBufferedBytes);
-                        metrics.CreateObservableGauge<long>("staged_buckets", GetTotalBucketCount);
-                    }
+                    _stagedObservablesRegistered = true;
+                    metrics.CreateObservableGauge<long>("staged_buffered_bytes", GetTotalBufferedBytes);
+                    metrics.CreateObservableGauge<long>("staged_buckets", GetTotalBucketCount);
                 }
             }
             if (!_deferredRowsGauge)
@@ -1298,6 +1320,14 @@ namespace FlowtideDotNet.Core.Operators
             {
                 created.SetKeyRouter(_keyRouters[targetId], _projectRoutingBatches[targetId]);
             }
+            created.OnSpillWorkItemForTests = OnSpillWorkItemForTests;
+            created.OnSpillWorkItemAfterWriteForTests = OnSpillWorkItemAfterWriteForTests;
+            created.OnParallelSpillCancelForTests = OnParallelSpillCancelForTests;
+            created.OnSpillRollbackStartForTests = OnSpillRollbackStartForTests;
+            if (SpillWorkerBudgetForTests != null)
+            {
+                created.SpillWorkerBudgetForTests = SpillWorkerBudgetForTests;
+            }
             Volatile.Write(ref _bEpsilon[targetId], created);
             staged.BEpsilon = created;
             return created;
@@ -1342,9 +1372,18 @@ namespace FlowtideDotNet.Core.Operators
                                     }
                                 }
                                 await ThrowIfAnyDrainerFaulted();
-                                if (token.Held && beps.TryRoutePlanFromCache(ref plan, ct, out _))
+                                if (token.Held)
                                 {
-                                    routed = true;
+                                    // Single-pass cache-first route under exclusive _l1Lock.
+                                    try
+                                    {
+                                        plan = await beps.RoutePlanAsync(plan, ct);
+                                        routed = true;
+                                    }
+                                    catch (FlowtidePersistentStorageException)
+                                    {
+                                        // Persistent storage read failure; fall back to direct leaf spill.
+                                    }
                                 }
                             }
                             finally
@@ -1358,8 +1397,7 @@ namespace FlowtideDotNet.Core.Operators
                         }
                         else
                         {
-                            // No drainer is active: foreground has exclusive ownership of L1 and SyncStateClient,
-                            // so route level-by-level asynchronously in one pass without holding _l1Lock across I/O.
+                            // No drainer active: foreground owns L1 and SyncStateClient exclusively.
                             try
                             {
                                 plan = await beps.RoutePlanAsync(plan, ct);
@@ -1367,7 +1405,7 @@ namespace FlowtideDotNet.Core.Operators
                             }
                             catch (FlowtidePersistentStorageException)
                             {
-                                // Missing persistent routing node; fall back cleanly to direct leaf spill.
+                                // Persistent storage read failure; fall back to direct leaf spill.
                             }
                         }
                         if (!routed)
@@ -1378,6 +1416,12 @@ namespace FlowtideDotNet.Core.Operators
                     else
                     {
                         plan.DirectLeafFallback = true;
+                    }
+                    if (plan.DirectLeafFallback)
+                    {
+                        _stagedDirectFallbacks ??= _metrics!.CreateCounter<long>("staged_direct_fallbacks");
+                        _stagedDirectFallbacks.Add(1);
+                        Interlocked.Increment(ref _stagedDirectFallbacksCount);
                     }
                 }
 
@@ -1654,6 +1698,10 @@ namespace FlowtideDotNet.Core.Operators
                 OnRootFlushWaitCtsCreatedForTests?.Invoke(waitCts);
             }
             var waitTask = l1Lock.WaitAsync(waitCts.Token);
+            if (timeoutMs > 0)
+            {
+                OnRootFlushL1WaitQueuedForTests?.Invoke();
+            }
             try
             {
                 while (!waitTask.IsCompleted)

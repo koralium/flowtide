@@ -88,4 +88,9 @@ if (args.FirstOrDefault() == "--multi-join-scale")
     Environment.ExitCode = await FlowtideDotNet.Benchmarks.MultiJoin.MultiJoinScaleBench.Run(args);
     return;
 }
+if (args.FirstOrDefault() == "--sink-bepsilon")
+{
+    Environment.ExitCode = await FlowtideDotNet.Benchmarks.Write.SinkBEpsilonBench.Run(args);
+    return;
+}
 var summaries = BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run(args);

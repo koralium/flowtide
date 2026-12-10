@@ -218,6 +218,12 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
 
         internal long StagedSwapsCount => _stagedCoordinator?.StagedSwapsCount ?? 0;
 
+        internal long StagedDirectFallbacksCountForTests => _stagedCoordinator?.StagedDirectFallbacksCountForTests ?? 0;
+
+        internal long StagedBufferedBytesForTests => _stagedCoordinator?.TotalBufferedBytesForTests ?? 0;
+
+        internal long StagedBucketCountForTests => _stagedCoordinator?.TotalBucketCountForTests ?? 0;
+
         internal long FinishStagedDrainEntriesForTests => _stagedCoordinator?.FinishStagedDrainEntriesForTests ?? 0;
 
         internal bool IsAbortedForTests => _stagingFaulted || (_stagedCoordinator?.IsAbortedForTests ?? false);

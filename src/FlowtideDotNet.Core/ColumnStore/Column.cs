@@ -2008,6 +2008,24 @@ namespace FlowtideDotNet.Core.ColumnStore
             return false;
         }
 
+        internal unsafe bool TryGetBinaryOffsetPointer(out nint offsetPtr)
+        {
+            if (_type == ArrowTypeId.String && _dataColumn is StringColumn sc)
+            {
+                sc.GetRawPointers_Unsafe(out _, out void* op);
+                offsetPtr = (nint)op;
+                return offsetPtr != 0;
+            }
+            if (_type == ArrowTypeId.Binary && _dataColumn is BinaryColumn bc)
+            {
+                bc.GetRawPointers_Unsafe(out _, out void* op);
+                offsetPtr = (nint)op;
+                return offsetPtr != 0;
+            }
+            offsetPtr = 0;
+            return false;
+        }
+
         internal bool TryGetUnionInfo([NotNullWhen(true)] out List<IDataColumn>? valueColumns, out int validityBytes)
         {
             if (_type == ArrowTypeId.Union && _dataColumn is UnionColumn uc)

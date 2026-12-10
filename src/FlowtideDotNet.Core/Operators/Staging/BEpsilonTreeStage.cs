@@ -23,6 +23,7 @@ using FlowtideDotNet.Storage.Tree;
 using FlowtideDotNet.Storage.Tree.Internal;
 using System.Buffers;
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
 
@@ -41,6 +42,44 @@ namespace FlowtideDotNet.Core.Operators
         private const int BufferStoreCount = 2;
         private const int ContinuousChunkChannelCapacity = 4;
         private const int MaxMergeRamPages = 32;
+        private static readonly SpillWorkerBudget s_globalSpillWorkerBudget = new(Math.Clamp(Environment.ProcessorCount, 2, 8));
+
+        internal sealed class SpillWorkerBudget
+        {
+            private readonly int _maxExtra;
+            private int _active;
+
+            public SpillWorkerBudget(int maxExtra) => _maxExtra = Math.Max(0, maxExtra);
+            public int MaxExtra => _maxExtra;
+            public int Active => Volatile.Read(ref _active);
+
+            public int TryAcquire(int desiredExtra)
+            {
+                while (desiredExtra > 0)
+                {
+                    int cur = Volatile.Read(ref _active);
+                    int avail = _maxExtra - cur;
+                    if (avail <= 0)
+                    {
+                        return 0;
+                    }
+                    int take = Math.Min(desiredExtra, avail);
+                    if (Interlocked.CompareExchange(ref _active, cur + take, cur) == cur)
+                    {
+                        return take;
+                    }
+                }
+                return 0;
+            }
+
+            public void Release(int count)
+            {
+                if (count > 0)
+                {
+                    Interlocked.Add(ref _active, -count);
+                }
+            }
+        }
 
         private readonly IStateManagerClient _client;
         private readonly IMemoryAllocator _allocator;
@@ -60,7 +99,25 @@ namespace FlowtideDotNet.Core.Operators
         private readonly BatchSorter _sorter;
         private readonly BEpsilonSiblingBuckets _buckets;
         private int _pass1Compactions;
+        private long _parallelSpillCount;
+        private int _lastSpillWorkCount;
+        private int _lastSpillWorkerCount;
+        private long _spillRollbackFreedPages;
+        private SpillWorkerBudget _spillWorkerBudget = s_globalSpillWorkerBudget;
         internal int Pass1CompactionCountForTests => Volatile.Read(ref _pass1Compactions);
+        internal long ParallelSpillCountForTests => Volatile.Read(ref _parallelSpillCount);
+        internal int LastSpillWorkCountForTests => Volatile.Read(ref _lastSpillWorkCount);
+        internal int LastSpillWorkerCountForTests => Volatile.Read(ref _lastSpillWorkerCount);
+        internal long SpillRollbackFreedPagesForTests => Volatile.Read(ref _spillRollbackFreedPages);
+        internal SpillWorkerBudget SpillWorkerBudgetForTests
+        {
+            get => _spillWorkerBudget;
+            set => _spillWorkerBudget = value;
+        }
+        internal Action<int>? OnSpillWorkItemForTests;
+        internal Action<int>? OnSpillWorkItemAfterWriteForTests;
+        internal Action? OnParallelSpillCancelForTests;
+        internal Action? OnSpillRollbackStartForTests;
 
         private IBPlusTreeKeyRouter<ColumnRowReference>? _keyRouter;
         private Func<EventBatchData, EventBatchData>? _projectRoutingBatch;
@@ -135,7 +192,7 @@ namespace FlowtideDotNet.Core.Operators
         public bool NeedsKeyRouting => _keyRouter != null && _liveRawBatches.Count > 0;
 
         /// <summary>
-        /// Holds state between the brief l1Lock routing phase and the lock-free disk spill phase.
+        /// Holds state between the l1Lock routing phase and the lock-free disk spill phase.
         /// Must always be passed to <see cref="SpillAndCommitPlanAsync"/> (or disposed via <see cref="DisposePlan"/>).
         /// </summary>
         internal struct RootFlushPlan
@@ -199,6 +256,7 @@ namespace FlowtideDotNet.Core.Operators
                     var entry = rawBatches[i];
                     if (entry.OutCount > 0)
                     {
+                        entry.CachedRowSizer ??= BEpsilonPageMerger.BatchRowSizer.Create(entry.Batch.EventBatchData, _columnCount);
                         rootSlices.Add(new BEpsilonMemSlice(entry, 0, entry.OutCount));
                         rootRows += entry.OutCount;
                         rootBytes += entry.EstimatedBytes;
@@ -223,8 +281,8 @@ namespace FlowtideDotNet.Core.Operators
         }
 
         /// <summary>
-        /// Synchronously routes a detached plan using only cached L1 internal nodes (zero storage I/O under l1Lock).
-        /// Returns false with <paramref name="missingPageId"/> when a cold internal node must be warmed outside l1Lock.
+        /// Synchronously routes a detached plan using only cached internal nodes (zero storage I/O).
+        /// Returns false with <paramref name="missingPageId"/> when a cold internal node is not in cache.
         /// </summary>
         public bool TryRoutePlanFromCache(ref RootFlushPlan plan, CancellationToken ct, out long missingPageId)
         {
@@ -376,7 +434,7 @@ namespace FlowtideDotNet.Core.Operators
         }
 
         /// <summary>
-        /// Routes a detached plan asynchronously level-by-level in one pass (used when no background drainer holds L1).
+        /// Routes a detached plan level-by-level in a single cache-first pass under exclusive L1 ownership, reading cold internal nodes asynchronously.
         /// </summary>
         public async ValueTask<RootFlushPlan> RoutePlanAsync(RootFlushPlan plan, CancellationToken ct)
         {
@@ -398,7 +456,10 @@ namespace FlowtideDotNet.Core.Operators
                 var newOrderedGroupIds = new List<long>(256);
                 var outSlices = new List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)>(rootSlices.Count * 8);
                 var orderedChildren = new List<long>(256);
-                var (rootId, routedDepth, rootChildCount) = await RouteMemSlicesSingleLevelAsync(-1, rootSlices, outSlices, orderedChildren);
+                if (!TryRouteMemSlicesSingleLevelFromCache(-1, rootSlices, outSlices, orderedChildren, out long rootId, out int routedDepth, out int rootChildCount, out _))
+                {
+                    (rootId, routedDepth, rootChildCount) = await RouteMemSlicesSingleLevelAsync(-1, rootSlices, outSlices, orderedChildren);
+                }
 
                 if (routedDepth <= 1 || outSlices.Count == 0)
                 {
@@ -448,11 +509,22 @@ namespace FlowtideDotNet.Core.Operators
                                 continue;
                             }
 
-                            var (resolvedId, _, childCount) = await RouteMemSlicesSingleLevelAsync(
+                            if (!TryRouteMemSlicesSingleLevelFromCache(
                                 nb.BucketId,
                                 nb.MemSlices,
                                 outSlices,
-                                orderedChildren);
+                                orderedChildren,
+                                out long resolvedId,
+                                out _,
+                                out int childCount,
+                                out _))
+                            {
+                                (resolvedId, _, childCount) = await RouteMemSlicesSingleLevelAsync(
+                                    nb.BucketId,
+                                    nb.MemSlices,
+                                    outSlices,
+                                    orderedChildren);
+                            }
                             if (childCount <= 0 || outSlices.Count == 0)
                             {
                                 var fallbackSlices = _buckets.DetachInternalSlicesToFallback(nb, out long fbBytes, out long fbRows);
@@ -1643,68 +1715,171 @@ namespace FlowtideDotNet.Core.Operators
             IMemoryAllocator allocator,
             CancellationToken ct)
         {
+            ct.ThrowIfCancellationRequested();
             var stores = await EnsureBufferStoresAsync(allocator);
             long tWrite = Stopwatch.GetTimestamp();
             long pagesWritten = 0;
             long totalCanceled = 0;
+            Volatile.Write(ref _lastSpillWorkCount, work.Count);
+
+            void SpillSingleItem(int i, CancellationToken itemCt)
+            {
+                itemCt.ThrowIfCancellationRequested();
+                OnSpillWorkItemForTests?.Invoke(i);
+                byte storeIdx = (byte)(i & 1);
+                var w = work[i];
+                int maxRowsPerPage = ComputeMaxRowsPerPage(w.MemBytes, w.MemRows);
+                var localPages = new List<BEpsilonBufferPageRef>(2);
+                Volatile.Write(ref writtenPages[i], localPages);
+                using var merger = new BEpsilonPageMerger(null, w.Slices, _columnCount, _keyCol0, _remainingCols, _keepZeroWeightTombstones, allocator);
+                long canceled;
+                long actualBytes;
+                int itemPages;
+                if (_keyBoundPrefixLength > 0)
+                {
+                    itemPages = merger.WriteSortedDiskPages(
+                        stores[storeIdx],
+                        storeIdx,
+                        maxRowsPerPage,
+                        _bufferPageTargetBytes,
+                        localPages,
+                        out canceled,
+                        out actualBytes,
+                        _keyBoundPrefixLength,
+                        out var minKey,
+                        out var maxKey,
+                        itemCt);
+                    minKeysPerWork![i] = minKey;
+                    maxKeysPerWork![i] = maxKey;
+                }
+                else
+                {
+                    itemPages = merger.WriteSortedDiskPages(
+                        stores[storeIdx],
+                        storeIdx,
+                        maxRowsPerPage,
+                        _bufferPageTargetBytes,
+                        localPages,
+                        out canceled,
+                        out actualBytes,
+                        itemCt);
+                }
+                OnSpillWorkItemAfterWriteForTests?.Invoke(i);
+                canceledPerWork[i] = canceled;
+                actualBytesPerWork[i] = actualBytes;
+                Interlocked.Add(ref pagesWritten, itemPages);
+                Interlocked.Add(ref totalCanceled, canceled);
+            }
 
             try
             {
-                for (int i = 0; i < work.Count; i++)
+                ct.ThrowIfCancellationRequested();
+                int maxDesired = work.Count >= 4
+                    ? Math.Min(work.Count, Math.Clamp(Environment.ProcessorCount, 1, 8))
+                    : 1;
+                int schedMax = _scheduler.MaximumConcurrencyLevel;
+                if (schedMax > 0 && schedMax < maxDesired)
                 {
-                    ct.ThrowIfCancellationRequested();
-                    byte storeIdx = (byte)(i & 1);
-                    var w = work[i];
-                    int maxRowsPerPage = ComputeMaxRowsPerPage(w.MemBytes, w.MemRows);
-                    var localPages = new List<BEpsilonBufferPageRef>(2);
-                    writtenPages[i] = localPages;
-                    using var merger = new BEpsilonPageMerger(null, w.Slices, _columnCount, _keyCol0, _remainingCols, _keepZeroWeightTombstones, allocator);
-                    long canceled;
-                    long actualBytes;
-                    if (_keyBoundPrefixLength > 0)
+                    maxDesired = schedMax;
+                }
+                var budget = _spillWorkerBudget;
+                int extraAcquired = maxDesired > 1 ? budget.TryAcquire(maxDesired - 1) : 0;
+                int workerCount = 1 + extraAcquired;
+                Volatile.Write(ref _lastSpillWorkerCount, workerCount);
+                try
+                {
+                    if (workerCount <= 1)
                     {
-                        pagesWritten += merger.WriteSortedDiskPages(
-                            stores[storeIdx],
-                            storeIdx,
-                            maxRowsPerPage,
-                            _bufferPageTargetBytes,
-                            localPages,
-                            out canceled,
-                            out actualBytes,
-                            _keyBoundPrefixLength,
-                            out var minKey,
-                            out var maxKey,
-                            ct);
-                        minKeysPerWork![i] = minKey;
-                        maxKeysPerWork![i] = maxKey;
+                        for (int i = 0; i < work.Count; i++)
+                        {
+                            SpillSingleItem(i, ct);
+                        }
                     }
                     else
                     {
-                        pagesWritten += merger.WriteSortedDiskPages(
-                            stores[storeIdx],
-                            storeIdx,
-                            maxRowsPerPage,
-                            _bufferPageTargetBytes,
-                            localPages,
-                            out canceled,
-                            out actualBytes,
-                            ct);
+                        Interlocked.Increment(ref _parallelSpillCount);
+                        using var spillCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        Exception? firstNonCancelFault = null;
+                        int nextIdx = -1;
+                        var workers = new List<Task>(workerCount);
+                        try
+                        {
+                            for (int wIdx = 0; wIdx < workerCount; wIdx++)
+                            {
+                                workers.Add(Task.Factory.StartNew(() =>
+                                {
+                                    try
+                                    {
+                                        while (!spillCts.IsCancellationRequested)
+                                        {
+                                            int idx = Interlocked.Increment(ref nextIdx);
+                                            if (idx >= work.Count)
+                                            {
+                                                break;
+                                            }
+                                            SpillSingleItem(idx, spillCts.Token);
+                                        }
+                                    }
+                                    catch (OperationCanceledException) when (spillCts.IsCancellationRequested && !ct.IsCancellationRequested)
+                                    {
+                                        // Sibling canceled after another worker faulted; let the real fault win.
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        if (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                                        {
+                                            Interlocked.CompareExchange(ref firstNonCancelFault, ex, null);
+                                        }
+                                        try { spillCts.Cancel(); } catch (ObjectDisposedException) { }
+                                        try { OnParallelSpillCancelForTests?.Invoke(); } catch { }
+                                        throw;
+                                    }
+                                }, CancellationToken.None, TaskCreationOptions.None, _scheduler));
+                            }
+                        }
+                        catch
+                        {
+                            try { spillCts.Cancel(); } catch (ObjectDisposedException) { }
+                            try { OnParallelSpillCancelForTests?.Invoke(); } catch { }
+                            if (workers.Count > 0)
+                            {
+                                try { await Task.WhenAll(workers); } catch { }
+                            }
+                            throw;
+                        }
+                        try
+                        {
+                            await Task.WhenAll(workers);
+                        }
+                        catch
+                        {
+                            var nonCancel = Volatile.Read(ref firstNonCancelFault);
+                            if (nonCancel != null)
+                            {
+                                ExceptionDispatchInfo.Throw(nonCancel);
+                            }
+                            throw;
+                        }
+                        ct.ThrowIfCancellationRequested();
                     }
-                    canceledPerWork[i] = canceled;
-                    actualBytesPerWork[i] = actualBytes;
-                    totalCanceled += canceled;
+                }
+                finally
+                {
+                    budget.Release(extraAcquired);
                 }
             }
             catch
             {
+                try { OnSpillRollbackStartForTests?.Invoke(); } catch { }
                 for (int i = 0; i < writtenPages.Length; i++)
                 {
-                    var list = writtenPages[i];
+                    var list = Volatile.Read(ref writtenPages[i]);
                     if (list != null)
                     {
                         for (int p = 0; p < list.Count; p++)
                         {
                             stores[list[p].StoreIdx].Staging.FreeBufferPageDirect(list[p].PageId);
+                            Interlocked.Increment(ref _spillRollbackFreedPages);
                         }
                         list.Clear();
                     }
