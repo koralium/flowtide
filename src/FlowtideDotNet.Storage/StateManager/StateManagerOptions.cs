@@ -75,6 +75,12 @@ namespace FlowtideDotNet.Storage.StateManager
         /// </summary>
         public TimeSpan RecoveryCommitWaitTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
+        /// <summary>
+        /// Lists the trees so their pages can be counted.
+        /// Not set by default: no list is kept.
+        /// </summary>
+        public Tree.Diagnostics.TreeDiagnosticsRecorder? TreeDiagnostics { get; set; }
+
         public int DefaultBPlusTreePageSize { get; set; } = 1024;
 
         public int DefaultBPlusTreePageSizeBytes { get; set; } = 32 * 1024;
