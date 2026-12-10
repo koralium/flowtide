@@ -37,7 +37,7 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             public int DepthWhenEmpty = -1;
             public int DeepestAfterEmpty;
             public int LargestInternalPageKeys;
-            public HashSet<string> SizeViolations = new HashSet<string>();
+            public readonly HashSet<string> SizeViolations = new HashSet<string>();
 
             public void See<K, V>(TreeCheckReport<K, V> report, bool afterEmpty)
             {

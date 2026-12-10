@@ -51,8 +51,8 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
         {
             public required BPlusTree<K, V, TKeyContainer, TValueContainer> Tree;
             public required TreeCheckReport<K, V> Report;
-            public List<(long Id, long Next, long Previous, int Depth)> Leaves = new List<(long, long, long, int)>();
-            public HashSet<long> Seen = new HashSet<long>();
+            public readonly List<(long Id, long Next, long Previous, int Depth)> Leaves = new List<(long, long, long, int)>();
+            public readonly HashSet<long> Seen = new HashSet<long>();
 
             private int Compare(K x, K y) => Tree.m_keyComparer.CompareTo(x, y);
 
@@ -170,18 +170,21 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             // A full internal page fits, or holds at most 16 separators
             private void Size(InternalNode<K, V, TKeyContainer> inner)
             {
+                // A tree is made with both set
+                int pageSize = Tree.m_options.PageSizeBytes ?? int.MaxValue;
+                int bucketSize = Tree.m_options.BucketSize ?? int.MaxValue;
                 if (Tree.m_options.UseByteBasedPageSizes)
                 {
                     int bytes = inner.GetByteSize();
-                    if (bytes > Tree.m_options.PageSizeBytes!.Value && inner.keys.Count > 16)
+                    if (bytes > pageSize && inner.keys.Count > 16)
                     {
-                        Report.SizeViolations.Add($"internal page {inner.Id}: {bytes} bytes in {inner.keys.Count} separators, page size {Tree.m_options.PageSizeBytes.Value}");
+                        Report.SizeViolations.Add($"internal page {inner.Id}: {bytes} bytes in {inner.keys.Count} separators, page size {pageSize}");
                     }
                 }
                 // Such a tree splits a page that reaches its bucket size
-                else if (inner.keys.Count >= Tree.m_options.BucketSize!.Value)
+                else if (inner.keys.Count >= bucketSize)
                 {
-                    Report.SizeViolations.Add($"internal page {inner.Id}: {inner.keys.Count} separators, bucket size {Tree.m_options.BucketSize.Value}");
+                    Report.SizeViolations.Add($"internal page {inner.Id}: {inner.keys.Count} separators, bucket size {bucketSize}");
                 }
             }
         }
