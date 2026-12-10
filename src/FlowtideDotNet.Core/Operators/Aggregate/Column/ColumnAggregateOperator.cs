@@ -57,6 +57,7 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Column
 #if DEBUG_WRITE
         private StreamWriter? allInput;
         private StreamWriter? outputWriter;
+        private bool _debugFileOpened;
 #endif
 
         public ColumnAggregateOperator(AggregateRelation aggregateRelation, FunctionsRegister functionsRegister, ExecutionDataflowBlockOptions executionDataflowBlockOptions) : base(executionDataflowBlockOptions)
@@ -616,6 +617,17 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Column
             yield break;
         }
 
+#if DEBUG_WRITE
+        public override async ValueTask DisposeAsync()
+        {
+            await base.DisposeAsync();
+            allInput?.Dispose();
+            allInput = null;
+            outputWriter?.Dispose();
+            outputWriter = null;
+        }
+#endif
+
         protected override async Task InitializeOrRestore(IStateManagerClient stateManagerClient)
         {
 #if DEBUG_WRITE
@@ -625,8 +637,15 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Column
             }
             if (allInput == null)
             {
-                allInput = File.CreateText($"debugwrite/{StreamName}_{Name}.all.txt");
-                outputWriter = File.CreateText($"debugwrite/{StreamName}_{Name}.output.txt");
+                // Closed on dispose, a recovering stream appends
+                allInput = new StreamWriter($"debugwrite/{StreamName}_{Name}.all.txt", append: _debugFileOpened);
+                outputWriter = new StreamWriter($"debugwrite/{StreamName}_{Name}.output.txt", append: _debugFileOpened);
+                if (_debugFileOpened)
+                {
+                    allInput.WriteLine("Restart");
+                    allInput.Flush();
+                }
+                _debugFileOpened = true;
             }
             else
             {

@@ -48,6 +48,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
         private StreamWriter? leftInput;
         private StreamWriter? rightInput;
         private StreamWriter? outputWriter;
+        private bool _debugFileOpened;
 #endif
 
         public MergeJoinOperatorBase(MergeJoinRelation mergeJoinRelation, FunctionsRegister functionsRegister, ExecutionDataflowBlockOptions executionDataflowBlockOptions) : base(2, executionDataflowBlockOptions)
@@ -364,6 +365,21 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             throw new NotSupportedException("Unknown targetId");
         }
 
+#if DEBUG_WRITE
+        public override async ValueTask DisposeAsync()
+        {
+            await base.DisposeAsync();
+            allInput?.Dispose();
+            allInput = null;
+            leftInput?.Dispose();
+            leftInput = null;
+            rightInput?.Dispose();
+            rightInput = null;
+            outputWriter?.Dispose();
+            outputWriter = null;
+        }
+#endif
+
         protected override async Task InitializeOrRestore(IStateManagerClient stateManagerClient)
         {
 #if DEBUG_WRITE
@@ -373,10 +389,16 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             }
             else
             {
-                allInput = File.CreateText($"{StreamName}-{Name}.all.txt");
-                leftInput = File.CreateText($"{StreamName}-{Name}.left.txt");
-                rightInput = File.CreateText($"{StreamName}-{Name}.right.txt");
-                outputWriter = File.CreateText($"{StreamName}-{Name}.output.txt");
+                // Closed on dispose, a recovering stream appends
+                allInput = new StreamWriter($"{StreamName}-{Name}.all.txt", append: _debugFileOpened);
+                leftInput = new StreamWriter($"{StreamName}-{Name}.left.txt", append: _debugFileOpened);
+                rightInput = new StreamWriter($"{StreamName}-{Name}.right.txt", append: _debugFileOpened);
+                outputWriter = new StreamWriter($"{StreamName}-{Name}.output.txt", append: _debugFileOpened);
+                if (_debugFileOpened)
+                {
+                    allInput.WriteLine("Restart");
+                }
+                _debugFileOpened = true;
             }
 #endif
             Logger.InitializingMergeJoinOperator(StreamName, Name);

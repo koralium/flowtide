@@ -53,6 +53,7 @@ namespace FlowtideDotNet.Core.Operators.Join.NestedLoopJoin
         // Debug data
         private StreamWriter? allInput;
         private StreamWriter? outputWriter;
+        private bool _debugFileOpened;
 #endif
 
 
@@ -661,6 +662,17 @@ namespace FlowtideDotNet.Core.Operators.Join.NestedLoopJoin
             }
         }
 
+#if DEBUG_WRITE
+        public override async ValueTask DisposeAsync()
+        {
+            await base.DisposeAsync();
+            allInput?.Dispose();
+            allInput = null;
+            outputWriter?.Dispose();
+            outputWriter = null;
+        }
+#endif
+
         protected override async Task InitializeOrRestore(IStateManagerClient stateManagerClient)
         {
             Logger.BlockNestedLoopInUse(StreamName, Name);
@@ -676,8 +688,14 @@ namespace FlowtideDotNet.Core.Operators.Join.NestedLoopJoin
             }
             else
             {
-                allInput = File.CreateText($"debugwrite/{StreamName}-{Name}.all.txt");
-                outputWriter = File.CreateText($"debugwrite/{StreamName}-{Name}.output.txt");
+                // Closed on dispose, a recovering stream appends
+                allInput = new StreamWriter($"debugwrite/{StreamName}-{Name}.all.txt", append: _debugFileOpened);
+                outputWriter = new StreamWriter($"debugwrite/{StreamName}-{Name}.output.txt", append: _debugFileOpened);
+                if (_debugFileOpened)
+                {
+                    allInput.WriteLine("Restart");
+                }
+                _debugFileOpened = true;
             }
 #endif
 

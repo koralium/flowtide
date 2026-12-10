@@ -31,6 +31,7 @@ namespace FlowtideDotNet.Core.Operators.Project
     {
 #if DEBUG_WRITE
         private StreamWriter? allInput;
+        private bool _debugFileOpened;
 #endif
         private readonly ProjectRelation projectRelation;
         private readonly Func<RowEvent, FlxValue>[] _expressions;
@@ -129,6 +130,15 @@ namespace FlowtideDotNet.Core.Operators.Project
             return EmptyAsyncEnumerable<StreamEventBatch>.Instance;
         }
 
+#if DEBUG_WRITE
+        public override async ValueTask DisposeAsync()
+        {
+            await base.DisposeAsync();
+            allInput?.Dispose();
+            allInput = null;
+        }
+#endif
+
         protected override Task InitializeOrRestore(IStateManagerClient stateManagerClient)
         {
 #if DEBUG_WRITE
@@ -138,7 +148,14 @@ namespace FlowtideDotNet.Core.Operators.Project
             }
             if(allInput == null)
             {
-                allInput = File.CreateText($"debugwrite/{StreamName}_{Name}.all.txt");
+                // Closed on dispose, a recovering stream appends
+                allInput = new StreamWriter($"debugwrite/{StreamName}_{Name}.all.txt", append: _debugFileOpened);
+                if (_debugFileOpened)
+                {
+                    allInput.WriteLine("Restart");
+                    allInput.Flush();
+                }
+                _debugFileOpened = true;
             }
             else
             {

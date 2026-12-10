@@ -41,6 +41,7 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
 #if DEBUG_WRITE
         // Debug data
         private TextWriter? allInput;
+        private bool _debugFileOpened;
 #endif
 
         private int _deleteFailCount;
@@ -75,6 +76,15 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
         }
 
         public override string DisplayName => "Mock Data Sink";
+
+#if DEBUG_WRITE
+        public override async ValueTask DisposeAsync()
+        {
+            await base.DisposeAsync();
+            allInput?.Dispose();
+            allInput = null;
+        }
+#endif
 
         public override Task CheckpointDone(long checkpointVersion)
         {
@@ -117,7 +127,13 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
             }
             else
             {
-                allInput = TextWriter.Synchronized(File.CreateText($"debugwrite/{StreamName}-{Name}.sink.txt"));
+                // Closed on dispose, a recovering stream appends
+                allInput = TextWriter.Synchronized(new StreamWriter($"debugwrite/{StreamName}-{Name}.sink.txt", append: _debugFileOpened));
+                if (_debugFileOpened)
+                {
+                    allInput.WriteLine("Restart");
+                }
+                _debugFileOpened = true;
             }
 #endif
             _tree = await stateManagerClient.GetOrCreateTree("sink", new BPlusTreeOptions<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>()
