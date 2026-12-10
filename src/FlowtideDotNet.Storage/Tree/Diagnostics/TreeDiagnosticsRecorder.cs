@@ -53,9 +53,40 @@ namespace FlowtideDotNet.Storage.Tree.Diagnostics
         // A tree made again under its name replaces the earlier one
         internal void Register(string name, ITreeCensusSource source, bool ephemeral)
         {
+            // A listed tree counts where its fetches are answered
+            (source as ITreeFetchSource)?.EnableFetchCounters();
             lock (_lock)
             {
                 _trees[name] = (source, ephemeral);
+            }
+        }
+
+        /// <summary>
+        /// Page fetches of every known tree since listed or reset.
+        /// Counted while the trees run, read at any time.
+        /// A census taken in between adds its own fetches.
+        /// </summary>
+        public IReadOnlyList<TreeFetches> GetFetches()
+        {
+            lock (_lock)
+            {
+                return _trees.OrderBy(x => x.Key, StringComparer.Ordinal)
+                    .Where(x => x.Value.source is ITreeFetchSource)
+                    .Select(x => ((ITreeFetchSource)x.Value.source).GetFetches(x.Key)).ToList();
+            }
+        }
+
+        /// <summary>
+        /// Starts the fetch counts of every known tree at zero.
+        /// </summary>
+        public void ResetFetches()
+        {
+            lock (_lock)
+            {
+                foreach (var tree in _trees.Values)
+                {
+                    (tree.source as ITreeFetchSource)?.ResetFetches();
+                }
             }
         }
 

@@ -347,6 +347,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                     Volatile.Write(ref _lookupTable[modLookup], cached);
                 }
                 value = (V)cached.Value;
+                RecordFetch(Tree.Diagnostics.PageFetchCounters.SharedCacheHit, value);
                 return true;
             }
             value = default;
@@ -354,6 +355,27 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         }
 
         internal long LookupTableHitsForTests => Volatile.Read(ref m_lookupTableHits);
+
+        public long DirectHits => Volatile.Read(ref m_lookupTableHits);
+
+        // Null unless a diagnostics recorder lists this tree
+        private Tree.Diagnostics.PageFetchCounters? m_fetchCounters;
+        private Func<V, int>? m_fetchKind;
+
+        public void SetFetchCounters(Tree.Diagnostics.PageFetchCounters counters, Func<V, int> kindOf)
+        {
+            m_fetchKind = kindOf;
+            Volatile.Write(ref m_fetchCounters, counters);
+        }
+
+        private void RecordFetch(int outcome, V value)
+        {
+            var counters = Volatile.Read(ref m_fetchCounters);
+            if (counters != null)
+            {
+                counters.Record(m_fetchKind!(value), outcome);
+            }
+        }
 
         internal List<long> ModifiedKeysForTests
         {
@@ -889,6 +911,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 else
                 {
                     var bytes = await m_fileCache.Read(key);
+                    Volatile.Read(ref m_fetchCounters)?.RecordCheckpointCopyRead();
                     await SessionWrite(key, new SerializableObject(bytes));
 
                     if (!useReadCache)
@@ -1113,7 +1136,9 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                             if (stateManager.TryGetCacheValueFromCache(key, out var cacheVal))
                             {
                                 Volatile.Write(ref _lookupTable[key % LookupTableSize], cacheVal);
-                                results[i] = (V)cacheVal.Value;
+                                var shared = (V)cacheVal.Value;
+                                results[i] = shared;
+                                RecordFetch(Tree.Diagnostics.PageFetchCounters.SharedCacheHit, shared);
                                 continue;
                             }
                             Interlocked.Increment(ref cacheMisses);
@@ -1212,6 +1237,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                                         throw;
                                     }
                                     results[slot] = value;
+                                    RecordFetch(Tree.Diagnostics.PageFetchCounters.SpillRead, value);
                                     if (m_temporaryReadMsHistogram != null)
                                     {
                                         m_temporaryReadMsHistogram.Record((float)sw.GetElapsedTime().TotalMilliseconds, tagList);
@@ -1235,6 +1261,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                                     throw new InvalidOperationException("Could not rent value for duplicate prefetch slot.");
                                 }
                                 results[dupSlot] = val;
+                                RecordFetch(Tree.Diagnostics.PageFetchCounters.SharedCacheHit, val);
                             }
                         }
                     }
@@ -1260,6 +1287,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                                     throw new InvalidOperationException("Could not rent value for duplicate persistent prefetch slot.");
                                 }
                                 results[dupSlot] = val;
+                                RecordFetch(Tree.Diagnostics.PageFetchCounters.SharedCacheHit, val);
                             }
                         }
                     }
@@ -1372,7 +1400,9 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             if (stateManager.TryGetCacheValueFromCache(key, out var cacheVal))
             {
                 Volatile.Write(ref _lookupTable[modLookup], cacheVal);
-                return ValueTask.FromResult<V?>((V)cacheVal.Value);
+                var shared = (V)cacheVal.Value;
+                RecordFetch(Tree.Diagnostics.PageFetchCounters.SharedCacheHit, shared);
+                return ValueTask.FromResult<V?>(shared);
             }
             Interlocked.Increment(ref cacheMisses);
             // Read from temporary file storage
@@ -1427,6 +1457,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             {
                 m_temporaryReadMsHistogram.Record((float)sw.GetElapsedTime().TotalMilliseconds, tagList);
             }
+            RecordFetch(Tree.Diagnostics.PageFetchCounters.SpillRead, value);
 
             return value;
         }
@@ -1467,6 +1498,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             {
                 m_persistenceReadMsHistogram.Record((float)sw.GetElapsedTime().TotalMilliseconds, tagList);
             }
+            RecordFetch(Tree.Diagnostics.PageFetchCounters.PersistentRead, value);
             return value;
         }
 

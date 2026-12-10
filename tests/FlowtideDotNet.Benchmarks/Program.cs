@@ -42,6 +42,12 @@ using FlowtideDotNet.Benchmarks.Stream;
 //await bPlusTreeBulkInsertBenchmark.BulkInsert_Batched();
 
 //Console.WriteLine("hello");
+if (args.FirstOrDefault() == "--separator-proxy")
+{
+    Environment.ExitCode = await FlowtideDotNet.Benchmarks.SeparatorStudy.KeyOnlyProxyBench.Run(args);
+    return;
+}
+
 if (args.FirstOrDefault() == "--checkpoint-finality")
 {
     await CheckpointFinalityProbe.Run(args);

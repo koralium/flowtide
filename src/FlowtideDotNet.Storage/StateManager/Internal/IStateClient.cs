@@ -33,6 +33,12 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
 
         long CacheMisses { get; }
 
+        // Fetches answered by the client's own table
+        long DirectHits => 0;
+
+        // Counts fetches by page kind, for diagnostics only
+        void SetFetchCounters(Tree.Diagnostics.PageFetchCounters counters, Func<V, int> kindOf) { }
+
         /// <summary>
         /// How many pages the caller may hold rented at once. A held page is never evicted, so
         /// the cache caps this at what it can spare.
