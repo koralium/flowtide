@@ -91,7 +91,10 @@ public partial class LateMaterializationCostTests
         var place = Assert.Single(report.Proposed);
         Assert.Equal("lookup", Assert.IsType<ReadRelation>(place.Target).NamedTable.DotSeperated);
         Assert.Equal([1, 2, 3], Assert.Single(report.NarrowAt));
-        Assert.Equal(["lookup"], report.Without);
+        // The source hosts it and keeps its row store
+        Assert.Empty(report.Without);
+        Assert.Equal([true], report.HostedAt);
+        Assert.Equal([1, 2, 3], Assert.Single(report.ContentStores()).Value);
         Assert.Single(report.GroupKeys);
         var own = Assert.Single(report.MidPlan, x => x.Admitted);
         Assert.Equal(3, own.Columns);

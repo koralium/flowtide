@@ -135,7 +135,10 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
                 // A store on d's rows holds the four grouped texts
                 var own = Assert.Single(report.MidPlan, x => x.Admitted);
                 Assert.Equal(4, own.Columns);
-                Assert.Equal(["d"], report.Without);
+                // d's source hosts the store, no operator of its own is added
+                Assert.Empty(report.Without);
+                Assert.Equal([true], report.HostedAt);
+                Assert.Equal(0, Count(pair.Hosted, "Store data columns"));
                 Assert.Single(report.GroupKeys);
                 // No operator fetches: the aggregate and the union pass it on
                 Assert.Equal(0, Count(pair.Hosted, "Fetch required columns"));

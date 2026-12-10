@@ -432,6 +432,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         private int _loopDepth;
         // Places that hold only some of their columns
         private HashSet<Relation>? _narrowed;
+        // Sources that host a content store, with the positions it holds
+        private Dictionary<Relation, List<int>>? _contentStores;
+        // Reads that host their content store, the place above builds none
+        private readonly HashSet<Relation> _hostedReads = new HashSet<Relation>(ReferenceEqualityComparer.Instance);
         private bool _underNormalization;
         private int _stores;
         // Column count of each own store, by name
@@ -501,7 +505,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         }
 
         // Rewrites the plan in place, returns the number of stores placed
-        public static int Run(Plan plan, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, Dictionary<Relation, List<int>>? selection = null, Dictionary<Relation, List<int>>? own = null, Dictionary<Relation, List<int>>? unions = null, Dictionary<Relation, List<int>>? groupKeys = null, HashSet<Relation>? narrowed = null)
+        public static int Run(Plan plan, IConnectorManager? connectorManager, IFunctionsRegister functions, int parallelism, Dictionary<Relation, List<int>>? selection = null, Dictionary<Relation, List<int>>? own = null, Dictionary<Relation, List<int>>? unions = null, Dictionary<Relation, List<int>>? groupKeys = null, HashSet<Relation>? narrowed = null, Dictionary<Relation, List<int>>? contentStores = null)
         {
             if (RowStoreHostCollector.UsesRowStores(plan.Relations))
             {
@@ -518,7 +522,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 // Rewritten in place, a shared relation would be rewritten twice
                 return 0;
             }
-            var pass = new LateMaterializationPass(plan.Relations, connectorManager, functions, parallelism, scan, selection, own, unions, groupKeys) { _narrowed = narrowed };
+            var pass = new LateMaterializationPass(plan.Relations, connectorManager, functions, parallelism, scan, selection, own, unions, groupKeys) { _narrowed = narrowed, _contentStores = contentStores };
             var nullScan = new UnionNullScan(plan.Relations, pass._unionNulls);
             for (int i = 0; i < plan.Relations.Count; i++)
             {
@@ -596,8 +600,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             {
                 return Fetch(result, null);
             }
+            // Not hosted after all: built over the source's row store
+            bool unhosted = _contentStores != null && relation is StoreDataColumnsRelation { RowStore: null } over && _contentStores.ContainsKey(over.Input) && !_hostedReads.Contains(over.Input);
             // An exchange stays the relation its readers point at
-            if (_own != null && CanStandAlone(relation) && result is not ReadRelation { RowStore: not null } && result is not NormalizationRelation { RowStore: not null } && _own.TryGetValue(relation, out var positions))
+            if (_own != null && !(relation is StoreDataColumnsRelation { RowStore: null } placed && _hostedReads.Contains(placed.Input)) && CanStandAlone(relation) && (unhosted || result is not ReadRelation { RowStore: not null }) && result is not NormalizationRelation { RowStore: not null } && _own.TryGetValue(relation, out var positions))
             {
                 // Admitted for a store of its own, placed right after it.
                 // A place by hand also takes in the references passing it.
@@ -794,8 +800,82 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 }
                 keys.Add(column);
             }
+            if (_contentStores != null && _contentStores.TryGetValue(readRelation, out var content) && HostBoth(readRelation, keys, content))
+            {
+                return readRelation;
+            }
             readRelation.RowStore = Host(readRelation, readRelation.BaseSchema.Names.Count, keys, readRelation.NamedTable.DotSeperated);
             return readRelation;
+        }
+
+        // Both stores on one read, false if it cannot
+        private bool HostBoth(ReadRelation read, List<int> keys, List<int> content)
+        {
+            if (OwnStoresOnlyForTests)
+            {
+                return false;
+            }
+            int length = read.OutputLengthWithoutRowStore;
+            int Column(int position) => read.EmitSet ? read.Emit[position] : position;
+            var contentColumns = new List<int>();
+            foreach (var position in content)
+            {
+                // What the source refuses at start is not asked of it
+                if (position < 0 || position >= length || keys.Contains(Column(position)) || contentColumns.Contains(Column(position)))
+                {
+                    return false;
+                }
+                contentColumns.Add(Column(position));
+            }
+            List<int>? admitted = null;
+            bool rowStore = _selection == null || _selection.TryGetValue(read, out admitted);
+            var stored = new List<int>();
+            for (int i = 0; i < length; i++)
+            {
+                if (content.Contains(i))
+                {
+                    continue;
+                }
+                if (contentColumns.Contains(Column(i)))
+                {
+                    // A column is stored or sent, not both
+                    return false;
+                }
+                if (rowStore && !keys.Contains(Column(i)) && (admitted == null || admitted.Contains(i)))
+                {
+                    stored.Add(i);
+                }
+            }
+            if (content.Count == 0)
+            {
+                return false;
+            }
+            string table = read.NamedTable.DotSeperated;
+            var contentName = $"lm{_stores}_{table}_content";
+            _stores++;
+            string? name = null;
+            if (stored.Count > 0)
+            {
+                name = $"lm{_stores}_{table}";
+                _stores++;
+            }
+            int keptCount = length - content.Count - stored.Count;
+            var slots = new Slot[length];
+            int kept = 0;
+            for (int i = 0; i < length; i++)
+            {
+                int inContent = content.IndexOf(i);
+                int inStored = stored.IndexOf(i);
+                // The content reference stands before the row store's
+                slots[i] = inContent >= 0 ? new Slot(keptCount, contentName, inContent) : inStored >= 0 ? new Slot(keptCount + 1, name!, inStored) : new Slot(kept++);
+            }
+            Register(read, slots, keptCount + 1 + (name != null ? 1 : 0));
+            // Equal values, one reference: an aggregate may group on it
+            _ownStoreColumns[contentName] = content.Count;
+            _hostedReads.Add(read);
+            read.ContentStore = new RowStoreDefinition() { Name = contentName, StoredColumns = content.ToList() };
+            read.RowStore = name != null ? new RowStoreDefinition() { Name = name, StoredColumns = stored } : null;
+            return true;
         }
 
         public override Relation VisitNormalizationRelation(NormalizationRelation normalizationRelation, object state)

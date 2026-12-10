@@ -310,11 +310,13 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
             return Write(new SetRelation() { Operation = SetOperation.UnionAll, Inputs = [rows, keyed] }, 5);
         }
 
-        private static DifferentialTable[] WideTables()
+        private static DifferentialTable[] WideTables() => WideTables(true);
+
+        private static DifferentialTable[] WideTables(bool holdsStores)
         {
             var f = new DifferentialTable("f", 3);
             f.Load(Enumerable.Range(1, 200).Select(x => new object?[] { 1000L + x, (long)(x % 5), (long)x }).ToArray());
-            var d = new DifferentialTable("d2", 5);
+            var d = new DifferentialTable("d2", 5) { HoldsStores = holdsStores };
             d.Load(Enumerable.Range(0, 5).Select(x => new object?[] { (long)x, "c0" + x, "c1" + x, "c2" + x, new string('w', 200) + x }).ToArray());
             return [f, d];
         }
@@ -335,6 +337,68 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
             Assert.False(graph.Edges.Any(edge =>
                 graph.Nodes[edge.Source].DisplayName == "Fetch required columns" &&
                 graph.Nodes[edge.Target].DisplayName == "Aggregation"), report.ToString() + " | " + names);
+            // The source hosts both: the texts by value, w by key
+            Assert.Equal([true], report.HostedAt);
+            Assert.Empty(report.Without);
+            Assert.True(Assert.Single(report.Hosts, x => x.Table == "d2").Admitted, report.ToString());
+            Assert.DoesNotContain(graph.Nodes.Values, x => x.DisplayName == "Store data columns");
+
+            // w changes alone, a text changes alone, a row goes
+            pair.Change(tables =>
+            {
+                tables["d2"].Upsert(new object?[] { 1L, "c01", "c11", "c21", new string('v', 200) });
+                tables["d2"].Upsert(new object?[] { 2L, "c0x", "c12", "c22", new string('w', 200) + 2 });
+                tables["d2"].Delete(4);
+                // A row of null texts has the null reference
+                tables["d2"].Upsert(new object?[] { 0L, null, null, null, "x" });
+            });
+            await pair.SettleBoth();
+            Assert.Equal(pair.Plain.Result(), pair.Hosted.Result());
+            await pair.RestartAsync();
+            pair.Change(tables =>
+            {
+                // Two rows now share their texts and differ in w
+                tables["d2"].Upsert(new object?[] { 3L, "c01", "c11", "c21", new string('u', 200) });
+                // Null texts get values, another row loses its
+                tables["d2"].Upsert(new object?[] { 0L, "c00", null, "c20", "x" });
+                tables["d2"].Upsert(new object?[] { 2L, null, null, null, "y" });
+                tables["f"].Upsert(new object?[] { 5000L, 3L, 7L });
+            });
+            await pair.SettleBoth();
+            Assert.Equal(pair.Plain.Result(), pair.Hosted.Result());
+        }
+
+        [Fact]
+        public async Task ASourceThatHoldsNoStoresGetsTheStreamsOwnStore()
+        {
+            var builders = new List<FlowtideBuilder>();
+            await using var pair = DifferentialPair.Planned(RowsWithWideAndSums, () => WideTables(false), configure: builders.Add, destination: () => new DifferentialDestination(), mode: LateMaterializationMode.Auto);
+            await pair.StartAsync();
+            await pair.SettleBoth();
+            Assert.Equal(pair.Plain.Result(), pair.Hosted.Result());
+            var report = builders.Select(x => x.LateMaterializationReport).FirstOrDefault(x => x != null);
+            Assert.True(report != null && report.GroupKeys.Count == 1, report?.ToString());
+            Assert.Equal([false], report.HostedAt);
+            var graph = pair.Hosted.Stream.GetDiagnosticsGraph();
+            Assert.Contains(graph.Nodes.Values, x => x.DisplayName == "Store data columns");
+
+            pair.Change(tables =>
+            {
+                tables["d2"].Upsert(new object?[] { 2L, "c0x", "c12", "c22", new string('w', 200) + 2 });
+                tables["d2"].Upsert(new object?[] { 0L, null, null, null, "x" });
+                tables["d2"].Delete(4);
+            });
+            await pair.SettleBoth();
+            Assert.Equal(pair.Plain.Result(), pair.Hosted.Result());
+            await pair.RestartAsync();
+            pair.Change(tables =>
+            {
+                tables["d2"].Upsert(new object?[] { 3L, "c01", "c11", "c21", "z" });
+                tables["d2"].Upsert(new object?[] { 0L, "c00", null, "c20", "x" });
+                tables["f"].Upsert(new object?[] { 5000L, 3L, 7L });
+            });
+            await pair.SettleBoth();
+            Assert.Equal(pair.Plain.Result(), pair.Hosted.Result());
         }
     }
 }

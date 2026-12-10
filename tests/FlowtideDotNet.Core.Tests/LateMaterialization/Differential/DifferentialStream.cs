@@ -58,6 +58,12 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
         // Checkpoint fallback tests can withhold delta watermarks
         public bool SuppressDeltaWatermarks { get; set; }
 
+        // Rows are only added, keyed all the same
+        public bool AppendOnly { get; init; }
+
+        // False: the source says it cannot hold stores
+        public bool HoldsStores { get; init; } = true;
+
         public List<object?[]> Rows { get; } = new List<object?[]>();
 
         public ConcurrentQueue<(object?[] row, int weight)[]> Deltas { get; } = new ConcurrentQueue<(object?[] row, int weight)[]>();
@@ -146,6 +152,8 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
         protected override Task<IReadOnlySet<string>> GetWatermarkNames() => Task.FromResult<IReadOnlySet<string>>(new HashSet<string>() { _table.WatermarkName });
 
         protected override ValueTask<List<int>> GetPrimaryKeyColumns() => ValueTask.FromResult(new List<int>() { 0 });
+
+        protected override bool AppendOnly => _table.AppendOnly;
 
         private EventBatchWeighted Batch(IReadOnlyList<(object?[] row, int weight)> rows)
         {
@@ -521,7 +529,7 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
 
             public override IReadOnlyList<string>? GetRowStoreKeyColumns(ReadRelation readRelation)
             {
-                return [readRelation.BaseSchema.Names[0]];
+                return owner.Tables[readRelation.NamedTable.DotSeperated].HoldsStores ? [readRelation.BaseSchema.Names[0]] : null;
             }
 
             public override Core.Lineage.TableLineageMetadata GetLineageMetadata(ReadRelation readRelation, bool includeSchema)

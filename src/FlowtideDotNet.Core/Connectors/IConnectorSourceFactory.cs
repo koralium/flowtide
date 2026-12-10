@@ -54,7 +54,7 @@ namespace FlowtideDotNet.Core.Connectors
         /// Only a source built on <see cref="Operators.Read.ColumnBatchReadBaseOperator"/> can.
         /// Every key column the source uses, named as in the schema.
         /// The keys name one live row of the source.
-        /// A source without keys gives an empty list.
+        /// A source that only adds rows and has no keys gives an empty list.
         /// Null, the default, never gets a row store.
         /// </summary>
         IReadOnlyList<string>? GetRowStoreKeyColumns(ReadRelation readRelation) => null;

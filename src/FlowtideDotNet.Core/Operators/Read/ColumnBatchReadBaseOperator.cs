@@ -290,11 +290,7 @@ namespace FlowtideDotNet.Core.Operators.Read
             RowStoreHostLayout? hostLayout;
             if (_readRelation.ContentStore != null)
             {
-                if (AppendOnly && _readRelation.RowStore == null)
-                {
-                    throw new InvalidOperationException($"Source '{_readRelation.NamedTable.DotSeperated}' is append-only and has content store '{_readRelation.ContentStore.Name}' alone, its rows are not kept by key. Give it a row store too, or none.");
-                }
-                if (_primaryKeyColumns.Count == 0)
+                if (_primaryKeyColumns.Count == 0 && !AppendOnly)
                 {
                     throw new InvalidOperationException($"Source '{_readRelation.NamedTable.DotSeperated}' has content store '{_readRelation.ContentStore.Name}' and no key column, its rows are kept by key.");
                 }
@@ -767,6 +763,7 @@ namespace FlowtideDotNet.Core.Operators.Read
 
         /// <summary>
         /// True when the source only adds rows.
+        /// With a store it is loaded once and takes no deletes.
         /// </summary>
         protected virtual bool AppendOnly => false;
 
