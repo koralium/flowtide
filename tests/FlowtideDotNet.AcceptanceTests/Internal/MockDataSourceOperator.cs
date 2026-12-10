@@ -34,6 +34,7 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
     {
 #if DEBUG_WRITE
         private TextWriter? allOutput;
+        private bool _debugFileOpened;
 #endif
 
         private readonly ReadRelation readRelation;
@@ -71,6 +72,15 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
         }
 
         public override string DisplayName => "Mock data source";
+
+#if DEBUG_WRITE
+        public override async ValueTask DisposeAsync()
+        {
+            await base.DisposeAsync();
+            allOutput?.Dispose();
+            allOutput = null;
+        }
+#endif
 
         public override Task DeleteAsync()
         {
@@ -301,7 +311,14 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
             }
             if (allOutput == null)
             {
-                allOutput = TextWriter.Synchronized(File.CreateText($"debugwrite/{StreamName}_{Name}_mock.alloutput.txt"));
+                // Closed on dispose, a recovering stream appends
+                allOutput = TextWriter.Synchronized(new StreamWriter($"debugwrite/{StreamName}_{Name}_mock.alloutput.txt", append: _debugFileOpened));
+                if (_debugFileOpened)
+                {
+                    allOutput.WriteLine("Restart");
+                    await allOutput.FlushAsync();
+                }
+                _debugFileOpened = true;
             }
             else
             {

@@ -312,6 +312,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
         private StreamWriter? leftInput;
         private StreamWriter? rightInput;
         private StreamWriter? allOutput;
+        private bool _debugFileOpened;
 #endif
 
         public ColumnBulkMergeJoin(MergeJoinRelation mergeJoinRelation, FunctionsRegister functionsRegister, ExecutionDataflowBlockOptions executionDataflowBlockOptions) : base(2, executionDataflowBlockOptions)
@@ -623,6 +624,16 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             await _stagedCoordinator.DisposeAsync();
             ReleaseNativeScratch();
             await base.DisposeAsync();
+#if DEBUG_WRITE
+            allInput?.Dispose();
+            allInput = null;
+            leftInput?.Dispose();
+            leftInput = null;
+            rightInput?.Dispose();
+            rightInput = null;
+            allOutput?.Dispose();
+            allOutput = null;
+#endif
         }
 
         // Frees the native scratch, the next batch recreates it
@@ -1344,10 +1355,16 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             }
             else
             {
-                allInput = File.CreateText($"debugwrite/{StreamName}-{Name}.all.txt");
-                leftInput = File.CreateText($"debugwrite/{StreamName}-{Name}.left.txt");
-                rightInput = File.CreateText($"debugwrite/{StreamName}-{Name}.right.txt");
-                allOutput = File.CreateText($"debugwrite/{StreamName}-{Name}.output.txt");
+                // Closed on dispose, a recovering stream appends
+                allInput = new StreamWriter($"debugwrite/{StreamName}-{Name}.all.txt", append: _debugFileOpened);
+                leftInput = new StreamWriter($"debugwrite/{StreamName}-{Name}.left.txt", append: _debugFileOpened);
+                rightInput = new StreamWriter($"debugwrite/{StreamName}-{Name}.right.txt", append: _debugFileOpened);
+                allOutput = new StreamWriter($"debugwrite/{StreamName}-{Name}.output.txt", append: _debugFileOpened);
+                if (_debugFileOpened)
+                {
+                    allInput.WriteLine("Restart");
+                }
+                _debugFileOpened = true;
             }
 #endif
 

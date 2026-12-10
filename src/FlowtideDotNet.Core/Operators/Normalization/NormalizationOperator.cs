@@ -33,6 +33,7 @@ namespace FlowtideDotNet.Core.Operators.Normalization
     {
 #if DEBUG_WRITE
         private StreamWriter? allOutput;
+        private bool _debugFileOpened;
 #endif
         private readonly NormalizationRelation normalizationRelation;
         private readonly int _outputLength;
@@ -243,7 +244,14 @@ namespace FlowtideDotNet.Core.Operators.Normalization
             }
             if (allOutput == null)
             {
-                allOutput = File.CreateText($"debugwrite/{StreamName}_{Name}.alloutput.txt");
+                // Closed on dispose, a recovering stream appends
+                allOutput = new StreamWriter($"debugwrite/{StreamName}_{Name}.alloutput.txt", append: _debugFileOpened);
+                if (_debugFileOpened)
+                {
+                    allOutput.WriteLine("Restart");
+                    allOutput.Flush();
+                }
+                _debugFileOpened = true;
             }
             else
             {
@@ -272,7 +280,10 @@ namespace FlowtideDotNet.Core.Operators.Normalization
 
         public override ValueTask DisposeAsync()
         {
-            // No operation required
+#if DEBUG_WRITE
+            allOutput?.Dispose();
+            allOutput = null;
+#endif
             return base.DisposeAsync();
         }
 

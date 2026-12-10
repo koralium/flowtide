@@ -189,7 +189,7 @@ namespace FlowtideDotNet.Base.Engine
             if (streamContext._streamScheduler is DefaultStreamScheduler streamScheduler)
             {
 #if DEBUG_WRITE
-                var diagnosticsWriter = File.CreateText("diagnostics.txt");
+                using var diagnosticsWriter = File.CreateText("diagnostics.txt");
 #endif
                 await StartAsync();
                 using PeriodicTimer periodicTimer = new PeriodicTimer(TimeSpan.FromMilliseconds(10));

@@ -110,6 +110,7 @@ namespace FlowtideDotNet.Base.Vertices
 #if DEBUG_WRITE
         // Debug data
         private StreamWriter? allInput;
+        private bool _debugFileOpened;
 #endif
 
         /// <summary>
@@ -917,7 +918,13 @@ namespace FlowtideDotNet.Base.Vertices
                 {
                     Directory.CreateDirectory("debugwrite");
                 }
-                allInput = File.CreateText($"debugwrite/{StreamName}-{Name}.vertex.txt");
+                // Closed on dispose, a recovering stream appends
+                allInput = new StreamWriter($"debugwrite/{StreamName}-{Name}.vertex.txt", append: _debugFileOpened);
+                if (_debugFileOpened)
+                {
+                    allInput.WriteLine("Restart");
+                }
+                _debugFileOpened = true;
             }
 #endif
 
@@ -957,6 +964,10 @@ namespace FlowtideDotNet.Base.Vertices
                 tokenSource.Dispose();
                 tokenSource = null;
             }
+#if DEBUG_WRITE
+            allInput?.Dispose();
+            allInput = null;
+#endif
             return ValueTask.CompletedTask;
         }
 

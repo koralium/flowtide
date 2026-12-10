@@ -1431,8 +1431,9 @@ namespace FlowtideDotNet.AcceptanceTests.Distributed
                 await substream0.StartAsync();
                 await substream1.StartAsync();
                 await WaitForSinkData(latestData, failures, "substream_0", GetExpectedJoinResult());
+                // Idle before the gate closes, a cycle in flight would pair.
+                await CheckpointSettle.WaitForCheckpointsToSettle(substream0, substream1);
                 // Peer's fetch held, it never sees the stop barrier.
-                await Task.Delay(500);
                 await peerGate.CloseAsync();
 
                 var pairingsBefore = pairings.ToArray().Length;
