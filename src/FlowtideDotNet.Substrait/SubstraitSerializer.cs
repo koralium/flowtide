@@ -804,7 +804,19 @@ namespace FlowtideDotNet.Substrait
                     readRel.Common.Emit = new Protobuf.RelCommon.Types.Emit();
                     readRel.Common.Emit.OutputMapping.AddRange(readRelation.Emit);
                 }
-                if (readRelation.RowStore != null)
+                if (readRelation.ContentStore != null)
+                {
+                    var stores = new CustomProtobuf.ReadRowStores() { ContentStore = SerializeRowStore(readRelation.ContentStore) };
+                    if (readRelation.RowStore != null)
+                    {
+                        stores.RowStore = SerializeRowStore(readRelation.RowStore);
+                    }
+                    readRel.AdvancedExtension = new Protobuf.AdvancedExtension()
+                    {
+                        Enhancement = Google.Protobuf.WellKnownTypes.Any.Pack(stores)
+                    };
+                }
+                else if (readRelation.RowStore != null)
                 {
                     readRel.AdvancedExtension = new Protobuf.AdvancedExtension()
                     {

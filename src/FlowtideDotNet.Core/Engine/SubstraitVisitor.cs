@@ -580,6 +580,10 @@ namespace FlowtideDotNet.Core.Engine
             {
                 AttachRowStore(op, readRelation.RowStore, $"The read of '{readRelation.NamedTable.DotSeperated}'");
             }
+            if (readRelation.ContentStore != null)
+            {
+                AttachRowStore(op, readRelation.ContentStore, $"The read of '{readRelation.NamedTable.DotSeperated}'");
+            }
             dataflowStreamBuilder.AddIngressBlock(id.ToString(), op);
             return normalized ?? op;
         }

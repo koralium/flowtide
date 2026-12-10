@@ -109,7 +109,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             switch (relation)
             {
                 case ReadRelation read:
-                    return HostColumns(read, read.RowStore, read.OutputLengthWithoutRowStore);
+                    return ReadColumns(read);
                 case NormalizationRelation normalization:
                     RefuseReferences(relation, inputs);
                     return HostColumns(normalization, normalization.RowStore, normalization.OutputLengthWithoutRowStore);
@@ -501,7 +501,66 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             return name.EndsWith("Relation") ? name.Substring(0, name.Length - "Relation".Length) + " relation" : name;
         }
 
-        private static string?[] HostColumns(Relation relation, RowStoreDefinition? rowStore, int lengthWithoutStore)
+        // A read's row store and its content store
+        private string?[] ReadColumns(ReadRelation read)
+        {
+            var content = read.ContentStore;
+            if (content == null)
+            {
+                return HostColumns(read, read.RowStore, read.OutputLengthWithoutRowStore);
+            }
+            int length = read.OutputLengthWithoutRowStore;
+            // Name and positions are checked as for a row store
+            HostColumns(read, content, length, false);
+            if (read.RowStore != null)
+            {
+                HostColumns(read, read.RowStore, length, false);
+                if (read.RowStore.Name == content.Name)
+                {
+                    throw new InvalidOperationException($"The read of '{read.NamedTable.DotSeperated}' names its row store and its content store '{content.Name}' alike.");
+                }
+                foreach (var position in content.StoredColumns)
+                {
+                    if (read.RowStore.StoredColumns.Contains(position))
+                    {
+                        throw new InvalidOperationException($"Output column {position} of the read of '{read.NamedTable.DotSeperated}' is in row store '{read.RowStore.Name}' and in content store '{content.Name}'.");
+                    }
+                }
+            }
+            // The source refuses these at start, the plan is refused here
+            var contentColumns = new List<int>();
+            foreach (var position in content.StoredColumns)
+            {
+                int column = read.EmitSet ? read.Emit[position] : position;
+                if (contentColumns.Contains(column))
+                {
+                    throw new InvalidOperationException($"Content store '{content.Name}' names the same column twice, at output column {position}.");
+                }
+                contentColumns.Add(column);
+            }
+            for (int i = 0; i < length; i++)
+            {
+                if (!content.StoredColumns.Contains(i) && contentColumns.Contains(read.EmitSet ? read.Emit[i] : i))
+                {
+                    throw new InvalidOperationException($"Output column {i} of the read of '{read.NamedTable.DotSeperated}' sends a column that content store '{content.Name}' holds, a column is stored or sent, not both.");
+                }
+            }
+            // Equal values, one reference: grouped on as an own store
+            _storedReferences[content.Name] = new string?[content.StoredColumns.Count];
+            var columns = new string?[read.OutputLength];
+            if (read.RowStore != null)
+            {
+                columns[columns.Length - 1] = read.RowStore.Name;
+                columns[columns.Length - 2] = content.Name;
+            }
+            else
+            {
+                columns[columns.Length - 1] = content.Name;
+            }
+            return columns;
+        }
+
+        private static string?[] HostColumns(Relation relation, RowStoreDefinition? rowStore, int lengthWithoutStore, bool reference = true)
         {
             if (rowStore == null)
             {
@@ -528,7 +587,10 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 }
             }
             var columns = new string?[relation.OutputLength];
-            columns[columns.Length - 1] = rowStore.Name;
+            if (reference)
+            {
+                columns[columns.Length - 1] = rowStore.Name;
+            }
             return columns;
         }
 
@@ -575,7 +637,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
                 {
                     throw new InvalidOperationException($"A fetch from row store '{store.StoreName}' reads no column.");
                 }
-                int stored = RowStoreHostCollector.RowStoreOf(host)!.StoredColumns.Count;
+                int stored = RowStoreHostCollector.RowStoreOf(host, store.StoreName)!.StoredColumns.Count;
                 foreach (var column in store.Columns)
                 {
                     if (column < 0 || column >= stored)

@@ -258,6 +258,21 @@ namespace FlowtideDotNet.Core.Lineage.Internal
             }
             if (state.DirectFieldReference.ReferenceSegment is StructReferenceSegment structReferenceSegment)
             {
+                if (readRelation.ContentStore != null)
+                {
+                    // Two stores: each reference stands for its own columns
+                    int position = readRelation.PositionWithoutRowStore(structReferenceSegment.Field);
+                    if (position >= 0)
+                    {
+                        return VisitWithoutRowStore(readRelation, position, state);
+                    }
+                    IReadOnlyList<LineageInputField> fields = [];
+                    foreach (var stored in (position == -2 ? readRelation.ContentStore : readRelation.RowStore!).StoredColumns)
+                    {
+                        fields = LineageMerge.MergeInputFields(fields, VisitWithoutRowStore(readRelation, stored, state).InputFields);
+                    }
+                    return new LineageVisitorResult(fields);
+                }
                 if (readRelation.RowStore != null)
                 {
                     return VisitRowStoreHostOutput(readRelation, readRelation.RowStore, structReferenceSegment.Field, state);
@@ -373,7 +388,7 @@ namespace FlowtideDotNet.Core.Lineage.Internal
                         {
                             return new LineageVisitorResult([]);
                         }
-                        var rowStore = RowStoreHostCollector.RowStoreOf(host)!;
+                        var rowStore = RowStoreHostCollector.RowStoreOf(host, fetch.StoreName)!;
                         return VisitWithoutRowStore(host, rowStore.StoredColumns[fetch.Columns[emitIndex - position]], state);
                     }
                     position += fetch.Columns.Count;

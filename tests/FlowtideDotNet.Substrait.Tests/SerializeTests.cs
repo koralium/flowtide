@@ -722,6 +722,69 @@ namespace FlowtideDotNet.Substrait.Tests
             Assert.NotEqual(stored, storedOther);
         }
 
+        private static Plan ReadWithStores(RowStoreDefinition? rowStore, RowStoreDefinition? contentStore)
+        {
+            return new Plan()
+            {
+                Relations = new List<Relation>()
+                {
+                    new ReadRelation()
+                    {
+                        BaseSchema = new Type.NamedStruct() { Names = ["a", "b", "c", "d"] },
+                        NamedTable = new Type.NamedTable() { Names = ["t"] },
+                        RowStore = rowStore,
+                        ContentStore = contentStore
+                    }
+                }
+            };
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void AContentStoreOfAReadIsWrittenAndReadBack(bool withRowStore)
+        {
+            var content = new RowStoreDefinition() { Name = "texts", StoredColumns = [1, 2] };
+            var rows = withRowStore ? new RowStoreDefinition() { Name = "rows", StoredColumns = [3] } : null;
+            var plan = ReadWithStores(rows, content);
+            AssertPlanCanSerializeDeserialize(plan);
+
+            var read = Assert.IsType<ReadRelation>(SubstraitDeserializer.DeserializeFromJson(SubstraitSerializer.SerializeToJson(plan, includeHints: false)).Relations[0]);
+            Assert.Equal(content, read.ContentStore);
+            Assert.Equal(rows, read.RowStore);
+            // a, the content reference, then d or the row reference
+            Assert.Equal(3, read.OutputLength);
+            Assert.Equal(0, read.PositionWithoutRowStore(0));
+            Assert.Equal(-2, read.PositionWithoutRowStore(withRowStore ? 1 : 2));
+            Assert.Equal(withRowStore ? -1 : 3, read.PositionWithoutRowStore(withRowStore ? 2 : 1));
+            Assert.Throws<ArgumentOutOfRangeException>(() => read.PositionWithoutRowStore(3));
+
+            // The content store is part of the plan's hash
+            Assert.NotEqual(SubstraitSerializer.SerializeToJson(ReadWithStores(rows, null), includeHints: false), SubstraitSerializer.SerializeToJson(plan, includeHints: false));
+            Assert.NotEqual(plan.Relations[0], ReadWithStores(rows, new RowStoreDefinition() { Name = "texts", StoredColumns = [1] }).Relations[0]);
+            Assert.Equal(plan.Relations[0], ((ReadRelation)plan.Relations[0]).Copy());
+        }
+
+        [Fact]
+        public void ARowStoreAloneKeepsItsEnhancement()
+        {
+            var message = SubstraitSerializer.Serialize(ReadWithStores(new RowStoreDefinition() { Name = "rows", StoredColumns = [3] }, null));
+            Assert.Contains("RowStoreDefinition", message.Relations[0].Rel.Read.AdvancedExtension.Enhancement.TypeUrl);
+        }
+
+        [Fact]
+        public void ReadStoresWithoutAContentStoreAreRefused()
+        {
+            var message = SubstraitSerializer.Serialize(ReadWithStores(null, new RowStoreDefinition() { Name = "texts", StoredColumns = [1] }));
+            var read = message.Relations[0].Rel.Read;
+            read.AdvancedExtension.Enhancement = Google.Protobuf.WellKnownTypes.Any.Pack(new CustomProtobuf.ReadRowStores()
+            {
+                RowStore = new CustomProtobuf.RowStoreDefinition() { Name = "rows", StoredColumns = { 1 } }
+            });
+            var exception = Assert.Throws<InvalidOperationException>(() => new SubstraitDeserializer().Deserialize(message));
+            Assert.Contains("no content store", exception.Message);
+        }
+
         [Fact]
         public void ANormalizationStoreAndAFetchArePartOfThePlanWithoutHints()
         {

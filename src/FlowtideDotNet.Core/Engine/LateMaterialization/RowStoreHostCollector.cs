@@ -89,6 +89,16 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
             return collector.Hosts;
         }
 
+        // A read may host two stores, the name tells them apart
+        public static RowStoreDefinition? RowStoreOf(Relation relation, string name)
+        {
+            if (relation is ReadRelation { ContentStore: not null } read && read.ContentStore.Name == name)
+            {
+                return read.ContentStore;
+            }
+            return RowStoreOf(relation);
+        }
+
         public static RowStoreDefinition? RowStoreOf(Relation relation)
         {
             switch (relation)
@@ -120,6 +130,7 @@ namespace FlowtideDotNet.Core.Engine.LateMaterialization
         public override Relation VisitReadRelation(ReadRelation readRelation, object state)
         {
             Add(readRelation, readRelation.RowStore);
+            Add(readRelation, readRelation.ContentStore);
             return base.VisitReadRelation(readRelation, state);
         }
 

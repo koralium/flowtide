@@ -75,6 +75,45 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
         }
 
         [Fact]
+        public async Task ARowIsTakenBackByItsReferenceAlone()
+        {
+            using var stream = await RowHeapTests.Open();
+            var layout = new RowStoreHostLayout(3, [], [0, 1], [2])
+            {
+                DeferredPositions = [2],
+                StoredColumnOfPosition = [0]
+            };
+            using var store = await RowContentStore.CreateAsync(stream.Client, "identities", "rows", layout, new RowHeapOptions(), GlobalMemoryManager.Instance);
+            using var first = Rows((1, "a", "same"), (2, "b", "same"), (3, "c", "other"));
+            var references = await Apply(store, first, 1, 1, 1);
+
+            // One of two rows with the text goes: the copy stays
+            using var two = Column.Create(GlobalMemoryManager.Instance);
+            two.Add(new RowRefValue((ulong)references[0]));
+            two.Add(new RowRefValue((ulong)references[2]));
+            await store.ReleaseAsync(two, 2);
+            using var again = Rows((4, "d", "same"), (5, "e", "other"));
+            var after = await Apply(store, again, 1, 1);
+            Assert.Equal(references[0], after[0]);
+            // The only row with the other text went: a new copy
+            Assert.NotEqual(references[2], after[1]);
+
+            // A null reference stands for a row of nulls that was stored
+            using var empty = new EventBatchData([Column.Create(GlobalMemoryManager.Instance), Column.Create(GlobalMemoryManager.Instance), Column.Create(GlobalMemoryManager.Instance)]);
+            empty.Columns[0].Add(new Int64Value(6));
+            empty.Columns[1].Add(new StringValue("f"));
+            empty.Columns[2].Add(NullValue.Instance);
+            using var one = new PrimitiveList<int>(GlobalMemoryManager.Instance);
+            one.Add(1);
+            using var given = Column.Create(GlobalMemoryManager.Instance);
+            await store.ApplyAsync(empty, one, given);
+            Assert.Equal(ArrowTypeId.Null, given.GetTypeAt(0, default));
+            using var nothing = Column.Create(GlobalMemoryManager.Instance);
+            nothing.Add(NullValue.Instance);
+            await store.ReleaseAsync(nothing, 1);
+        }
+
+        [Fact]
         public async Task AllNullRowInUnionTypedStoredColumnGetsNullReference()
         {
             using var stream = await RowHeapTests.Open();
