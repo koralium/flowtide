@@ -156,8 +156,7 @@ namespace FlowtideDotNet.Storage.Tests
             var a = new StateManagerOptions()
             {
                 PersistentStorage = persist,
-                CachePageCount = 0,
-                UseReadCache = true
+                CachePageCount = 0
             };
             var manager = new StateManagerSync<StateManagerMetadata>(a, NullLoggerFactory.Instance, new System.Diagnostics.Metrics.Meter("tmp"), "test", GlobalMemoryManager.Instance);
             await manager.InitializeAsync();

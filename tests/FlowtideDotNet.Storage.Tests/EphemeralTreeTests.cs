@@ -61,14 +61,12 @@ namespace FlowtideDotNet.Storage.Tests
         }
 
         [Theory]
-        [InlineData(TreeShape.CountBased, false, false)]
-        [InlineData(TreeShape.CountBased, true, false)]
-        [InlineData(TreeShape.ByteBased, false, false)]
-        [InlineData(TreeShape.ByteBased, true, false)]
-        [InlineData(TreeShape.ByteBased, false, true)]
-        public async Task BookkeepingFollowsLivePagesUnderChurn(TreeShape shape, bool useReadCache, bool zstd)
+        [InlineData(TreeShape.CountBased, false)]
+        [InlineData(TreeShape.ByteBased, false)]
+        [InlineData(TreeShape.ByteBased, true)]
+        public async Task BookkeepingFollowsLivePagesUnderChurn(TreeShape shape, bool zstd)
         {
-            var result = await EphemeralChurn.RunT1(shape, useReadCache, zstd, ephemeral: true, $"t1_{shape}_{useReadCache}_{zstd}");
+            var result = await EphemeralChurn.RunT1(shape, zstd, ephemeral: true, $"t1_{shape}_{zstd}");
 
             Assert.True(result.Report.Failed.Count == 0, result.Report + " | " + result.Describe());
             Assert.True(result.Rounds >= 50, result.Describe());
@@ -81,7 +79,7 @@ namespace FlowtideDotNet.Storage.Tests
         [InlineData(TreeShape.ByteBased)]
         public async Task BookkeepingFollowsLivePagesUnderChurnWithDirectIO(TreeShape shape)
         {
-            var result = await EphemeralChurn.RunT1(shape, useReadCache: false, zstd: false, ephemeral: true, $"t1_{shape}_direct", directIO: true);
+            var result = await EphemeralChurn.RunT1(shape, zstd: false, ephemeral: true, $"t1_{shape}_direct", directIO: true);
 
             Assert.True(result.Report.Failed.Count == 0, result.Report + " | " + result.Describe());
             Assert.True(result.Rounds >= 50, result.Describe());
@@ -91,7 +89,7 @@ namespace FlowtideDotNet.Storage.Tests
         [Fact]
         public async Task AnOrdinaryTreeFailsTheChurnBound()
         {
-            var result = await EphemeralChurn.RunT1(TreeShape.CountBased, useReadCache: false, zstd: false, ephemeral: false, "t12", maxRounds: 50);
+            var result = await EphemeralChurn.RunT1(TreeShape.CountBased, zstd: false, ephemeral: false, "t12", maxRounds: 50);
 
             // Tombstones break the set equality and the capacity ceiling, ordinary deletes still free their spill at once.
             Assert.True(result.Report.Failed.Contains(1), result.Report.ToString());

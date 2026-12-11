@@ -27,6 +27,13 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
         internal virtual Exception? CommitFault => null;
 
         /// <summary>
+        /// Records a terminal storage failure as a commit fault on this client without taking locks.
+        /// </summary>
+        internal virtual void MarkCommitFault(Exception error)
+        {
+        }
+
+        /// <summary>
         /// Forgets a failed commit, called by recovery once it has reset this client.
         /// </summary>
         internal virtual void ClearCommitFault()

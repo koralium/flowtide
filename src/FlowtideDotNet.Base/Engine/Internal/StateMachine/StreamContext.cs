@@ -325,7 +325,7 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
 
             _checkpointLock = new object();
 
-            _stateManager = new FlowtideDotNet.Storage.StateManager.StateManagerSync<StreamState>(stateManagerOptions, this.loggerFactory, new Meter($"flowtide.{streamName}.storage"), streamName, _streamMemoryManager);
+            _stateManager = new FlowtideDotNet.Storage.StateManager.StateManagerSync<StreamState>(stateManagerOptions, this.loggerFactory, new Meter($"flowtide.{streamName}.storage"), streamName, _streamMemoryManager, OnFailure);
 
 
             _streamScheduler.Initialize(this);

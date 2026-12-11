@@ -61,8 +61,6 @@ namespace FlowtideDotNet.DependencyInjection.Internal
             return this;
         }
 
-        public bool UseReadCache { get; set; }
-
         public long? MaxProcessMemory { get; set; }
 
         public int MinPageCount { get; set; } = 1000;
@@ -103,7 +101,6 @@ namespace FlowtideDotNet.DependencyInjection.Internal
             {
                 PersistentStorage = persistentStorage,
                 SerializeOptions = serializeOptions,
-                UseReadCache = UseReadCache,
                 TemporaryStorageOptions = fileCacheOptions,
                 MaxProcessMemory = MaxProcessMemory ?? -1,
                 MinCachePageCount = MinPageCount,

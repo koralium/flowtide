@@ -134,12 +134,17 @@ public class BEpsilonReviewB4OverlappedRestartTests
         var stateClient = writer.Tree.GetType().GetField("m_stateClient", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(writer.Tree)!;
         for (var type = stateClient.GetType(); type != null; type = type.BaseType)
         {
-            var field = type.GetField("m_overlappedFileCache", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
-            if (field != null)
+            var spillField = type.GetField("m_spillTree", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+            if (spillField != null)
             {
-                return field.GetValue(stateClient);
+                var spillTree = spillField.GetValue(stateClient)!;
+                var overlappedField = spillTree.GetType().GetField("_overlappedFileCache", BindingFlags.Instance | BindingFlags.NonPublic);
+                if (overlappedField != null)
+                {
+                    return overlappedField.GetValue(spillTree);
+                }
             }
         }
-        throw new InvalidOperationException("m_overlappedFileCache not found");
+        throw new InvalidOperationException("m_spillTree._overlappedFileCache not found");
     }
 }

@@ -351,6 +351,8 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             }
         }
 
+        internal Action<long>? DeleteContentionHookForTests { get; set; }
+
         public void Delete(in long key)
         {
             if (!m_cache.TryGetValue(key, out var entry))
@@ -399,6 +401,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                         }
                     }
                 }
+                DeleteContentionHookForTests?.Invoke(key);
                 // Wait for the entry lock with the queue lock dropped, then retry.
                 Monitor.Enter(entry);
                 Monitor.Exit(entry);
@@ -579,6 +582,19 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         /// </summary>
         public bool Add(long key, ICacheObject value, ICacheEvictHandler evictHandler, out S3FifoCacheEntry cacheEntry)
         {
+            return AddCore(key, value, evictHandler, consumeSpillFlag: false, out cacheEntry, out _, out _);
+        }
+
+        /// <summary>
+        /// Adds or bumps the version, consuming any spill-copy flag inside the existing entry lock.
+        /// </summary>
+        public bool Add(long key, ICacheObject value, ICacheEvictHandler evictHandler, out S3FifoCacheEntry cacheEntry, out bool hadSpillCopy, out bool insertedNew)
+        {
+            return AddCore(key, value, evictHandler, consumeSpillFlag: true, out cacheEntry, out hadSpillCopy, out insertedNew);
+        }
+
+        private bool AddCore(long key, ICacheObject value, ICacheEvictHandler evictHandler, bool consumeSpillFlag, out S3FifoCacheEntry cacheEntry, out bool hadSpillCopy, out bool insertedNew)
+        {
             bool full = Volatile.Read(ref m_count) > Volatile.Read(ref maxSize);
 
             while (true)
@@ -594,6 +610,16 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                                 throw new InvalidOperationException("Cannot add a new value to the cache with the same key.");
                             }
                             existing.Version = existing.Version + 1;
+                            if (consumeSpillFlag && existing.HasSpillCopy)
+                            {
+                                existing.HasSpillCopy = false;
+                                hadSpillCopy = true;
+                            }
+                            else
+                            {
+                                hadSpillCopy = false;
+                            }
+                            insertedNew = false;
                             cacheEntry = existing;
                             return full;
                         }
@@ -606,6 +632,8 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 if (m_cache.TryAdd(key, entry))
                 {
                     AdmitNewEntry(key, value, entry);
+                    hadSpillCopy = false;
+                    insertedNew = true;
                     cacheEntry = entry;
                     return full;
                 }
@@ -646,13 +674,16 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         /// Non-blocking single-attempt admission used by advisory warming under the client lock.
         /// Never spins waiting for an entry being evicted, avoiding lock-order cycles with EvictPage.
         /// </summary>
-        public bool TryAddIfAbsentNoSpin(long key, ICacheObject value, ICacheEvictHandler evictHandler)
+        public bool TryAddIfAbsentNoSpin(long key, ICacheObject value, ICacheEvictHandler evictHandler, bool hasSpillCopy = false)
         {
             if (m_cache.ContainsKey(key))
             {
                 return false;
             }
-            var entry = new S3FifoCacheEntry(key, value, evictHandler, m_correlationClock);
+            var entry = new S3FifoCacheEntry(key, value, evictHandler, m_correlationClock)
+            {
+                HasSpillCopy = hasSpillCopy
+            };
             if (m_cache.TryAdd(key, entry))
             {
                 AdmitNewEntry(key, value, entry);

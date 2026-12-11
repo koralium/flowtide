@@ -18,6 +18,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.ObjectState
     {
         private StateClientMetadata<T> _metadata;
         private readonly IPersistentStorageSession _session;
+        private Exception? _commitFault;
 
         /// <summary>
         /// The previous state, used to determine if the state has changed.
@@ -54,6 +55,11 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.ObjectState
 
         public async ValueTask Commit()
         {
+            var fault = Volatile.Read(ref _commitFault);
+            if (fault != null)
+            {
+                throw new InvalidOperationException("Object state client has a failed commit, it commits again after recovery.", fault);
+            }
             if (!_metadata.CommitedOnce)
             {
                 _metadata.CommitedOnce = true;
@@ -77,6 +83,20 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.ObjectState
         public override void Dispose()
         {
             _session.Dispose();
+        }
+
+        internal override bool HasCommitFault => Volatile.Read(ref _commitFault) != null;
+
+        internal override Exception? CommitFault => Volatile.Read(ref _commitFault);
+
+        internal override void MarkCommitFault(Exception error)
+        {
+            Interlocked.CompareExchange(ref _commitFault, error, null);
+        }
+
+        internal override void ClearCommitFault()
+        {
+            Volatile.Write(ref _commitFault, null);
         }
 
         internal override void ForgetCheckpointedMetadata()

@@ -178,7 +178,6 @@ namespace FlowtideDotNet.Storage.Tests
     {
         private readonly string _name;
         private readonly int _cachePageCount;
-        private readonly bool _useReadCache;
         private readonly bool _zstd;
         private readonly bool _directIO;
         private readonly bool _backgroundCommit;
@@ -188,11 +187,10 @@ namespace FlowtideDotNet.Storage.Tests
         // Retired storages stay open, a new one missed the checkpoint once the old one was disposed first
         private readonly List<BackgroundCommitTests.RecordingStorage> _retired = new List<BackgroundCommitTests.RecordingStorage>();
 
-        private EphemeralHarness(string name, int cachePageCount, bool useReadCache, bool zstd, bool directIO, bool backgroundCommit, int pageSize, int pageSizeBytes, MemoryFileProvider fileProvider)
+        private EphemeralHarness(string name, int cachePageCount, bool zstd, bool directIO, bool backgroundCommit, int pageSize, int pageSizeBytes, MemoryFileProvider fileProvider)
         {
             _name = name;
             _cachePageCount = cachePageCount;
-            _useReadCache = useReadCache;
             _zstd = zstd;
             _directIO = directIO;
             _backgroundCommit = backgroundCommit;
@@ -211,9 +209,9 @@ namespace FlowtideDotNet.Storage.Tests
 
         public string TempDirectory => $"./data/ephemeral_{_name}/temp{_generation}";
 
-        public static async Task<EphemeralHarness> Create(string name, int cachePageCount = 1000, bool useReadCache = false, bool zstd = false, bool directIO = false, bool backgroundCommit = true, int pageSize = 128, int pageSizeBytes = 32 * 1024, MemoryFileProvider? fileProvider = null)
+        public static async Task<EphemeralHarness> Create(string name, int cachePageCount = 1000, bool zstd = false, bool directIO = false, bool backgroundCommit = true, int pageSize = 128, int pageSizeBytes = 32 * 1024, MemoryFileProvider? fileProvider = null)
         {
-            var harness = new EphemeralHarness(name, cachePageCount, useReadCache, zstd, directIO, backgroundCommit, pageSize, pageSizeBytes, fileProvider ?? new MemoryFileProvider());
+            var harness = new EphemeralHarness(name, cachePageCount, zstd, directIO, backgroundCommit, pageSize, pageSizeBytes, fileProvider ?? new MemoryFileProvider());
             await harness.Start();
             return harness;
         }
@@ -234,7 +232,6 @@ namespace FlowtideDotNet.Storage.Tests
                 PersistentStorage = Storage,
                 CachePageCount = _cachePageCount,
                 MinCachePageCount = _cachePageCount,
-                UseReadCache = _useReadCache,
                 BackgroundCommit = _backgroundCommit,
                 TemporaryStorageOptions = tempOptions,
                 FileCacheFactory = Files,

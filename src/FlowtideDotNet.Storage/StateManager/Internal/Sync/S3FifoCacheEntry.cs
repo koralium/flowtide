@@ -95,6 +95,11 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         public bool OwesCheckpointWrite;
 
         /// <summary>
+        /// True when a spill copy exists for this entry, guarded by lock(entry).
+        /// </summary>
+        public bool HasSpillCopy;
+
+        /// <summary>
         /// Lock-free rent and access record. False is treated as a cache miss.
         /// A rent only fails once the count reaches zero, which is when eviction claimed the
         /// sole reference, so the caller reloads as the new owner. Count corruption is caught
