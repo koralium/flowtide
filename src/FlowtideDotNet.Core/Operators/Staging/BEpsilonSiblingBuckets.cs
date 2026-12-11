@@ -2032,7 +2032,7 @@ namespace FlowtideDotNet.Core.Operators
                 ? new BEpsilonBoundedWorkItem(stolen, stolenRows, stolenBytes, minKey, maxKey, unbounded, heightAboveLeaves, lastTouchedTicks)
                 : heightAboveLeaves >= 2
                     ? new BEpsilonInternalWorkItem(stolen, stolenRows, stolenBytes, heightAboveLeaves, lastTouchedTicks)
-                    : new BEpsilonWorkItem(stolen, stolenRows, stolenBytes, lastTouchedTicks);
+                    : new BEpsilonWorkItem(stolen, stolenRows, stolenBytes);
             if (_trackKeyBounds)
             {
                 (_inFlightItems ??= new List<BEpsilonWorkItem>(4)).Add(item);

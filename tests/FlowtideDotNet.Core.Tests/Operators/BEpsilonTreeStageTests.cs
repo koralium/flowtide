@@ -2940,19 +2940,21 @@ namespace FlowtideDotNet.Core.Tests.Operators
                     cBytes[i] = 800;
                 }
                 buckets.CommitSpilledPages(cascadeSpill, cPages, new long[cascadeSpill.Count], cBytes, isFinalWatermarkFlush: false);
+                Assert.Equal(1_000, cascadeSpill[0].Target.LastTouchedTicks);
+                Assert.Equal(1_000, cascadeSpill[1].Target.LastTouchedTicks);
                 buckets.ReleaseInFlightBytes(firstL2.ByteSize, firstL2);
 
                 // Next TWO takes must drain the cascaded child L1 buckets (11 and 12) BEFORE touching L2 bucket 202.
                 var drain1 = buckets.TryTakeNextBucketImmediate();
                 Assert.NotNull(drain1);
                 Assert.Equal(1, drain1!.HeightAboveLeaves);
-                Assert.Equal(1_000, drain1.SourceLastTouchedTicks);
+                Assert.Equal(11, drain1.Pages[0].PageId);
                 buckets.ReleaseInFlightBytes(drain1.ByteSize, drain1);
 
                 var drain2 = buckets.TryTakeNextBucketImmediate();
                 Assert.NotNull(drain2);
                 Assert.Equal(1, drain2!.HeightAboveLeaves);
-                Assert.Equal(1_000, drain2.SourceLastTouchedTicks);
+                Assert.Equal(12, drain2.Pages[0].PageId);
                 buckets.ReleaseInFlightBytes(drain2.ByteSize, drain2);
 
                 // Add 10 sub-threshold L1 buckets (450B each < minIdleL1=500B, total 4500B >= l1BackpressureBatch=4000B)
