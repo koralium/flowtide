@@ -61,7 +61,7 @@ namespace FlowtideDotNet.AcceptanceTests
 
             GenerateUsers(20);
             AddOrUpdateCompany(new Entities.Company() { CompanyId = Companies.First().CompanyId, Name = "renamed" });
-            await WaitForUpdate();
+            await WaitForCurrentData();
             AssertRows();
 
             await Crash();

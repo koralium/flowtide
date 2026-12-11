@@ -295,7 +295,7 @@ namespace FlowtideDotNet.AcceptanceTests
             AssertCurrentDataEqual(result);
 
             GenerateData(100);
-            await WaitForUpdate();
+            await WaitForCurrentData();
             result = from o in Orders
                      from u in Users
                      where o.UserKey % u.UserKey == 0
@@ -341,7 +341,7 @@ namespace FlowtideDotNet.AcceptanceTests
             AssertCurrentDataEqual(result);
 
             GenerateData(100);
-            await WaitForUpdate();
+            await WaitForCurrentData();
             result = from o in Orders
                      from u in Users
                      where o.UserKey % u.UserKey == 0
@@ -1171,7 +1171,7 @@ namespace FlowtideDotNet.AcceptanceTests
                 //EnterDataWriteLock();
                 GenerateData(10);
                 //ExitDataWriteLock();
-                await WaitForUpdate();
+                await WaitForCurrentData();
                 
                 Validate();
             }
@@ -1378,7 +1378,7 @@ namespace FlowtideDotNet.AcceptanceTests
 
             GenerateData();
 
-            await WaitForUpdate();
+            await WaitForCurrentData();
 
             AssertCurrentDataEqual(
                 from user in Users
@@ -1518,7 +1518,7 @@ namespace FlowtideDotNet.AcceptanceTests
 
             GenerateData();
 
-            await WaitForUpdate();
+            await WaitForCurrentData();
 
             rightJoin = (from user in Users
                          join order in Orders on user.UserKey equals order.UserKey into gj
@@ -1891,7 +1891,7 @@ namespace FlowtideDotNet.AcceptanceTests
 
             // do a data gen to be able to wait for updates
             GenerateData(1);
-            await WaitForUpdate();
+            await WaitForCurrentData();
             AssertCurrentDataEqual(Orders.Join(Users, x => x.UserKey, x => x.UserKey, (l, r) => new { l.OrderKey, r.FirstName, r.LastName }));
         }
 

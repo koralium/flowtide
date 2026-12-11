@@ -142,7 +142,7 @@ namespace FlowtideDotNet.AcceptanceTests
 
             GenerateUsers(10);
             GenerateProjects(5);
-            await WaitForUpdate();
+            await WaitForCurrentData();
             Rows();
         }
     }
