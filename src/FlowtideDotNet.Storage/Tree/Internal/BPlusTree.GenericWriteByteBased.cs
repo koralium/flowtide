@@ -94,7 +94,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
                     // No lock required
                     newParentNode.children.InsertAt(0, leafNode.Id);
-                    m_stateClient.Metadata = m_stateClient.Metadata.UpdateRootAndDepth(nextId, m_stateClient.Metadata.Depth + 1);
+                    PublishMetadata(m_stateClient.Metadata.UpdateRootAndDepth(nextId, m_stateClient.Metadata.Depth + 1));
                     LeafNode<K, V, TKeyContainer, TValueContainer> newNode;
 
                     (newNode, _) = SplitLeafNodeBasedOnBytes(in newParentNode, 0, in leafNode, in byteSize);
@@ -288,6 +288,98 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             return await GenericWriteRoot_AfterInternalByteBased(in result, in internalNode).ConfigureAwait(false);
         }
 
+        private async ValueTask<GenericWriteOperation> GenericWriteRoot_Split_SlowWaitUpperByteBased(
+            IBPlusTreeUpperLevelGuard guard,
+            ValueTask guardTask,
+            InternalNode<K, V, TKeyContainer> internalNode,
+            int byteSize,
+            GenericWriteOperation result)
+        {
+            try
+            {
+                await guardTask.ConfigureAwait(false);
+            }
+            catch
+            {
+                internalNode.Return();
+                throw;
+            }
+            return await GenericWriteRoot_SplitWithGuardByteBased(guard, in result, in internalNode, in byteSize).ConfigureAwait(false);
+        }
+
+        private ValueTask<GenericWriteOperation> GenericWriteRoot_SplitWithGuardByteBased(
+            IBPlusTreeUpperLevelGuard? guard,
+            ref readonly GenericWriteOperation result,
+            ref readonly InternalNode<K, V, TKeyContainer> internalNode,
+            ref readonly int byteSize)
+        {
+            bool isFull;
+            try
+            {
+                var nextId = m_stateClient.GetNewPageId();
+                var emptyKeys = m_options.KeySerializer.CreateEmpty();
+                var newParentNode = new InternalNode<K, V, TKeyContainer>(nextId, emptyKeys, m_options.MemoryAllocator);
+                // No lock requireds
+                newParentNode.children.InsertAt(0, internalNode.Id);
+                PublishMetadata(m_stateClient.Metadata!.UpdateRootAndDepth(nextId, m_stateClient.Metadata.Depth + 1));
+
+                var (newNode, _) = SplitInternalNodeBasedOnBytes(in newParentNode, 0, in internalNode, in byteSize);
+
+                isFull = false;
+                isFull |= m_stateClient.AddOrUpdate(newNode.Id, newNode);
+                isFull |= m_stateClient.AddOrUpdate(newParentNode.Id, newParentNode);
+                isFull |= m_stateClient.AddOrUpdate(internalNode.Id, internalNode);
+            }
+            finally
+            {
+                guard?.ExitUpperWrite();
+            }
+
+            internalNode.Return();
+            if (isFull)
+            {
+                return GenericWrite_SlowUpsert(result, m_stateClient.WaitForNotFullAsync());
+            }
+            return ValueTask.FromResult(result);
+        }
+
+        private async ValueTask<GenericWriteOperation> GenericWriteRoot_Shrink_SlowWaitUpperByteBased(
+            IBPlusTreeUpperLevelGuard guard,
+            ValueTask guardTask,
+            InternalNode<K, V, TKeyContainer> internalNode,
+            GenericWriteOperation result)
+        {
+            try
+            {
+                await guardTask.ConfigureAwait(false);
+            }
+            catch
+            {
+                internalNode.Return();
+                throw;
+            }
+            return await GenericWriteRoot_ShrinkWithGuardByteBased(guard, in result, in internalNode).ConfigureAwait(false);
+        }
+
+        private ValueTask<GenericWriteOperation> GenericWriteRoot_ShrinkWithGuardByteBased(
+            IBPlusTreeUpperLevelGuard? guard,
+            ref readonly GenericWriteOperation result,
+            ref readonly InternalNode<K, V, TKeyContainer> internalNode)
+        {
+            try
+            {
+                PublishMetadata(m_stateClient.Metadata!.UpdateRootAndDepth(internalNode.children[0], m_stateClient.Metadata.Depth - 1));
+                m_stateClient.Delete(internalNode.Id);
+            }
+            finally
+            {
+                guard?.ExitUpperWrite();
+                // Delete drops the cache rent, this drops the fetch rent.
+                internalNode.Return();
+            }
+            return ValueTask.FromResult(result);
+        }
+
         private ValueTask<GenericWriteOperation> GenericWriteRoot_AfterInternalByteBased(
             ref readonly GenericWriteOperation result,
             ref readonly InternalNode<K, V, TKeyContainer> internalNode
@@ -297,37 +389,31 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             var byteSize = internalNode.GetByteSize();
             if (byteSize > m_stateClient.Metadata.PageSizeBytes && internalNode.keys.Count > minPageSizeBeforeSplit)
             {
-                var nextId = m_stateClient.GetNewPageId();
-                var emptyKeys = m_options.KeySerializer.CreateEmpty();
-                var newParentNode = new InternalNode<K, V, TKeyContainer>(nextId, emptyKeys, m_options.MemoryAllocator);
-                // No lock requireds
-                newParentNode.children.InsertAt(0, internalNode.Id);
-                m_stateClient.Metadata = m_stateClient.Metadata.UpdateRootAndDepth(nextId, m_stateClient.Metadata.Depth + 1);
-
-                var (newNode, _) = SplitInternalNodeBasedOnBytes(in newParentNode, 0, in internalNode, in byteSize);
-
-                var isFull = false;
-                isFull |= m_stateClient.AddOrUpdate(newNode.Id, newNode);
-                isFull |= m_stateClient.AddOrUpdate(newParentNode.Id, newParentNode);
-                isFull |= m_stateClient.AddOrUpdate(internalNode.Id, internalNode);
-
-                if (isFull)
+                var guard = Volatile.Read(ref _upperLevelGuard);
+                if (guard != null)
                 {
-                    internalNode.Return();
-                    return GenericWrite_SlowUpsert(result, m_stateClient.WaitForNotFullAsync());
+                    var guardTask = guard.EnterUpperWriteAsync();
+                    if (!guardTask.IsCompletedSuccessfully)
+                    {
+                        return GenericWriteRoot_Split_SlowWaitUpperByteBased(guard, guardTask, internalNode, byteSize, result);
+                    }
                 }
+                return GenericWriteRoot_SplitWithGuardByteBased(guard, in result, in internalNode, in byteSize);
             }
             if (internalNode.children.Count == 1)
             {
-                m_stateClient.Metadata = m_stateClient.Metadata.UpdateRootAndDepth(internalNode.children[0], m_stateClient.Metadata.Depth - 1);
-                m_stateClient.Delete(internalNode.Id);
-                // Delete drops the cache rent, this drops the fetch rent.
-                internalNode.Return();
+                var guard = Volatile.Read(ref _upperLevelGuard);
+                if (guard != null)
+                {
+                    var guardTask = guard.EnterUpperWriteAsync();
+                    if (!guardTask.IsCompletedSuccessfully)
+                    {
+                        return GenericWriteRoot_Shrink_SlowWaitUpperByteBased(guard, guardTask, internalNode, result);
+                    }
+                }
+                return GenericWriteRoot_ShrinkWithGuardByteBased(guard, in result, in internalNode);
             }
-            else
-            {
-                internalNode.Return();
-            }
+            internalNode.Return();
             return ValueTask.FromResult(result);
         }
 
@@ -342,6 +428,58 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             return await GenericWrite_Internal_AfterGetNode_AfterCallInternalByteBased(in internalNode, in parentNode, in index, in result).ConfigureAwait(false);
         }
 
+        private async ValueTask<GenericWriteOperation> GenericWrite_Internal_Split_SlowWaitUpperByteBased(
+            IBPlusTreeUpperLevelGuard guard,
+            ValueTask guardTask,
+            InternalNode<K, V, TKeyContainer> internalNode,
+            InternalNode<K, V, TKeyContainer> parentNode,
+            int index,
+            int byteSize,
+            GenericWriteOperation result)
+        {
+            try
+            {
+                await guardTask.ConfigureAwait(false);
+            }
+            catch
+            {
+                internalNode.Return();
+                throw;
+            }
+            return await GenericWrite_Internal_SplitWithGuardByteBased(guard, in internalNode, in parentNode, in index, in byteSize, in result).ConfigureAwait(false);
+        }
+
+        private ValueTask<GenericWriteOperation> GenericWrite_Internal_SplitWithGuardByteBased(
+            IBPlusTreeUpperLevelGuard? guard,
+            ref readonly InternalNode<K, V, TKeyContainer> internalNode,
+            ref readonly InternalNode<K, V, TKeyContainer> parentNode,
+            ref readonly int index,
+            ref readonly int byteSize,
+            ref readonly GenericWriteOperation result)
+        {
+            bool isFull;
+            try
+            {
+                var (newNode, splitKey) = SplitInternalNodeBasedOnBytes(in parentNode, in index, in internalNode, in byteSize);
+
+                isFull = false;
+                isFull |= m_stateClient.AddOrUpdate(newNode.Id, newNode);
+                isFull |= m_stateClient.AddOrUpdate(parentNode.Id, parentNode);
+                isFull |= m_stateClient.AddOrUpdate(internalNode.Id, internalNode);
+            }
+            finally
+            {
+                guard?.ExitUpperWrite();
+            }
+
+            internalNode.Return();
+            if (isFull)
+            {
+                return GenericWrite_SlowUpsert(result, m_stateClient.WaitForNotFullAsync());
+            }
+            return ValueTask.FromResult(result);
+        }
+
         private ValueTask<GenericWriteOperation> GenericWrite_Internal_AfterGetNode_AfterCallInternalByteBased(
             ref readonly InternalNode<K, V, TKeyContainer> internalNode,
             ref readonly InternalNode<K, V, TKeyContainer> parentNode,
@@ -354,20 +492,18 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             var byteSize = internalNode.GetByteSize();
             if (byteSize > m_stateClient.Metadata.PageSizeBytes && internalNode.keys.Count > minPageSizeBeforeSplit)
             {
-                var (newNode, splitKey) = SplitInternalNodeBasedOnBytes(in parentNode, in index, in internalNode, in byteSize);
-
-                var isFull = false;
-                isFull |= m_stateClient.AddOrUpdate(newNode.Id, newNode);
-                isFull |= m_stateClient.AddOrUpdate(parentNode.Id, parentNode);
-                isFull |= m_stateClient.AddOrUpdate(internalNode.Id, internalNode);
-
-                if (isFull)
+                var guard = Volatile.Read(ref _upperLevelGuard);
+                if (guard != null)
                 {
-                    internalNode.Return();
-                    return GenericWrite_SlowUpsert(result, m_stateClient.WaitForNotFullAsync());
+                    var guardTask = guard.EnterUpperWriteAsync();
+                    if (!guardTask.IsCompletedSuccessfully)
+                    {
+                        return GenericWrite_Internal_Split_SlowWaitUpperByteBased(guard, guardTask, internalNode, parentNode, index, byteSize, result);
+                    }
                 }
+                return GenericWrite_Internal_SplitWithGuardByteBased(guard, in internalNode, in parentNode, in index, in byteSize, in result);
             }
-            // Check if the node is too small
+            // Check if the node is too small. No upper write guard is held here, so sibling I/O never stalls routing readers.
             if (byteSize <= byteMinSize || internalNode.keys.Count < minPageSize)
             {
                 if (index == parentNode.keys.Count)
@@ -410,6 +546,28 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             return await GenericWrite_Internal_AfterGetNode_AfterCallInternal_InternalTooSmall_AfterGetLeftByteBased(in leftNode, in internalNode, in parentNode, in index, in result).ConfigureAwait(false);
         }
 
+        private async ValueTask<GenericWriteOperation> GenericWrite_Internal_AfterGetNode_AfterCallInternal_InternalTooSmall_AfterGetLeftByteBased_SlowWaitUpper(
+            IBPlusTreeUpperLevelGuard guard,
+            ValueTask guardTask,
+            InternalNode<K, V, TKeyContainer> leftNode,
+            InternalNode<K, V, TKeyContainer> internalNode,
+            InternalNode<K, V, TKeyContainer> parentNode,
+            int index,
+            GenericWriteOperation result)
+        {
+            try
+            {
+                await guardTask.ConfigureAwait(false);
+            }
+            catch
+            {
+                leftNode.Return();
+                internalNode.Return();
+                throw;
+            }
+            return await GenericWrite_Internal_AfterGetNode_AfterCallInternal_InternalTooSmall_AfterGetLeftWithGuardByteBased(guard, in leftNode, in internalNode, in parentNode, in index, in result).ConfigureAwait(false);
+        }
+
         private ValueTask<GenericWriteOperation> GenericWrite_Internal_AfterGetNode_AfterCallInternal_InternalTooSmall_AfterGetLeftByteBased(
             ref readonly InternalNode<K, V, TKeyContainer> leftNode,
             ref readonly InternalNode<K, V, TKeyContainer> internalNode,
@@ -419,56 +577,76 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             )
         {
             Debug.Assert(m_stateClient.Metadata != null);
-            var leftNodeSize = leftNode.GetByteSize();
-            var rightNodeSize = internalNode.GetByteSize();
-            if (
-                ((leftNodeSize >= m_stateClient.Metadata.PageSizeBytes / 2) || (leftNodeSize + rightNodeSize) > m_stateClient.Metadata.PageSizeBytes)
-                && (leftNode.keys.Count + internalNode.keys.Count > minPageSizeBeforeSplit) &&
-                leftNode.keys.Count >= minPageSizeAfterSplit)
+            var guard = Volatile.Read(ref _upperLevelGuard);
+            if (guard != null)
             {
-                // Borrow
-                var previousIndex = index - 1;
-                var parentKey = parentNode.keys.Get(previousIndex);
-                DistributeBetweenNodesInternalBasedOnBytes(in leftNode, in internalNode, in parentKey, in previousIndex, in parentNode);
-
-                var isFull = false;
-                isFull |= m_stateClient.AddOrUpdate(leftNode.Id, leftNode);
-                isFull |= m_stateClient.AddOrUpdate(internalNode.Id, internalNode);
-                isFull |= m_stateClient.AddOrUpdate(parentNode.Id, parentNode);
-
-                if (isFull)
+                var guardTask = guard.EnterUpperWriteAsync();
+                if (!guardTask.IsCompletedSuccessfully)
                 {
-                    leftNode.Return();
-                    internalNode.Return();
-                    return GenericWrite_SlowUpsert(result, m_stateClient.WaitForNotFullAsync());
+                    return GenericWrite_Internal_AfterGetNode_AfterCallInternal_InternalTooSmall_AfterGetLeftByteBased_SlowWaitUpper(guard, guardTask, leftNode, internalNode, parentNode, index, result);
                 }
             }
-            else
+            return GenericWrite_Internal_AfterGetNode_AfterCallInternal_InternalTooSmall_AfterGetLeftWithGuardByteBased(guard, in leftNode, in internalNode, in parentNode, in index, in result);
+        }
+
+        private ValueTask<GenericWriteOperation> GenericWrite_Internal_AfterGetNode_AfterCallInternal_InternalTooSmall_AfterGetLeftWithGuardByteBased(
+            IBPlusTreeUpperLevelGuard? guard,
+            ref readonly InternalNode<K, V, TKeyContainer> leftNode,
+            ref readonly InternalNode<K, V, TKeyContainer> internalNode,
+            ref readonly InternalNode<K, V, TKeyContainer> parentNode,
+            ref readonly int index,
+            ref readonly GenericWriteOperation result
+            )
+        {
+            bool isFull;
+            try
             {
-                var parentKey = parentNode.keys.Get(index - 1);
-                MergeInternalNodesIntoLeft(in leftNode, in internalNode, in parentKey);
-
-                parentNode.EnterWriteLock();
-                parentNode.keys.RemoveAt(index - 1);
-                parentNode.children.RemoveAt(index);
-                parentNode.ExitWriteLock();
-
-                // Save all changes
-                m_stateClient.Delete(internalNode.Id);
-
-                var isFull = false;
-                isFull |= m_stateClient.AddOrUpdate(parentNode.Id, parentNode);
-                isFull |= m_stateClient.AddOrUpdate(leftNode.Id, leftNode);
-
-                if (isFull)
+                var leftNodeSize = leftNode.GetByteSize();
+                var rightNodeSize = internalNode.GetByteSize();
+                if (
+                    ((leftNodeSize >= m_stateClient.Metadata!.PageSizeBytes / 2) || (leftNodeSize + rightNodeSize) > m_stateClient.Metadata.PageSizeBytes)
+                    && (leftNode.keys.Count + internalNode.keys.Count > minPageSizeBeforeSplit) &&
+                    leftNode.keys.Count >= minPageSizeAfterSplit)
                 {
-                    leftNode.Return();
-                    internalNode.Return();
-                    return GenericWrite_SlowUpsert(result, m_stateClient.WaitForNotFullAsync());
+                    // Borrow
+                    var previousIndex = index - 1;
+                    var parentKey = parentNode.keys.Get(previousIndex);
+                    DistributeBetweenNodesInternalBasedOnBytes(in leftNode, in internalNode, in parentKey, in previousIndex, in parentNode);
+
+                    isFull = false;
+                    isFull |= m_stateClient.AddOrUpdate(leftNode.Id, leftNode);
+                    isFull |= m_stateClient.AddOrUpdate(internalNode.Id, internalNode);
+                    isFull |= m_stateClient.AddOrUpdate(parentNode.Id, parentNode);
+                }
+                else
+                {
+                    var parentKey = parentNode.keys.Get(index - 1);
+                    MergeInternalNodesIntoLeft(in leftNode, in internalNode, in parentKey);
+
+                    parentNode.EnterWriteLock();
+                    parentNode.keys.RemoveAt(index - 1);
+                    parentNode.children.RemoveAt(index);
+                    parentNode.ExitWriteLock();
+
+                    // Save all changes
+                    m_stateClient.Delete(internalNode.Id);
+
+                    isFull = false;
+                    isFull |= m_stateClient.AddOrUpdate(parentNode.Id, parentNode);
+                    isFull |= m_stateClient.AddOrUpdate(leftNode.Id, leftNode);
                 }
             }
+            finally
+            {
+                guard?.ExitUpperWrite();
+            }
+
             leftNode.Return();
             internalNode.Return();
+            if (isFull)
+            {
+                return GenericWrite_SlowUpsert(result, m_stateClient.WaitForNotFullAsync());
+            }
             return ValueTask.FromResult(result);
         }
 
@@ -484,6 +662,28 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             return await GenericWrite_Internal_AfterGetNode_AfterCallInternal_InternalTooSmall_AfterGetRightByteBased(in rightNode, in internalNode, in parentNode, in index, in result).ConfigureAwait(false);
         }
 
+        private async ValueTask<GenericWriteOperation> GenericWrite_Internal_AfterGetNode_AfterCallInternal_InternalTooSmall_AfterGetRightByteBased_SlowWaitUpper(
+            IBPlusTreeUpperLevelGuard guard,
+            ValueTask guardTask,
+            InternalNode<K, V, TKeyContainer> rightNode,
+            InternalNode<K, V, TKeyContainer> internalNode,
+            InternalNode<K, V, TKeyContainer> parentNode,
+            int index,
+            GenericWriteOperation result)
+        {
+            try
+            {
+                await guardTask.ConfigureAwait(false);
+            }
+            catch
+            {
+                rightNode.Return();
+                internalNode.Return();
+                throw;
+            }
+            return await GenericWrite_Internal_AfterGetNode_AfterCallInternal_InternalTooSmall_AfterGetRightWithGuardByteBased(guard, in rightNode, in internalNode, in parentNode, in index, in result).ConfigureAwait(false);
+        }
+
         private ValueTask<GenericWriteOperation> GenericWrite_Internal_AfterGetNode_AfterCallInternal_InternalTooSmall_AfterGetRightByteBased(
             ref readonly InternalNode<K, V, TKeyContainer> rightNode,
             ref readonly InternalNode<K, V, TKeyContainer> internalNode,
@@ -493,52 +693,72 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             )
         {
             Debug.Assert(m_stateClient.Metadata != null);
-            var byteSize = rightNode.GetByteSize();
-            var leftSize = internalNode.GetByteSize();
-            if (
-                (byteSize >= (m_stateClient.Metadata.PageSizeBytes / 2) || (byteSize + leftSize) >= m_stateClient.Metadata.PageSizeBytes) &&
-                ((rightNode.keys.Count + internalNode.keys.Count) > minPageSizeBeforeSplit))
+            var guard = Volatile.Read(ref _upperLevelGuard);
+            if (guard != null)
             {
-                var parentKey = parentNode.keys.Get(index);
-
-                DistributeBetweenNodesInternalBasedOnBytes(in internalNode, in rightNode, in parentKey, in index, in parentNode);
-
-                var isFull = false;
-                isFull |= m_stateClient.AddOrUpdate(rightNode.Id, rightNode);
-                isFull |= m_stateClient.AddOrUpdate(internalNode.Id, internalNode);
-                isFull |= m_stateClient.AddOrUpdate(parentNode.Id, parentNode);
-
-                if (isFull)
+                var guardTask = guard.EnterUpperWriteAsync();
+                if (!guardTask.IsCompletedSuccessfully)
                 {
-                    rightNode.Return();
-                    internalNode.Return();
-                    return GenericWrite_SlowUpsert(result, m_stateClient.WaitForNotFullAsync());
+                    return GenericWrite_Internal_AfterGetNode_AfterCallInternal_InternalTooSmall_AfterGetRightByteBased_SlowWaitUpper(guard, guardTask, rightNode, internalNode, parentNode, index, result);
                 }
             }
-            else
+            return GenericWrite_Internal_AfterGetNode_AfterCallInternal_InternalTooSmall_AfterGetRightWithGuardByteBased(guard, in rightNode, in internalNode, in parentNode, in index, in result);
+        }
+
+        private ValueTask<GenericWriteOperation> GenericWrite_Internal_AfterGetNode_AfterCallInternal_InternalTooSmall_AfterGetRightWithGuardByteBased(
+            IBPlusTreeUpperLevelGuard? guard,
+            ref readonly InternalNode<K, V, TKeyContainer> rightNode,
+            ref readonly InternalNode<K, V, TKeyContainer> internalNode,
+            ref readonly InternalNode<K, V, TKeyContainer> parentNode,
+            ref readonly int index,
+            ref readonly GenericWriteOperation result
+            )
+        {
+            bool isFull;
+            try
             {
-                var parentKey = parentNode.keys.Get(index);
-                MergeInternalNodesIntoLeft(internalNode, rightNode, parentKey);
-
-                parentNode.EnterWriteLock();
-                parentNode.keys.RemoveAt(index);
-                parentNode.children.RemoveAt(index + 1);
-                parentNode.ExitWriteLock();
-
-                m_stateClient.Delete(rightNode.Id);
-                var isFull = false;
-                isFull |= m_stateClient.AddOrUpdate(parentNode.Id, parentNode);
-                isFull |= m_stateClient.AddOrUpdate(internalNode.Id, internalNode);
-
-                if (isFull)
+                var byteSize = rightNode.GetByteSize();
+                var leftSize = internalNode.GetByteSize();
+                if (
+                    (byteSize >= (m_stateClient.Metadata!.PageSizeBytes / 2) || (byteSize + leftSize) >= m_stateClient.Metadata.PageSizeBytes) &&
+                    ((rightNode.keys.Count + internalNode.keys.Count) > minPageSizeBeforeSplit))
                 {
-                    rightNode.Return();
-                    internalNode.Return();
-                    return GenericWrite_SlowUpsert(result, m_stateClient.WaitForNotFullAsync());
+                    var parentKey = parentNode.keys.Get(index);
+
+                    DistributeBetweenNodesInternalBasedOnBytes(in internalNode, in rightNode, in parentKey, in index, in parentNode);
+
+                    isFull = false;
+                    isFull |= m_stateClient.AddOrUpdate(rightNode.Id, rightNode);
+                    isFull |= m_stateClient.AddOrUpdate(internalNode.Id, internalNode);
+                    isFull |= m_stateClient.AddOrUpdate(parentNode.Id, parentNode);
+                }
+                else
+                {
+                    var parentKey = parentNode.keys.Get(index);
+                    MergeInternalNodesIntoLeft(internalNode, rightNode, parentKey);
+
+                    parentNode.EnterWriteLock();
+                    parentNode.keys.RemoveAt(index);
+                    parentNode.children.RemoveAt(index + 1);
+                    parentNode.ExitWriteLock();
+
+                    m_stateClient.Delete(rightNode.Id);
+                    isFull = false;
+                    isFull |= m_stateClient.AddOrUpdate(parentNode.Id, parentNode);
+                    isFull |= m_stateClient.AddOrUpdate(internalNode.Id, internalNode);
                 }
             }
+            finally
+            {
+                guard?.ExitUpperWrite();
+            }
+
             rightNode.Return();
             internalNode.Return();
+            if (isFull)
+            {
+                return GenericWrite_SlowUpsert(result, m_stateClient.WaitForNotFullAsync());
+            }
             return ValueTask.FromResult(result);
         }
 

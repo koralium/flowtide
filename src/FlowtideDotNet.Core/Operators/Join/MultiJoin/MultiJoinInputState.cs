@@ -1154,7 +1154,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 : new StagedTree(new List<int>(), 0, $"stg{index}");
         }
 
-        internal static async Task<MultiJoinTreeWriter> CreateWriter(IStateManagerClient client, string name, List<int> order, int columnCount, IMemoryAllocator allocator, bool ephemeral = false, bool orderIsUnique = false, int? pageSizeBytes = null)
+        internal static async Task<MultiJoinTreeWriter> CreateWriter(IStateManagerClient client, string name, List<int> order, int columnCount, IMemoryAllocator allocator, bool ephemeral = false, bool orderIsUnique = false, int? pageSizeBytes = null, bool useOverlappedBufferReads = false)
         {
             var comparer = new MergeJoinInsertComparer(order, columnCount);
             // Columns after an order that is unique are never compared between two rows, and a sort would read them comparing a row with itself
@@ -1166,7 +1166,8 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 ValueSerializer = new MultiJoinWeightSerializer(allocator),
                 UseByteBasedPageSizes = true,
                 PageSizeBytes = pageSizeBytes,
-                MemoryAllocator = allocator
+                MemoryAllocator = allocator,
+                UseOverlappedFileCacheReads = useOverlappedBufferReads
             };
             var tree = ephemeral ? await client.GetOrCreateEphemeralTree(name, options) : await client.GetOrCreateTree(name, options);
             var inserter = tree.CreateBulkInserter();

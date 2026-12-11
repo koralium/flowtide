@@ -45,6 +45,8 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         {
         }
 
+        protected override bool AllowPersistentWarmRead => false;
+
         ValueTask IStateClient<V, TMetadata>.Commit() => ValueTask.CompletedTask;
 
         void IStateClient<V, TMetadata>.Delete(in long key) => ForgetPage(key, BeforeCacheDeleteHookForTests);

@@ -47,7 +47,9 @@ namespace FlowtideDotNet.Benchmarks.Write
             "Usage: --sink-bepsilon " +
             "[--rows 3000000] [--cols 16] [--payload-bytes 24] [--cache-pages 1500] " +
             "[--batch-size 4096] [--window 500000] [--staged-mb 0] [--min-swap-mb 32] " +
-            "[--l1-flush-mb 0] [--max-group-mb 0] [--root-wait-ms -1] [--timeout-sec 600] [--seed 42]";
+            "[--l1-flush-mb 0] [--max-group-mb 0] [--root-wait-ms -1] [--upper-lock 1] [--chunk-delay-ms 0] [--timeout-sec 600] [--seed 42]\n" +
+            "  --chunk-delay-ms N : drainer sleeps N ms per chunk while holding the L1 lock (only until ingest completes),\n" +
+            "                       simulating slow leaf writes so root-flush stalls on the foreground become visible.";
 
         private sealed class Options
         {
@@ -62,6 +64,8 @@ namespace FlowtideDotNet.Benchmarks.Write
             public int L1FlushMb { get; set; } = 0;
             public int MaxGroupMb { get; set; } = 0;
             public int RootWaitMs { get; set; } = -1;
+            public bool UpperLock { get; set; } = true;
+            public int ChunkDelayMs { get; set; }
             public int TimeoutSec { get; set; } = 600;
             public long Seed { get; set; } = 42;
 
@@ -93,6 +97,8 @@ namespace FlowtideDotNet.Benchmarks.Write
                         case "--l1-flush-mb": opt.L1FlushMb = int.Parse(val, CultureInfo.InvariantCulture); break;
                         case "--max-group-mb": opt.MaxGroupMb = int.Parse(val, CultureInfo.InvariantCulture); break;
                         case "--root-wait-ms": opt.RootWaitMs = int.Parse(val, CultureInfo.InvariantCulture); break;
+                        case "--upper-lock": opt.UpperLock = int.Parse(val, CultureInfo.InvariantCulture) != 0; break;
+                        case "--chunk-delay-ms": opt.ChunkDelayMs = int.Parse(val, CultureInfo.InvariantCulture); break;
                         case "--timeout-sec": opt.TimeoutSec = int.Parse(val, CultureInfo.InvariantCulture); break;
                         case "--seed": opt.Seed = long.Parse(val, CultureInfo.InvariantCulture); break;
                         default: throw new ArgumentException($"Unknown option '{arg}'.\n{Usage}");
@@ -109,6 +115,7 @@ namespace FlowtideDotNet.Benchmarks.Write
                 if (opt.L1FlushMb < 0) throw new ArgumentException("--l1-flush-mb must be >= 0.");
                 if (opt.MaxGroupMb < 0) throw new ArgumentException("--max-group-mb must be >= 0.");
                 if (opt.RootWaitMs < -1) throw new ArgumentException("--root-wait-ms must be >= -1.");
+                if (opt.ChunkDelayMs < 0) throw new ArgumentException("--chunk-delay-ms must be >= 0.");
                 if (opt.TimeoutSec <= 0) throw new ArgumentException("--timeout-sec must be >= 1.");
                 return opt;
             }
@@ -225,6 +232,10 @@ namespace FlowtideDotNet.Benchmarks.Write
             public long WatermarkStartTs;
             public long UploadStartTs;
             public long WatermarkEndTs;
+            public long IngestStartTs => _startTs;
+            public long IngestEndTs;
+            private int _ingestComplete;
+            private readonly List<long> _receiveTicks = new(1024);
 
             public BenchGroupedSink(WriteRelation relation, IReadOnlyList<int> primaryKeys, Options opt, StorageMetricsCollector collector)
                 : base(ExecutionMode.OnWatermark, relation, new ExecutionDataflowBlockOptions { BoundedCapacity = 16, MaxDegreeOfParallelism = 1 })
@@ -233,6 +244,28 @@ namespace FlowtideDotNet.Benchmarks.Write
                 _opt = opt;
                 _collector = collector;
                 _nextReport = opt.WindowRows;
+                if (opt.ChunkDelayMs > 0)
+                {
+                    int delay = opt.ChunkDelayMs;
+                    // Runs inside the drainer while it holds the L1 lock, before the chunk is written to the tree.
+                    StagedDrainChunkHookForTests = _ =>
+                    {
+                        if (Volatile.Read(ref _ingestComplete) == 0)
+                        {
+                            Thread.Sleep(delay);
+                        }
+                    };
+                }
+            }
+
+            /// <summary>
+            /// Sorted per-batch foreground receive durations (time the sink spent inside OnRecieve per input batch).
+            /// </summary>
+            public long[] SortedReceiveTicks()
+            {
+                var arr = _receiveTicks.ToArray();
+                Array.Sort(arr);
+                return arr;
             }
 
             public override string DisplayName => "BenchGroupedSink";
@@ -252,9 +285,17 @@ namespace FlowtideDotNet.Benchmarks.Write
                         _winStartTs = _startTs;
                     }
                     int batchCount = msg.Data.Weights.Count;
+                    long recvStart = Stopwatch.GetTimestamp();
                     await base.OnRecieve(msg, time);
+                    long recvEnd = Stopwatch.GetTimestamp();
+                    _receiveTicks.Add(recvEnd - recvStart);
                     _ingested += batchCount;
                     _winRows += batchCount;
+                    if (_ingested >= _opt.Rows && IngestEndTs == 0)
+                    {
+                        IngestEndTs = recvEnd;
+                        Volatile.Write(ref _ingestComplete, 1);
+                    }
 
                     if (_ingested >= _nextReport || _ingested >= _opt.Rows)
                     {
@@ -299,9 +340,53 @@ namespace FlowtideDotNet.Benchmarks.Write
 
             protected override async Task OnWatermark(Watermark watermark)
             {
+                using var drainTickerCts = new CancellationTokenSource();
+                Task? drainTicker = null;
                 try
                 {
                     WatermarkStartTs = Stopwatch.GetTimestamp();
+                    long prevDeferred = DeferredRowsForTests;
+                    long prevTs = WatermarkStartTs;
+                    drainTicker = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            while (!drainTickerCts.IsCancellationRequested && Volatile.Read(ref _uploadStarted) == 0)
+                            {
+                                await Task.Delay(3000, drainTickerCts.Token).ConfigureAwait(false);
+                                if (Volatile.Read(ref _uploadStarted) != 0)
+                                {
+                                    break;
+                                }
+                                long now = Stopwatch.GetTimestamp();
+                                long curDef = DeferredRowsForTests;
+                                double dt = Math.Max(0.001, Stopwatch.GetElapsedTime(prevTs, now).TotalSeconds);
+                                double elapsed = Stopwatch.GetElapsedTime(WatermarkStartTs, now).TotalSeconds;
+                                double drnRate = Math.Max(0, prevDeferred - curDef) / dt;
+                                var snap = _collector.Snapshot();
+                                long bkts = StagedBucketCountForTests;
+                                long bufBytes = StagedBufferedBytesForTests;
+                                Console.WriteLine(string.Format(
+                                    CultureInfo.InvariantCulture,
+                                    "  [wmDrain +{0,5:F1}s] Drn r/s={1,9:N0} | Deferred={2,11:N0} | L2C={3,4:N0} | L1Drn={4,5:N0} | Bkt={5,4:N0} | BufMB={6,6:F0} | Hit%={7,5:F1}% | TmpRms={8,8:F0} | TmpWms={9,8:F0}",
+                                    elapsed,
+                                    drnRate,
+                                    curDef,
+                                    Volatile.Read(ref BEpsilonStats.InternalCascades),
+                                    Volatile.Read(ref BEpsilonStats.L1NodeFlushes),
+                                    bkts,
+                                    bufBytes / (1024.0 * 1024.0),
+                                    snap.HitPct,
+                                    snap.TmpReadMs,
+                                    snap.TmpWriteMs));
+                                prevDeferred = curDef;
+                                prevTs = now;
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+                    });
                     await base.OnWatermark(watermark);
                     WatermarkEndTs = Stopwatch.GetTimestamp();
                     _watermarkDone.TrySetResult();
@@ -311,10 +396,21 @@ namespace FlowtideDotNet.Benchmarks.Write
                     _watermarkDone.TrySetException(ex);
                     throw;
                 }
+                finally
+                {
+                    drainTickerCts.Cancel();
+                    if (drainTicker != null)
+                    {
+                        try { await drainTicker; } catch { }
+                    }
+                }
             }
+
+            private int _uploadStarted;
 
             protected override async Task UploadChanges(IAsyncEnumerable<ColumnWriteOperation> rows, Watermark watermark, bool isInitialData, CancellationToken cancellationToken)
             {
+                Volatile.Write(ref _uploadStarted, 1);
                 UploadStartTs = Stopwatch.GetTimestamp();
                 await foreach (var _ in rows)
                 {
@@ -515,6 +611,7 @@ namespace FlowtideDotNet.Benchmarks.Write
             }
 
             int prevRootWait = ColumnGroupedWriteOperator.StagedDefaults.RootFlushL1WaitMs;
+            bool prevUpperLock = ColumnGroupedWriteOperator.StagedDefaults.UpperLevelLocking;
             long prevMaxBytes = ColumnGroupedWriteOperator.StagedTreeMaxBytes;
             long prevMinSwap = ColumnGroupedWriteOperator.StagedTreeMinSwapBytes;
             long prevL1Flush = ColumnGroupedWriteOperator.StagedDefaults.L1FlushBytes;
@@ -530,6 +627,7 @@ namespace FlowtideDotNet.Benchmarks.Write
                 {
                     ColumnGroupedWriteOperator.StagedDefaults.RootFlushL1WaitMs = opt.RootWaitMs;
                 }
+                ColumnGroupedWriteOperator.StagedDefaults.UpperLevelLocking = opt.UpperLock;
                 if (opt.L1FlushMb > 0)
                 {
                     ColumnGroupedWriteOperator.StagedDefaults.L1FlushBytes = opt.L1FlushMb * 1024L * 1024L;
@@ -543,6 +641,7 @@ namespace FlowtideDotNet.Benchmarks.Write
                 long effectiveMaxGroupMb = ColumnGroupedWriteOperator.StagedDefaults.MaxGroupFlushBytes / (1024L * 1024L);
                 ColumnGroupedWriteOperator.StagedTreeMaxBytes = opt.StagedMb > 0 ? opt.StagedMb * 1024L * 1024L : 0;
                 ColumnGroupedWriteOperator.StagedTreeMinSwapBytes = opt.MinSwapMb * 1024L * 1024L;
+                BEpsilonStats.Enabled = true;
                 BEpsilonStats.Reset();
 
                 using var collector = new StorageMetricsCollector($"flowtide.{streamName}");
@@ -558,7 +657,7 @@ namespace FlowtideDotNet.Benchmarks.Write
                 int approxRowBytes = 8 + ((opt.Cols - 1) / 2) * opt.PayloadBytes + (opt.Cols / 2) * 8;
                 Console.WriteLine($"Sink B-Epsilon Benchmark (ColumnGroupedWriteOperator)");
                 Console.WriteLine($"  rows={opt.Rows:N0}  cols={opt.Cols} (~{approxRowBytes} B/row)  batch={opt.BatchSize:N0}  cachePages={opt.CachePages:N0}");
-                Console.WriteLine($"  minSwap={opt.MinSwapMb} MB  l1Flush={effectiveL1FlushMb} MB  maxGroup={effectiveMaxGroupMb} MB  rootFlushL1WaitMs={effectiveRootWait}  stagedCap={(opt.StagedMb > 0 ? opt.StagedMb + " MB" : "default (6 GB)")}");
+                Console.WriteLine($"  minSwap={opt.MinSwapMb} MB  l1Flush={effectiveL1FlushMb} MB  maxGroup={effectiveMaxGroupMb} MB  rootFlushL1WaitMs={effectiveRootWait}  upperLock={(opt.UpperLock ? "on" : "off")}  chunkDelayMs={opt.ChunkDelayMs}  stagedCap={(opt.StagedMb > 0 ? opt.StagedMb + " MB" : "default (auto-scaled)")}");
                 Console.WriteLine();
                 Console.WriteLine(
                     $"{"Ingested",10} | {"Win r/s",9} | {"Avg r/s",9} | {"Deferred",10} | {"RootF",5} | {"DirFB",5} | {"L1Drn",5} | {"Bkt",4} | {"BufMB",6} | {"Swp",4} | {"Cache",11} | {"Hit%",6} | {"TmpRms",8} | {"TmpWms",8}");
@@ -619,6 +718,8 @@ namespace FlowtideDotNet.Benchmarks.Write
 
                 long rootF = Volatile.Read(ref BEpsilonStats.RootFlushes);
                 long directFb = Volatile.Read(ref BEpsilonStats.DirectLeafFlushes);
+                long l2Casc = Volatile.Read(ref BEpsilonStats.InternalCascades);
+                long pass1 = Volatile.Read(ref BEpsilonStats.Pass1Compactions);
                 long l1Drn = Volatile.Read(ref BEpsilonStats.L1NodeFlushes);
                 double fbPct = rootF > 0 ? (100.0 * directFb / rootF) : 0.0;
 
@@ -629,9 +730,31 @@ namespace FlowtideDotNet.Benchmarks.Write
                     opt.Rows, ingestAndDrainSec, opt.Rows / Math.Max(1e-6, ingestAndDrainSec), wmDrainSec, uploadSec, totalSec, opt.Rows / Math.Max(1e-6, totalSec)));
                 Console.WriteLine(string.Format(
                     CultureInfo.InvariantCulture,
-                    "B-Epsilon Stats  : RootFlushes={0:N0} | DirectLeafFallbacks={1:N0} ({2:F1}%) | L1BucketDrains={3:N0} | PeakBuf={4:F1} MB | Swaps={5:N0}",
-                    rootF, directFb, fbPct, l1Drn, Volatile.Read(ref BEpsilonStats.PeakBufferedBytes) / (1024.0 * 1024.0), sink.StagedSwapsCount));
+                    "B-Epsilon Stats  : RootFlushes={0:N0} | DirectLeafFallbacks={1:N0} ({2:F1}%) | L2Cascades={3:N0} | L1BucketDrains={4:N0} | Pass1={7:N0} | PeakBuf={5:F1} MB | Swaps={6:N0}",
+                    rootF, directFb, fbPct, l2Casc, l1Drn, Volatile.Read(ref BEpsilonStats.PeakBufferedBytes) / (1024.0 * 1024.0), sink.StagedSwapsCount, pass1));
                 double tickMs = 1000.0 / Stopwatch.Frequency;
+                Console.WriteLine(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Root Flush Locks : L1Waits={0:N0} ({5:F0}ms) | UpperLockRoutes={1:N0} | UpperReadWait={2:F0}ms | UpperWrites={3:N0} | UpperWriteWait={4:F0}ms",
+                    Volatile.Read(ref BEpsilonStats.RootFlushL1Waits),
+                    Volatile.Read(ref BEpsilonStats.UpperLockRoutes),
+                    Volatile.Read(ref BEpsilonStats.UpperLockReadWaitTicks) * tickMs,
+                    Volatile.Read(ref BEpsilonStats.UpperLockWriteAcquisitions),
+                    Volatile.Read(ref BEpsilonStats.UpperLockWriteWaitTicks) * tickMs,
+                    Volatile.Read(ref BEpsilonStats.RootFlushL1WaitTicks) * tickMs));
+                {
+                    var recv = sink.SortedReceiveTicks();
+                    double Pct(double p) => recv.Length == 0 ? 0 : recv[Math.Min(recv.Length - 1, (int)Math.Ceiling(p * recv.Length) - 1)] * tickMs;
+                    double recvTotalMs = 0;
+                    for (int r = 0; r < recv.Length; r++) recvTotalMs += recv[r] * tickMs;
+                    double ingestSec = sink.IngestEndTs > 0
+                        ? Stopwatch.GetElapsedTime(sink.IngestStartTs, sink.IngestEndTs).TotalSeconds
+                        : 0;
+                    Console.WriteLine(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Foreground       : ingest={0:F2}s ({1:N0} rows/s) | batch receive p50={2:F2}ms p99={3:F1}ms max={4:F1}ms | total in receive={5:F0}ms ({6:N0} batches)",
+                        ingestSec, ingestSec > 0 ? opt.Rows / ingestSec : 0, Pct(0.50), Pct(0.99), recv.Length > 0 ? recv[^1] * tickMs : 0, recvTotalMs, recv.Length));
+                }
                 Console.WriteLine(string.Format(
                     CultureInfo.InvariantCulture,
                     "Stage Breakdown  : SrcGen={0:F0}ms | Sort={1:F0}ms | Route={2:F0}ms | BufWrite={3:F0}ms ({4:N0}p) | BufRead={5:F0}ms ({6:N0}p) | Emit={7:F0}ms",
@@ -663,6 +786,7 @@ namespace FlowtideDotNet.Benchmarks.Write
             finally
             {
                 ColumnGroupedWriteOperator.StagedDefaults.RootFlushL1WaitMs = prevRootWait;
+                ColumnGroupedWriteOperator.StagedDefaults.UpperLevelLocking = prevUpperLock;
                 ColumnGroupedWriteOperator.StagedDefaults.L1FlushBytes = prevL1Flush;
                 ColumnGroupedWriteOperator.StagedDefaults.MaxGroupFlushBytes = prevMaxGroup;
                 ColumnGroupedWriteOperator.StagedTreeMaxBytes = prevMaxBytes;

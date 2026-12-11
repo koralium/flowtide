@@ -90,11 +90,21 @@ namespace FlowtideDotNet.Storage.FileCache
         private FileCacheBufferWriter _bufferWriter;
 
         public FileCache(FileCacheOptions fileCacheOptions, string fileName, IMemoryAllocator memoryAllocator)
-            : this(fileCacheOptions, fileName, memoryAllocator, null)
+            : this(fileCacheOptions, fileName, memoryAllocator, customCreateWriterFunc: null, enableOverlappedReads: false)
+        {
+        }
+
+        internal FileCache(FileCacheOptions fileCacheOptions, string fileName, IMemoryAllocator memoryAllocator, bool enableOverlappedReads)
+            : this(fileCacheOptions, fileName, memoryAllocator, customCreateWriterFunc: null, enableOverlappedReads)
         {
         }
 
         internal FileCache(FileCacheOptions fileCacheOptions, string fileName, IMemoryAllocator memoryAllocator, Func<int, IFileCacheWriter>? customCreateWriterFunc)
+            : this(fileCacheOptions, fileName, memoryAllocator, customCreateWriterFunc, enableOverlappedReads: false)
+        {
+        }
+
+        private FileCache(FileCacheOptions fileCacheOptions, string fileName, IMemoryAllocator memoryAllocator, Func<int, IFileCacheWriter>? customCreateWriterFunc, bool enableOverlappedReads)
         {
             cacheSegmentSize = fileCacheOptions.SegmentSize;
             this.fileCacheOptions = fileCacheOptions;
@@ -113,7 +123,7 @@ namespace FlowtideDotNet.Storage.FileCache
             }
             else
             {
-                createWriterFunc = (i) => new FileCacheSegmentWriter(GenerateFileName(i), fileCacheOptions);
+                createWriterFunc = (i) => new FileCacheSegmentWriter(GenerateFileName(i), fileCacheOptions, enableOverlappedReads);
             }
         }
 
@@ -590,6 +600,120 @@ namespace FlowtideDotNet.Storage.FileCache
 
         internal string SegmentFileNameForTests(int fileNumber) => GenerateFileName(fileNumber);
 
+        internal bool HasOverlappedReadHandleForTests
+        {
+            get
+            {
+                lock (m_lock)
+                {
+                    foreach (var entry in segmentWriters.Values)
+                    {
+                        if (entry.Writer is FileCacheSegmentWriter seg && seg.HasAsyncOverlappedHandleForTests)
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+
+        internal bool TryRead<T>(long pageKey, IStateSerializer<T> serializer, out ValueTask<T> readTask)
+            where T : ICacheObject
+        {
+            SegmentEntry? segmentEntry = null;
+            LinkedListNode<Allocation>? node;
+            long position = 0;
+            int size = 0;
+            lock (m_lock)
+            {
+                if (allocatedPages.TryGetValue(pageKey, out node) &&
+                    segmentWriters.TryGetValue(node.ValueRef.fileNumber, out segmentEntry))
+                {
+                    position = node.ValueRef.position;
+                    size = node.ValueRef.size;
+                    node.ValueRef.activeReaders++;
+                    segmentEntry.EnterIo();
+                }
+                else
+                {
+                    readTask = default;
+                    return false;
+                }
+            }
+
+            try
+            {
+                readTask = ValueTask.FromResult(segmentEntry.Writer.Read(position, size, serializer));
+                return true;
+            }
+            finally
+            {
+                CompleteReadIo(segmentEntry, node);
+            }
+        }
+
+        /// <summary>
+        /// Dedicated overlapped read path called exclusively by B-epsilon buffer stores that opted in during setup.
+        /// Ordinary FileCache.Read&lt;T&gt; and FileCache.Read(long) execute zero overlapped checks or branches.
+        /// </summary>
+        internal ValueTask<T> ReadOverlappedAsync<T>(long pageKey, IStateSerializer<T> serializer)
+            where T : ICacheObject
+        {
+            SegmentEntry? segmentEntry = null;
+            LinkedListNode<Allocation>? node;
+            long position = 0;
+            int size = 0;
+            lock (m_lock)
+            {
+                if (allocatedPages.TryGetValue(pageKey, out node) &&
+                    segmentWriters.TryGetValue(node.ValueRef.fileNumber, out segmentEntry))
+                {
+                    position = node.ValueRef.position;
+                    size = node.ValueRef.size;
+                    node.ValueRef.activeReaders++;
+                    segmentEntry.EnterIo();
+                }
+                else
+                {
+                    throw new InvalidOperationException("Segment not found");
+                }
+            }
+
+            if (segmentEntry.Writer is FileCacheSegmentWriter segWriter && segWriter.SupportsAsyncOverlappedReads)
+            {
+                return ReadOverlappedCoreAsync(segmentEntry, node, segWriter, position, size, serializer);
+            }
+
+            try
+            {
+                return ValueTask.FromResult(segmentEntry.Writer.Read(position, size, serializer));
+            }
+            finally
+            {
+                CompleteReadIo(segmentEntry, node);
+            }
+        }
+
+        private async ValueTask<T> ReadOverlappedCoreAsync<T>(
+            SegmentEntry segmentEntry,
+            LinkedListNode<Allocation> node,
+            FileCacheSegmentWriter segWriter,
+            long position,
+            int size,
+            IStateSerializer<T> serializer)
+            where T : ICacheObject
+        {
+            try
+            {
+                return await segWriter.ReadAsync(position, size, serializer).ConfigureAwait(false);
+            }
+            finally
+            {
+                CompleteReadIo(segmentEntry, node);
+            }
+        }
+
         public ValueTask<T> Read<T>(long pageKey, IStateSerializer<T> serializer)
             where T : ICacheObject
         {
@@ -619,16 +743,21 @@ namespace FlowtideDotNet.Storage.FileCache
             }
             finally
             {
-                segmentEntry.ExitIo();
-                lock (m_lock)
+                CompleteReadIo(segmentEntry, node);
+            }
+        }
+
+        private void CompleteReadIo(SegmentEntry segmentEntry, LinkedListNode<Allocation> node)
+        {
+            segmentEntry.ExitIo();
+            lock (m_lock)
+            {
+                if (!disposedValue && node.List != null)
                 {
-                    if (!disposedValue && node.List != null)
+                    node.ValueRef.activeReaders--;
+                    if (node.ValueRef.activeReaders == 0 && node.ValueRef.pendingFree)
                     {
-                        node.ValueRef.activeReaders--;
-                        if (node.ValueRef.activeReaders == 0 && node.ValueRef.pendingFree)
-                        {
-                            ReleaseNodeImmediate_NoLock(node);
-                        }
+                        ReleaseNodeImmediate_NoLock(node);
                     }
                 }
             }
@@ -670,18 +799,7 @@ namespace FlowtideDotNet.Storage.FileCache
             }
             finally
             {
-                segmentEntry.ExitIo();
-                lock (m_lock)
-                {
-                    if (!disposedValue && node.List != null)
-                    {
-                        node.ValueRef.activeReaders--;
-                        if (node.ValueRef.activeReaders == 0 && node.ValueRef.pendingFree)
-                        {
-                            ReleaseNodeImmediate_NoLock(node);
-                        }
-                    }
-                }
+                CompleteReadIo(segmentEntry, node);
             }
         }
 

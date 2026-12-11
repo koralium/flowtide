@@ -32,5 +32,10 @@ namespace FlowtideDotNet.Storage.FileCache
         {
             return new FileCache(fileCacheOptions, name, memoryAllocator);
         }
+
+        internal FileCache CreateForOverlappedReads(string name, IMemoryAllocator memoryAllocator)
+        {
+            return new FileCache(fileCacheOptions, name, memoryAllocator, enableOverlappedReads: true);
+        }
     }
 }

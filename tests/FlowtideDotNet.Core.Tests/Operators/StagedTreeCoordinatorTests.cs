@@ -2627,8 +2627,8 @@ namespace FlowtideDotNet.Core.Tests.Operators
             var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_f12_restore_{Guid.NewGuid():N}", () => "");
 
             // Simulate orphaned direct temp FileCache pages surviving from a crashed previous generation (without calling FlushAll/DisposeAsync).
-            var orphan0 = await MultiJoinInputState.CreateWriter(client, "hist_stg_beps_pages_0", new List<int> { 0 }, 2, GlobalMemoryManager.Instance, ephemeral: true);
-            var orphan1 = await MultiJoinInputState.CreateWriter(client, "hist_stg_beps_pages_1", new List<int> { 0 }, 2, GlobalMemoryManager.Instance, ephemeral: true);
+            var orphan0 = await BEpsilonTreeStage.OpenBufferStoreAsync(client, "hist_stg_beps_pages_0", new List<int> { 0 }, 2, GlobalMemoryManager.Instance);
+            var orphan1 = await BEpsilonTreeStage.OpenBufferStoreAsync(client, "hist_stg_beps_pages_1", new List<int> { 0 }, 2, GlobalMemoryManager.Instance);
 
             long SeedDirectPage(MultiJoinTreeWriter w, long keyVal)
             {
@@ -4893,6 +4893,298 @@ namespace FlowtideDotNet.Core.Tests.Operators
             }
         }
 
+        [Fact]
+        public async Task UpperLevelLocking_RootFlushRoutesWhileDrainerHoldsL1Lock_NoWaitNoFallback()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_upper_route_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_upper_route_{Guid.NewGuid():N}", () => "");
+
+            var chunk1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseChunk1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int chunkSeq = 0;
+            var router = new UpperGuardHostKeyRouter(bucketCount: 4);
+            await using var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "upper_route") },
+                new StagedTreeDefaults { UpperLevelLocking = true },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (_, chunk, writer) =>
+                {
+                    if (Interlocked.Increment(ref chunkSeq) == 1)
+                    {
+                        chunk1Entered.TrySetResult();
+                        await releaseChunk1.Task;
+                    }
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                },
+                rootFlushL1WaitMs: 5000);
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.SetKeyRouter(0, router);
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 64;
+
+            var upperLock = coordinator.UpperLevelLockForTests(0);
+            Assert.NotNull(upperLock);
+            Assert.Same(upperLock, router.UpperLevelGuard);
+
+            var b1 = CreateBatch(Enumerable.Range(0, 64).Select(i => ((long)i, $"v_{i}_" + new string('b', 64), 1)).ToList());
+            var b2 = CreateBatch(Enumerable.Range(100, 16).Select(i => ((long)i, $"v_{i}", 1)).ToList());
+            var totals = new Dictionary<(long, string, uint), long>();
+            try
+            {
+                Assert.True(coordinator.TryRoute(0, b1, 0, out var r1));
+                await Drain(r1!, totals);
+                await chunk1Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(coordinator.IsStagedDraining(0));
+                Assert.False(coordinator.L1LockAvailableForTests, "Drainer chunk 1 must hold _l1Lock.");
+
+                int routeCallsBefore = router.RouteCalls;
+                Assert.True(coordinator.TryRoute(0, b2, 0, out var r2));
+                // With the old protocol this root flush would block on _l1Lock for up to 5 s (chunk 1 is parked).
+                await Drain(r2!, totals).WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.False(coordinator.L1LockAvailableForTests, "Root flush must route without taking _l1Lock from the parked drainer.");
+                Assert.Equal(0, coordinator.RootFlushL1WaitCountForTests);
+                Assert.Equal(1, coordinator.UpperLockRouteCountForTests);
+                Assert.Equal(0, coordinator.StagedDirectFallbacksCountForTests);
+                Assert.True(router.RouteCalls > routeCallsBefore, "Expected b2 to be routed through the key router.");
+                Assert.True(upperLock!.ReadAcquisitions >= 1);
+                Assert.Equal(0, upperLock.ActiveReadersForTests);
+
+                releaseChunk1.TrySetResult();
+                await Drain(coordinator.FlushAll(), totals);
+                Assert.Equal(80, totals.Count);
+            }
+            finally
+            {
+                releaseChunk1.TrySetResult();
+                b1.Return();
+                b2.Return();
+            }
+        }
+
+        [Fact]
+        public async Task UpperLevelLocking_RootFlushWaitsWhileDrainerHoldsUpperWrite()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_upper_wait_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_upper_wait_{Guid.NewGuid():N}", () => "");
+
+            var chunk1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseChunk1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int chunkSeq = 0;
+            var router = new UpperGuardHostKeyRouter(bucketCount: 4);
+            await using var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "upper_wait") },
+                new StagedTreeDefaults { UpperLevelLocking = true },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (_, chunk, writer) =>
+                {
+                    if (Interlocked.Increment(ref chunkSeq) == 1)
+                    {
+                        chunk1Entered.TrySetResult();
+                        await releaseChunk1.Task;
+                    }
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                },
+                rootFlushL1WaitMs: 5000);
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.SetKeyRouter(0, router);
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 64;
+            var upperLock = coordinator.UpperLevelLockForTests(0)!;
+
+            var b1 = CreateBatch(Enumerable.Range(0, 64).Select(i => ((long)i, $"v_{i}_" + new string('b', 64), 1)).ToList());
+            var b2 = CreateBatch(Enumerable.Range(100, 16).Select(i => ((long)i, $"v_{i}", 1)).ToList());
+            var totals = new Dictionary<(long, string, uint), long>();
+            bool writeHeld = false;
+            try
+            {
+                Assert.True(coordinator.TryRoute(0, b1, 0, out var r1));
+                await Drain(r1!, totals);
+                await chunk1Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                // Simulate the drainer inside its split/merge phase (upper write held).
+                await router.UpperLevelGuard!.EnterUpperWriteAsync();
+                writeHeld = true;
+
+                Assert.True(coordinator.TryRoute(0, b2, 0, out var r2));
+                var drainTask = Drain(r2!, totals);
+                // Wait deterministically for routing to enqueue behind the held upper write lock.
+                var deadline = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency * 5;
+                while (upperLock.ReadContended < 1 && System.Diagnostics.Stopwatch.GetTimestamp() < deadline)
+                {
+                    await Task.Yield();
+                }
+                Assert.Equal(1, upperLock.ReadContended);
+                Assert.False(drainTask.IsCompleted, "Routing must not read upper nodes while the upper write is held.");
+
+                router.UpperLevelGuard.ExitUpperWrite();
+                writeHeld = false;
+                await drainTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.Equal(0, coordinator.RootFlushL1WaitCountForTests);
+                Assert.Equal(1, coordinator.UpperLockRouteCountForTests);
+                Assert.Equal(0, coordinator.StagedDirectFallbacksCountForTests);
+
+                releaseChunk1.TrySetResult();
+                await Drain(coordinator.FlushAll(), totals);
+                Assert.Equal(80, totals.Count);
+            }
+            finally
+            {
+                if (writeHeld)
+                {
+                    router.UpperLevelGuard!.ExitUpperWrite();
+                }
+                releaseChunk1.TrySetResult();
+                b1.Return();
+                b2.Return();
+            }
+        }
+
+        [Fact]
+        public async Task UpperLevelLocking_ShallowTree_FallsBackDirectlyWithoutWaitingOnL1Lock()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_upper_shallow_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_upper_shallow_{Guid.NewGuid():N}", () => "");
+
+            var chunk1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseChunk1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int chunkSeq = 0;
+            var router = new UpperGuardHostKeyRouter(bucketCount: 4) { RoutingDepth = 1 };
+            await using var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "upper_shallow") },
+                new StagedTreeDefaults { UpperLevelLocking = true },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (_, chunk, writer) =>
+                {
+                    if (Interlocked.Increment(ref chunkSeq) == 1)
+                    {
+                        chunk1Entered.TrySetResult();
+                        await releaseChunk1.Task;
+                    }
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                },
+                rootFlushL1WaitMs: 5000);
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.SetKeyRouter(0, router);
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 64;
+
+            var b1 = CreateBatch(Enumerable.Range(0, 64).Select(i => ((long)i, $"v_{i}_" + new string('b', 64), 1)).ToList());
+            var b2 = CreateBatch(Enumerable.Range(100, 16).Select(i => ((long)i, $"v_{i}", 1)).ToList());
+            var totals = new Dictionary<(long, string, uint), long>();
+            try
+            {
+                Assert.True(coordinator.TryRoute(0, b1, 0, out var r1));
+                await Drain(r1!, totals);
+                await chunk1Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.True(coordinator.TryRoute(0, b2, 0, out var r2));
+                // Even with rootFlushL1WaitMs=5000 and chunk 1 parked on _l1Lock, depth < 2 falls back immediately without waiting.
+                await Drain(r2!, totals).WaitAsync(TimeSpan.FromSeconds(2));
+
+                Assert.Equal(0, coordinator.UpperLockRouteCountForTests);
+                Assert.Equal(0, coordinator.RootFlushL1WaitCountForTests);
+                Assert.Equal(1, coordinator.StagedDirectFallbacksCountForTests);
+
+                releaseChunk1.TrySetResult();
+                await Drain(coordinator.FlushAll(), totals);
+                Assert.Equal(80, totals.Count);
+            }
+            finally
+            {
+                releaseChunk1.TrySetResult();
+                b1.Return();
+                b2.Return();
+            }
+        }
+
+        [Fact]
+        public async Task UpperLevelLocking_EnabledByDefault_RespectsOverrideSupportsConcurrentFlagAndDetachesOnDispose()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_upper_def_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_upper_def_{Guid.NewGuid():N}", () => "");
+            var router = new UpperGuardHostKeyRouter(bucketCount: 4);
+            var unsupportedRouter = new UpperGuardHostKeyRouter(bucketCount: 4) { SupportsConcurrentRouting = false };
+
+            await using (var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "upper_def") },
+                new StagedTreeDefaults(),
+                TaskScheduler.Default,
+                PassThroughDirect,
+                (_, _, _) => Task.CompletedTask))
+            {
+                await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+                coordinator.SetKeyRouter(0, router);
+                Assert.NotNull(router.UpperLevelGuard);
+                Assert.NotNull(coordinator.UpperLevelLockForTests(0));
+
+                coordinator.UpperLevelLockingOverride = false;
+                coordinator.SetKeyRouter(0, router);
+                Assert.Null(router.UpperLevelGuard);
+
+                coordinator.UpperLevelLockingOverride = true;
+                coordinator.SetKeyRouter(0, unsupportedRouter);
+                Assert.Null(unsupportedRouter.UpperLevelGuard);
+
+                coordinator.SetKeyRouter(0, router);
+                Assert.NotNull(router.UpperLevelGuard);
+            }
+
+            // DisposeAsync must detach UpperLevelGuard from the tree host.
+            Assert.Null(router.UpperLevelGuard);
+        }
+
+        private sealed class UpperGuardHostKeyRouter :
+            FlowtideDotNet.Storage.Tree.Internal.IBPlusTreeKeyRouter<FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference>,
+            FlowtideDotNet.Storage.Tree.Internal.IBPlusTreeUpperLevelGuardHost
+        {
+            private readonly MultiBucketKeyRouter _inner;
+            private int _routeCalls;
+
+            public UpperGuardHostKeyRouter(int bucketCount) => _inner = new MultiBucketKeyRouter(bucketCount);
+
+            public FlowtideDotNet.Storage.Tree.Internal.IBPlusTreeUpperLevelGuard? UpperLevelGuard { get; set; }
+
+            public int RoutingDepth { get; set; } = 2;
+
+            public bool SupportsConcurrentRouting { get; set; } = true;
+
+            public int RouteCalls => Volatile.Read(ref _routeCalls);
+
+            public bool TryRouteSingleLevelBatchFromCache(
+                long nodeId,
+                ReadOnlySpan<(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference BatchRepKey, ReadOnlyMemory<byte> SortedIndicesBytes, int Offset, int Length)> inputSlices,
+                List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> outputSlices,
+                List<long>? orderedChildren,
+                out long resolvedNodeId,
+                out int depth,
+                out int childCount,
+                out long missingPageId)
+            {
+                Interlocked.Increment(ref _routeCalls);
+                return _inner.TryRouteSingleLevelBatchFromCache(nodeId, inputSlices, outputSlices, orderedChildren, out resolvedNodeId, out depth, out childCount, out missingPageId);
+            }
+
+            public ValueTask<(long NodeId, int Depth, int ChildCount)> RouteSingleLevelBatchAsync(
+                long nodeId,
+                ReadOnlyMemory<(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference BatchRepKey, ReadOnlyMemory<byte> SortedIndicesBytes, int Offset, int Length)> inputSlices,
+                List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> outputSlices,
+                List<long>? orderedChildren = null)
+            {
+                Interlocked.Increment(ref _routeCalls);
+                return _inner.RouteSingleLevelBatchAsync(nodeId, inputSlices, outputSlices, orderedChildren);
+            }
+
+            public ValueTask WarmRoutingNodeAsync(long pageId) => ValueTask.CompletedTask;
+        }
+
         private sealed class RejectNthTaskScheduler : TaskScheduler
         {
             private readonly Action? _beforeReject;
@@ -5098,6 +5390,78 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 }
                 TryRouteSingleLevelBatchFromCache(nodeId, inputSlices.Span, outputSlices, orderedChildren, out long resolved, out int depth, out int childCount, out _);
                 return (resolved, depth, childCount);
+            }
+        }
+
+        [Fact]
+        public async Task UpperLevelLocking_WhenStagedBufferingDisabled_DoesNotInstallGuard()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_upper_disabled_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_upper_disabled_{Guid.NewGuid():N}", () => "");
+
+            var router = new UpperGuardHostKeyRouter(bucketCount: 4);
+            var defaults = new StagedTreeDefaults { Buffering = false, UpperLevelLocking = true };
+            await using var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "t_upper_dis") },
+                defaults,
+                TaskScheduler.Default,
+                PassThroughDirect,
+                (_, chunk, writer) => writer.WriteAsync(new StreamEventBatch(chunk)).AsTask());
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.SetKeyRouter(0, router);
+
+            Assert.Null(router.UpperLevelGuard);
+            Assert.Null(coordinator.UpperLevelLockForTests(0));
+        }
+
+        [Fact]
+        public async Task UpperLevelLocking_OverrideSetters_ThrowWhileDrainIsActive()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_upper_override_active_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_upper_override_active_{Guid.NewGuid():N}", () => "");
+
+            var chunkEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseChunk = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var router = new UpperGuardHostKeyRouter(bucketCount: 4);
+            await using var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "upper_ovr_act") },
+                new StagedTreeDefaults { UpperLevelLocking = true },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (_, chunk, writer) =>
+                {
+                    chunkEntered.TrySetResult();
+                    await releaseChunk.Task;
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                });
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.SetKeyRouter(0, router);
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 64;
+
+            var b1 = CreateBatch(Enumerable.Range(0, 32).Select(i => ((long)i, $"v_{i}_" + new string('x', 48), 1)).ToList());
+            var totals = new Dictionary<(long, string, uint), long>();
+            try
+            {
+                Assert.True(coordinator.TryRoute(0, b1, 0, out var r1));
+                await Drain(r1!, totals);
+                await chunkEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.Throws<InvalidOperationException>(() => coordinator.UpperLevelLockingOverride = false);
+                Assert.Throws<InvalidOperationException>(() => coordinator.StagedTreeBufferingOverride = false);
+
+                releaseChunk.TrySetResult();
+                await Drain(coordinator.FlushAll(), totals);
+
+                // Once idle, override setters work again cleanly.
+                coordinator.UpperLevelLockingOverride = false;
+                Assert.Null(router.UpperLevelGuard);
+            }
+            finally
+            {
+                releaseChunk.TrySetResult();
+                b1.Return();
             }
         }
     }

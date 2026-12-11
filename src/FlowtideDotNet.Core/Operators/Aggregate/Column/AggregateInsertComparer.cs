@@ -15,6 +15,7 @@ using FlowtideDotNet.Core.ColumnStore.BoundarySearching;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
 using FlowtideDotNet.Storage.Tree;
 using FlowtideDotNet.Storage.Tree.Internal;
+using System.Collections.Concurrent;
 
 namespace FlowtideDotNet.Core.Operators.Aggregate.Column
 {
@@ -22,7 +23,13 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Column
     {
         private DataValueContainer dataValueContainer;
         private readonly int columnCount;
+        private readonly List<int> _columnOrder;
         private readonly ColumnBoundarySearch _columnBoundarySearch;
+        private ColumnBoundarySearch? _routingSearchSlot0;
+        private ColumnBoundarySearch? _routingSearchSlot1;
+        private ConcurrentBag<ColumnBoundarySearch>? _routingSearchOverflow;
+
+        bool IBatchKeyBoundaryComparer<ColumnRowReference, AggregateKeyStorageContainer>.SupportsConcurrentRouting => true;
 
         public bool SeekNextPageForValue => false;
 
@@ -30,12 +37,12 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Column
         {
             dataValueContainer = new DataValueContainer();
             this.columnCount = columnCount;
-            List<int> columnOrder = new List<int>();
+            _columnOrder = new List<int>(columnCount);
             for (int i = 0; i < columnCount; i++)
             {
-                columnOrder.Add(i);
+                _columnOrder.Add(i);
             }
-            _columnBoundarySearch = new ColumnBoundarySearch(columnOrder, columnOrder);
+            _columnBoundarySearch = new ColumnBoundarySearch(_columnOrder, _columnOrder);
         }
 
         public int CompareTo(in ColumnRowReference x, in ColumnRowReference y)
@@ -172,7 +179,54 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Column
                 }
                 return;
             }
-            _columnBoundarySearch.SearchBoundries(keyContainer._data.Columns, repKey.referenceBatch.Columns, sortedLookup, lowerBounds, upperBounds, 0, keyContainer.Count - 1, false, lookupBuffer);
+            var routingSearch = RentRoutingSearch();
+            try
+            {
+                routingSearch.SearchBoundries(keyContainer._data.Columns, repKey.referenceBatch.Columns, sortedLookup, lowerBounds, upperBounds, 0, keyContainer.Count - 1, false, lookupBuffer);
+            }
+            finally
+            {
+                ReturnRoutingSearch(routingSearch);
+            }
+        }
+
+        private ColumnBoundarySearch RentRoutingSearch()
+        {
+            var s = Interlocked.Exchange(ref _routingSearchSlot0, null);
+            if (s != null)
+            {
+                return s;
+            }
+            s = Interlocked.Exchange(ref _routingSearchSlot1, null);
+            if (s != null)
+            {
+                return s;
+            }
+            var overflow = Volatile.Read(ref _routingSearchOverflow);
+            if (overflow != null && overflow.TryTake(out s))
+            {
+                return s;
+            }
+            return new ColumnBoundarySearch(_columnOrder, _columnOrder);
+        }
+
+        private void ReturnRoutingSearch(ColumnBoundarySearch s)
+        {
+            if (Interlocked.CompareExchange(ref _routingSearchSlot0, s, null) == null)
+            {
+                return;
+            }
+            if (Interlocked.CompareExchange(ref _routingSearchSlot1, s, null) == null)
+            {
+                return;
+            }
+            var overflow = Volatile.Read(ref _routingSearchOverflow);
+            if (overflow == null)
+            {
+                var created = new ConcurrentBag<ColumnBoundarySearch>();
+                overflow = Interlocked.CompareExchange(ref _routingSearchOverflow, created, null) ?? created;
+            }
+            overflow.Add(s);
         }
     }
 }

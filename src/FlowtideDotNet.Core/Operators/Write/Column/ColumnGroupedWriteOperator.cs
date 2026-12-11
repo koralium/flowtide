@@ -39,6 +39,7 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
         // Keys changed since the last send, key columns only
         private IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>? m_modified;
         private IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>? _modifiedInserter;
+        private IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>? _stagedModifiedInserter;
         private ColumnRowReference[] _modifiedKeys = [];
         private int[] _modifiedMarks = [];
         private int[] _modifiedTags = [];
@@ -242,6 +243,14 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
 
         internal long PrimaryCacheMissesForTests => m_tree?.CacheMisses ?? 0;
 
+        internal bool? UpperLevelLockingForTests;
+
+        internal long StagedUpperLockRoutesForTests => _stagedCoordinator?.UpperLockRouteCountForTests ?? 0;
+
+        internal long StagedRootFlushL1WaitsForTests => _stagedCoordinator?.RootFlushL1WaitCountForTests ?? 0;
+
+        internal long StagedUpperLockWritesForTests => _stagedCoordinator?.UpperLevelLockForTests(0)?.WriteAcquisitions ?? 0;
+
         internal Action? WaitDrainChannelHookForTests
         {
             get => _waitDrainChannelHookForTests;
@@ -349,6 +358,7 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
                     UseByteBasedPageSizes = true
                 });
             _modifiedInserter = m_modified.CreateBulkInserter();
+            _stagedModifiedInserter = null;
             _keyColumns = new IColumn[treeKeyColumns.Count];
             Array.Fill<IColumn>(_keyColumns, AlwaysNullColumn.Instance);
             _keyBatch = new EventBatchData(_keyColumns);
@@ -419,6 +429,7 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             coordinator.StagedTreeDrainPagesOverride = _stagedTreeDrainPagesOverride;
             coordinator.WaitDrainChannelHookForTests = _waitDrainChannelHookForTests;
             coordinator.StagedDrainChunkHookForTests = _stagedDrainChunkHookForTests;
+            coordinator.UpperLevelLockingOverride = UpperLevelLockingForTests;
         }
 
         private async Task UpsertExistingData()
@@ -1001,8 +1012,15 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             }
             _currentBatchPreSorted = true;
             var savedInserter = _treeInserter;
-            _treeInserter = _stagedTreeInserter ??=
-                ((IBPlusTreePrefetchBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>)savedInserter!).CreateLeafPrefetchWrapper();
+            var savedModifiedInserter = _modifiedInserter;
+            if (savedInserter is IBPlusTreePrefetchBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>> prefetchTree)
+            {
+                _treeInserter = _stagedTreeInserter ??= prefetchTree.CreateLeafPrefetchWrapper();
+            }
+            if (savedModifiedInserter is IBPlusTreePrefetchBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>> prefetchModified)
+            {
+                _modifiedInserter = _stagedModifiedInserter ??= prefetchModified.CreateLeafPrefetchWrapper();
+            }
             try
             {
                 await ProcessBatchAsync(new StreamEventBatch(chunk), 0, nullsMaterialized: true);
@@ -1010,6 +1028,7 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             finally
             {
                 _treeInserter = savedInserter;
+                _modifiedInserter = savedModifiedInserter;
                 _currentBatchPreSorted = false;
             }
         }

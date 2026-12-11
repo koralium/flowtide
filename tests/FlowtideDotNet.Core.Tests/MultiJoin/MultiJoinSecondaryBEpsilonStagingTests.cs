@@ -2178,7 +2178,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             var cleanupClient = GetStateClient();
             var cleanupCols = new List<int> { 0, 1 };
             // Pre-populate stg0_s0_beps_pages_0 with detached temp buffer pages, simulating surviving ephemeral state before re-init
-            var survivingStore = await MultiJoinInputState.CreateWriter(cleanupClient, "stg0_s0_beps_pages_0", cleanupCols, 2, GlobalMemoryManager.Instance, ephemeral: true);
+            var survivingStore = await BEpsilonTreeStage.OpenBufferStoreAsync(cleanupClient, "stg0_s0_beps_pages_0", cleanupCols, 2, GlobalMemoryManager.Instance);
             long WriteDetachedTempPage(long k0, long k1)
             {
                 var c0 = Column.Create(GlobalMemoryManager.Instance);
@@ -2209,7 +2209,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             Assert.False(opCleanup.GetSecondaryStageForTests(0, 0).IsAllocatedForTests);
 
             // Re-open stg0_s0_beps_pages_0 and verify CleanupEphemeralStoresAsync evicted survivingPageId via Clear() -> Reset(true)
-            var verifyStore = await MultiJoinInputState.CreateWriter(cleanupClient, "stg0_s0_beps_pages_0", cleanupCols, 2, GlobalMemoryManager.Instance, ephemeral: true);
+            var verifyStore = await BEpsilonTreeStage.OpenBufferStoreAsync(cleanupClient, "stg0_s0_beps_pages_0", cleanupCols, 2, GlobalMemoryManager.Instance);
             await Assert.ThrowsAnyAsync<Exception>(async () =>
             {
                 using var leakedPage = await verifyStore.Staging.ReadAndFreeBufferPageDirectAsync(survivingPageId);

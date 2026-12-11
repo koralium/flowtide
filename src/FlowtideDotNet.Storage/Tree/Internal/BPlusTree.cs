@@ -12,6 +12,7 @@
 
 using FlowtideDotNet.Storage.StateManager.Internal;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace FlowtideDotNet.Storage.Tree.Internal
@@ -19,7 +20,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
     internal partial class BPlusTree<K, V, TKeyContainer, TValueContainer>
         : IBPlusTree<K, V, TKeyContainer, TValueContainer>,
           IBPlusTreeKeyRouter<K>,
-          IBPlusTreeStaging<K, V, TKeyContainer, TValueContainer>
+          IBPlusTreeStaging<K, V, TKeyContainer, TValueContainer>,
+          IBPlusTreeUpperLevelGuardHost
         where TKeyContainer : IKeyContainer<K>
         where TValueContainer : IValueContainer<V>
     {
@@ -30,6 +32,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         private bool m_isByteBased;
         internal readonly int byteMinSize;
         internal readonly bool m_usePreviousPointer;
+        private IBPlusTreeUpperLevelGuard? _upperLevelGuard;
 
         public BPlusTree(IStateClient<IBPlusTreeNode, BPlusTreeMetadata> stateClient, BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options)
         {
@@ -45,6 +48,35 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         }
 
         public long CacheMisses => m_stateClient.CacheMisses;
+
+        public IBPlusTreeUpperLevelGuard? UpperLevelGuard
+        {
+            get => Volatile.Read(ref _upperLevelGuard);
+            set => Volatile.Write(ref _upperLevelGuard, value);
+        }
+
+        public int RoutingDepth
+        {
+            get
+            {
+                var metadata = m_stateClient.Metadata;
+                Interlocked.MemoryBarrier();
+                return metadata?.Depth ?? 0;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void PublishMetadata(BPlusTreeMetadata next)
+        {
+            if (Volatile.Read(ref _upperLevelGuard) != null)
+            {
+                Interlocked.MemoryBarrier();
+            }
+            m_stateClient.Metadata = next;
+        }
+
+        public bool SupportsConcurrentRouting =>
+            m_keyComparer is IBatchKeyBoundaryComparer<K, TKeyContainer> comparer && comparer.SupportsConcurrentRouting;
 
         public Task InitializeAsync()
         {
@@ -205,16 +237,28 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         {
             Debug.Assert(m_options.BucketSize.HasValue);
             Debug.Assert(m_options.PageSizeBytes.HasValue);
-            // Clear the current state from the state storage
-            await m_stateClient.Reset(true);
+            var guard = Volatile.Read(ref _upperLevelGuard);
+            if (guard != null)
+            {
+                await guard.EnterUpperWriteAsync().ConfigureAwait(false);
+            }
+            try
+            {
+                // Clear the current state from the state storage
+                await m_stateClient.Reset(true);
 
-            // Create a new root leaf
-            var rootId = m_stateClient.GetNewPageId();
-            var emptyKeys = m_options.KeySerializer.CreateEmpty();
-            var emptyValues = m_options.ValueSerializer.CreateEmpty();
-            var root = new LeafNode<K, V, TKeyContainer, TValueContainer>(rootId, emptyKeys, emptyValues);
-            m_stateClient.Metadata = BPlusTreeMetadata.Create(m_options.BucketSize.Value, rootId, rootId, m_options.PageSizeBytes.Value, new List<long>(), new List<long>(), 0);
-            m_stateClient.AddOrUpdate(rootId, root);
+                // Create a new root leaf
+                var rootId = m_stateClient.GetNewPageId();
+                var emptyKeys = m_options.KeySerializer.CreateEmpty();
+                var emptyValues = m_options.ValueSerializer.CreateEmpty();
+                var root = new LeafNode<K, V, TKeyContainer, TValueContainer>(rootId, emptyKeys, emptyValues);
+                PublishMetadata(BPlusTreeMetadata.Create(m_options.BucketSize.Value, rootId, rootId, m_options.PageSizeBytes.Value, new List<long>(), new List<long>(), 0));
+                m_stateClient.AddOrUpdate(rootId, root);
+            }
+            finally
+            {
+                guard?.ExitUpperWrite();
+            }
         }
 
         public IBplusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer> CreateBulkSearcher<TComparer>(TComparer comparer)

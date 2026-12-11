@@ -3077,5 +3077,111 @@ namespace FlowtideDotNet.Core.Tests.Operators.Write
                 await sink.DisposeAsync();
             }
         }
+
+        [Theory]
+        [InlineData(2026)]
+        [InlineData(7)]
+        [InlineData(424242)]
+        public async Task OutOfCacheScatteredLoad_UpperLevelLocking_RoutesConcurrentlyWithExactResults(int seed)
+        {
+            string streamName = $"sink_beps_upper_{Guid.NewGuid():N}";
+            string runDir = Path.Combine(_directory, streamName);
+            Directory.CreateDirectory(runDir);
+            using var storage = new ReservoirPersistentStorage(new ReservoirStorageOptions
+            {
+                FileProvider = new LocalDiskProvider(Path.Combine(runDir, "state"))
+            });
+            var mem = new StreamMemoryManager(streamName);
+            using var smMeter = new Meter($"sm_{streamName}");
+            using var opMeter = new Meter($"op_{streamName}");
+            using var sm = new StateManagerSync<StreamState>(
+                new StateManagerOptions
+                {
+                    PersistentStorage = storage,
+                    CachePageCount = 64,
+                    MinCachePageCount = 32,
+                    DefaultBPlusTreePageSizeBytes = 2048,
+                    TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = Path.Combine(runDir, "tmp") }
+                },
+                NullLoggerFactory.Instance,
+                smMeter,
+                streamName,
+                mem);
+            await sm.InitializeAsync();
+
+            var sink = new TestGroupedSink(ExecutionMode.OnWatermark, MakeWriteRelation(4), new[] { 0 })
+            {
+                StageEveryBatchForTests = true,
+                StagedTreeMinSwapBytesOverride = 256 * 1024,
+                UpperLevelLockingForTests = true
+            };
+            sink.Setup(streamName, "write_op");
+            sink.CreateBlock();
+            sink.Link();
+            var client = sm.GetOrCreateClient("write_op");
+            var opMem = new OperatorMemoryManager(streamName, "write_op", opMeter, mem);
+            var streamMetrics = new StreamMetrics(streamName);
+            var vh = new VertexHandler(
+                streamName,
+                "write_op",
+                (_, _) => { },
+                (_, _, _) => Task.CompletedTask,
+                streamMetrics.GetOrCreateVertexMeter("write_op", () => ""),
+                client,
+                NullLoggerFactory.Instance,
+                opMem,
+                (_, _) => Task.CompletedTask);
+            await sink.Initialize("write_op", 0, 0, vh, null);
+            try
+            {
+                var expectedKeys = new HashSet<long>();
+                var rng = new Random(seed);
+                string pad = new string('p', 96);
+                for (int b = 0; b < 8; b++)
+                {
+                    var seedRows = new List<(object?[], int)>(256);
+                    for (int i = 0; i < 256; i++)
+                    {
+                        long k = ((long)rng.Next() << 16) ^ rng.Next();
+                        if (expectedKeys.Add(k))
+                        {
+                            seedRows.Add((new object?[] { k, $"{pad}_{b}_{i}", (long)i, $"s_{k & 255}" }, 1));
+                        }
+                    }
+                    await SendDirectAndReturn(sink, CreateBatch(seedRows, 4, opMem), b + 1);
+                }
+                await sink.DirectWatermarkAsync(MakeWatermark(1));
+                Assert.Equal(expectedKeys.Count, sink.Destination.Count);
+
+                long fallbacksBefore = sink.StagedDirectFallbacksCountForTests;
+                long swapsBefore = sink.StagedSwapsCount;
+                long l1WaitsBefore = sink.StagedRootFlushL1WaitsForTests;
+                for (int b = 0; b < 24; b++)
+                {
+                    var rows = new List<(object?[], int)>(512);
+                    for (int i = 0; i < 512; i++)
+                    {
+                        long k = ((long)rng.Next() << 16) ^ rng.Next();
+                        if (expectedKeys.Add(k))
+                        {
+                            rows.Add((new object?[] { k, $"{pad}_m_{b}_{i}", (long)(b * 512 + i), $"v_{k & 511}" }, 1));
+                        }
+                    }
+                    await SendDirectAndReturn(sink, CreateBatch(rows, 4, opMem), 100 + b);
+                }
+                await sink.DirectWatermarkAsync(MakeWatermark(2));
+
+                Assert.True(sink.StagedSwapsCount > swapsBefore, "Expected multiple B-epsilon root flushes on scattered sink load.");
+                Assert.True(sink.StagedUpperLockRoutesForTests > 0, "Expected root flushes routed under the upper-level read lock while the drainer was active.");
+                Assert.Equal(l1WaitsBefore, sink.StagedRootFlushL1WaitsForTests);
+                Assert.True(sink.StagedUpperLockWritesForTests > 0, "Expected drainer split/merge phases to take the upper-level write lock.");
+                Assert.Equal(fallbacksBefore, sink.StagedDirectFallbacksCountForTests);
+                Assert.Equal(expectedKeys.Count, sink.Destination.Count);
+            }
+            finally
+            {
+                await sink.DisposeAsync();
+            }
+        }
     }
 }

@@ -53,11 +53,52 @@ namespace FlowtideDotNet.Storage.Tree.Internal
     }
 
     /// <summary>
+    /// Guards the split/merge phase so key routing can read upper internal nodes while leaf-level writes run.
+    /// </summary>
+    internal interface IBPlusTreeUpperLevelGuard
+    {
+        /// <summary>
+        /// Waits until no router reads the upper internal levels, then blocks routers until <see cref="ExitUpperWrite"/>.
+        /// </summary>
+        ValueTask EnterUpperWriteAsync();
+
+        /// <summary>
+        /// Releases the upper-level write guard.
+        /// </summary>
+        void ExitUpperWrite();
+    }
+
+    /// <summary>
+    /// Exposes an optional upper-level write guard and the current tree depth for concurrent key routing.
+    /// </summary>
+    internal interface IBPlusTreeUpperLevelGuardHost
+    {
+        /// <summary>
+        /// Guard entered around every split/merge phase that can modify internal nodes or tree metadata.
+        /// </summary>
+        IBPlusTreeUpperLevelGuard? UpperLevelGuard { get; set; }
+
+        /// <summary>
+        /// Current tree depth (0 = root is a leaf, 1 = root is the lowest internal level).
+        /// </summary>
+        int RoutingDepth { get; }
+
+        /// <summary>
+        /// True when the tree's key comparer supports concurrent routing reads alongside a single writer.
+        /// </summary>
+        bool SupportsConcurrentRouting => false;
+    }
+
+    /// <summary>
     /// Compares a single batch's sorted row indices against a key container without materializing per-row key structs.
     /// </summary>
     internal interface IBatchKeyBoundaryComparer<K, TKeyContainer>
         where TKeyContainer : IKeyContainer<K>
     {
+        /// <summary>
+        /// True when <see cref="FindBoundriesForSingleBatch"/> can run concurrently with writer comparisons on this comparer.
+        /// </summary>
+        bool SupportsConcurrentRouting => false;
         /// <summary>
         /// Finds boundary indices in <paramref name="keyContainer"/> for the rows indexed by <paramref name="sortedLookup"/> in <paramref name="repKey"/>'s batch.
         /// </summary>

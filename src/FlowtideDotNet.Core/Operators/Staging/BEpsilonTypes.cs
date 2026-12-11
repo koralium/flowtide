@@ -177,8 +177,12 @@ namespace FlowtideDotNet.Core.Operators
     /// </summary>
     internal static class BEpsilonStats
     {
+        public static bool Enabled;
+
         public static long RootFlushes;
         public static long DirectLeafFlushes;
+        public static long InternalCascades;
+        public static long Pass1Compactions;
         public static long L1NodeFlushes;
         public static long BufferPagesWritten;
         public static long BufferPagesRead;
@@ -188,11 +192,52 @@ namespace FlowtideDotNet.Core.Operators
         public static long BufferReadTicks;
         public static long SortTicks;
         public static long EmitTicks;
+        public static long UpperLockRoutes;
+        public static long UpperLockReadWaitTicks;
+        public static long UpperLockWriteAcquisitions;
+        public static long UpperLockWriteWaitTicks;
+        public static long RootFlushL1Waits;
+        public static long RootFlushL1WaitTicks;
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        public static void Increment(ref long counter)
+        {
+            if (Enabled)
+            {
+                Interlocked.Increment(ref counter);
+            }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        public static void Add(ref long counter, long value)
+        {
+            if (Enabled)
+            {
+                Interlocked.Add(ref counter, value);
+            }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        public static void UpdatePeakBufferedBytes(long bufferedBytes)
+        {
+            if (Enabled && bufferedBytes > PeakBufferedBytes)
+            {
+                PeakBufferedBytes = bufferedBytes;
+            }
+        }
 
         public static void Reset()
         {
+            RootFlushL1WaitTicks = 0;
+            UpperLockRoutes = 0;
+            UpperLockReadWaitTicks = 0;
+            UpperLockWriteAcquisitions = 0;
+            UpperLockWriteWaitTicks = 0;
+            RootFlushL1Waits = 0;
             RootFlushes = 0;
             DirectLeafFlushes = 0;
+            InternalCascades = 0;
+            Pass1Compactions = 0;
             L1NodeFlushes = 0;
             BufferPagesWritten = 0;
             BufferPagesRead = 0;
@@ -223,6 +268,8 @@ namespace FlowtideDotNet.Core.Operators
         public readonly long RowCount;
         public readonly long ByteSize;
 
+        public virtual int HeightAboveLeaves => 1;
+
         public BEpsilonWorkItem(
             List<BEpsilonBufferPageRef> pages,
             long rowCount,
@@ -234,11 +281,31 @@ namespace FlowtideDotNet.Core.Operators
         }
     }
 
+    internal sealed class BEpsilonInternalWorkItem : BEpsilonWorkItem
+    {
+        private readonly int _heightAboveLeaves;
+
+        public override int HeightAboveLeaves => _heightAboveLeaves;
+
+        public BEpsilonInternalWorkItem(
+            List<BEpsilonBufferPageRef> pages,
+            long rowCount,
+            long byteSize,
+            int heightAboveLeaves)
+            : base(pages, rowCount, byteSize)
+        {
+            _heightAboveLeaves = heightAboveLeaves;
+        }
+    }
+
     internal sealed class BEpsilonBoundedWorkItem : BEpsilonWorkItem
     {
         public readonly IDataValue[]? MinKey;
         public readonly IDataValue[]? MaxKey;
         public readonly bool HasUnboundedKeys;
+        private readonly int _heightAboveLeaves;
+
+        public override int HeightAboveLeaves => _heightAboveLeaves;
 
         public BEpsilonBoundedWorkItem(
             List<BEpsilonBufferPageRef> pages,
@@ -246,12 +313,14 @@ namespace FlowtideDotNet.Core.Operators
             long byteSize,
             IDataValue[]? minKey,
             IDataValue[]? maxKey,
-            bool hasUnboundedKeys)
+            bool hasUnboundedKeys,
+            int heightAboveLeaves = 1)
             : base(pages, rowCount, byteSize)
         {
             MinKey = minKey;
             MaxKey = maxKey;
             HasUnboundedKeys = hasUnboundedKeys;
+            _heightAboveLeaves = heightAboveLeaves;
         }
     }
 
@@ -331,6 +400,8 @@ namespace FlowtideDotNet.Core.Operators
         public long MemRows;
         public long TotalRows;
         public int PendingSpillCount;
+        public int PendingCascadeSpillCount;
+        public bool CountedAsLiveInternal;
         public IDataValue[]? MinKey;
         public IDataValue[]? MaxKey;
         public bool HasUnboundedKeys;
@@ -366,13 +437,15 @@ namespace FlowtideDotNet.Core.Operators
         public readonly List<BEpsilonMemSlice> Slices;
         public readonly long MemBytes;
         public readonly long MemRows;
+        public readonly bool FromCascade;
 
-        public BEpsilonSpillWorkItem(BEpsilonBucket target, List<BEpsilonMemSlice> slices, long memBytes, long memRows)
+        public BEpsilonSpillWorkItem(BEpsilonBucket target, List<BEpsilonMemSlice> slices, long memBytes, long memRows, bool fromCascade = false)
         {
             Target = target;
             Slices = slices;
             MemBytes = memBytes;
             MemRows = memRows;
+            FromCascade = fromCascade;
         }
     }
 

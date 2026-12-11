@@ -45,5 +45,10 @@ namespace FlowtideDotNet.Storage.Tree
         /// Allows backwards iteration, comes with an extra cost of one more write per split and merge
         /// </summary>
         public bool UsePreviousPointers { get; set; }
+
+        /// <summary>
+        /// Opts this tree's temporary file cache into a Windows overlapped read handle (used exclusively by B-epsilon buffer stores).
+        /// </summary>
+        internal bool UseOverlappedFileCacheReads { get; set; }
     }
 }

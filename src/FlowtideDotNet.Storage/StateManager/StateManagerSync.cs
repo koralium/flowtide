@@ -60,6 +60,14 @@ namespace FlowtideDotNet.Storage.StateManager
         }
     }
 
+    internal interface IStreamMergeMemoryBudget
+    {
+        long MergeMemoryBudgetBytes { get; }
+        long MergeMemoryInUseBytes { get; }
+        bool TryAcquireMergeMemory(long bytes);
+        void ReleaseMergeMemory(long bytes);
+    }
+
     public abstract class StateManagerSync : IStateManager, IDisposable
     {
         private S3FifoTableSync? m_cacheTable;
@@ -179,6 +187,72 @@ namespace FlowtideDotNet.Storage.StateManager
 
         public long LastCompletedCheckpointVersion { get; private set; }
 
+        private const long DefaultStreamMergeBudgetBytes = 256L * 1024 * 1024;
+        private long _mergeMemoryInUseBytes;
+
+        internal long MergeMemoryBudgetBytes
+        {
+            get
+            {
+                if (options.MaxProcessMemory > 0)
+                {
+                    // Cap shared single-pass merge burst at 12.5% of MaxProcessMemory (max 256 MB)
+                    // so the page cache retains >= 87.5% and 100 concurrent operators cannot OOM.
+                    return Math.Clamp(options.MaxProcessMemory / 8, 0, DefaultStreamMergeBudgetBytes);
+                }
+                long excessPages = Math.Max(0, (long)options.CachePageCount - Math.Max(0, options.MinCachePageCount));
+                long excessBytes = excessPages * Math.Max(4096, options.DefaultBPlusTreePageSizeBytes);
+                // Cutover without mutating S3FifoTableSync.maxSize: small caches near MinCachePageCount stay in
+                // bounded Pass-1/Pass-2 streaming; large caches allow up to 25% of excess headroom (max 256 MB).
+                return Math.Clamp(excessBytes / 4, 0, DefaultStreamMergeBudgetBytes);
+            }
+        }
+
+        internal long MergeMemoryInUseBytes => Volatile.Read(ref _mergeMemoryInUseBytes);
+
+        internal bool TryAcquireMergeMemory(long bytes)
+        {
+            if (bytes <= 0)
+            {
+                return true;
+            }
+            long limit = MergeMemoryBudgetBytes;
+            if (bytes > limit)
+            {
+                return false;
+            }
+            while (true)
+            {
+                long current = Volatile.Read(ref _mergeMemoryInUseBytes);
+                if (current + bytes > limit)
+                {
+                    return false;
+                }
+                if (Interlocked.CompareExchange(ref _mergeMemoryInUseBytes, current + bytes, current) == current)
+                {
+                    return true;
+                }
+            }
+        }
+
+        internal void ReleaseMergeMemory(long bytes)
+        {
+            if (bytes <= 0)
+            {
+                return;
+            }
+            while (true)
+            {
+                long current = Volatile.Read(ref _mergeMemoryInUseBytes);
+                Debug.Assert(current >= bytes, "Released more merge memory than was acquired.");
+                long next = current > bytes ? current - bytes : 0;
+                if (Interlocked.CompareExchange(ref _mergeMemoryInUseBytes, next, current) == current)
+                {
+                    return;
+                }
+            }
+        }
+
         private protected StateManagerSync(
             IStateSerializer<StateManagerMetadata> metadataSerializer, 
             StateManagerOptions options, 
@@ -278,6 +352,12 @@ namespace FlowtideDotNet.Storage.StateManager
             where V : ICacheObject
         {
             return TableForClients.AddIfAbsent(key, value, evictHandler, out entry);
+        }
+
+        internal bool TryAddIfAbsentNoSpin<V>(in long key, in V value, in ICacheEvictHandler evictHandler)
+            where V : ICacheObject
+        {
+            return TableForClients.TryAddIfAbsentNoSpin(key, value, evictHandler);
         }
 
         internal Task WaitForNotFullAsync()
@@ -511,7 +591,11 @@ namespace FlowtideDotNet.Storage.StateManager
                 {
                     throw LifecycleCollision(client);
                 }
-                return ValueTask.FromResult<IStateClient<TValue, TMetadata>>(cachedClient as SyncStateClient<TValue, TMetadata> ?? throw KindCollision(client));
+                var typedClient = cachedClient as SyncStateClient<TValue, TMetadata> ?? throw KindCollision(client);
+                Debug.Assert(
+                    typedClient.UsesOverlappedFileCacheReads == options.UseOverlappedFileCacheReads,
+                    $"Cached state client '{client}' overlapped-read setting ({typedClient.UsesOverlappedFileCacheReads}) does not match request ({options.UseOverlappedFileCacheReads}).");
+                return ValueTask.FromResult<IStateClient<TValue, TMetadata>>(typedClient);
             }
             if (m_metadata.PageIdRanges.ContainsKey(client))
             {
