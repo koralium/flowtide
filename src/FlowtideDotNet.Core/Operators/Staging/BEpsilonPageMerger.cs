@@ -2228,7 +2228,7 @@ namespace FlowtideDotNet.Core.Operators
             ReplayFrom(cursorIdx);
         }
 
-        private void ClearDisposedChunkBatchSlot(int deadSlot)
+        private void ClearDisposedChunkBatchSlot(int deadSlot, EventBatchData deadBatch)
         {
             if (deadSlot < 0 || _chunkBatches == null || deadSlot >= _chunkBatches.Count)
             {
@@ -2252,12 +2252,25 @@ namespace FlowtideDotNet.Core.Operators
             if (live != null)
             {
                 _chunkBatches[deadSlot] = live;
+                RepointBorrowedChunkSlots(deadBatch, live);
                 (_freeChunkBatchSlots ??= new Stack<int>(8)).Push(deadSlot);
             }
             else
             {
                 _chunkBatches.Clear();
                 _freeChunkBatchSlots?.Clear();
+            }
+        }
+
+        // Free slots may still borrow the dead batch.
+        private void RepointBorrowedChunkSlots(EventBatchData deadBatch, EventBatchData live)
+        {
+            for (int i = 0; i < _chunkBatches!.Count; i++)
+            {
+                if (ReferenceEquals(_chunkBatches[i], deadBatch))
+                {
+                    _chunkBatches[i] = live;
+                }
             }
         }
 
@@ -2343,13 +2356,17 @@ namespace FlowtideDotNet.Core.Operators
                     break;
                 }
                 ReplaceChunkBatchSlot(cursorIdx, nextPage, disposedDirectly ? oldBatchSlot : -1);
+                if (disposedDirectly)
+                {
+                    RepointBorrowedChunkSlots(oldPage!.Value.Keys._data, nextPage.Keys._data);
+                }
                 StartRunPrefetch(cursorIdx);
                 return;
             }
 
             if (disposedDirectly)
             {
-                ClearDisposedChunkBatchSlot(oldBatchSlot);
+                ClearDisposedChunkBatchSlot(oldBatchSlot, oldPage!.Value.Keys._data);
             }
             MarkStreamingCursorExhausted(cursorIdx);
         }
@@ -2670,7 +2687,7 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     _retiredPages[winRetiredIdx].Dispose();
                     _retiredPages.RemoveAt(winRetiredIdx);
-                    ClearDisposedChunkBatchSlot(winBatchSlot);
+                    ClearDisposedChunkBatchSlot(winBatchSlot, winBatch);
                 }
                 canceled += duplicates + 1;
             }

@@ -228,6 +228,39 @@ namespace FlowtideDotNet.Core.Tests.Operators
         }
 
         [Fact]
+        public async Task WatermarkFlush_StagedRowsLeftAfterFinalDrain_ThrowsInsteadOfEmittingWatermark()
+        {
+            await using var coordinator = await CreateSingleInputCoordinator(
+                PassThroughDirect,
+                async (_, chunk, writer) => await writer.WriteAsync(new StreamEventBatch(chunk)));
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+
+            var actual = new Dictionary<(long key, string val, uint iter), long>();
+            var batch = CreateBatch(Enumerable.Range(0, 16).Select(i => ((long)i, $"v_{i}", 1)).ToList());
+            try
+            {
+                Assert.True(coordinator.TryRoute(0, batch, 0, out var routed));
+                await Drain(routed!, actual);
+            }
+            finally
+            {
+                batch.Return();
+            }
+
+            // Drift the row count so one row looks stranded.
+            var stages = (Array)typeof(StagedTreeCoordinator).GetField("_bEpsilon", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(coordinator)!;
+            var stage = stages.GetValue(0)!;
+            var rowsField = stage.GetType().GetField("_totalStagedRows", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            rowsField.SetValue(stage, (long)rowsField.GetValue(stage)! + 1);
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => Drain(coordinator.OnWatermark(), actual));
+            Assert.Contains("remained after the final watermark drain", ex.Message);
+            Assert.True(coordinator.IsAbortedForTests);
+            Assert.Throws<InvalidOperationException>(() => coordinator.EnsureFlushedForCheckpoint());
+        }
+
+        [Fact]
         public async Task SingleInputCoordinatorEarlyStopCleansUpAndBlocksCheckpointUntilRestore()
         {
             var channelSaturated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

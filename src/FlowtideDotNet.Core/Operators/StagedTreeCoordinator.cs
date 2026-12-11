@@ -2762,11 +2762,11 @@ namespace FlowtideDotNet.Core.Operators
                 long rem = beps.TotalStagedRows;
                 if (rem != 0 || beps.HasData)
                 {
+                    // Fail before emitting a watermark that misses rows.
+                    bool wasAborted = _aborted;
                     _aborted = true;
-                    if (rem != 0)
-                    {
-                        Interlocked.Add(ref _deferredRows, -rem);
-                    }
+                    throw new InvalidOperationException(
+                        $"Staged data remained after the final watermark drain of input {targetId} ({rem} rows, earlier abort: {wasAborted}).");
                 }
                 beps.ResetForNextWatermark();
             }

@@ -1560,6 +1560,67 @@ namespace FlowtideDotNet.Core.Tests.Operators
         }
 
         [Fact]
+        public async Task PageMerger_StreamingZeroWeightPages_NeverGatherFromDisposedPage()
+        {
+            // Run 0 pages cancel fully, so their chunk slots borrow live pages.
+            var client = _stateManager!.GetOrCreateClient($"stale_slot_client_{Guid.NewGuid():N}");
+            var store = await MultiJoinInputState.CreateWriter(client, $"stale_slot_{Guid.NewGuid():N}", new List<int> { 0 }, 1, _allocator!, ephemeral: true);
+            var run0 = new List<BEpsilonBufferPageRef>
+            {
+                new(StoreInt64Page(store, (2, 1)), 0),
+                new(StoreInt64Page(store, (4, 1)), 0),
+            };
+            var run1 = new List<BEpsilonBufferPageRef>
+            {
+                new(StoreInt64Page(store, (1, 1), (2, -1), (3, 1), (4, -1), (5, 1)), 0),
+            };
+
+            var outRun = new List<BEpsilonBufferPageRef>();
+            long canceled;
+            await using (var merger = await BEpsilonPageMerger.CreateStreamingAsync(
+                new List<List<BEpsilonBufferPageRef>> { run0, run1 },
+                new[] { store },
+                columnCount: 1,
+                keyCol0: 0,
+                remainingCols: Array.Empty<int>(),
+                keepZeroWeightTombstones: false,
+                _allocator!,
+                CancellationToken.None))
+            {
+                (_, canceled) = await merger.WriteSortedDiskPagesStreamingAsync(store, 0, maxRowsPerPage: 1024, targetPageBytes: 64 * 1024, outRun, CancellationToken.None);
+            }
+
+            var rows = new List<(long Key, int Weight)>();
+            foreach (var pageRef in outRun)
+            {
+                using var page = await store.Staging.ReadAndFreeBufferPageDirectAsync(pageRef.PageId);
+                var keyCol = page.Keys._data.Columns[0];
+                for (int i = 0; i < page.Keys.Count; i++)
+                {
+                    rows.Add((keyCol.GetValueAt(i, default).AsLong, page.Values.Get(i).Value));
+                }
+            }
+            Assert.Equal(new (long, int)[] { (1, 1), (3, 1), (5, 1) }, rows);
+            Assert.Equal(4L, canceled);
+
+            await store.Tree.Clear();
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        private long StoreInt64Page(MultiJoinTreeWriter store, params (long Key, int Weight)[] rows)
+        {
+            var col = Column.Create(_allocator!);
+            var weights = new MultiJoinWeightContainer(_allocator!);
+            for (int i = 0; i < rows.Length; i++)
+            {
+                col.Add(new Int64Value(rows[i].Key));
+                weights.Insert(i, new MultiJoinWeight(rows[i].Weight));
+            }
+            var keys = new ColumnKeyStorageContainer(1, new EventBatchData(new IColumn[] { col }), rows.Length);
+            return store.Staging.StoreBufferPageDirect(keys, weights);
+        }
+
+        [Fact]
         public void SiblingBuckets_ChurnPrunesEmptiedBucketsAndPreservesUntouchedLiveBucket()
         {
             // F10 & F23 regression: verify untouched bucket 1 is preserved in _orderedGroupIds WITHOUT watermark fallback.
