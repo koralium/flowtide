@@ -60,6 +60,17 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
         void FreeFromTempFileCache(in long key) => throw new NotSupportedException();
         bool HasSpilledPages => false;
 
+        ValueTask TryWarmPageAsync(long key) => TryWarmPageDefaultAsync(key);
+
+        private async ValueTask TryWarmPageDefaultAsync(long key)
+        {
+            var value = await GetValue(key);
+            if (value is ICacheObject obj)
+            {
+                obj.Return();
+            }
+        }
+
         ValueTask FetchUncachedBatchAsync(ReadOnlyMemory<long> keys, V?[] results)
             => FetchUncachedBatchDefaultAsync(keys, results);
 

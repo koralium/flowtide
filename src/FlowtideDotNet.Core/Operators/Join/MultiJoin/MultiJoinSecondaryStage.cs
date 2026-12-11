@@ -48,6 +48,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         internal static bool SecondaryStagingEnabled = true;
 
         // Per-instance test overrides (isolated per operator instance)
+        internal bool? UpperLevelLockingOverrideForTests;
         internal long? MaxBytesOverrideForTests;
         internal long? RootFlushBytesOverrideForTests;
         internal long? L1FlushBytesOverrideForTests;
@@ -85,6 +86,8 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         private Func<EventBatchWeighted, CancellationToken, Task>? _applyChunkCallback;
 
         private SemaphoreSlim? _secLock;
+        private BEpsilonUpperLevelLock? _upperLock;
+        private IBPlusTreeUpperLevelGuardHost? _upperHost;
         private BEpsilonTreeStage? _beps;
         private Column[]? _accumCols;
         private PrimitiveList<int>? _accumWeights;
@@ -215,7 +218,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 string name = $"{namePrefix}_beps_pages_{i}";
                 if (client.StateExists(name))
                 {
-                    var store = await MultiJoinInputState.CreateWriter(client, name, allColumns, columnCount, allocator, ephemeral: true);
+                    var store = await BEpsilonTreeStage.OpenBufferStoreAsync(client, name, allColumns, columnCount, allocator);
                     await store.Tree.Clear();
                 }
             }
@@ -371,6 +374,15 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             if (_secondary.Writer.Tree is IBPlusTreeKeyRouter<ColumnRowReference> router)
             {
                 created.SetKeyRouter(router);
+                bool upperLockEnabled = UpperLevelLockingOverrideForTests ?? MultiJoinOperator.StagedDefaults.UpperLevelLocking;
+                if (upperLockEnabled && router is IBPlusTreeUpperLevelGuardHost host && host.SupportsConcurrentRouting)
+                {
+                    var upperLock = new BEpsilonUpperLevelLock();
+                    _upperLock = upperLock;
+                    host.UpperLevelGuard = upperLock;
+                    _upperHost = host;
+                    created.SetUpperLevelCascadeGuard(upperLock, host);
+                }
             }
             Volatile.Write(ref _beps, created);
             return created;
@@ -788,33 +800,77 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 {
                     if (beps.HasKeyRouter)
                     {
-                        var secLock = EnsureLock();
                         bool routed = false;
-                        const int MaxColdWarms = 16;
-                        long prevMissingPageId = -1;
-                        for (int attempt = 0; attempt <= MaxColdWarms; attempt++)
+                        var upperLock = _upperLock;
+                        var upperHost = _upperHost;
+                        if (upperLock != null && upperHost != null && ReferenceEquals(beps.KeyRouter, upperHost))
                         {
-                            long missingPageId = -1;
-                            await secLock.WaitAsync(ct);
-                            try
+                            const int MaxColdWarms = 16;
+                            long prevMissingPageId = -1;
+                            bool countedRoute = false;
+                            for (int attempt = 0; attempt <= MaxColdWarms; attempt++)
                             {
+                                long missingPageId = -1;
                                 ThrowIfFaulted();
-                                routed = beps.TryRoutePlanFromCache(ref plan, ct, out missingPageId);
+                                await upperLock.EnterReadAsync(ct);
+                                try
+                                {
+                                    if (upperHost.RoutingDepth < 2)
+                                    {
+                                        break;
+                                    }
+                                    if (!countedRoute)
+                                    {
+                                        countedRoute = true;
+                                        BEpsilonStats.Increment(ref BEpsilonStats.UpperLockRoutes);
+                                    }
+                                    routed = beps.TryRoutePlanFromCache(ref plan, ct, out missingPageId);
+                                }
+                                finally
+                                {
+                                    upperLock.ExitRead();
+                                }
+                                if (routed)
+                                {
+                                    break;
+                                }
+                                if (attempt == MaxColdWarms || missingPageId < 0 || missingPageId == prevMissingPageId)
+                                {
+                                    break;
+                                }
+                                prevMissingPageId = missingPageId;
+                                await beps.WarmKeyRouterNodeAsync(missingPageId);
                             }
-                            finally
+                        }
+                        else
+                        {
+                            var secLock = EnsureLock();
+                            const int MaxColdWarms = 16;
+                            long prevMissingPageId = -1;
+                            for (int attempt = 0; attempt <= MaxColdWarms; attempt++)
                             {
-                                secLock.Release();
+                                long missingPageId = -1;
+                                await secLock.WaitAsync(ct);
+                                try
+                                {
+                                    ThrowIfFaulted();
+                                    routed = beps.TryRoutePlanFromCache(ref plan, ct, out missingPageId);
+                                }
+                                finally
+                                {
+                                    secLock.Release();
+                                }
+                                if (routed)
+                                {
+                                    break;
+                                }
+                                if (attempt == MaxColdWarms || missingPageId < 0 || missingPageId == prevMissingPageId || IsDraining)
+                                {
+                                    break;
+                                }
+                                prevMissingPageId = missingPageId;
+                                await beps.WarmKeyRouterNodeAsync(missingPageId);
                             }
-                            if (routed)
-                            {
-                                break;
-                            }
-                            if (attempt == MaxColdWarms || missingPageId < 0 || missingPageId == prevMissingPageId || IsDraining)
-                            {
-                                break;
-                            }
-                            prevMissingPageId = missingPageId;
-                            await beps.WarmKeyRouterNodeAsync(missingPageId);
                         }
                         if (!routed)
                         {
@@ -1491,6 +1547,12 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
             finally
             {
+                if (_upperHost != null && ReferenceEquals(_upperHost.UpperLevelGuard, _upperLock))
+                {
+                    _upperHost.UpperLevelGuard = null;
+                }
+                _upperHost = null;
+                _upperLock = null;
                 _secLock?.Dispose();
                 _secLock = null;
             }

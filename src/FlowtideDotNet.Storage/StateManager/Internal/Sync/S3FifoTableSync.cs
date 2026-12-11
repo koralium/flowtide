@@ -642,6 +642,25 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             }
         }
 
+        /// <summary>
+        /// Non-blocking single-attempt admission used by advisory warming under the client lock.
+        /// Never spins waiting for an entry being evicted, avoiding lock-order cycles with EvictPage.
+        /// </summary>
+        public bool TryAddIfAbsentNoSpin(long key, ICacheObject value, ICacheEvictHandler evictHandler)
+        {
+            if (m_cache.ContainsKey(key))
+            {
+                return false;
+            }
+            var entry = new S3FifoCacheEntry(key, value, evictHandler, m_correlationClock);
+            if (m_cache.TryAdd(key, entry))
+            {
+                AdmitNewEntry(key, value, entry);
+                return true;
+            }
+            return false;
+        }
+
         private void AdmitNewEntry(long key, ICacheObject value, S3FifoCacheEntry entry)
         {
             if (value.RemovedFromCache)

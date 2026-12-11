@@ -20,7 +20,7 @@ using System.Diagnostics;
 
 namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
 {
-    internal class StateManagerSyncClient : IStateManagerClient
+    internal class StateManagerSyncClient : IStateManagerClient, IStreamMergeMemoryBudget
     {
         private readonly string m_name;
         private readonly StateManagerSync stateManager;
@@ -38,6 +38,11 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             return new StateManagerSyncClient($"{m_name}_{name}", stateManager, tagList);
         }
 
+        public long MergeMemoryBudgetBytes => stateManager.MergeMemoryBudgetBytes;
+        public long MergeMemoryInUseBytes => stateManager.MergeMemoryInUseBytes;
+        public bool TryAcquireMergeMemory(long bytes) => stateManager.TryAcquireMergeMemory(bytes);
+        public void ReleaseMergeMemory(long bytes) => stateManager.ReleaseMergeMemory(bytes);
+
         public ValueTask<IBPlusTree<K, V, TKeyContainer, TValueContainer>> GetOrCreateTree<K, V, TKeyContainer, TValueContainer>(string name, BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options)
             where TKeyContainer : IKeyContainer<K>
             where TValueContainer : IValueContainer<V>
@@ -53,7 +58,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             where TValueContainer : IValueContainer<V>
         {
             var serializer = new BPlusTreeSerializer<K, V, TKeyContainer, TValueContainer>(options.KeySerializer, options.ValueSerializer, options.MemoryAllocator);
-            var stateClient = await CreateStateClient<IBPlusTreeNode, BPlusTreeMetadata>(name, serializer, options.MemoryAllocator, ephemeral);
+            var stateClient = await CreateStateClient<IBPlusTreeNode, BPlusTreeMetadata>(name, serializer, options.MemoryAllocator, ephemeral, options.UseOverlappedFileCacheReads);
 
             if (options.BucketSize == null)
             {
@@ -88,7 +93,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         }
 
 
-        private async ValueTask<IStateClient<V, TMetadata>> CreateStateClient<V, TMetadata>(string name, IStateSerializer<V> serializer, IMemoryAllocator memoryAllocator, bool ephemeral = false)
+        private async ValueTask<IStateClient<V, TMetadata>> CreateStateClient<V, TMetadata>(string name, IStateSerializer<V> serializer, IMemoryAllocator memoryAllocator, bool ephemeral = false, bool useOverlappedFileCacheReads = false)
             where V : ICacheObject
             where TMetadata : class, IStorageMetadata
         {
@@ -107,7 +112,8 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 stateClient = await stateManager.CreateClientAsync<V, TMetadata>(combinedName, new StateClientOptions<V>()
                 {
                     ValueSerializer = serializer,
-                    TagList = tagList
+                    TagList = tagList,
+                    UseOverlappedFileCacheReads = useOverlappedFileCacheReads
                 }, memoryAllocator, ephemeral);
             }
             catch

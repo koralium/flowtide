@@ -69,20 +69,29 @@ namespace FlowtideDotNet.Core.Operators
         public async ValueTask InitializeAsync(IStateManagerClient client, IMemoryAllocator allocator)
         {
             ResetInMemory();
-            // Clear surviving ephemeral trees from a previous generation even if Tier-3 does not re-escalate
-            string[] legacyAndCurrentNames =
+            // Clear surviving ephemeral trees from a previous generation even if Tier-3 does not re-escalate.
+            // Open B-epsilon buffer stores through BEpsilonTreeStage.OpenBufferStoreAsync so cached clients keep
+            // the overlapped-read opt-in after restarts.
+            string[] legacyNames =
             {
                 $"{_namePrefix}_0",
-                $"{_namePrefix}_1",
-                $"{_namePrefix}_beps_pages_0",
-                $"{_namePrefix}_beps_pages_1"
+                $"{_namePrefix}_1"
             };
-            for (int i = 0; i < legacyAndCurrentNames.Length; i++)
+            for (int i = 0; i < legacyNames.Length; i++)
             {
-                string name = legacyAndCurrentNames[i];
+                string name = legacyNames[i];
                 if (client.StateExists(name))
                 {
                     var store = await MultiJoinInputState.CreateWriter(client, name, _keyOrder, _columnCount, allocator, ephemeral: true);
+                    await store.Tree.Clear();
+                }
+            }
+            for (int i = 0; i < 2; i++)
+            {
+                string name = $"{_namePrefix}_beps_pages_{i}";
+                if (client.StateExists(name))
+                {
+                    var store = await BEpsilonTreeStage.OpenBufferStoreAsync(client, name, _keyOrder, _columnCount, allocator);
                     await store.Tree.Clear();
                 }
             }

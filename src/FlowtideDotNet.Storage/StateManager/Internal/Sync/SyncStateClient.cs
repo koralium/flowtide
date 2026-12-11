@@ -153,6 +153,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         /// </summary>
         private readonly SemaphoreSlim? m_sessionLock;
         private readonly FlowtideDotNet.Storage.FileCache.IFileCache m_fileCache;
+        private readonly FlowtideDotNet.Storage.FileCache.FileCache? m_overlappedFileCache;
         private readonly ConcurrentDictionary<long, long> m_fileCacheVersion;
         private int m_spillCount;
 
@@ -162,6 +163,8 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         /// would let a straddling eviction collide with a later write and drop a modified page.
         /// </summary>
         private long m_writeSequence;
+        private long m_lifecycleEpoch;
+        private bool m_warmPaused;
         private readonly Histogram<float>? m_persistenceReadMsHistogram;
         private readonly Histogram<float>? m_temporaryReadMsHistogram;
         private readonly Histogram<float>? m_temporaryWriteMsHistogram;
@@ -223,7 +226,15 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             this.m_bplusTreePageSize = bplusTreePageSize;
             this.m_bplusTreePageSizeBytes = bplusTreePageSizeBytes;
             this.memoryAllocator = memoryAllocator;
-            m_fileCache = fileCacheFactory.Create(name, memoryAllocator);
+            if (options.UseOverlappedFileCacheReads && fileCacheFactory is DefaultFileCacheFactory defaultFactory)
+            {
+                m_overlappedFileCache = defaultFactory.CreateForOverlappedReads(name, memoryAllocator);
+                m_fileCache = m_overlappedFileCache;
+            }
+            else
+            {
+                m_fileCache = fileCacheFactory.Create(name, memoryAllocator);
+            }
             m_sessionLock = session.SupportsConcurrentReads ? null : new SemaphoreSlim(1, 1);
             m_modified = new Dictionary<long, Modified>();
             m_fileCacheVersion = new ConcurrentDictionary<long, long>();
@@ -415,6 +426,24 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
 
         internal bool HasSpillVersionForTests(long key) => m_fileCacheVersion.ContainsKey(key);
 
+        internal bool UsesOverlappedFileCacheReads => options.UseOverlappedFileCacheReads;
+
+        internal bool IsDeletedForTests(long key)
+        {
+            lock (m_lock)
+            {
+                return IsDeleted_NoLock(key);
+            }
+        }
+
+        internal bool IsOwedForTests(long key)
+        {
+            lock (m_lock)
+            {
+                return m_generation != null && OwesCheckpointWrite_NoLock(key);
+            }
+        }
+
         public bool HasSpilledPages => Volatile.Read(ref m_spillCount) > 0;
 
         private void SetSpillVersion(long key, long version)
@@ -592,6 +621,11 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                     Volatile.Write(ref m_commitTask, null);
                     // A stop request from an abandoned drain is done with, the client runs on after the reset.
                     Volatile.Write(ref m_stopRequested, false);
+                    lock (m_lock)
+                    {
+                        m_warmPaused = true;
+                        m_lifecycleEpoch++;
+                    }
                     return;
                 }
                 // A commit slipped in between the join and the lock, join that one too.
@@ -601,6 +635,10 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
 
         internal override void ResumeCommits()
         {
+            lock (m_lock)
+            {
+                m_warmPaused = false;
+            }
             m_commitEvictLock.Release();
         }
 
@@ -677,6 +715,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                     {
                         generation.Capture(ref m_modified, Interlocked.Exchange(ref newPages, 0));
                         m_generation = generation;
+                        m_lifecycleEpoch++;
                     }
 
                     // A page someone still holds may be changed in place as soon as this returns, so
@@ -818,6 +857,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                         // Completed dictionaries must forget removed slots before reuse.
                         generation.Pending.Clear();
                         m_generation = null;
+                        m_lifecycleEpoch++;
                     }
 
                     // Worker cleanup shares the existing serialization gate.
@@ -998,6 +1038,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             {
                 Debug.Assert(m_generation == null);
                 m_modified.Remove(key);
+                m_lifecycleEpoch++;
                 ClearLookupSlot_NoLock(key);
                 beforeCacheDelete?.Invoke(key);
                 // Waits out an in-flight spill of the page
@@ -1327,7 +1368,9 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             bool hasValue = false;
             try
             {
-                value = await m_fileCache.Read<V>(key, options.ValueSerializer);
+                value = m_overlappedFileCache != null
+                    ? await m_overlappedFileCache.ReadOverlappedAsync<V>(key, options.ValueSerializer)
+                    : await m_fileCache.Read<V>(key, options.ValueSerializer);
                 hasValue = true;
             }
             finally
@@ -1368,6 +1411,180 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             return stateManager.GetNewPageId();
         }
 
+        private bool IsDeleted_NoLock(long key)
+        {
+            Debug.Assert(Monitor.IsEntered(m_lock));
+            if (m_modified.TryGetValue(key, out var mod) && mod.Sequence == -1)
+            {
+                return true;
+            }
+            if (m_generation != null && m_generation.Pending.TryGetValue(key, out var genMod) && genMod.Sequence == -1)
+            {
+                return true;
+            }
+            return false;
+        }
+
+        protected virtual bool AllowPersistentWarmRead => true;
+
+        public async ValueTask TryWarmPageAsync(long key)
+        {
+            var modLookup = key % LookupTableSize;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                var fastEntry = Volatile.Read(ref _lookupTable[modLookup]);
+                if (fastEntry != null && fastEntry.Key == key && !Volatile.Read(ref fastEntry.OwesCheckpointWrite) && fastEntry.TryRentValue())
+                {
+                    fastEntry.Value.Return();
+                    return;
+                }
+
+                bool owedToCommit = false;
+                bool readFromTemp = false;
+                long epochBefore = 0;
+                bool hadModified = false;
+                Modified modBefore = default;
+                bool hadSpill = false;
+                long spillVerBefore = 0;
+
+                lock (m_lock)
+                {
+                    if (m_warmPaused || Volatile.Read(ref m_stopRequested) || IsDeleted_NoLock(key))
+                    {
+                        return;
+                    }
+                    if (m_generation != null && OwesCheckpointWrite_NoLock(key))
+                    {
+                        owedToCommit = true;
+                    }
+                    else
+                    {
+                        if (stateManager.TryGetCacheValueFromCache(key, out var cacheVal))
+                        {
+                            Volatile.Write(ref _lookupTable[modLookup], cacheVal);
+                            cacheVal.Value.Return();
+                            return;
+                        }
+                        epochBefore = m_lifecycleEpoch;
+                        hadModified = m_modified.TryGetValue(key, out modBefore);
+                        hadSpill = m_fileCacheVersion.TryGetValue(key, out spillVerBefore);
+                        if (hadModified && !hadSpill)
+                        {
+                            // Page has an uncommitted modification not present in spill storage; nothing safe to warm.
+                            return;
+                        }
+                        if (!hadSpill && !AllowPersistentWarmRead)
+                        {
+                            return;
+                        }
+                        readFromTemp = hadSpill;
+                    }
+                }
+
+                if (owedToCommit)
+                {
+                    // Flush only the pending checkpoint copy under m_commitEvictLock (without calling unguarded GetValue),
+                    // then loop back to validate liveness/version under m_lock and warm safely if not already cached.
+                    // Advisory warm returns quietly if commits are stopping, paused for recovery, or already failed.
+                    await m_commitEvictLock.WaitAsync().ConfigureAwait(false);
+                    try
+                    {
+                        if (Volatile.Read(ref m_stopRequested) || Volatile.Read(ref m_warmPaused))
+                        {
+                            return;
+                        }
+                        var generation = Volatile.Read(ref m_generation);
+                        if (generation != null)
+                        {
+                            if (generation.Failure != null)
+                            {
+                                return;
+                            }
+                            await WritePendingPage(key, generation).ConfigureAwait(false);
+                        }
+                    }
+                    catch (FlowtideCommitStoppedException)
+                    {
+                        return;
+                    }
+                    finally
+                    {
+                        m_commitEvictLock.Release();
+                    }
+                    continue;
+                }
+
+                Debug.Assert(options.ValueSerializer != null);
+                V loaded;
+                if (readFromTemp)
+                {
+                    if (m_fileCache is FileCache.FileCache concreteCache)
+                    {
+                        if (!concreteCache.TryRead(key, options.ValueSerializer, out var readTask))
+                        {
+                            return;
+                        }
+                        loaded = await readTask.ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        loaded = await m_fileCache.Read<V>(key, options.ValueSerializer).ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    try
+                    {
+                        loaded = await SessionRead(key, options.ValueSerializer).ConfigureAwait(false);
+                    }
+                    catch (Exception e)
+                    {
+                        throw new FlowtidePersistentStorageException($"Error reading persistent data in client '{name}' with key '{key}'", e);
+                    }
+                }
+
+                bool admitted = false;
+                try
+                {
+                    lock (m_lock)
+                    {
+                        if (m_warmPaused ||
+                            Volatile.Read(ref m_stopRequested) ||
+                            m_lifecycleEpoch != epochBefore ||
+                            IsDeleted_NoLock(key) ||
+                            (m_generation != null && OwesCheckpointWrite_NoLock(key)))
+                        {
+                            return;
+                        }
+
+                        bool hadModifiedNow = m_modified.TryGetValue(key, out var modNow);
+                        if (hadModifiedNow != hadModified || (hadModifiedNow && modNow.Sequence != modBefore.Sequence))
+                        {
+                            return;
+                        }
+
+                        bool hadSpillNow = m_fileCacheVersion.TryGetValue(key, out var spillVerNow);
+                        if (hadSpillNow != hadSpill || (hadSpillNow && spillVerNow != spillVerBefore))
+                        {
+                            return;
+                        }
+
+                        // Atomically admit under m_lock using non-spinning TryAddIfAbsentNoSpin so concurrent
+                        // AddOrUpdate/Delete/Commit/Reset cannot interleave and EvictPage cannot deadlock.
+                        admitted = stateManager.TryAddIfAbsentNoSpin(key, loaded, this);
+                    }
+                }
+                finally
+                {
+                    if (!admitted)
+                    {
+                        loaded.Return();
+                    }
+                }
+                return;
+            }
+        }
+
         public ValueTask<V?> GetValue(in long key)
         {
             var modLookup = key % LookupTableSize;
@@ -1405,13 +1622,15 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 return ValueTask.FromResult<V?>(shared);
             }
             Interlocked.Increment(ref cacheMisses);
+            bool hadModBefore = m_modified.TryGetValue(key, out var modBefore);
+            long modSeqBefore = hadModBefore ? modBefore.Sequence : 0;
             // Read from temporary file storage
             if (m_fileCacheVersion.ContainsKey(key))
             {
-                return GetValue_FromCache(key);
+                return GetValue_FromCache(key, hadModBefore, modSeqBefore);
             }
             // Read from persistent store
-            return GetValue_Persistent(key);
+            return GetValue_Persistent(key, hadModBefore, modSeqBefore);
         }
 
         private async ValueTask<V?> GetValue_CommitFirst(long key)
@@ -1433,25 +1652,73 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             return await GetValue(key);
         }
 
-        private async ValueTask<V?> GetValue_FromCache(long key)
+        private V AdmitLoadedValue(long key, V value, bool checkModification = false, bool hadModBefore = false, long modSeqBefore = 0)
         {
-            Debug.Assert(options.ValueSerializer != null);
-            var sw = ValueStopwatch.StartNew();
-            var value = await m_fileCache.Read<V>(key, options.ValueSerializer);
+            // Rented before it is published to the cache. The other way round leaves a window
+            // where an evictor sees the page at the cache's single rent, returns it to zero and
+            // disposes it, and this rent then fails on an already dead page.
             if (!value.TryRent())
             {
                 throw new InvalidOperationException("Could not rent value when fetched from storage.");
             }
+            int rents = 2;
             try
             {
-                stateManager.AddOrUpdate(key, value, this);
+                while (true)
+                {
+                    if (stateManager.AddIfAbsent(key, value, this, out var entry))
+                    {
+                        // Cache owns one rent, caller owns the other.
+                        rents = 0;
+                        return value;
+                    }
+                    if (checkModification)
+                    {
+                        lock (m_lock)
+                        {
+                            bool hadModNow = m_modified.TryGetValue(key, out var modNow);
+                            if (hadModNow != hadModBefore || (hadModNow && modNow.Sequence != modSeqBefore))
+                            {
+                                throw new InvalidOperationException("Cannot add a new value to the cache with the same key.");
+                            }
+                        }
+                    }
+                    if (entry.TryRentValue())
+                    {
+                        // Another concurrent reader already admitted this page; return the cached instance
+                        // and release both rents on our duplicate copy in finally.
+                        return (V)entry.Value;
+                    }
+                    // Synchronize with an in-flight eviction removing this entry; if it is still live
+                    // with zero rent count (rent imbalance), fail fast instead of spinning forever.
+                    lock (entry)
+                    {
+                        if (!entry.Removed)
+                        {
+                            if (entry.TryRentValue())
+                            {
+                                return (V)entry.Value;
+                            }
+                            throw new InvalidOperationException("Cached entry could not be rented during page admission.");
+                        }
+                    }
+                }
             }
-            catch
+            finally
             {
-                value.Return();
-                value.Return();
-                throw;
+                for (int i = 0; i < rents; i++)
+                {
+                    value.Return();
+                }
             }
+        }
+
+        private async ValueTask<V?> GetValue_FromCache(long key, bool hadModBefore = false, long modSeqBefore = 0)
+        {
+            Debug.Assert(options.ValueSerializer != null);
+            var sw = ValueStopwatch.StartNew();
+            var value = await m_fileCache.Read<V>(key, options.ValueSerializer);
+            value = AdmitLoadedValue(key, value, checkModification: true, hadModBefore, modSeqBefore);
 
             if (m_temporaryReadMsHistogram != null)
             {
@@ -1462,7 +1729,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             return value;
         }
 
-        private async ValueTask<V?> GetValue_Persistent(long key)
+        private async ValueTask<V?> GetValue_Persistent(long key, bool hadModBefore = false, long modSeqBefore = 0)
         {
             Debug.Assert(options.ValueSerializer != null);
             var sw = ValueStopwatch.StartNew();
@@ -1476,23 +1743,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 throw new FlowtidePersistentStorageException($"Error reading persistent data in client '{name}' with key '{key}'", e);
             }
 
-            // Rented before it is published to the cache. The other way round leaves a window
-            // where an evictor sees the page at the cache's single rent, returns it to zero and
-            // disposes it, and this rent then fails on an already dead page.
-            if (!value.TryRent())
-            {
-                throw new InvalidOperationException("Could not rent value when fetched from storage.");
-            }
-            try
-            {
-                stateManager.AddOrUpdate(key, value, this);
-            }
-            catch
-            {
-                value.Return();
-                value.Return();
-                throw;
-            }
+            value = AdmitLoadedValue(key, value, checkModification: true, hadModBefore, modSeqBefore);
 
             if (m_persistenceReadMsHistogram != null)
             {
@@ -1620,6 +1871,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                     m_commit.HeldKeys.Clear();
                     m_commit.Count = 0;
                     m_generation = null;
+                    m_lifecycleEpoch++;
                     m_fileCacheVersion.Clear();
                     Volatile.Write(ref m_spillCount, 0);
                     // Reset clears uncommitted new page counter.

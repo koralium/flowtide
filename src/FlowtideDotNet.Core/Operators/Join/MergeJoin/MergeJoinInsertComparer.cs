@@ -15,6 +15,7 @@ using FlowtideDotNet.Core.ColumnStore.BoundarySearching;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
 using FlowtideDotNet.Storage.Tree;
 using FlowtideDotNet.Storage.Tree.Internal;
+using System.Collections.Concurrent;
 
 namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
 {
@@ -22,6 +23,11 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
     {
         private DataValueContainer dataValueContainer;
         private readonly ColumnBoundarySearch _columnBoundarySearch;
+        private ColumnBoundarySearch? _routingSearchSlot0;
+        private ColumnBoundarySearch? _routingSearchSlot1;
+        private ConcurrentBag<ColumnBoundarySearch>? _routingSearchOverflow;
+
+        bool IBatchKeyBoundaryComparer<ColumnRowReference, ColumnKeyStorageContainer>.SupportsConcurrentRouting => true;
         public List<int> ColumnOrder { get; }
         public MergeJoinInsertComparer(List<int> comparisonColumns, int columnCount)
         {
@@ -116,6 +122,45 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             _columnBoundarySearch.SearchBoundries(keyContainer._data.Columns, incomingBatch, sortedLookup, lowerBounds, upperBounds, 0, keyContainer.Count - 1, false, lookupBuffer);
         }
 
+        private ColumnBoundarySearch RentRoutingSearch()
+        {
+            var s = Interlocked.Exchange(ref _routingSearchSlot0, null);
+            if (s != null)
+            {
+                return s;
+            }
+            s = Interlocked.Exchange(ref _routingSearchSlot1, null);
+            if (s != null)
+            {
+                return s;
+            }
+            var overflow = Volatile.Read(ref _routingSearchOverflow);
+            if (overflow != null && overflow.TryTake(out s))
+            {
+                return s;
+            }
+            return new ColumnBoundarySearch(ColumnOrder, ColumnOrder);
+        }
+
+        private void ReturnRoutingSearch(ColumnBoundarySearch s)
+        {
+            if (Interlocked.CompareExchange(ref _routingSearchSlot0, s, null) == null)
+            {
+                return;
+            }
+            if (Interlocked.CompareExchange(ref _routingSearchSlot1, s, null) == null)
+            {
+                return;
+            }
+            var overflow = Volatile.Read(ref _routingSearchOverflow);
+            if (overflow == null)
+            {
+                var created = new ConcurrentBag<ColumnBoundarySearch>();
+                overflow = Interlocked.CompareExchange(ref _routingSearchOverflow, created, null) ?? created;
+            }
+            overflow.Add(s);
+        }
+
         void IBatchKeyBoundaryComparer<ColumnRowReference, ColumnKeyStorageContainer>.FindBoundriesForSingleBatch(
             in ColumnRowReference repKey,
             ReadOnlySpan<int> sortedLookup,
@@ -124,7 +169,17 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             Span<int> upperBounds,
             Span<int> lookupBuffer)
         {
-            _columnBoundarySearch.SearchBoundries(keyContainer._data.Columns, repKey.referenceBatch.Columns, sortedLookup, lowerBounds, upperBounds, 0, keyContainer.Count - 1, false, lookupBuffer);
+            // Rent an exclusive ColumnBoundarySearch per concurrent routing reader so neither the drainer
+            // nor another upper-read-lock reader (Stage 1 root flush vs Stage 2 cascade) shares mutable state.
+            var routingSearch = RentRoutingSearch();
+            try
+            {
+                routingSearch.SearchBoundries(keyContainer._data.Columns, repKey.referenceBatch.Columns, sortedLookup, lowerBounds, upperBounds, 0, keyContainer.Count - 1, false, lookupBuffer);
+            }
+            finally
+            {
+                ReturnRoutingSearch(routingSearch);
+            }
         }
 
         public int FindIndex(in ColumnRowReference key, in ColumnKeyStorageContainer keyContainer)

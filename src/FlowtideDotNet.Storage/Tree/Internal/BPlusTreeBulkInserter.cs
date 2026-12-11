@@ -437,6 +437,13 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         {
             Debug.Assert(_keys != null);
 
+            if (_requireSplitMappings.Count == 0 && _requireMergeMappings.Count == 0)
+            {
+                return;
+            }
+
+            // GenericWrite acquires UpperLevelGuard lazily only when a split or merge actually reaches
+            // internal nodes at height >= 2 (or root/depth metadata), keeping leaf-only splits unguarded.
             // at the start we just split once, not multi splits, this can also be improved later to do X splits directly.
             for (int i = 0; i < _requireSplitMappings.Count; i++)
             {
@@ -998,8 +1005,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 var emptyKeys = _tree.m_options.KeySerializer.CreateEmpty();
                 parent = new InternalNode<K, V, TKeyContainer>(newRootId, emptyKeys, _tree.m_options.MemoryAllocator);
                 parent.children.InsertAt(0, leaf.Id);
-                _tree.m_stateClient.Metadata = _tree.m_stateClient.Metadata!.UpdateRootAndDepth(
-                    newRootId, _tree.m_stateClient.Metadata.Depth + 1);
+                _tree.PublishMetadata(_tree.m_stateClient.Metadata!.UpdateRootAndDepth(
+                    newRootId, _tree.m_stateClient.Metadata.Depth + 1));
                 indexInParent = 0;
             }
             else

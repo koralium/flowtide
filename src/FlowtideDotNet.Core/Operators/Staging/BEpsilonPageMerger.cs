@@ -34,7 +34,7 @@ namespace FlowtideDotNet.Core.Operators
     /// Uses direct-pointer Int64 Key0 comparisons, vectorized <see cref="Column.AppendGatheredFromBatches"/>,
     /// full weight folding / tombstone preservation, and optional key-order chunk alignment.
     /// </summary>
-    internal sealed class BEpsilonPageMerger : IDisposable
+    internal sealed class BEpsilonPageMerger : IDisposable, IAsyncDisposable
     {
         private struct PageCursor
         {
@@ -1096,6 +1096,10 @@ namespace FlowtideDotNet.Core.Operators
         private readonly MultiJoinTreeWriter[]? _stores;
         private readonly int[]? _runNextPageIdx;
         private readonly BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>?[]? _runCurrentPages;
+        private readonly Task<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>?>?[]? _runPrefetchTasks;
+        private int _activeRunPrefetches;
+        private readonly int _maxRunPrefetches;
+        private readonly TaskScheduler _prefetchScheduler = TaskScheduler.Default;
         private readonly List<EventBatchData>? _chunkBatches;
         private readonly List<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>>? _retiredPages;
         private readonly PageCursor[] _cursors;
@@ -1282,12 +1286,14 @@ namespace FlowtideDotNet.Core.Operators
             int keyCol0,
             int[] remainingCols,
             bool keepZeroWeightTombstones,
-            IMemoryAllocator allocator)
+            IMemoryAllocator allocator,
+            TaskScheduler prefetchScheduler)
         {
             _runs = runs;
             _stores = stores;
             _runCurrentPages = initialPages;
             _runNextPageIdx = nextPageIdx;
+            _prefetchScheduler = prefetchScheduler;
             _columnCount = columnCount;
             _keyCol0 = keyCol0;
             _remainingCols = remainingCols;
@@ -1308,6 +1314,18 @@ namespace FlowtideDotNet.Core.Operators
 
             _chunkBatches = new List<EventBatchData>(totalCursors + 4);
             _retiredPages = new List<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>>(4);
+            _runPrefetchTasks = new Task<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>?>?[totalCursors];
+            // Cap lookahead prefetch to at most 4 pages (and only for production-sized multi-page runs)
+            // so Pass-2 stays tightly bounded within native memory budgets.
+            int multiPageRuns = 0;
+            for (int i = 0; i < totalCursors; i++)
+            {
+                if (nextPageIdx[i] < runs[i].Count)
+                {
+                    multiPageRuns++;
+                }
+            }
+            _maxRunPrefetches = multiPageRuns > 0 ? Math.Min(4, multiPageRuns) : 0;
             _cursors = ArrayPool<PageCursor>.Shared.Rent(totalCursors);
 
             int p = 1;
@@ -1354,9 +1372,47 @@ namespace FlowtideDotNet.Core.Operators
             }
         }
 
+        private void StartRunPrefetch(int cursorIdx)
+        {
+            if (_maxRunPrefetches <= 0 || _activeRunPrefetches >= _maxRunPrefetches ||
+                _runs == null || _stores == null || _runNextPageIdx == null || _runPrefetchTasks == null)
+            {
+                return;
+            }
+            if (_runPrefetchTasks[cursorIdx] != null)
+            {
+                return;
+            }
+            var run = _runs[cursorIdx];
+            int idx = _runNextPageIdx[cursorIdx];
+            if (idx >= run.Count)
+            {
+                return;
+            }
+            var pr = run[idx];
+            var stores = _stores;
+            var task = Task.Factory.StartNew(
+                async () =>
+                {
+                    long tRead = Stopwatch.GetTimestamp();
+                    var page = await stores[pr.StoreIdx].Staging.ReadAndFreeBufferPageDirectAsync(pr.PageId).ConfigureAwait(false);
+                    BEpsilonStats.Add(ref BEpsilonStats.BufferPagesRead, 1);
+                    BEpsilonStats.Add(ref BEpsilonStats.BufferReadTicks, Stopwatch.GetTimestamp() - tRead);
+                    return (BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>?)page;
+                },
+                CancellationToken.None,
+                TaskCreationOptions.None,
+                _prefetchScheduler).Unwrap();
+            // Advance ownership indices only AFTER Task.Factory.StartNew succeeds so scheduler rejection
+            // leaves run[idx] unconsumed and owned by Dispose/DisposeAsync.
+            _runNextPageIdx[cursorIdx] = idx + 1;
+            _activeRunPrefetches++;
+            _runPrefetchTasks[cursorIdx] = task;
+        }
+
         /// <summary>
         /// Creates a bounded-RAM streaming merger across multiple multi-page sorted runs on disk,
-        /// holding only one deserialized page per run in native memory at any time.
+        /// holding only one deserialized page per run in native memory at any time (plus 1-page lookahead prefetch).
         /// Takes ownership of all <see cref="BEpsilonBufferPageRef"/>s in <paramref name="runs"/>.
         /// </summary>
         public static async ValueTask<BEpsilonPageMerger> CreateStreamingAsync(
@@ -1367,38 +1423,128 @@ namespace FlowtideDotNet.Core.Operators
             int[] remainingCols,
             bool keepZeroWeightTombstones,
             IMemoryAllocator allocator,
-            CancellationToken ct)
+            CancellationToken ct,
+            TaskScheduler? scheduler = null)
         {
             int n = runs.Count;
+            var effectiveScheduler = scheduler ?? TaskScheduler.Default;
             var initialPages = new BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>?[n];
             var nextPageIdx = new int[n];
             long tRead = Stopwatch.GetTimestamp();
             int pagesRead = 0;
             try
             {
-                for (int i = 0; i < n; i++)
+                int workerCount = n >= 4 ? Math.Min(n, Math.Clamp(Environment.ProcessorCount, 1, 8)) : 1;
+                int schedMax = effectiveScheduler.MaximumConcurrencyLevel;
+                if (schedMax > 0 && schedMax < workerCount)
                 {
-                    var run = runs[i];
-                    while (nextPageIdx[i] < run.Count)
+                    workerCount = schedMax;
+                }
+
+                if (workerCount <= 1)
+                {
+                    for (int i = 0; i < n; i++)
                     {
-                        ct.ThrowIfCancellationRequested();
-                        var pr = run[nextPageIdx[i]++];
-                        var page = await stores[pr.StoreIdx].Staging.ReadAndFreeBufferPageDirectAsync(pr.PageId);
-                        pagesRead++;
-                        if (page.Keys.Count > 0)
+                        var run = runs[i];
+                        while (nextPageIdx[i] < run.Count)
                         {
-                            initialPages[i] = page;
-                            break;
+                            ct.ThrowIfCancellationRequested();
+                            var pr = run[nextPageIdx[i]++];
+                            var page = await stores[pr.StoreIdx].Staging.ReadAndFreeBufferPageDirectAsync(pr.PageId);
+                            pagesRead++;
+                            if (page.Keys.Count > 0)
+                            {
+                                initialPages[i] = page;
+                                break;
+                            }
+                            page.Dispose();
                         }
-                        page.Dispose();
                     }
                 }
+                else
+                {
+                    using var loadCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    Exception? firstFault = null;
+                    int nextRun = -1;
+                    var workers = new List<Task>(workerCount);
+                    try
+                    {
+                        for (int w = 0; w < workerCount; w++)
+                        {
+                            workers.Add(Task.Factory.StartNew(async () =>
+                            {
+                                try
+                                {
+                                    while (!loadCts.IsCancellationRequested)
+                                    {
+                                        int i = Interlocked.Increment(ref nextRun);
+                                        if (i >= n)
+                                        {
+                                            break;
+                                        }
+                                        var run = runs[i];
+                                        while (nextPageIdx[i] < run.Count)
+                                        {
+                                            loadCts.Token.ThrowIfCancellationRequested();
+                                            var pr = run[nextPageIdx[i]++];
+                                            var page = await stores[pr.StoreIdx].Staging.ReadAndFreeBufferPageDirectAsync(pr.PageId).ConfigureAwait(false);
+                                            Interlocked.Increment(ref pagesRead);
+                                            if (page.Keys.Count > 0)
+                                            {
+                                                initialPages[i] = page;
+                                                break;
+                                            }
+                                            page.Dispose();
+                                        }
+                                    }
+                                }
+                                catch (OperationCanceledException) when (loadCts.IsCancellationRequested && !ct.IsCancellationRequested)
+                                {
+                                }
+                                catch (Exception ex)
+                                {
+                                    if (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                                    {
+                                        Interlocked.CompareExchange(ref firstFault, ex, null);
+                                    }
+                                    try { loadCts.Cancel(); } catch (ObjectDisposedException) { }
+                                    throw;
+                                }
+                            }, CancellationToken.None, TaskCreationOptions.None, effectiveScheduler).Unwrap());
+                        }
+                    }
+                    catch
+                    {
+                        try { loadCts.Cancel(); } catch (ObjectDisposedException) { }
+                        if (workers.Count > 0)
+                        {
+                            try { await Task.WhenAll(workers); } catch { }
+                        }
+                        throw;
+                    }
+
+                    try
+                    {
+                        await Task.WhenAll(workers);
+                    }
+                    catch
+                    {
+                        var fault = Volatile.Read(ref firstFault);
+                        if (fault != null)
+                        {
+                            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(fault);
+                        }
+                        throw;
+                    }
+                    ct.ThrowIfCancellationRequested();
+                }
+
                 if (pagesRead > 0)
                 {
-                    Interlocked.Add(ref BEpsilonStats.BufferPagesRead, pagesRead);
-                    Interlocked.Add(ref BEpsilonStats.BufferReadTicks, Stopwatch.GetTimestamp() - tRead);
+                    BEpsilonStats.Add(ref BEpsilonStats.BufferPagesRead, pagesRead);
+                    BEpsilonStats.Add(ref BEpsilonStats.BufferReadTicks, Stopwatch.GetTimestamp() - tRead);
                 }
-                return new BEpsilonPageMerger(runs, stores, initialPages, nextPageIdx, columnCount, keyCol0, remainingCols, keepZeroWeightTombstones, allocator);
+                return new BEpsilonPageMerger(runs, stores, initialPages, nextPageIdx, columnCount, keyCol0, remainingCols, keepZeroWeightTombstones, allocator, effectiveScheduler);
             }
             catch
             {
@@ -1981,7 +2127,7 @@ namespace FlowtideDotNet.Core.Operators
                     outIters?.Dispose();
                     throw;
                 }
-                Interlocked.Add(ref BEpsilonStats.EmitTicks, Stopwatch.GetTimestamp() - tEmit);
+                BEpsilonStats.Add(ref BEpsilonStats.EmitTicks, Stopwatch.GetTimestamp() - tEmit);
                 var fastChunk = new EventBatchWeighted(outWeights, outIters, new EventBatchData(outCols));
                 fastChunk.Rent(1);
                 return new BEpsilonChunkResult(fastChunk, 0, lastGroupContinues);
@@ -1991,7 +2137,7 @@ namespace FlowtideDotNet.Core.Operators
 
             if (pickCount == 0)
             {
-                Interlocked.Add(ref BEpsilonStats.EmitTicks, Stopwatch.GetTimestamp() - tEmit);
+                BEpsilonStats.Add(ref BEpsilonStats.EmitTicks, Stopwatch.GetTimestamp() - tEmit);
                 return new BEpsilonChunkResult(null, canceled, false);
             }
 
@@ -2014,7 +2160,7 @@ namespace FlowtideDotNet.Core.Operators
                 throw;
             }
 
-            Interlocked.Add(ref BEpsilonStats.EmitTicks, Stopwatch.GetTimestamp() - tEmit);
+            BEpsilonStats.Add(ref BEpsilonStats.EmitTicks, Stopwatch.GetTimestamp() - tEmit);
             var chunk = new EventBatchWeighted(weights, iters, new EventBatchData(cols));
             chunk.Rent(1);
             return new BEpsilonChunkResult(chunk, canceled, continues);
@@ -2030,6 +2176,10 @@ namespace FlowtideDotNet.Core.Operators
             ref var c = ref _cursors[cursorIdx];
             c.Pos = nextPos;
             c.RowIndex = nextPos;
+            if (c.EndPos >= 64 && nextPos == (c.EndPos >> 1))
+            {
+                StartRunPrefetch(cursorIdx);
+            }
             RefreshCursorKey0(ref c);
             ReplayFrom(cursorIdx);
             return true;
@@ -2136,20 +2286,64 @@ namespace FlowtideDotNet.Core.Operators
             }
 
             var run = _runs![cursorIdx];
-            while (_runNextPageIdx![cursorIdx] < run.Count)
+            while (true)
             {
-                ct.ThrowIfCancellationRequested();
-                long tRead = Stopwatch.GetTimestamp();
-                var pr = run[_runNextPageIdx[cursorIdx]++];
-                var nextPage = await _stores![pr.StoreIdx].Staging.ReadAndFreeBufferPageDirectAsync(pr.PageId);
-                Interlocked.Add(ref BEpsilonStats.BufferPagesRead, 1);
-                Interlocked.Add(ref BEpsilonStats.BufferReadTicks, Stopwatch.GetTimestamp() - tRead);
+                BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer> nextPage;
+                var prefetch = _runPrefetchTasks != null ? _runPrefetchTasks[cursorIdx] : null;
+                if (prefetch != null)
+                {
+                    BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>? prefetched;
+                    if (prefetch.IsCompleted)
+                    {
+                        _runPrefetchTasks![cursorIdx] = null;
+                        _activeRunPrefetches--;
+                        prefetched = await prefetch;
+                    }
+                    else
+                    {
+                        // Keep prefetch in _runPrefetchTasks[cursorIdx] until WaitAsync succeeds so a
+                        // canceled wait leaves the task owned by DisposeAsync/Dispose (never detached).
+                        prefetched = await prefetch.WaitAsync(ct);
+                        _runPrefetchTasks![cursorIdx] = null;
+                        _activeRunPrefetches--;
+                    }
+                    if (!prefetched.HasValue)
+                    {
+                        if (_runNextPageIdx![cursorIdx] < run.Count)
+                        {
+                            StartRunPrefetch(cursorIdx);
+                            continue;
+                        }
+                        break;
+                    }
+                    nextPage = prefetched.Value;
+                }
+                else
+                {
+                    if (_runNextPageIdx![cursorIdx] >= run.Count)
+                    {
+                        break;
+                    }
+                    ct.ThrowIfCancellationRequested();
+                    long tRead = Stopwatch.GetTimestamp();
+                    var pr = run[_runNextPageIdx[cursorIdx]++];
+                    nextPage = await _stores![pr.StoreIdx].Staging.ReadAndFreeBufferPageDirectAsync(pr.PageId);
+                    BEpsilonStats.Add(ref BEpsilonStats.BufferPagesRead, 1);
+                    BEpsilonStats.Add(ref BEpsilonStats.BufferReadTicks, Stopwatch.GetTimestamp() - tRead);
+                }
+
                 if (nextPage.Keys.Count == 0)
                 {
                     nextPage.Dispose();
-                    continue;
+                    if (_runNextPageIdx![cursorIdx] < run.Count)
+                    {
+                        StartRunPrefetch(cursorIdx);
+                        continue;
+                    }
+                    break;
                 }
                 ReplaceChunkBatchSlot(cursorIdx, nextPage, disposedDirectly ? oldBatchSlot : -1);
+                StartRunPrefetch(cursorIdx);
                 return;
             }
 
@@ -2543,7 +2737,7 @@ namespace FlowtideDotNet.Core.Operators
                 var (pickCount, canceled, continues) = await PullPickedRowsStreamingAsync(targetRows, alignChunksToKeyOrder, alignKeyOrder, ct, maxPageBytes);
                 if (pickCount == 0)
                 {
-                    Interlocked.Add(ref BEpsilonStats.EmitTicks, Stopwatch.GetTimestamp() - tEmit);
+                    BEpsilonStats.Add(ref BEpsilonStats.EmitTicks, Stopwatch.GetTimestamp() - tEmit);
                     return new BEpsilonChunkResult(null, canceled, false);
                 }
 
@@ -2566,7 +2760,7 @@ namespace FlowtideDotNet.Core.Operators
                     throw;
                 }
 
-                Interlocked.Add(ref BEpsilonStats.EmitTicks, Stopwatch.GetTimestamp() - tEmit);
+                BEpsilonStats.Add(ref BEpsilonStats.EmitTicks, Stopwatch.GetTimestamp() - tEmit);
                 var chunk = new EventBatchWeighted(weights, iters, new EventBatchData(cols));
                 chunk.Rent(1);
                 return new BEpsilonChunkResult(chunk, canceled, continues);
@@ -2829,6 +3023,37 @@ namespace FlowtideDotNet.Core.Operators
             return pagesWritten;
         }
 
+        public async ValueTask DisposeAsync()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            if (_runPrefetchTasks != null)
+            {
+                for (int i = 0; i < _runPrefetchTasks.Length; i++)
+                {
+                    var task = _runPrefetchTasks[i];
+                    _runPrefetchTasks[i] = null;
+                    if (task == null)
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        var page = await task.ConfigureAwait(false);
+                        page?.Dispose();
+                    }
+                    catch
+                    {
+                        // Observe and swallow faults on disposal.
+                    }
+                }
+                _activeRunPrefetches = 0;
+            }
+            Dispose();
+        }
+
         public void Dispose()
         {
             if (_disposed)
@@ -2880,6 +3105,28 @@ namespace FlowtideDotNet.Core.Operators
                 _retiredPages.Clear();
                 _freeChunkBatchSlots?.Clear();
                 _chunkBatchSizers?.Clear();
+            }
+            if (_runPrefetchTasks != null)
+            {
+                for (int i = 0; i < _runPrefetchTasks.Length; i++)
+                {
+                    var task = _runPrefetchTasks[i];
+                    _runPrefetchTasks[i] = null;
+                    if (task == null)
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        var page = task.GetAwaiter().GetResult();
+                        page?.Dispose();
+                    }
+                    catch
+                    {
+                        // Observe and swallow faults on disposal.
+                    }
+                }
+                _activeRunPrefetches = 0;
             }
             if (_runCurrentPages != null)
             {

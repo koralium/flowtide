@@ -43,6 +43,7 @@ namespace FlowtideDotNet.Core.Operators
         public long MaxGroupFlushBytes = 12L * 1024 * 1024;
         public int BufferPageBytes = 240 * 1024;
         public int RootFlushL1WaitMs = 500;
+        public bool UpperLevelLocking = true;
         public bool EnableWaveScheduling;
         public int MaxPeerCoalesceMs = 150;
         public long MaxPeerCoalesceBytes = 8L * 1024 * 1024;
@@ -179,6 +180,9 @@ namespace FlowtideDotNet.Core.Operators
         private readonly StagedTree[] _staged;
         private readonly BEpsilonTreeStage?[] _bEpsilon;
         private readonly IBPlusTreeKeyRouter<ColumnRowReference>?[] _keyRouters;
+        private readonly BEpsilonUpperLevelLock?[] _upperLocks;
+        private readonly IBPlusTreeUpperLevelGuardHost?[] _upperHosts;
+        private long _upperLockRouteCount;
         private readonly Func<EventBatchData, EventBatchData>?[] _projectRoutingBatches;
         private readonly bool[] _alignChunksToKeyOrder;
         private readonly bool[] _isOuterJoinNullableSide;
@@ -250,7 +254,20 @@ namespace FlowtideDotNet.Core.Operators
         private long _routingTimeoutPumpedOutputs;
 
         // Per-instance test overrides (null falls back to the operator defaults)
-        internal bool? StagedTreeBufferingOverride;
+        private bool? _stagedTreeBufferingOverride;
+        internal bool? StagedTreeBufferingOverride
+        {
+            get => _stagedTreeBufferingOverride;
+            set
+            {
+                if (_drainingCount != 0)
+                {
+                    throw new InvalidOperationException("StagedTreeBufferingOverride cannot be changed while drains are active.");
+                }
+                _stagedTreeBufferingOverride = value;
+                ReconfigureAllUpperLevelLocks();
+            }
+        }
         internal bool? StageEveryBatchOverride;
         internal bool? DeferEveryBatchOverride;
         internal long? StagedTreeMaxBytesOverride;
@@ -262,6 +279,31 @@ namespace FlowtideDotNet.Core.Operators
         internal long? WaveMaxBytesOverride;
         internal int? OuterJoinWaveMaxMsOverride;
         internal long? OuterJoinWaveMaxBytesOverride;
+        private bool? _upperLevelLockingOverride;
+        internal bool? UpperLevelLockingOverride
+        {
+            get => _upperLevelLockingOverride;
+            set
+            {
+                if (_drainingCount != 0)
+                {
+                    throw new InvalidOperationException("UpperLevelLockingOverride cannot be changed while drains are active.");
+                }
+                _upperLevelLockingOverride = value;
+                ReconfigureAllUpperLevelLocks();
+            }
+        }
+
+        private void ReconfigureAllUpperLevelLocks()
+        {
+            for (int i = 0; i < _keyRouters.Length; i++)
+            {
+                if (_keyRouters[i] != null)
+                {
+                    ConfigureUpperLevelLock(i, _keyRouters[i]);
+                }
+            }
+        }
 
         internal Action? L1LockContendedHookForTests;
         internal Action? WaitDrainChannelHookForTests;
@@ -316,6 +358,32 @@ namespace FlowtideDotNet.Core.Operators
             _keyRouters[targetId] = keyRouter;
             _projectRoutingBatches[targetId] = projectRoutingBatch;
             _bEpsilon[targetId]?.SetKeyRouter(keyRouter, projectRoutingBatch);
+            ConfigureUpperLevelLock(targetId, keyRouter);
+        }
+
+        private void ConfigureUpperLevelLock(int targetId, IBPlusTreeKeyRouter<ColumnRowReference>? keyRouter)
+        {
+            var previousHost = _upperHosts[targetId];
+            var previousLock = _upperLocks[targetId];
+            if (previousHost != null && ReferenceEquals(previousHost.UpperLevelGuard, previousLock))
+            {
+                previousHost.UpperLevelGuard = null;
+            }
+            _upperHosts[targetId] = null;
+            _upperLocks[targetId] = null;
+
+            if (IsStagedEnabled &&
+                (UpperLevelLockingOverride ?? _defaults.UpperLevelLocking) &&
+                keyRouter is IBPlusTreeUpperLevelGuardHost host &&
+                host.SupportsConcurrentRouting)
+            {
+                // Allocate a fresh upper-level lock per registration/restart so state never carries over.
+                var upperLock = new BEpsilonUpperLevelLock();
+                host.UpperLevelGuard = upperLock;
+                _upperHosts[targetId] = host;
+                _upperLocks[targetId] = upperLock;
+            }
+            _bEpsilon[targetId]?.SetUpperLevelCascadeGuard(_upperLocks[targetId], _upperHosts[targetId]);
         }
 
         public int InputCount => _staged.Length;
@@ -362,6 +430,10 @@ namespace FlowtideDotNet.Core.Operators
         internal long SpillRollbackFreedPagesForTests(int input) => Volatile.Read(ref _bEpsilon[input])?.SpillRollbackFreedPagesForTests ?? 0;
 
         internal int RootFlushL1WaitMsForTests => _rootFlushL1WaitMs;
+
+        internal long UpperLockRouteCountForTests => Volatile.Read(ref _upperLockRouteCount);
+
+        internal BEpsilonUpperLevelLock? UpperLevelLockForTests(int input) => _upperLocks[input];
 
         public long L1LockContentionsForTests => Volatile.Read(ref _l1LockContentions);
 
@@ -499,6 +571,8 @@ namespace FlowtideDotNet.Core.Operators
             _staged = new StagedTree[inputs.Count];
             _bEpsilon = new BEpsilonTreeStage?[inputs.Count];
             _keyRouters = new IBPlusTreeKeyRouter<ColumnRowReference>?[inputs.Count];
+            _upperLocks = new BEpsilonUpperLevelLock?[inputs.Count];
+            _upperHosts = new IBPlusTreeUpperLevelGuardHost?[inputs.Count];
             _projectRoutingBatches = new Func<EventBatchData, EventBatchData>?[inputs.Count];
             _alignChunksToKeyOrder = new bool[inputs.Count];
             _isOuterJoinNullableSide = new bool[inputs.Count];
@@ -1320,6 +1394,7 @@ namespace FlowtideDotNet.Core.Operators
             {
                 created.SetKeyRouter(_keyRouters[targetId], _projectRoutingBatches[targetId]);
             }
+            created.SetUpperLevelCascadeGuard(_upperLocks[targetId], _upperHosts[targetId]);
             created.OnSpillWorkItemForTests = OnSpillWorkItemForTests;
             created.OnSpillWorkItemAfterWriteForTests = OnSpillWorkItemAfterWriteForTests;
             created.OnParallelSpillCancelForTests = OnParallelSpillCancelForTests;
@@ -1355,6 +1430,57 @@ namespace FlowtideDotNet.Core.Operators
                         bool routed = false;
                         if (_drainingCount > 0)
                         {
+                            // Upper-level locking: route under the tree's upper read lock while the drainer keeps writing
+                            // leaves under l1Lock. Only falls back to l1Lock when the tree has no upper level yet.
+                            bool upperRouteAttempted = false;
+                            var upperLock = _upperLocks[targetId];
+                            var upperHost = _upperHosts[targetId];
+                            if (upperLock != null && upperHost != null && ReferenceEquals(beps.KeyRouter, upperHost))
+                            {
+                                await ThrowIfAnyDrainerFaulted();
+                                upperRouteAttempted = true;
+                                const int MaxColdWarms = 16;
+                                long prevMissingPageId = -1;
+                                bool countedRoute = false;
+                                for (int attempt = 0; attempt <= MaxColdWarms; attempt++)
+                                {
+                                    long missingPageId = -1;
+                                    await upperLock.EnterReadAsync(ct);
+                                    try
+                                    {
+                                        // Depth only changes inside height >= 2 / root split-merge mutations under the upper write lock.
+                                        // At depth < 2 there is no L1 internal level yet, so skip waiting on _l1Lock and fall back directly.
+                                        if (upperHost.RoutingDepth < 2)
+                                        {
+                                            break;
+                                        }
+                                        if (!countedRoute)
+                                        {
+                                            countedRoute = true;
+                                            Interlocked.Increment(ref _upperLockRouteCount);
+                                            BEpsilonStats.Increment(ref BEpsilonStats.UpperLockRoutes);
+                                        }
+                                        routed = beps.TryRoutePlanFromCache(ref plan, ct, out missingPageId);
+                                    }
+                                    finally
+                                    {
+                                        upperLock.ExitRead();
+                                    }
+                                    if (routed)
+                                    {
+                                        break;
+                                    }
+                                    if (attempt == MaxColdWarms || missingPageId < 0 || missingPageId == prevMissingPageId)
+                                    {
+                                        break;
+                                    }
+                                    prevMissingPageId = missingPageId;
+                                    await beps.WarmKeyRouterNodeAsync(missingPageId);
+                                }
+                            }
+
+                            if (!upperRouteAttempted)
+                            {
                             var token = _l1LockToken;
                             token.Held = false;
                             try
@@ -1366,10 +1492,13 @@ namespace FlowtideDotNet.Core.Operators
                                 else if (_rootFlushL1WaitMs > 0)
                                 {
                                     Interlocked.Increment(ref _rootFlushL1WaitCount);
+                                    BEpsilonStats.Increment(ref BEpsilonStats.RootFlushL1Waits);
+                                    long l1WaitStart = Stopwatch.GetTimestamp();
                                     await foreach (var ready in AcquireL1LockAndDrain(token, countContention: false, timeoutMs: _rootFlushL1WaitMs))
                                     {
                                         yield return ready;
                                     }
+                                    BEpsilonStats.Add(ref BEpsilonStats.RootFlushL1WaitTicks, Stopwatch.GetTimestamp() - l1WaitStart);
                                 }
                                 await ThrowIfAnyDrainerFaulted();
                                 if (token.Held)
@@ -1393,6 +1522,7 @@ namespace FlowtideDotNet.Core.Operators
                                     token.Held = false;
                                     l1Lock.Release();
                                 }
+                            }
                             }
                         }
                         else
@@ -2770,6 +2900,16 @@ namespace FlowtideDotNet.Core.Operators
                     Array.Clear(_pendingIterations);
                 }
                 Volatile.Write(ref _deferredRows, 0);
+                for (int i = 0; i < _upperHosts.Length; i++)
+                {
+                    var host = _upperHosts[i];
+                    if (host != null && ReferenceEquals(host.UpperLevelGuard, _upperLocks[i]))
+                    {
+                        host.UpperLevelGuard = null;
+                    }
+                    _upperHosts[i] = null;
+                    _upperLocks[i] = null;
+                }
                 _l1Lock?.Dispose();
                 _l1Lock = null;
             }

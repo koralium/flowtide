@@ -393,6 +393,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         public async ValueTask WarmRoutingNodeAsync(long pageId)
         {
             var metadata = m_stateClient.Metadata;
+            Interlocked.MemoryBarrier();
             if (metadata == null || metadata.Depth == 0)
             {
                 return;
@@ -403,16 +404,15 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             }
             try
             {
-                var rawNode = await m_stateClient.GetValue(pageId);
-                rawNode?.Return();
+                await m_stateClient.TryWarmPageAsync(pageId);
             }
             catch (FlowtidePersistentStorageException)
             {
-                // Advisory routing warm hint: page may have been deleted by a concurrent merge or root collapse.
+                // Advisory routing warm hint: page may no longer exist in persistent storage after a merge or collapse.
             }
             catch (InvalidOperationException ex) when (ex.Message.Contains("Segment not found", StringComparison.Ordinal))
             {
-                // Advisory routing warm hint: page may have been freed or removed before read.
+                // Advisory routing warm hint: temporary spill page was freed or removed before read.
             }
         }
 
@@ -434,6 +434,23 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 return;
             }
 
+            int keyCount = node.keys.Count;
+            if (keyCount == 0)
+            {
+                if (node.children.Count > 0)
+                {
+                    long onlyChild = node.children[0];
+                    for (int s = 0; s < slicesSpan.Length; s++)
+                    {
+                        if (slicesSpan[s].Length > 0)
+                        {
+                            outputSlices.Add((s, onlyChild, -1, 0, slicesSpan[s].Length));
+                        }
+                    }
+                }
+                return;
+            }
+
             var allocator = m_options.MemoryAllocator;
             int bytesNeeded = checked(maxLen * sizeof(int));
             FlowtideDotNet.Storage.Memory.FlowtideMemory lowerBoundsMem = default;
@@ -449,7 +466,6 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 var upperBounds = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, int>(upperBoundsMem.Span);
                 var lookupBuffer = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, int>(lookupBufferMem.Span);
 
-                int keyCount = node.keys.Count;
                 for (int s = 0; s < slicesSpan.Length; s++)
                 {
                     var (repKey, sortedIndicesBytes, offset, length) = slicesSpan[s];

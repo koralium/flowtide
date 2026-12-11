@@ -17,6 +17,7 @@ using FlowtideDotNet.Core.ColumnStore.Sort;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
 using FlowtideDotNet.Storage.Tree;
 using FlowtideDotNet.Storage.Tree.Internal;
+using System.Collections.Concurrent;
 
 namespace FlowtideDotNet.Core.Operators.Window.Bulk
 {
@@ -33,7 +34,14 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
         private readonly DataValueContainer _dataValueContainer = new DataValueContainer();
         private readonly DataValueContainer _compareLeft = new DataValueContainer();
         private readonly DataValueContainer _compareRight = new DataValueContainer();
+        private readonly IReadOnlyList<int>? _sortLayoutColumns;
+        private readonly IReadOnlyList<SortColumnDirection>? _sortLayoutDirections;
         private readonly ColumnBoundarySearch? _bulkSearch;
+        private ColumnBoundarySearch? _routingSearchSlot0;
+        private ColumnBoundarySearch? _routingSearchSlot1;
+        private ConcurrentBag<ColumnBoundarySearch>? _routingSearchOverflow;
+
+        bool IBatchKeyBoundaryComparer<ColumnRowReference, ColumnKeyStorageContainer>.SupportsConcurrentRouting => _bulkSearch != null;
 
         public BulkWindowInsertComparer(
             Func<EventBatchData, int, EventBatchData, int, int>? orderCompareFunction,
@@ -57,6 +65,8 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
             }
             _partitionColumns = partitionColumns;
             _otherColumns = otherColumns;
+            _sortLayoutColumns = sortLayoutColumns;
+            _sortLayoutDirections = sortLayoutDirections;
             if (sortLayoutColumns != null)
             {
                 _bulkSearch = new ColumnBoundarySearch(sortLayoutColumns, sortLayoutColumns, sortLayoutDirections);
@@ -91,6 +101,45 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
             }
         }
 
+        private ColumnBoundarySearch RentRoutingSearch()
+        {
+            var s = Interlocked.Exchange(ref _routingSearchSlot0, null);
+            if (s != null)
+            {
+                return s;
+            }
+            s = Interlocked.Exchange(ref _routingSearchSlot1, null);
+            if (s != null)
+            {
+                return s;
+            }
+            var overflow = Volatile.Read(ref _routingSearchOverflow);
+            if (overflow != null && overflow.TryTake(out s))
+            {
+                return s;
+            }
+            return new ColumnBoundarySearch(_sortLayoutColumns!, _sortLayoutColumns!, _sortLayoutDirections);
+        }
+
+        private void ReturnRoutingSearch(ColumnBoundarySearch s)
+        {
+            if (Interlocked.CompareExchange(ref _routingSearchSlot0, s, null) == null)
+            {
+                return;
+            }
+            if (Interlocked.CompareExchange(ref _routingSearchSlot1, s, null) == null)
+            {
+                return;
+            }
+            var overflow = Volatile.Read(ref _routingSearchOverflow);
+            if (overflow == null)
+            {
+                var created = new ConcurrentBag<ColumnBoundarySearch>();
+                overflow = Interlocked.CompareExchange(ref _routingSearchOverflow, created, null) ?? created;
+            }
+            overflow.Add(s);
+        }
+
         void IBatchKeyBoundaryComparer<ColumnRowReference, ColumnKeyStorageContainer>.FindBoundriesForSingleBatch(
             in ColumnRowReference repKey,
             ReadOnlySpan<int> sortedLookup,
@@ -101,7 +150,15 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
         {
             if (_bulkSearch != null)
             {
-                _bulkSearch.SearchBoundries(keyContainer._data.Columns, repKey.referenceBatch.Columns, sortedLookup, lowerBounds, upperBounds, 0, keyContainer.Count - 1, false, lookupBuffer);
+                var routingSearch = RentRoutingSearch();
+                try
+                {
+                    routingSearch.SearchBoundries(keyContainer._data.Columns, repKey.referenceBatch.Columns, sortedLookup, lowerBounds, upperBounds, 0, keyContainer.Count - 1, false, lookupBuffer);
+                }
+                finally
+                {
+                    ReturnRoutingSearch(routingSearch);
+                }
                 return;
             }
 
