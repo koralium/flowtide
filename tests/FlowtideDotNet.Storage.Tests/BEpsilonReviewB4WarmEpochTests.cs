@@ -52,6 +52,7 @@ public sealed class BEpsilonReviewB4WarmEpochTests
         try
         {
             Assert.NotNull(actual);
+            if (actual is null) throw new Xunit.Sdk.XunitException("Expected actual page to be non-null.");
             Assert.Equal(2, actual.Value);
         }
         finally

@@ -1493,7 +1493,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                         {
                             return;
                         }
-                        var generation = m_generation;
+                        var generation = Volatile.Read(ref m_generation);
                         if (generation != null)
                         {
                             if (generation.Failure != null)

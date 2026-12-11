@@ -46,6 +46,7 @@ public sealed class BEpsilonReviewA3WarmAdmissionTests
             try
             {
                 Assert.NotNull(spilled);
+                if (spilled is null) throw new Xunit.Sdk.XunitException("Expected spilled page to be non-null.");
                 Assert.Equal(2, spilled.Value);
             }
             finally
@@ -70,6 +71,7 @@ public sealed class BEpsilonReviewA3WarmAdmissionTests
         try
         {
             Assert.NotNull(actual);
+            if (actual is null) throw new Xunit.Sdk.XunitException("Expected actual page to be non-null.");
             Assert.Equal(2, actual.Value);
         }
         finally

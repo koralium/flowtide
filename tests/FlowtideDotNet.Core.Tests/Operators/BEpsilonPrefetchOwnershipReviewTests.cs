@@ -99,9 +99,9 @@ public class BEpsilonPrefetchOwnershipReviewTests
 
             using var replacement = await writer.Staging.ReadAndFreeBufferPageDirectAsync(replacementPrefetched);
             Assert.Equal(64, replacement.Keys.Count);
-            foreach (long id in replacementIds)
+            foreach (long id in replacementIds.Where(id => id != replacementPrefetched))
             {
-                if (id != replacementPrefetched) writer.Staging.FreeBufferPageDirect(id);
+                writer.Staging.FreeBufferPageDirect(id);
             }
         }
         finally
