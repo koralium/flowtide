@@ -218,8 +218,7 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
                     report.Violations.Add($"leaf {leaves[i].Id} points back to {leaves[i].Previous}, the leaf before is {previous}");
                 }
             }
-            // A tree sized by key count does not keep its depth
-            if (checkedTree.m_options.UseByteBasedPageSizes && metadata.Depth != report.Depth)
+            if (metadata.Depth != report.Depth)
             {
                 report.Violations.Add($"the metadata says depth {metadata.Depth}, the leaves are at {report.Depth}");
             }

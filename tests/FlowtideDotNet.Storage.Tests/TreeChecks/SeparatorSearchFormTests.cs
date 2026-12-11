@@ -361,18 +361,33 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             Assert.Equal(model, found.OrderBy(x => x));
         }
 
-        // It routes by a depth such a tree does not keep
+        // It routes by the depth, which every tree keeps
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public async Task ABulkSearchOfADeepTreeSizedByKeyCountFails(bool firstMatch)
+        public async Task ABulkSearchOfADeepTreeSizedByKeyCountFindsItsRows(bool firstMatch)
         {
             var tree = await _fixture.LongTree($"check_form_bulk_count_{firstMatch}", byteSized: false);
-            await StaleSeparatorTree.Fill(tree, 300, 10);
+            var model = await StaleSeparatorTree.Fill(tree, 300, 10);
+            var report = await BPlusTreeInvariantChecker.CheckAsync(tree);
+            report.AssertSound();
+            Assert.True(report.Depth >= 2, report.Depth.ToString());
+            var probes = Enumerable.Range(-5, 3011).Select(x => (long)x).ToArray();
 
             using var searcher = firstMatch ? tree.CreateFirstMatchBulkSearcher(new LongGroupComparer(1)) : tree.CreateBulkSearcher(new LongGroupComparer(1));
-            await searcher.Start([10L, 500L], 2);
-            await Assert.ThrowsAsync<NullReferenceException>(async () => await searcher.MoveNextLeaf());
+            var found = new List<long>();
+            await searcher.Start(probes, probes.Length);
+            while (await searcher.MoveNextLeaf())
+            {
+                foreach (var result in searcher.CurrentResults)
+                {
+                    if (result.Found)
+                    {
+                        found.Add(searcher.CurrentLeaf.keys.Get(result.LowerBound));
+                    }
+                }
+            }
+            Assert.Equal(model, found);
         }
 
         // Test comparer only: join seeks ignore inequalities, use bulk
