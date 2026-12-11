@@ -201,6 +201,7 @@ namespace FlowtideDotNet.Core.Operators
         public bool HasLiveRawBatches => _liveRawBatches.Count > 0;
 
         public bool HasBufferedData => _buckets.HasBufferedData;
+        internal BEpsilonTelemetrySnapshot GetTelemetrySnapshot() => _buckets.GetTelemetrySnapshot();
         private const int MinRootChildrenForMultiLevelBuffering = 32;
 
         public bool HasKeyRouter => _keyRouter != null;
@@ -835,6 +836,11 @@ namespace FlowtideDotNet.Core.Operators
 
         public Task WaitForBufferSpaceAsync(CancellationToken ct) => _buckets.WaitForBufferSpaceAsync(_liveRawBytes, ct);
 
+        public void ReleasePartialInFlightBytes(long bytes)
+        {
+            _buckets.ReleasePartialInFlightBytes(bytes);
+        }
+
         public void ReleaseInFlightBytes(long bytes, BEpsilonWorkItem? completedItem = null)
         {
             _buckets.ReleaseInFlightBytes(bytes, completedItem);
@@ -1270,6 +1276,31 @@ namespace FlowtideDotNet.Core.Operators
             }
         }
 
+        private static long ComputeConservativePageRelease(long totalSourceBytes, long consumedSourceBytes, long remainingBytes)
+        {
+            if (totalSourceBytes <= 0 || consumedSourceBytes <= 0 || remainingBytes <= 1)
+            {
+                return 0;
+            }
+            long remainingSource = Math.Max(0, totalSourceBytes - consumedSourceBytes);
+            long targetRemaining = Math.Max(1L, remainingSource);
+            return remainingBytes > targetRemaining ? remainingBytes - targetRemaining : 0;
+        }
+
+        private static void ReleaseCascadeProgressBytes(
+            BEpsilonSiblingBuckets buckets,
+            long totalSourceBytes,
+            long consumedSourceBytes,
+            ref long remainingInFlightBytes)
+        {
+            long toRelease = ComputeConservativePageRelease(totalSourceBytes, consumedSourceBytes, remainingInFlightBytes);
+            if (toRelease > 0)
+            {
+                remainingInFlightBytes -= toRelease;
+                buckets.ReleasePartialInFlightBytes(toRelease);
+            }
+        }
+
         private async Task CascadeInternalWorkItemAsync(
             MultiJoinTreeWriter[] stores,
             BEpsilonWorkItem item,
@@ -1282,6 +1313,8 @@ namespace FlowtideDotNet.Core.Operators
             bool preparedReady = false;
             bool preparedOwned = false;
             long cascadeChunkLeaseBytes = 0;
+            long remainingInFlightBytes = item.ByteSize;
+
             try
             {
                 Interlocked.Increment(ref _internalCascades);
@@ -1319,7 +1352,8 @@ namespace FlowtideDotNet.Core.Operators
                         _keyCol0,
                         _remainingCols,
                         _keepZeroWeightTombstones,
-                        allocator);
+                        allocator,
+                        item.Pages);
                     while (true)
                     {
                         ct.ThrowIfCancellationRequested();
@@ -1344,12 +1378,13 @@ namespace FlowtideDotNet.Core.Operators
                             {
                                 var toRoute = surviving;
                                 surviving = null;
-                                long spillCanceled = await RouteAndSpillCascadedChunkAsync(stores, toRoute, targetHeight, avgRowBytes, allocator, ct);
+                                long spillCanceled = await RouteAndSpillCascadedChunkAsync(stores, toRoute, targetHeight, avgRowBytes, item.SourceLastTouchedTicks, allocator, ct);
                                 if (spillCanceled != 0)
                                 {
                                     await chunkWriter.WriteAsync(new BEpsilonChunkResult(null, spillCanceled, false), ct);
                                 }
                             }
+                            ReleaseCascadeProgressBytes(_buckets, merger.TotalSourceBytes, merger.ConsumedSourceBytes, ref remainingInFlightBytes);
                         }
                         finally
                         {
@@ -1400,12 +1435,13 @@ namespace FlowtideDotNet.Core.Operators
                             {
                                 var toRoute = surviving;
                                 surviving = null;
-                                long spillCanceled = await RouteAndSpillCascadedChunkAsync(stores, toRoute, targetHeight, avgRowBytes, allocator, ct);
+                                long spillCanceled = await RouteAndSpillCascadedChunkAsync(stores, toRoute, targetHeight, avgRowBytes, item.SourceLastTouchedTicks, allocator, ct);
                                 if (spillCanceled != 0)
                                 {
                                     await chunkWriter.WriteAsync(new BEpsilonChunkResult(null, spillCanceled, false), ct);
                                 }
                             }
+                            ReleaseCascadeProgressBytes(_buckets, merger.TotalSourceBytes, merger.ConsumedSourceBytes, ref remainingInFlightBytes);
                         }
                         finally
                         {
@@ -1450,7 +1486,7 @@ namespace FlowtideDotNet.Core.Operators
                     {
                         ReleaseMergeMemoryLease(prepared.LeasedMergeBytes);
                     }
-                    _buckets.ReleaseInFlightBytes(item.ByteSize, item);
+                    _buckets.ReleaseInFlightBytes(remainingInFlightBytes, item);
                 }
             }
         }
@@ -1498,6 +1534,7 @@ namespace FlowtideDotNet.Core.Operators
             EventBatchWeighted chunk,
             int targetHeight,
             long avgRowBytes,
+            long sourceLastTouchedTicks,
             IMemoryAllocator allocator,
             CancellationToken ct)
         {
@@ -1572,7 +1609,8 @@ namespace FlowtideDotNet.Core.Operators
                                         effectiveTargetHeight,
                                         entry.EstimatedBytes,
                                         spillWork,
-                                        out pendingSpillBytes);
+                                        out pendingSpillBytes,
+                                        sourceLastTouchedTicks);
                                     routedFullDescent = true;
                                 }
                                 else
@@ -1637,7 +1675,8 @@ namespace FlowtideDotNet.Core.Operators
                                                 effectiveTargetHeight,
                                                 tg.Bytes,
                                                 spillWork,
-                                                out long pb);
+                                                out long pb,
+                                                sourceLastTouchedTicks);
                                             pendingSpillBytes += pb;
                                         }
                                         routedFullDescent = true;
@@ -1824,7 +1863,8 @@ namespace FlowtideDotNet.Core.Operators
         public async Task RunContinuousElevatorProducerAsync(
             ChannelWriter<BEpsilonChunkResult> chunkWriter,
             IMemoryAllocator allocator,
-            CancellationToken ct)
+            CancellationToken ct,
+            bool incrementalInFlightRelease = false)
         {
             Exception? prodErr = null;
             Task<PreparedBucket>? preparedTask = null;
@@ -1878,6 +1918,7 @@ namespace FlowtideDotNet.Core.Operators
                     preparedItem = null;
                     bool currentOwned = true;
                     bool currentInFlightReleased = false;
+                    long remainingReleaseBytes = current.ReleaseBytes;
                     try
                     {
                         var nextImmediate = _buckets.TryTakeNextBucketImmediate();
@@ -1910,7 +1951,6 @@ namespace FlowtideDotNet.Core.Operators
                             }
                         }
 
-                        long releaseBytesForCurrent = current.ReleaseBytes;
                         bool emittedAny = false;
                         BEpsilonStats.Increment(ref BEpsilonStats.L1NodeFlushes);
 
@@ -1924,7 +1964,8 @@ namespace FlowtideDotNet.Core.Operators
                                 _keyCol0,
                                 _remainingCols,
                                 _keepZeroWeightTombstones,
-                                allocator);
+                                allocator,
+                                current.WorkItem?.Pages);
                             while (true)
                             {
                                 ct.ThrowIfCancellationRequested();
@@ -1942,9 +1983,18 @@ namespace FlowtideDotNet.Core.Operators
                                 {
                                     Interlocked.Add(ref _totalStagedRows, -nextChunk.CanceledRows);
                                 }
+                                long chunkRelease = 0;
+                                if (incrementalInFlightRelease && nextChunk.Chunk != null && remainingReleaseBytes > 1)
+                                {
+                                    chunkRelease = ComputeConservativePageRelease(merger.TotalSourceBytes, merger.ConsumedSourceBytes, remainingReleaseBytes);
+                                }
+                                var toSend = chunkRelease > 0
+                                    ? new BEpsilonChunkResult(nextChunk.Chunk, nextChunk.CanceledRows, nextChunk.LastGroupContinues, chunkRelease)
+                                    : nextChunk;
                                 try
                                 {
-                                    await chunkWriter.WriteAsync(nextChunk, ct);
+                                    await chunkWriter.WriteAsync(toSend, ct);
+                                    remainingReleaseBytes -= chunkRelease;
                                 }
                                 catch
                                 {
@@ -1991,9 +2041,18 @@ namespace FlowtideDotNet.Core.Operators
                                 {
                                     Interlocked.Add(ref _totalStagedRows, -nextChunk.CanceledRows);
                                 }
+                                long chunkRelease = 0;
+                                if (incrementalInFlightRelease && nextChunk.Chunk != null && remainingReleaseBytes > 1)
+                                {
+                                    chunkRelease = ComputeConservativePageRelease(merger.TotalSourceBytes, merger.ConsumedSourceBytes, remainingReleaseBytes);
+                                }
+                                var toSend = chunkRelease > 0
+                                    ? new BEpsilonChunkResult(nextChunk.Chunk, nextChunk.CanceledRows, nextChunk.LastGroupContinues, chunkRelease)
+                                    : nextChunk;
                                 try
                                 {
-                                    await chunkWriter.WriteAsync(nextChunk, ct);
+                                    await chunkWriter.WriteAsync(toSend, ct);
+                                    remainingReleaseBytes -= chunkRelease;
                                 }
                                 catch
                                 {
@@ -2003,7 +2062,7 @@ namespace FlowtideDotNet.Core.Operators
                             }
                         }
 
-                        if (releaseBytesForCurrent > 0 || current.WorkItem != null)
+                        if (remainingReleaseBytes > 0 || current.WorkItem != null)
                         {
                             if (emittedAny)
                             {
@@ -2011,12 +2070,12 @@ namespace FlowtideDotNet.Core.Operators
                                 {
                                     _buckets.EnqueuePendingCompletedItem(current.WorkItem);
                                 }
-                                await chunkWriter.WriteAsync(new BEpsilonChunkResult(null, 0, false, releaseBytesForCurrent), ct);
+                                await chunkWriter.WriteAsync(new BEpsilonChunkResult(null, 0, false, remainingReleaseBytes), ct);
                                 currentInFlightReleased = true;
                             }
                             else
                             {
-                                _buckets.ReleaseInFlightBytes(releaseBytesForCurrent, current.WorkItem);
+                                _buckets.ReleaseInFlightBytes(remainingReleaseBytes, current.WorkItem);
                                 currentInFlightReleased = true;
                             }
                         }
@@ -2046,9 +2105,9 @@ namespace FlowtideDotNet.Core.Operators
                         finally
                         {
                             ReleaseMergeMemoryLease(current.LeasedMergeBytes);
-                            if (!currentInFlightReleased && (current.ReleaseBytes > 0 || current.WorkItem != null))
+                            if (!currentInFlightReleased && (remainingReleaseBytes > 0 || current.WorkItem != null))
                             {
-                                _buckets.ReleaseInFlightBytes(current.ReleaseBytes, current.WorkItem);
+                                _buckets.ReleaseInFlightBytes(remainingReleaseBytes, current.WorkItem);
                             }
                         }
                     }

@@ -963,7 +963,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 chunkChannel = BEpsilonTreeStage.CreateContinuousChunkChannel();
                 producerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 producerTask = Task.Factory.StartNew(
-                    () => beps.RunContinuousElevatorProducerAsync(chunkChannel.Writer, _allocator, producerCts.Token),
+                    () => beps.RunContinuousElevatorProducerAsync(chunkChannel.Writer, _allocator, producerCts.Token, incrementalInFlightRelease: true),
                     CancellationToken.None,
                     TaskCreationOptions.None,
                     _scheduler).Unwrap();
@@ -983,6 +983,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                     try
                     {
                         await ApplyPreSortedChunkLockedAsync(chunk, ct);
+                        if (item.ReleaseBytes > 0)
+                        {
+                            beps.ReleasePartialInFlightBytes(item.ReleaseBytes);
+                        }
                     }
                     finally
                     {
@@ -1095,7 +1099,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
 
             Interlocked.Increment(ref FullBarrierFlushCountForTests);
-            if (beps.LiveRawBytes > 0)
+            if (beps.HasLiveRawBatches)
             {
                 await FlushLiveRawToBucketsAsync(beps, isFinalWatermarkFlush: true, ct);
             }
@@ -1222,7 +1226,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
 
             // Route any live raw batches into key-bounded L1 buckets first.
-            if (beps.LiveRawBytes > 0)
+            if (beps.HasLiveRawBatches)
             {
                 await FlushLiveRawToBucketsAsync(beps, isFinalWatermarkFlush: false, ct);
             }

@@ -3107,7 +3107,7 @@ namespace FlowtideDotNet.Core.Tests.Aggregate
                 groupExpressions: new List<Expression>() { Field(0) },
                 measures: new List<AggregateMeasure>() { MinMeasure(1), MaxMeasure(1) });
             var directOp = await Start(relation, buffering: false, stageEveryBatch: false, deferEveryBatch: false);
-            var stagedOp = await Start(relation, buffering: true, stageEveryBatch: true, deferEveryBatch: false, minSwapBytes: 128, drainPages: 1);
+            var stagedOp = await Start(relation, buffering: true, stageEveryBatch: true, deferEveryBatch: false, minSwapBytes: 1024, drainPages: 1);
 
             var directOut = new Dictionary<string, long>();
             var stagedOut = new Dictionary<string, long>();
@@ -3125,16 +3125,25 @@ namespace FlowtideDotNet.Core.Tests.Aggregate
             Assert.Equal(directOut, stagedOut);
 
             // Watermark 2:
-            // Batch A (routed to L1 bucket below flush floor): inserts (targetGroup, val=1, +1), (targetGroup, 100, +1), (targetGroup, 200, +1).
+            // Batch A (routed to L1 bucket below MinIdleL1Bytes = 256B):
+            //   - 3 surviving rows (~179B < 256B): inserts (targetGroup, val=1, +1), (targetGroup, 100, +1), (targetGroup, 200, +1).
+            //   - 10 self-canceling (+1/-1) pairs push incoming raw bytes >= minSwapBytes (1024B) to trigger root flush
+            //     while folding away before spill so the L1 bucket lands at ~179B (< 256B) and stays buffered until watermark 2.
             // Batch B (forced via DirectLeafFallback into _directQueue): retracts (targetGroup, val=1, -1).
             // On FlushAll, _directQueue drains BEFORE _buckets so the real BulkAggregateOperator receives
             // (targetGroup, 1, -1) in chunk 1 strictly BEFORE (targetGroup, 1, +1) in chunk 2.
-            var batchARows = new (object?[] row, int weight)[]
+            var batchARowsList = new List<(object?[] row, int weight)>
             {
                 (new object?[] { targetGroup, 1L }, 1),
                 (new object?[] { targetGroup, 100L }, 1),
                 (new object?[] { targetGroup, 200L }, 1),
             };
+            for (int k = 0; k < 10; k++)
+            {
+                batchARowsList.Add((new object?[] { targetGroup, 900L + k }, 1));
+                batchARowsList.Add((new object?[] { targetGroup, 900L + k }, -1));
+            }
+            var batchARows = batchARowsList.ToArray();
             var batchBRows = new (object?[] row, int weight)[]
             {
                 (new object?[] { targetGroup, 1L }, -1),

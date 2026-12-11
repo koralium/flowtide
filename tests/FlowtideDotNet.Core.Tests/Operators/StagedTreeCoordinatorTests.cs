@@ -228,6 +228,39 @@ namespace FlowtideDotNet.Core.Tests.Operators
         }
 
         [Fact]
+        public async Task WatermarkFlush_StagedRowsLeftAfterFinalDrain_ThrowsInsteadOfEmittingWatermark()
+        {
+            await using var coordinator = await CreateSingleInputCoordinator(
+                PassThroughDirect,
+                async (_, chunk, writer) => await writer.WriteAsync(new StreamEventBatch(chunk)));
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+
+            var actual = new Dictionary<(long key, string val, uint iter), long>();
+            var batch = CreateBatch(Enumerable.Range(0, 16).Select(i => ((long)i, $"v_{i}", 1)).ToList());
+            try
+            {
+                Assert.True(coordinator.TryRoute(0, batch, 0, out var routed));
+                await Drain(routed!, actual);
+            }
+            finally
+            {
+                batch.Return();
+            }
+
+            // Drift the row count so one row looks stranded.
+            var stages = (Array)typeof(StagedTreeCoordinator).GetField("_bEpsilon", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(coordinator)!;
+            var stage = stages.GetValue(0)!;
+            var rowsField = stage.GetType().GetField("_totalStagedRows", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            rowsField.SetValue(stage, (long)rowsField.GetValue(stage)! + 1);
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => Drain(coordinator.OnWatermark(), actual));
+            Assert.Contains("remained after the final watermark drain", ex.Message);
+            Assert.True(coordinator.IsAbortedForTests);
+            Assert.Throws<InvalidOperationException>(() => coordinator.EnsureFlushedForCheckpoint());
+        }
+
+        [Fact]
         public async Task SingleInputCoordinatorEarlyStopCleansUpAndBlocksCheckpointUntilRestore()
         {
             var channelSaturated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -291,13 +324,15 @@ namespace FlowtideDotNet.Core.Tests.Operators
             Assert.True(coordinator.L1LockAvailableForTests);
             Assert.True(Volatile.Read(ref abandonCount) > abandonBaseline, "Expected drainer abort to invoke abandonLookups");
             Assert.Throws<InvalidOperationException>(() => coordinator.EnsureFlushedForCheckpoint());
+            Assert.Throws<InvalidOperationException>(() => coordinator.OnWatermark());
 
-            // Restore clears the aborted latch so checkpointing is permitted again
+            // Restore clears the aborted latch so checkpointing and watermarks are permitted again
             await coordinator.InitializeOrRestore(
                 _stateManager!.GetOrCreateClient($"op_{Guid.NewGuid():N}"),
                 GlobalMemoryManager.Instance,
                 _streamMetrics!.GetOrCreateVertexMeter($"v_{Guid.NewGuid():N}", () => ""));
             coordinator.EnsureFlushedForCheckpoint();
+            await Drain(coordinator.OnWatermark(), new Dictionary<(long, string, uint), long>());
         }
 
         [Fact]
@@ -5461,6 +5496,199 @@ namespace FlowtideDotNet.Core.Tests.Operators
             finally
             {
                 releaseChunk.TrySetResult();
+                b1.Return();
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ProductionConsumer_IncrementalReleaseDropsInFlightMidBucketAndCleansUpOnThrow(bool enableWaveScheduling)
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_prod_inc_{enableWaveScheduling}_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_prod_inc_{enableWaveScheduling}_{Guid.NewGuid():N}", () => "");
+
+            long firstInFlight = 0;
+            bool sawMidBucketDrop = false;
+            StagedTreeCoordinator? coordRef = null;
+            await using var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "prod_inc") },
+                new StagedTreeDefaults { BufferPageBytes = 512, EnableWaveScheduling = enableWaveScheduling },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (_, chunk, writer) =>
+                {
+                    long inf = coordRef!.InFlightBytesForTests;
+                    if (firstInFlight == 0 && inf > 0)
+                    {
+                        firstInFlight = inf;
+                    }
+                    else if (firstInFlight > 0 && inf > 0 && inf < firstInFlight)
+                    {
+                        sawMidBucketDrop = true;
+                    }
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                },
+                enableWaveScheduling: enableWaveScheduling);
+            coordRef = coordinator;
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 256 * 1024;
+            coordinator.StagedTreeDrainPagesOverride = 2;
+
+            var rows = Enumerable.Range(0, 300).Select(i => ((long)i, $"payload_{i}_" + new string('x', 24), 1)).ToList();
+            var batch = CreateBatch(rows);
+            try
+            {
+                Assert.True(coordinator.TryRoute(0, batch, 0, out var routed));
+                await Drain(routed!, new Dictionary<(long, string, uint), long>());
+                await Drain(coordinator.OnWatermark(), new Dictionary<(long, string, uint), long>());
+
+                Assert.True(sawMidBucketDrop, $"Expected production consumer (wave={enableWaveScheduling}) to release InFlightBytes mid-bucket (firstInFlight={firstInFlight}).");
+                Assert.Equal(0L, coordinator.InFlightBytesForTests);
+            }
+            finally
+            {
+                batch.Return();
+            }
+
+            // Consumer throw mid-bucket after partial release must abort cleanly and leave InFlightBytes == 0.
+            int chunksSeen = 0;
+            await using var throwingCoord = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "prod_inc_throw") },
+                new StagedTreeDefaults { BufferPageBytes = 512, EnableWaveScheduling = enableWaveScheduling },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (_, chunk, writer) =>
+                {
+                    int seen = Interlocked.Increment(ref chunksSeen);
+                    if (seen >= 3)
+                    {
+                        throw new InvalidOperationException("Simulated consumer fault after partial release");
+                    }
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                },
+                enableWaveScheduling: enableWaveScheduling);
+            await throwingCoord.InitializeOrRestore(_stateManager.GetOrCreateClient($"op_prod_inc_throw_{Guid.NewGuid():N}"), GlobalMemoryManager.Instance, _streamMetrics!.GetOrCreateVertexMeter($"v_prod_inc_throw_{Guid.NewGuid():N}", () => ""));
+            throwingCoord.StagedTreeBufferingOverride = true;
+            throwingCoord.StageEveryBatchOverride = true;
+            throwingCoord.StagedTreeMinSwapBytesOverride = 256 * 1024;
+            throwingCoord.StagedTreeDrainPagesOverride = 2;
+
+            var batch2 = CreateBatch(rows);
+            try
+            {
+                Assert.True(throwingCoord.TryRoute(0, batch2, 0, out var routed2));
+                await Drain(routed2!, new Dictionary<(long, string, uint), long>());
+                await Assert.ThrowsAsync<InvalidOperationException>(() => Drain(throwingCoord.OnWatermark(), new Dictionary<(long, string, uint), long>()));
+                Assert.True(throwingCoord.IsAbortedForTests);
+                Assert.Equal(0L, throwingCoord.InFlightBytesForTests);
+                Assert.Throws<InvalidOperationException>(() => throwingCoord.EnsureFlushedForCheckpoint());
+                Assert.Throws<InvalidOperationException>(() => throwingCoord.OnWatermark());
+            }
+            finally
+            {
+                batch2.Return();
+            }
+        }
+
+        [Fact]
+        public async Task FlushStaged_ResidualDataAbortCancelsAbandonCtsAndStopsSiblingDrain()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_resid_abort_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_resid_abort_{Guid.NewGuid():N}", () => "");
+
+            var siblingEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseSibling = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int siblingChunksBeforeAbort = 0;
+            int siblingChunksAfterAbort = 0;
+            bool aborted = false;
+
+            await using var coordinator = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "resid_0"),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "resid_1")
+                },
+                new StagedTreeDefaults { BufferPageBytes = 512, MinSwapBytes = 256, L1FlushBytes = 256 },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (targetId, chunk, writer) =>
+                {
+                    if (targetId == 1)
+                    {
+                        if (Volatile.Read(ref aborted))
+                        {
+                            Interlocked.Increment(ref siblingChunksAfterAbort);
+                        }
+                        else if (Interlocked.Increment(ref siblingChunksBeforeAbort) == 1)
+                        {
+                            siblingEntered.TrySetResult();
+                            await releaseSibling.Task;
+                        }
+                    }
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                });
+
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 256;
+            coordinator.StagedTreeDrainPagesOverride = 1;
+
+            var rows0 = Enumerable.Range(0, 10).Select(i => ((long)i, $"r0_{i}", 1)).ToList();
+            var rows1 = Enumerable.Range(0, 120).Select(i => ((long)i, $"r1_{i}_" + new string('z', 24), 1)).ToList();
+            var b0 = CreateBatch(rows0);
+            var b1 = CreateBatch(rows1);
+            try
+            {
+                // Stage and completely drain input 0 via OnWatermark BEFORE blocking input 1 on _l1Lock,
+                // so input 0 has an initialized BEpsilon stage with zero drainable work (no shared _l1Lock deadlock).
+                Assert.True(coordinator.TryRoute(0, b0, 0, out var r0));
+                await Drain(r0!, new Dictionary<(long, string, uint), long>());
+                await Drain(coordinator.OnWatermark(), new Dictionary<(long, string, uint), long>());
+
+                // Stage input 1 (larger than MinSwapBytes/L1FlushBytes so its background drain starts and blocks on chunk 1).
+                Assert.True(coordinator.TryRoute(1, b1, 0, out var r1));
+                var r1Task = Drain(r1!, new Dictionary<(long, string, uint), long>());
+                await siblingEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                await r1Task;
+
+                // Simulate stranded residual state on input 0's BEpsilon stage (HasData=true via an empty bucket in _buckets,
+                // HasDrainableWork=false since Pages.Count==0, _totalStagedRows=1) so FlushStaged(0) hits the residual-data abort path
+                // without starting a drain or touching _l1Lock.
+                var stages = (Array)typeof(StagedTreeCoordinator)
+                    .GetField("_bEpsilon", BindingFlags.NonPublic | BindingFlags.Instance)!
+                    .GetValue(coordinator)!;
+                var stage0 = stages.GetValue(0)!;
+                var totalRowsField = stage0.GetType().GetField("_totalStagedRows", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                totalRowsField.SetValue(stage0, 1L);
+                var buckets0 = stage0.GetType().GetField("_buckets", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(stage0)!;
+                var dict0 = (Dictionary<long, BEpsilonBucket>)buckets0.GetType().GetField("_buckets", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(buckets0)!;
+                dict0[999] = new BEpsilonBucket { BucketId = 999, HeightAboveLeaves = 1 };
+
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    Drain(coordinator.OnWatermark(), new Dictionary<(long, string, uint), long>()));
+
+                Assert.True(coordinator.IsAbortedForTests);
+                Assert.True(coordinator.IsAbandonRequestedForTests, "Residual-data abort in FlushStaged must cancel _abandonCts.");
+
+                Volatile.Write(ref aborted, true);
+                releaseSibling.TrySetResult();
+
+                // Wait for input 1's drain task to observe cancellation and exit without processing additional chunks.
+                var drain1 = coordinator.GetDrainTaskForTests(1);
+                if (drain1 != null)
+                {
+                    try { await drain1.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+                }
+                Assert.Equal(0, Volatile.Read(ref siblingChunksAfterAbort));
+            }
+            finally
+            {
+                releaseSibling.TrySetResult();
+                b0.Return();
                 b1.Return();
             }
         }

@@ -1560,6 +1560,170 @@ namespace FlowtideDotNet.Core.Tests.Operators
         }
 
         [Fact]
+        public async Task PageMerger_StreamingZeroWeightPages_NeverGatherFromDisposedPage()
+        {
+            // Run 0 pages cancel fully, leaving free chunk slots before gathering on both disk-streaming and chunk-reading paths.
+            var client = _stateManager!.GetOrCreateClient($"stale_slot_client_{Guid.NewGuid():N}");
+            var store = await MultiJoinInputState.CreateWriter(client, $"stale_slot_{Guid.NewGuid():N}", new List<int> { 0 }, 1, _allocator!, ephemeral: true);
+
+            // 1. WriteSortedDiskPagesStreamingAsync path
+            var run0 = new List<BEpsilonBufferPageRef>
+            {
+                new(StoreInt64Page(store, (2, 1)), 0),
+                new(StoreInt64Page(store, (4, 1)), 0),
+            };
+            var run1 = new List<BEpsilonBufferPageRef>
+            {
+                new(StoreInt64Page(store, (1, 1), (2, -1), (3, 1), (4, -1), (5, 1)), 0),
+            };
+
+            var outRun = new List<BEpsilonBufferPageRef>();
+            long canceled;
+            await using (var merger = await BEpsilonPageMerger.CreateStreamingAsync(
+                new List<List<BEpsilonBufferPageRef>> { run0, run1 },
+                new[] { store },
+                columnCount: 1,
+                keyCol0: 0,
+                remainingCols: Array.Empty<int>(),
+                keepZeroWeightTombstones: false,
+                _allocator!,
+                CancellationToken.None))
+            {
+                (_, canceled) = await merger.WriteSortedDiskPagesStreamingAsync(store, 0, maxRowsPerPage: 1024, targetPageBytes: 64 * 1024, outRun, CancellationToken.None);
+            }
+
+            var rows = new List<(long Key, int Weight)>();
+            foreach (var pageRef in outRun)
+            {
+                using var page = await store.Staging.ReadAndFreeBufferPageDirectAsync(pageRef.PageId);
+                var keyCol = page.Keys._data.Columns[0];
+                for (int i = 0; i < page.Keys.Count; i++)
+                {
+                    rows.Add((keyCol.GetValueAt(i, default).AsLong, page.Values.Get(i).Value));
+                }
+            }
+            Assert.Equal(new (long, int)[] { (1, 1), (3, 1), (5, 1) }, rows);
+            Assert.Equal(4L, canceled);
+
+            // 2. ReadNextChunkAsync path (exercises both direct disposal of a duplicate page and winner-cancel disposal)
+            var chunkRun0 = new List<BEpsilonBufferPageRef>
+            {
+                new(StoreInt64Page(store, (2, 1)), 0),
+                new(StoreInt64Page(store, (4, 1)), 0),
+            };
+            var chunkRun1 = new List<BEpsilonBufferPageRef>
+            {
+                new(StoreInt64Page(store, (1, 1), (2, -1), (3, 1), (4, -1), (5, 1)), 0),
+            };
+            var chunkRun2 = new List<BEpsilonBufferPageRef>
+            {
+                new(StoreInt64Page(store, (3, 1)), 0),
+                new(StoreInt64Page(store, (5, -1)), 0),
+            };
+
+            var chunkRows = new List<(long Key, int Weight)>();
+            long chunkCanceled = 0;
+            await using (var merger = await BEpsilonPageMerger.CreateStreamingAsync(
+                new List<List<BEpsilonBufferPageRef>> { chunkRun0, chunkRun1, chunkRun2 },
+                new[] { store },
+                columnCount: 1,
+                keyCol0: 0,
+                remainingCols: Array.Empty<int>(),
+                keepZeroWeightTombstones: false,
+                _allocator!,
+                CancellationToken.None))
+            {
+                while (true)
+                {
+                    var res = await merger.ReadNextChunkAsync(1024, alignChunksToKeyOrder: false, alignKeyOrder: null, CancellationToken.None);
+                    chunkCanceled += res.CanceledRows;
+                    if (res.Chunk == null)
+                    {
+                        break;
+                    }
+                    try
+                    {
+                        var keyCol = res.Chunk.EventBatchData.Columns[0];
+                        for (int i = 0; i < res.Chunk.Count; i++)
+                        {
+                            chunkRows.Add((keyCol.GetValueAt(i, default).AsLong, res.Chunk.Weights[i]));
+                        }
+                    }
+                    finally
+                    {
+                        res.Chunk.Return();
+                    }
+                }
+            }
+            Assert.Equal(new (long, int)[] { (1, 1), (3, 2) }, chunkRows);
+            Assert.Equal(7L, chunkCanceled);
+
+            // Multi-chunk sub-case (targetRows=2): exercises ReleaseRetiredStreamingPages and slot reuse across chunks.
+            var mcRun0 = new List<BEpsilonBufferPageRef>
+            {
+                new(StoreInt64Page(store, (1, 1), (2, 1)), 0),
+                new(StoreInt64Page(store, (4, 1)), 0),
+                new(StoreInt64Page(store, (6, 1)), 0),
+            };
+            var mcRun1 = new List<BEpsilonBufferPageRef>
+            {
+                new(StoreInt64Page(store, (1, 1), (2, -1), (3, 1), (4, -1), (5, 1), (6, 1)), 0),
+            };
+            var mcRows = new List<(long Key, int Weight)>();
+            int mcChunkCount = 0;
+            await using (var mcMerger = await BEpsilonPageMerger.CreateStreamingAsync(
+                new List<List<BEpsilonBufferPageRef>> { mcRun0, mcRun1 },
+                new[] { store },
+                columnCount: 1,
+                keyCol0: 0,
+                remainingCols: Array.Empty<int>(),
+                keepZeroWeightTombstones: false,
+                _allocator!,
+                CancellationToken.None))
+            {
+                while (true)
+                {
+                    var res = await mcMerger.ReadNextChunkAsync(2, alignChunksToKeyOrder: false, alignKeyOrder: null, CancellationToken.None);
+                    if (res.Chunk == null)
+                    {
+                        break;
+                    }
+                    mcChunkCount++;
+                    try
+                    {
+                        var keyCol = res.Chunk.EventBatchData.Columns[0];
+                        for (int i = 0; i < res.Chunk.Count; i++)
+                        {
+                            mcRows.Add((keyCol.GetValueAt(i, default).AsLong, res.Chunk.Weights[i]));
+                        }
+                    }
+                    finally
+                    {
+                        res.Chunk.Return();
+                    }
+                }
+            }
+            Assert.True(mcChunkCount >= 2, $"Expected multiple chunks, got {mcChunkCount}");
+            Assert.Equal(new (long, int)[] { (1, 2), (3, 1), (5, 1), (6, 2) }, mcRows);
+
+            await store.Tree.Clear();
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        private long StoreInt64Page(MultiJoinTreeWriter store, params (long Key, int Weight)[] rows)
+        {
+            var col = Column.Create(_allocator!);
+            var weights = new MultiJoinWeightContainer(_allocator!);
+            for (int i = 0; i < rows.Length; i++)
+            {
+                col.Add(new Int64Value(rows[i].Key));
+                weights.Insert(i, new MultiJoinWeight(rows[i].Weight));
+            }
+            var keys = new ColumnKeyStorageContainer(1, new EventBatchData(new IColumn[] { col }), rows.Length);
+            return store.Staging.StoreBufferPageDirect(keys, weights);
+        }
+
+        [Fact]
         public void SiblingBuckets_ChurnPrunesEmptiedBucketsAndPreservesUntouchedLiveBucket()
         {
             // F10 & F23 regression: verify untouched bucket 1 is preserved in _orderedGroupIds WITHOUT watermark fallback.
@@ -2128,6 +2292,1943 @@ namespace FlowtideDotNet.Core.Tests.Operators
             Assert.True(extraPeak <= 128L * targetPageBytes,
                 $"The two-pass merge held {extraPeak} extra native bytes; 32 pages of {targetPageBytes} bytes per pass plus chunks should stay under {128L * targetPageBytes}.");
             Assert.Equal(0L, peakAlloc.CurrentBytes);
+        }
+
+        [Fact]
+        public async Task SiblingBuckets_BackpressurePrefersLowestInternalHeightAndCapsCascadeSteal()
+        {
+            // l1Flush=1000, internalFlush=4000 -> maxInternalCascadeBytes = 8000, partial steal triggers > 10000.
+            var buckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: 1000,
+                globalMaxBufferedBytes: 20_000,
+                bufferPageTargetBytes: 1024,
+                trackKeyBounds: true,
+                maxGroupFlushBytes: 3000,
+                internalFlushBytes: 4000);
+            var batch = CreateIntStringBatch(new[] { (10L, "a", 1), (20L, "b", 1), (30L, "c", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, 3000);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 3) };
+
+                // Create one large L3 bucket (height 3, 10 pages, 20_000 bytes) and one L2 bucket (height 2, 1 page, 2_000 bytes).
+                var touched = new List<BEpsilonBucket>();
+                var touchedSet = new HashSet<long>();
+                buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 300, -1, 0, 2) }, parentId: 1, childHeight: 3, touched, touchedSet);
+                buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 200, -1, 2, 1) }, parentId: 300, childHeight: 2, touched, touchedSet);
+
+                var spill = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(new List<long>(), spill, out _);
+                Assert.Equal(2, spill.Count);
+
+                var l3Pages = new List<BEpsilonBufferPageRef>();
+                for (int i = 0; i < 10; i++) l3Pages.Add(new BEpsilonBufferPageRef(3000 + i, 0));
+                var l2Pages = new List<BEpsilonBufferPageRef> { new(2000, 0) };
+
+                var written = new List<BEpsilonBufferPageRef>[2];
+                var actualBytes = new long[2];
+                var minKeys = new IDataValue[]?[2];
+                var maxKeys = new IDataValue[]?[2];
+                for (int i = 0; i < 2; i++)
+                {
+                    if (spill[i].Target.BucketId == 300)
+                    {
+                        written[i] = l3Pages;
+                        actualBytes[i] = 20_000;
+                        minKeys[i] = new IDataValue[] { new Int64Value(10) };
+                        maxKeys[i] = new IDataValue[] { new Int64Value(20) };
+                    }
+                    else
+                    {
+                        written[i] = l2Pages;
+                        actualBytes[i] = 2_000;
+                        minKeys[i] = new IDataValue[] { new Int64Value(30) };
+                        maxKeys[i] = new IDataValue[] { new Int64Value(30) };
+                    }
+                }
+                buckets.CommitSpilledPages(spill, written, new long[2], actualBytes, isFinalWatermarkFlush: false, minKeys, maxKeys);
+
+                Assert.Equal(22_000, buckets.TotalBufferedBytes);
+                Assert.True(buckets.IsBackpressured(liveRawBytes: 500));
+                var waitTask = buckets.WaitForBufferSpaceAsync(liveRawBytes: 500, CancellationToken.None);
+                Assert.False(waitTask.IsCompleted);
+
+                // Under backpressure with no L1 buckets, Step 4 must pick closest-to-leaves (L2 height=2) BEFORE L3 (height=3)
+                // once L2 >= minReadyInternalBytes (2000), skipping Step 3b even though L3 (20_000) >= internalFlush (4000).
+                var first = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(first);
+                Assert.Equal(2, first!.HeightAboveLeaves);
+                Assert.Equal(2_000, first.ByteSize);
+
+                // Stage a tiny L2 bucket (500 < minReadyInternalBytes = 2000) while L3 still has 20_000 bytes:
+                // Step 4 must pick a capped L3 slice instead of thrashing the tiny 500B L2 bucket.
+                var touchedTiny = new List<BEpsilonBucket>();
+                var touchedTinySet = new HashSet<long>();
+                buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 201, -1, 2, 1) }, parentId: 300, childHeight: 2, touchedTiny, touchedTinySet);
+                var tinySpill = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(new List<long>(), tinySpill, out _);
+                buckets.CommitSpilledPages(
+                    tinySpill,
+                    new[] { new List<BEpsilonBufferPageRef> { new(2001, 0) } },
+                    new long[] { 0 },
+                    new long[] { 500 },
+                    isFinalWatermarkFlush: false,
+                    new IDataValue[]?[] { new IDataValue[] { new Int64Value(30) } },
+                    new IDataValue[]?[] { new IDataValue[] { new Int64Value(30) } });
+
+                // Next steal must pick a capped slice of L3 (partial steal < 10 pages) and preserve exact total bytes!
+                var second = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(second);
+                Assert.Equal(3, second!.HeightAboveLeaves);
+                Assert.InRange(second.Pages.Count, 1, 9);
+                Assert.True(second.ByteSize < 20_000);
+                Assert.Equal(22_500, buckets.TotalBufferedBytes + buckets.InFlightBytes);
+
+                // Releasing full first + second leaves exact remaining L3 + tiny L2 bytes.
+                buckets.ReleaseInFlightBytes(first.ByteSize, first);
+                buckets.ReleaseInFlightBytes(second.ByteSize, second);
+                Assert.Equal(20_500 - second.ByteSize, buckets.TotalBufferedBytes);
+                Assert.Equal(0, buckets.InFlightBytes);
+
+                // Watermark mode must steal the remaining L3 bucket in full (no partial cap) BEFORE the tiny L2 bucket.
+                buckets.MarkDrainingToWatermark();
+                var wmItem = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(wmItem);
+                Assert.Equal(3, wmItem!.HeightAboveLeaves);
+                Assert.Equal(10 - second.Pages.Count, wmItem.Pages.Count);
+                Assert.Equal(500, buckets.TotalBufferedBytes);
+                buckets.ReleaseInFlightBytes(wmItem.ByteSize, wmItem);
+                var wmL2 = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(wmL2);
+                Assert.Equal(2, wmL2!.HeightAboveLeaves);
+                Assert.Equal(0, buckets.TotalBufferedBytes);
+                buckets.ReleaseInFlightBytes(wmL2.ByteSize, wmL2);
+                await waitTask.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void SiblingBuckets_BackpressureDrainsL1OnceL1BatchReachesThresholdDespiteSmallBuckets()
+        {
+            // l1Flush = 4000 (half = 2000), maxGroup = 6000, cap = 48_000 -> l1BackpressureBatch = min(8000, 6000) = 6000.
+            var buckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: 4000,
+                globalMaxBufferedBytes: 48_000,
+                bufferPageTargetBytes: 1024,
+                maxGroupFlushBytes: 6000,
+                internalFlushBytes: 16_000);
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1), (3L, "c", 1), (4L, "d", 1), (5L, "e", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, 5000);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 5) };
+
+                // Stage 1 large L2 bucket (45_000 bytes) + 1 tiny L1 bucket (1_500 bytes < l1Flush/2 = 2000, totalL1 = 1500 < 6000).
+                var touched = new List<BEpsilonBucket>();
+                var touchedSet = new HashSet<long>();
+                buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 200, -1, 0, 1) }, parentId: 1, childHeight: 2, touched, touchedSet);
+                var order = new List<long>();
+                buckets.AttachRoutedToL1Buckets(slices, new List<(int, long, long, int, int)> { (0, 10, -1, 1, 1) }, new List<long> { 10 }, parentId: 200, groupSize: 1, order);
+                var spill = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(order, spill, out _);
+                var pages = new List<BEpsilonBufferPageRef>[spill.Count];
+                var bytes = new long[spill.Count];
+                for (int i = 0; i < spill.Count; i++)
+                {
+                    pages[i] = new List<BEpsilonBufferPageRef> { new(100 + i, 0) };
+                    bytes[i] = spill[i].Target.HeightAboveLeaves == 2 ? 45_000 : 1_500;
+                }
+                buckets.CommitSpilledPages(spill, pages, new long[spill.Count], bytes, isFinalWatermarkFlush: false);
+
+                // Under backpressure with only 1 tiny 1500B L1 bucket (< 2000 and totalL1=1500 < 6000), Step 4 cascades L2 first.
+                var wait1 = buckets.WaitForBufferSpaceAsync(liveRawBytes: 5000, CancellationToken.None);
+                Assert.False(wait1.IsCompleted);
+                var stolen1 = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(stolen1);
+                Assert.Equal(2, stolen1!.HeightAboveLeaves);
+                buckets.ReleaseInFlightBytes(stolen1.ByteSize, stolen1);
+
+                // Now simulate 5 small L1 buckets (each 1_500B < 2_000B, totalL1 = 7_500B >= 6_000B) alongside another L2 bucket (42_000B).
+                var touched2 = new List<BEpsilonBucket>();
+                var touchedSet2 = new HashSet<long>();
+                buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 201, -1, 0, 1) }, parentId: 1, childHeight: 2, touched2, touchedSet2);
+                var order2 = new List<long>();
+                buckets.AttachRoutedToL1Buckets(
+                    slices,
+                    new List<(int, long, long, int, int)> { (0, 11, 10, 1, 1), (0, 12, 11, 2, 1), (0, 13, 12, 3, 1), (0, 14, 13, 4, 1) },
+                    new List<long> { 10, 11, 12, 13, 14 },
+                    parentId: 201,
+                    groupSize: 1,
+                    order2);
+                var spill2 = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(order2, spill2, out _);
+                var pages2 = new List<BEpsilonBufferPageRef>[spill2.Count];
+                var bytes2 = new long[spill2.Count];
+                for (int i = 0; i < spill2.Count; i++)
+                {
+                    pages2[i] = new List<BEpsilonBufferPageRef> { new(200 + i, 0) };
+                    bytes2[i] = spill2[i].Target.HeightAboveLeaves == 2 ? 42_000 : 1_500;
+                }
+                buckets.CommitSpilledPages(spill2, pages2, new long[spill2.Count], bytes2, isFinalWatermarkFlush: false);
+
+                // Even though every L1 bucket is < l1Flush/2 (1500 < 2000) and an L2 bucket exists, totalL1=7500 >= 6000
+                // so Step 4 must drain L1 immediately to free space instead of cascading L2!
+                var stolen2 = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(stolen2);
+                Assert.Equal(1, stolen2!.HeightAboveLeaves);
+                buckets.ReleaseInFlightBytes(stolen2.ByteSize, stolen2);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task SiblingBuckets_PartialInFlightReleaseWakesSpaceWaiterWhileKeepingKeyBoundsTracked()
+        {
+            var buckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: 2000,
+                globalMaxBufferedBytes: 5000,
+                bufferPageTargetBytes: 1024,
+                trackKeyBounds: true);
+            var batch = CreateIntStringBatch(new[] { (100L, "a", 1), (200L, "b", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, 6000);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 2) };
+                var order = new List<long>();
+                buckets.AttachRoutedToL1Buckets(slices, new List<(int, long, long, int, int)> { (0, 10, -1, 0, 2) }, new List<long> { 10 }, parentId: 1, groupSize: 1, order);
+                var spill = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(order, spill, out _);
+                buckets.CommitSpilledPages(
+                    spill,
+                    new[] { new List<BEpsilonBufferPageRef> { new(1, 0) } },
+                    new long[] { 0 },
+                    new long[] { 6000 },
+                    isFinalWatermarkFlush: false,
+                    new IDataValue[]?[] { new IDataValue[] { new Int64Value(100) } },
+                    new IDataValue[]?[] { new IDataValue[] { new Int64Value(200) } });
+
+                var spaceWait = buckets.WaitForBufferSpaceAsync(liveRawBytes: 500, CancellationToken.None);
+                Assert.False(spaceWait.IsCompleted);
+
+                var item = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(item);
+                Assert.Equal(6000, buckets.InFlightBytes);
+                Assert.False(spaceWait.IsCompleted);
+
+                // Partial release drops in-flight bytes from 6000 -> 1, waking the space waiter immediately
+                // while keeping key-bound overlap active for probes hitting [100..200].
+                buckets.ReleasePartialInFlightBytes(5999);
+                await spaceWait.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(1, buckets.InFlightBytes);
+
+                var probeCol = Column.Create(_allocator!);
+                probeCol.Add(new Int64Value(150));
+                using var probeBatch = new EventBatchData(new IColumn[] { probeCol });
+                var stolenOut = new List<BEpsilonWorkItem>();
+                bool stole = buckets.TryStealOverlappingBuckets(probeBatch, new[] { 0 }, new[] { 0 }, new DataValueContainer(), stolenOut, out bool fullFlush, out var waitInFlight);
+                Assert.False(stole);
+                Assert.False(fullFlush);
+                Assert.NotNull(waitInFlight);
+                Assert.False(waitInFlight!.IsCompleted);
+
+                // Final completion release removes the item from _inFlightItems and wakes the overlapping probe.
+                buckets.ReleaseInFlightBytes(1, item);
+                await waitInFlight.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(0, buckets.InFlightBytes);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task RunContinuousElevatorProducer_IncrementalInFlightRelease_ReleasesBytesPerChunk()
+        {
+            var client = _stateManager!.GetOrCreateClient($"beps_inc_release_{Guid.NewGuid():N}");
+            var stage = new BEpsilonTreeStage(
+                client,
+                _allocator!,
+                new List<int> { 0 },
+                2,
+                "inc_release",
+                keepZeroWeightTombstones: false,
+                alignChunksToKeyOrder: false,
+                rootFlushBytes: 256 * 1024,
+                l1FlushBytes: 4096,
+                globalMaxBufferedBytes: 1024 * 1024,
+                bufferPageTargetBytes: 1024,
+                scheduler: TaskScheduler.Default,
+                emitChunkRows: 50);
+            try
+            {
+                var rows = new List<(long, string, int)>(500);
+                for (int i = 0; i < 500; i++) rows.Add((i, "payload_value", 1));
+                var batch = CreateIntStringBatch(rows, _allocator!);
+                try
+                {
+                    long bytes = StagedTree.GetCopiedBatchByteSizeForCoordinator(batch.EventBatchData, batch.Count) + batch.Count * (long)sizeof(int);
+                    stage.AddBatch(batch, bytes);
+                }
+                finally { batch.Return(); }
+
+                var plan = stage.DetachLiveBatchesToPlan();
+                plan.DirectLeafFallback = true;
+                await stage.SpillAndCommitPlanAsync(plan, isFinalWatermarkFlush: true, _allocator!, CancellationToken.None);
+
+                var channel = BEpsilonTreeStage.CreateContinuousChunkChannel();
+                var producer = Task.Run(() => stage.RunContinuousElevatorProducerAsync(channel.Writer, _allocator!, CancellationToken.None, incrementalInFlightRelease: true));
+
+                int chunksWithPartialRelease = 0;
+                int finalSentinels = 0;
+                long totalRows = 0;
+                bool sawMidBucketDrop = false;
+                long initialInFlight = 0;
+                long totalPartialReleased = 0;
+                long totalSentinelReleased = 0;
+
+                await foreach (var item in channel.Reader.ReadAllAsync())
+                {
+                    if (item.Chunk == null)
+                    {
+                        if (item.ReleaseBytes > 0)
+                        {
+                            finalSentinels++;
+                            totalSentinelReleased += item.ReleaseBytes;
+                            stage.ReleaseInFlightBytes(item.ReleaseBytes);
+                        }
+                        continue;
+                    }
+                    try
+                    {
+                        if (initialInFlight == 0)
+                        {
+                            initialInFlight = stage.InFlightBytes;
+                        }
+                        totalRows += item.Chunk.Count;
+                        if (item.ReleaseBytes > 0)
+                        {
+                            chunksWithPartialRelease++;
+                            totalPartialReleased += item.ReleaseBytes;
+                            long before = stage.InFlightBytes;
+                            stage.ReleasePartialInFlightBytes(item.ReleaseBytes);
+                            long after = stage.InFlightBytes;
+                            if (after < before && after > 0)
+                            {
+                                sawMidBucketDrop = true;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        item.Chunk.Return();
+                    }
+                }
+                await producer;
+
+                Assert.Equal(500, totalRows);
+                Assert.True(chunksWithPartialRelease >= 4, $"Expected incremental release across chunks, got {chunksWithPartialRelease}.");
+                Assert.True(sawMidBucketDrop, "Expected InFlightBytes to drop mid-bucket before the final completion sentinel.");
+                Assert.Equal(1, finalSentinels);
+                Assert.Equal(initialInFlight, totalPartialReleased + totalSentinelReleased);
+                Assert.Equal(0L, stage.InFlightBytes);
+            }
+            finally
+            {
+                await stage.ClearOnAbortAsync();
+                await stage.DisposeAsync();
+            }
+        }
+
+        [Fact]
+        public void SiblingBuckets_BackpressureConcentratesPartialSlicesOnPinnedUpperBucket()
+        {
+            var buckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: 1000,
+                globalMaxBufferedBytes: 30_000,
+                bufferPageTargetBytes: 1024,
+                maxGroupFlushBytes: 3000,
+                internalFlushBytes: 4000);
+            var batch = CreateIntStringBatch(new[] { (10L, "a", 1), (20L, "b", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, 2000);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 2) };
+                var touched = new List<BEpsilonBucket>();
+                var touchedSet = new HashSet<long>();
+                // Two L3 buckets: bucket 301 has 22_000 bytes (10 pages), bucket 302 has 20_000 bytes (10 pages).
+                buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 301, -1, 0, 1), (0, 302, 301, 1, 1) }, parentId: 1, childHeight: 3, touched, touchedSet);
+                var spill = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(new List<long>(), spill, out _);
+                var written = new List<BEpsilonBufferPageRef>[2];
+                var actualBytes = new long[2];
+                for (int i = 0; i < 2; i++)
+                {
+                    var list = new List<BEpsilonBufferPageRef>();
+                    long baseId = spill[i].Target.BucketId == 301 ? 1000 : 2000;
+                    for (int p = 0; p < 10; p++) list.Add(new BEpsilonBufferPageRef(baseId + p, 0));
+                    written[i] = list;
+                    actualBytes[i] = spill[i].Target.BucketId == 301 ? 22_000 : 20_000;
+                }
+                buckets.CommitSpilledPages(spill, written, new long[2], actualBytes, isFinalWatermarkFlush: false);
+
+                var waitTask = buckets.WaitForBufferSpaceAsync(liveRawBytes: 1000, CancellationToken.None);
+                Assert.False(waitTask.IsCompleted);
+
+                // First steal picks heaviest L3 bucket (301, page IDs 1000..1009) and pins it.
+                var slice1 = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(slice1);
+                Assert.Equal(3, slice1!.HeightAboveLeaves);
+                Assert.All(slice1.Pages, p => Assert.InRange(p.PageId, 1000, 1009));
+
+                // Even though bucket 302 (20_000) is now heavier than bucket 301 (~15_400 remaining),
+                // second steal must stay pinned on bucket 301 so its children fill rapidly.
+                var slice2 = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(slice2);
+                Assert.Equal(3, slice2!.HeightAboveLeaves);
+                Assert.All(slice2.Pages, p => Assert.InRange(p.PageId, 1000, 1009));
+
+                buckets.ReleaseInFlightBytes(slice1.ByteSize, slice1);
+                buckets.ReleaseInFlightBytes(slice2.ByteSize, slice2);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void SiblingBuckets_IdleDrainSkipsTinyWarmupBucketsAndDrainsReadyL2Below85Percent()
+        {
+            const long mb = 1024L * 1024L;
+            // Production MultiJoin parameters: l1Flush=16 MB, maxGroup=48 MB, internalFlush=32 MB (minIdleInternal=8 MB), cap=16 GB.
+            var buckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: 16 * mb,
+                globalMaxBufferedBytes: 16L * 1024 * mb,
+                bufferPageTargetBytes: 240 * 1024,
+                maxGroupFlushBytes: 48 * mb,
+                internalFlushBytes: 32 * mb);
+            const int bucketCount = 200;
+            var rows = new List<(long, string, int)>(bucketCount);
+            for (int i = 0; i < bucketCount; i++) rows.Add((i + 1, "x", 1));
+            var batch = CreateIntStringBatch(rows, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, bucketCount * 100);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, bucketCount) };
+                var routed = new List<(int, long, long, int, int)>(bucketCount);
+                for (int i = 0; i < bucketCount; i++) routed.Add((0, 1000 + i, i == 0 ? -1 : 999 + i, i, 1));
+
+                // Phase 1: small warm-up (200 * 2 MB = 400 MB, every L2 < 8 MB minIdleInternal):
+                // must return null so tiny warm-up buckets aren't thrashed.
+                var touched = new List<BEpsilonBucket>();
+                var touchedSet = new HashSet<long>();
+                buckets.AttachRoutedInternalSlices(slices, routed, parentId: 1, childHeight: 2, touched, touchedSet);
+                var spill1 = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(new List<long>(), spill1, out _);
+                var pages1 = new List<BEpsilonBufferPageRef>[spill1.Count];
+                var bytes1 = new long[spill1.Count];
+                for (int i = 0; i < spill1.Count; i++)
+                {
+                    pages1[i] = new List<BEpsilonBufferPageRef> { new(10_000 + i, 0) };
+                    bytes1[i] = 2 * mb;
+                }
+                buckets.CommitSpilledPages(spill1, pages1, new long[spill1.Count], bytes1, isFinalWatermarkFlush: false);
+                Assert.Null(buckets.TryTakeNextBucketImmediate());
+
+                // Phase 2: grow those 200 L2 buckets to 10 MB each (2 GB total, well below 85% = 13.6 GB
+                // and below 32 MB internalFlush, but >= 8 MB minIdleInternal): Stage 2 must drain immediately.
+                touched.Clear();
+                touchedSet.Clear();
+                buckets.AttachRoutedInternalSlices(slices, routed, parentId: 1, childHeight: 2, touched, touchedSet);
+                var spill2 = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(new List<long>(), spill2, out _);
+                var pages2 = new List<BEpsilonBufferPageRef>[spill2.Count];
+                var bytes2 = new long[spill2.Count];
+                for (int i = 0; i < spill2.Count; i++)
+                {
+                    pages2[i] = new List<BEpsilonBufferPageRef> { new(20_000 + i, 0) };
+                    bytes2[i] = 8 * mb;
+                }
+                buckets.CommitSpilledPages(spill2, pages2, new long[spill2.Count], bytes2, isFinalWatermarkFlush: false);
+
+                var stolen = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(stolen);
+                Assert.Equal(2, stolen!.HeightAboveLeaves);
+                Assert.Equal(10 * mb, stolen.ByteSize);
+                buckets.ReleaseInFlightBytes(stolen.ByteSize, stolen);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void SiblingBuckets_IdleLruSweepDrainsL1InElevatorOrderThenClosestToLeaves()
+        {
+            long fakeNow = 1_000;
+            // l1Flush = 1000 -> minIdleL1Bytes = 250; internalFlush = 4000 -> minIdleInternalBytes = 1000.
+            var buckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: 1000,
+                globalMaxBufferedBytes: 100_000,
+                bufferPageTargetBytes: 512,
+                maxGroupFlushBytes: 3000,
+                internalFlushBytes: 4000)
+            {
+                TimestampProviderForTests = () => fakeNow
+            };
+
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1), (3L, "c", 1), (4L, "d", 1), (5L, "e", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, 5000);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 5) };
+                var order = new List<long>();
+                buckets.AttachRoutedToL1Buckets(
+                    slices,
+                    new List<(int, long, long, int, int)>
+                    {
+                        (0, 10, -1, 0, 1),
+                        (0, 20, 10, 1, 1),
+                        (0, 30, 20, 2, 1)
+                    },
+                    new List<long> { 10, 20, 30 },
+                    parentId: 1,
+                    groupSize: 1,
+                    order);
+                var spill1 = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(order, spill1, out _);
+                var pages1 = new List<BEpsilonBufferPageRef>[spill1.Count];
+                var bytes1 = new long[spill1.Count];
+                for (int i = 0; i < spill1.Count; i++)
+                {
+                    long bid = spill1[i].Target.BucketId;
+                    pages1[i] = new List<BEpsilonBufferPageRef> { new(bid, 0) };
+                    // Bucket 10: 500B (>= 250), Bucket 20: 100B (< 250 tiny straggler), Bucket 30: 500B (>= 250).
+                    bytes1[i] = bid == 20 ? 100 : 500;
+                }
+                buckets.CommitSpilledPages(spill1, pages1, new long[spill1.Count], bytes1, isFinalWatermarkFlush: false);
+
+                // Also stage L3 (height 3, 1500B) and L2 (height 2, 1200B).
+                var touched = new List<BEpsilonBucket>();
+                var touchedSet = new HashSet<long>();
+                buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 300, -1, 3, 1) }, parentId: 1, childHeight: 3, touched, touchedSet);
+                buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 200, -1, 4, 1) }, parentId: 300, childHeight: 2, touched, touchedSet);
+                var spillInt = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(new List<long>(), spillInt, out _);
+                var pagesInt = new List<BEpsilonBufferPageRef>[spillInt.Count];
+                var bytesInt = new long[spillInt.Count];
+                for (int i = 0; i < spillInt.Count; i++)
+                {
+                    pagesInt[i] = new List<BEpsilonBufferPageRef> { new(spillInt[i].Target.BucketId, 0) };
+                    bytesInt[i] = spillInt[i].Target.HeightAboveLeaves == 3 ? 1500 : 1200;
+                }
+                buckets.CommitSpilledPages(spillInt, pagesInt, new long[spillInt.Count], bytesInt, isFinalWatermarkFlush: false);
+
+                // Sweeps eligible L1 buckets in left-to-right elevator order (10 then 30), skipping tiny 100B bucket 20.
+                var d1 = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(d1);
+                Assert.Equal(1, d1!.HeightAboveLeaves);
+                Assert.Equal(10, d1.Pages[0].PageId);
+                buckets.ReleaseInFlightBytes(d1.ByteSize, d1);
+
+                var d2 = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(d2);
+                Assert.Equal(1, d2!.HeightAboveLeaves);
+                Assert.Equal(30, d2.Pages[0].PageId);
+                buckets.ReleaseInFlightBytes(d2.ByteSize, d2);
+
+                // Closest-to-leaves internal (L2) cascades BEFORE L3.
+                var dL2 = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(dL2);
+                Assert.Equal(2, dL2!.HeightAboveLeaves);
+                buckets.ReleaseInFlightBytes(dL2.ByteSize, dL2);
+
+                var dL3 = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(dL3);
+                Assert.Equal(3, dL3!.HeightAboveLeaves);
+                buckets.ReleaseInFlightBytes(dL3.ByteSize, dL3);
+
+                // Tiny 100B L1 straggler remains untouched until watermark.
+                Assert.Null(buckets.TryTakeNextBucketImmediate());
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void SiblingBuckets_IdleCascadePreservesTimestampAndDrainsChildL1BeforeNextL2()
+        {
+            long fakeNow = 1_000;
+            // l1Flush = 2000 -> minIdleL1 = 500; internalFlush = 8000 -> minIdleInternal = 2000; maxGroup = 4000 -> l1BackpressureBatch = 4000.
+            var buckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: 2000,
+                globalMaxBufferedBytes: 200_000,
+                bufferPageTargetBytes: 256,
+                maxGroupFlushBytes: 4000,
+                internalFlushBytes: 8000)
+            {
+                TimestampProviderForTests = () => fakeNow
+            };
+
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1), (3L, "c", 1), (4L, "d", 1), (5L, "e", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, 5000);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 5) };
+
+                // Stage L2 bucket 201 at t=1_000 and L2 bucket 202 at t=1_500.
+                var touched = new List<BEpsilonBucket>();
+                var touchedSet = new HashSet<long>();
+                buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 201, -1, 0, 2) }, parentId: 1, childHeight: 2, touched, touchedSet);
+                var spillInt1 = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(new List<long>(), spillInt1, out _);
+                buckets.CommitSpilledPages(spillInt1, new[] { new List<BEpsilonBufferPageRef> { new(201, 0) } }, new long[] { 0 }, new long[] { 3000 }, isFinalWatermarkFlush: false);
+
+                fakeNow = 1_500;
+                touched.Clear();
+                touchedSet.Clear();
+                buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 202, 201, 2, 2) }, parentId: 1, childHeight: 2, touched, touchedSet);
+                var spillInt2 = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(new List<long>(), spillInt2, out _);
+                buckets.CommitSpilledPages(spillInt2, new[] { new List<BEpsilonBufferPageRef> { new(202, 0) } }, new long[] { 0 }, new long[] { 3500 }, isFinalWatermarkFlush: false);
+
+                // First take must pick oldest L2 bucket (201 at t=1_000) even though 202 is heavier, and carry SourceLastTouchedTicks=1_000.
+                var firstL2 = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(firstL2);
+                Assert.Equal(2, firstL2!.HeightAboveLeaves);
+                Assert.Equal(201, firstL2.Pages[0].PageId);
+                Assert.Equal(1_000, firstL2.SourceLastTouchedTicks);
+
+                // Simulate cascading firstL2 into two brand-new child L1 buckets (11, 12) at 800B each (>= minIdleL1=500).
+                var cascadeSpill = new List<BEpsilonSpillWorkItem>();
+                buckets.PrepareChildSpillWorkForCascade(
+                    slices,
+                    new List<(int, long, long, int, int)>
+                    {
+                        (0, 11, -1, 0, 1),
+                        (0, 12, 11, 1, 1)
+                    },
+                    new List<long> { 11, 12 },
+                    parentId: 201,
+                    childHeight: 1,
+                    totalRoutedBytes: 1600,
+                    cascadeSpill,
+                    out _,
+                    sourceLastTouchedTicks: firstL2.SourceLastTouchedTicks);
+                var cPages = new List<BEpsilonBufferPageRef>[cascadeSpill.Count];
+                var cBytes = new long[cascadeSpill.Count];
+                for (int i = 0; i < cascadeSpill.Count; i++)
+                {
+                    cPages[i] = new List<BEpsilonBufferPageRef> { new(cascadeSpill[i].Target.BucketId, 0) };
+                    cBytes[i] = 800;
+                }
+                buckets.CommitSpilledPages(cascadeSpill, cPages, new long[cascadeSpill.Count], cBytes, isFinalWatermarkFlush: false);
+                Assert.Equal(1_000, cascadeSpill[0].Target.LastTouchedTicks);
+                Assert.Equal(1_000, cascadeSpill[1].Target.LastTouchedTicks);
+                buckets.ReleaseInFlightBytes(firstL2.ByteSize, firstL2);
+
+                // Next TWO takes must drain the cascaded child L1 buckets (11 and 12) BEFORE touching L2 bucket 202.
+                var drain1 = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(drain1);
+                Assert.Equal(1, drain1!.HeightAboveLeaves);
+                Assert.Equal(11, drain1.Pages[0].PageId);
+                buckets.ReleaseInFlightBytes(drain1.ByteSize, drain1);
+
+                var drain2 = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(drain2);
+                Assert.Equal(1, drain2!.HeightAboveLeaves);
+                Assert.Equal(12, drain2.Pages[0].PageId);
+                buckets.ReleaseInFlightBytes(drain2.ByteSize, drain2);
+
+                // Add 10 sub-threshold L1 buckets (450B each < minIdleL1=500B, total 4500B >= l1BackpressureBatch=4000B)
+                // to verify the high-fanout guard drains L1 before cascading the second L2.
+                var fanoutRouted = new List<(int, long, long, int, int)>();
+                var fanoutOrder = new List<long>();
+                for (int k = 0; k < 10; k++)
+                {
+                    long cid = 300 + k;
+                    fanoutRouted.Add((0, cid, k == 0 ? -1 : cid - 1, 0, 1));
+                    fanoutOrder.Add(cid);
+                }
+                var fanoutSpill = new List<BEpsilonSpillWorkItem>();
+                buckets.PrepareChildSpillWorkForCascade(
+                    slices,
+                    fanoutRouted,
+                    fanoutOrder,
+                    parentId: 201,
+                    childHeight: 1,
+                    totalRoutedBytes: 20_000,
+                    fanoutSpill,
+                    out _,
+                    sourceLastTouchedTicks: 1_000);
+                Assert.Equal(10, fanoutSpill.Count);
+                var fPages = new List<BEpsilonBufferPageRef>[fanoutSpill.Count];
+                var fBytes = new long[fanoutSpill.Count];
+                for (int i = 0; i < fanoutSpill.Count; i++)
+                {
+                    fPages[i] = new List<BEpsilonBufferPageRef> { new(fanoutSpill[i].Target.BucketId, 0) };
+                    fBytes[i] = 450;
+                }
+                buckets.CommitSpilledPages(fanoutSpill, fPages, new long[fanoutSpill.Count], fBytes, isFinalWatermarkFlush: false);
+
+                // Must drain L1 until totalL1Disk < 4000 (4500 -> 4050 -> 3600).
+                var fanoutDrain1 = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(fanoutDrain1);
+                Assert.Equal(1, fanoutDrain1!.HeightAboveLeaves);
+                buckets.ReleaseInFlightBytes(fanoutDrain1.ByteSize, fanoutDrain1);
+
+                var fanoutDrain2 = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(fanoutDrain2);
+                Assert.Equal(1, fanoutDrain2!.HeightAboveLeaves);
+                buckets.ReleaseInFlightBytes(fanoutDrain2.ByteSize, fanoutDrain2);
+
+                // Now totalL1Disk is 3600B < 4000B -> next take cascades L2 bucket 202.
+                var secondL2 = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(secondL2);
+                Assert.Equal(2, secondL2!.HeightAboveLeaves);
+                Assert.Equal(202, secondL2.Pages[0].PageId);
+                buckets.ReleaseInFlightBytes(secondL2.ByteSize, secondL2);
+
+                // Remaining 8 sub-threshold L1 stragglers stay untouched until watermark.
+                Assert.Null(buckets.TryTakeNextBucketImmediate());
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void SiblingBuckets_SlowDripKeepsOlderLruTimestampAndDrainsBeforeFastGrowingBucket()
+        {
+            long fakeNow = 1_000;
+            // internalFlush = 16_000 -> significantBytes = 1_000 (thresh/16), minIdleInternal = 4_000.
+            var buckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: 4_000,
+                globalMaxBufferedBytes: 1_000_000,
+                bufferPageTargetBytes: 256,
+                maxGroupFlushBytes: 12_000,
+                internalFlushBytes: 16_000)
+            {
+                TimestampProviderForTests = () => fakeNow
+            };
+
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, 2000);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 2) };
+
+                // Initial burst at t=1_000 puts 5_000B into L2 buckets 201 and 202.
+                var touched = new List<BEpsilonBucket>();
+                var touchedSet = new HashSet<long>();
+                buckets.AttachRoutedInternalSlices(
+                    slices,
+                    new List<(int, long, long, int, int)>
+                    {
+                        (0, 201, -1, 0, 1),
+                        (0, 202, 201, 1, 1)
+                    },
+                    parentId: 1,
+                    childHeight: 2,
+                    touched,
+                    touchedSet);
+                var spill1 = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(new List<long>(), spill1, out _);
+                var p1 = new List<BEpsilonBufferPageRef>[spill1.Count];
+                var b1 = new long[spill1.Count];
+                for (int i = 0; i < spill1.Count; i++)
+                {
+                    p1[i] = new List<BEpsilonBufferPageRef> { new(spill1[i].Target.BucketId, 0) };
+                    b1[i] = 5_000;
+                }
+                buckets.CommitSpilledPages(spill1, p1, new long[spill1.Count], b1, isFinalWatermarkFlush: false);
+
+                // At t=1_500: bucket 201 gets a tiny 200B drip (< 1_000B significantBytes -> keeps t=1_000),
+                // while bucket 202 gets a fast 1_500B burst (>= 1_000B -> refreshes to t=1_500).
+                fakeNow = 1_500;
+                touched.Clear();
+                touchedSet.Clear();
+                buckets.AttachRoutedInternalSlices(
+                    slices,
+                    new List<(int, long, long, int, int)>
+                    {
+                        (0, 201, -1, 0, 1),
+                        (0, 202, 201, 1, 1)
+                    },
+                    parentId: 1,
+                    childHeight: 2,
+                    touched,
+                    touchedSet);
+                var spill2 = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(new List<long>(), spill2, out _);
+                var p2 = new List<BEpsilonBufferPageRef>[spill2.Count];
+                var b2 = new long[spill2.Count];
+                for (int i = 0; i < spill2.Count; i++)
+                {
+                    long bid = spill2[i].Target.BucketId;
+                    p2[i] = new List<BEpsilonBufferPageRef> { new(bid + 1000, 0) };
+                    b2[i] = bid == 201 ? 200 : 1_500;
+                }
+                buckets.CommitSpilledPages(spill2, p2, new long[spill2.Count], b2, isFinalWatermarkFlush: false);
+
+                // Slow-dripping bucket 201 (older timestamp t=1_000) must drain BEFORE fast-growing bucket 202 (t=1_500)
+                // even though bucket 202 is heavier (6_500B vs 5_200B).
+                var first = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(first);
+                Assert.Equal(2, first!.HeightAboveLeaves);
+                Assert.Equal(5_200, first.ByteSize);
+                buckets.ReleaseInFlightBytes(first.ByteSize, first);
+
+                var second = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(second);
+                Assert.Equal(2, second!.HeightAboveLeaves);
+                Assert.Equal(6_500, second.ByteSize);
+                buckets.ReleaseInFlightBytes(second.ByteSize, second);
+
+                Assert.Null(buckets.TryTakeNextBucketImmediate());
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void SiblingBuckets_FullStealResetsLastTouchedTicksForReusedBucket()
+        {
+            long fakeNow = 1_000;
+            var buckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: 4_000,
+                globalMaxBufferedBytes: 1_000_000,
+                bufferPageTargetBytes: 256,
+                maxGroupFlushBytes: 12_000,
+                internalFlushBytes: 16_000)
+            {
+                TimestampProviderForTests = () => fakeNow
+            };
+
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, 2000);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 2) };
+
+                var touched = new List<BEpsilonBucket>();
+                var touchedSet = new HashSet<long>();
+                buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 201, -1, 0, 1) }, parentId: 1, childHeight: 2, touched, touchedSet);
+                var spill1 = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(new List<long>(), spill1, out _);
+                buckets.CommitSpilledPages(spill1, new[] { new List<BEpsilonBufferPageRef> { new(201, 0) } }, new long[] { 0 }, new long[] { 5_000 }, isFinalWatermarkFlush: false);
+
+                fakeNow = 2_000;
+                touched.Clear();
+                touchedSet.Clear();
+                buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 201, -1, 0, 1) }, parentId: 1, childHeight: 2, touched, touchedSet);
+                var pendingSpill201 = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(new List<long>(), pendingSpill201, out _);
+
+                var drained201 = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(drained201);
+                Assert.Equal(201, drained201!.Pages[0].PageId);
+                buckets.ReleaseInFlightBytes(drained201.ByteSize, drained201);
+
+                touched.Clear();
+                touchedSet.Clear();
+                buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 202, 201, 1, 1) }, parentId: 1, childHeight: 2, touched, touchedSet);
+                var spill202 = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(new List<long>(), spill202, out _);
+                buckets.CommitSpilledPages(spill202, new[] { new List<BEpsilonBufferPageRef> { new(202, 0) } }, new long[] { 0 }, new long[] { 5_000 }, isFinalWatermarkFlush: false);
+
+                fakeNow = 50_000;
+                var cascadeSpill201 = new List<BEpsilonSpillWorkItem>
+                {
+                    new(pendingSpill201[0].Target, pendingSpill201[0].Slices, pendingSpill201[0].MemBytes, pendingSpill201[0].MemRows, fromCascade: true, sourceLastTouchedTicks: 49_000)
+                };
+                buckets.CommitSpilledPages(cascadeSpill201, new[] { new List<BEpsilonBufferPageRef> { new(1201, 0) } }, new long[] { 0 }, new long[] { 5_000 }, isFinalWatermarkFlush: false);
+
+                var next = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(next);
+                Assert.Equal(202, next!.Pages[0].PageId);
+                buckets.ReleaseInFlightBytes(next.ByteSize, next);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task RunContinuousElevatorProducer_VariableWidthRows_DoesNotGrantPrematureCapCredit()
+        {
+            var client = _stateManager!.GetOrCreateClient($"varwidth_inc_release_{Guid.NewGuid():N}");
+            var stage = new BEpsilonTreeStage(
+                client,
+                _allocator!,
+                new List<int> { 0 },
+                2,
+                "varwidth_inc_release",
+                keepZeroWeightTombstones: false,
+                alignChunksToKeyOrder: false,
+                rootFlushBytes: 1024 * 1024,
+                l1FlushBytes: 1024 * 1024,
+                globalMaxBufferedBytes: 1024 * 1024,
+                bufferPageTargetBytes: 1024 * 1024,
+                scheduler: TaskScheduler.Default,
+                emitChunkRows: 50);
+            try
+            {
+                // 50 narrow rows (keys 1..50, 1-byte string) + 50 wide rows (keys 51..100, 140-byte string)
+                // packed onto one buffer page (~7500B total, narrow half < 1000B, wide half > 6500B).
+                var wide = new string('W', 140);
+                var rows = new List<(long, string, int)>(100);
+                for (int i = 1; i <= 50; i++) rows.Add((i, "a", 1));
+                for (int i = 51; i <= 100; i++) rows.Add((i, wide, 1));
+                var batch = CreateIntStringBatch(rows, _allocator!);
+                try
+                {
+                    long bytes = StagedTree.GetCopiedBatchByteSizeForCoordinator(batch.EventBatchData, batch.Count) + batch.Count * (long)sizeof(int);
+                    stage.AddBatch(batch, bytes);
+                }
+                finally
+                {
+                    batch.Return();
+                }
+
+                var plan = stage.DetachLiveBatchesToPlan();
+                plan.DirectLeafFallback = true;
+                await stage.SpillAndCommitPlanAsync(plan, isFinalWatermarkFlush: true, _allocator!, CancellationToken.None);
+                long initialBuffered = stage.TotalBufferedBytes;
+                Assert.True(initialBuffered > 7000, $"Expected > 7000B total, got {initialBuffered}");
+
+                var channel = BEpsilonTreeStage.CreateContinuousChunkChannel();
+                var producer = Task.Run(() => stage.RunContinuousElevatorProducerAsync(channel.Writer, _allocator!, CancellationToken.None, incrementalInFlightRelease: true));
+
+                long firstChunkRelease = -1;
+                long totalReleased = 0;
+                long totalRows = 0;
+                await foreach (var item in channel.Reader.ReadAllAsync())
+                {
+                    if (item.Chunk == null)
+                    {
+                        if (item.ReleaseBytes > 0)
+                        {
+                            totalReleased += item.ReleaseBytes;
+                            stage.ReleaseInFlightBytes(item.ReleaseBytes);
+                        }
+                        continue;
+                    }
+                    try
+                    {
+                        totalRows += item.Chunk.Count;
+                        if (firstChunkRelease < 0)
+                        {
+                            firstChunkRelease = item.ReleaseBytes;
+                            // First 50 narrow rows (~900B) MUST NOT release row-proportional ~50% (~3800B)
+                            // while the ~6600B wide suffix is still pending on the same unretired page!
+                            Assert.True(
+                                stage.InFlightBytes - item.ReleaseBytes >= 6000,
+                                $"Premature cap credit granted after narrow prefix: initial={initialBuffered}, firstRelease={item.ReleaseBytes}, remaining={stage.InFlightBytes - item.ReleaseBytes}");
+                        }
+                        if (item.ReleaseBytes > 0)
+                        {
+                            totalReleased += item.ReleaseBytes;
+                            stage.ReleasePartialInFlightBytes(item.ReleaseBytes);
+                        }
+                    }
+                    finally
+                    {
+                        item.Chunk.Return();
+                    }
+                }
+                await producer;
+
+                Assert.Equal(100, totalRows);
+                Assert.Equal(initialBuffered, totalReleased);
+                Assert.Equal(0L, stage.InFlightBytes);
+            }
+            finally
+            {
+                await stage.ClearOnAbortAsync();
+                await stage.DisposeAsync();
+            }
+        }
+
+        [Fact]
+        public void TryStealOverlappingBuckets_DenseProbeWithActiveIdleDrainGoesStraightToFullFlush()
+        {
+            var buckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: 16_000,
+                globalMaxBufferedBytes: 1_000_000,
+                bufferPageTargetBytes: 256,
+                maxGroupFlushBytes: 48_000,
+                internalFlushBytes: 32_000,
+                trackKeyBounds: true);
+
+            const int bucketCount = 40;
+            var rows = new List<(long, string, int)>(bucketCount);
+            for (int i = 0; i < bucketCount; i++) rows.Add((i * 100L, "v", 1));
+            var batch = CreateIntStringBatch(rows, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, bucketCount * 100);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, bucketCount) };
+                var routed = new List<(int, long, long, int, int)>(bucketCount);
+                var order = new List<long>(bucketCount);
+                for (int i = 0; i < bucketCount; i++)
+                {
+                    long cid = 100 + i;
+                    routed.Add((0, cid, i == 0 ? -1 : cid - 1, i, 1));
+                    order.Add(cid);
+                }
+                var outOrder = new List<long>();
+                buckets.AttachRoutedToL1Buckets(slices, routed, order, parentId: 1, groupSize: 1, outOrder);
+                var spill = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(outOrder, spill, out _);
+                var pages = new List<BEpsilonBufferPageRef>[spill.Count];
+                var bytes = new long[spill.Count];
+                var minKeys = new IDataValue[]?[spill.Count];
+                var maxKeys = new IDataValue[]?[spill.Count];
+                for (int i = 0; i < spill.Count; i++)
+                {
+                    long bid = spill[i].Target.BucketId;
+                    int idx = (int)(bid - 100);
+                    pages[i] = new List<BEpsilonBufferPageRef> { new(bid, 0) };
+                    bytes[i] = 5_000; // >= MinIdleL1 (4_000), < l1Flush (16_000)
+                    minKeys[i] = new IDataValue[] { new Int64Value(idx * 100L) };
+                    maxKeys[i] = new IDataValue[] { new Int64Value(idx * 100L + 50L) };
+                }
+                buckets.CommitSpilledPages(spill, pages, new long[spill.Count], bytes, isFinalWatermarkFlush: false, minKeys, maxKeys);
+
+                // Stage 2 takes bucket #0 and prefetches bucket #1.
+                var cur = buckets.TryTakeNextBucketImmediate();
+                var prefetched = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(cur);
+                Assert.NotNull(prefetched);
+
+                // Dense probe touching all 40 disjoint buckets must immediately choose shouldFullFlush
+                // without waiting for in-flight buckets one by one.
+                int[] distinctRows = new int[bucketCount];
+                for (int i = 0; i < bucketCount; i++) distinctRows[i] = i;
+                var stolen = new List<BEpsilonWorkItem>();
+                var scratch = new DataValueContainer();
+                bool stole = buckets.TryStealOverlappingBuckets(
+                    batch.EventBatchData,
+                    new[] { 0 },
+                    distinctRows,
+                    scratch,
+                    stolen,
+                    out bool shouldFullFlush,
+                    out var waitForInFlight);
+
+                Assert.False(stole);
+                Assert.True(shouldFullFlush);
+                Assert.Null(waitForInFlight);
+
+                buckets.ReleaseInFlightBytes(cur!.ByteSize, cur);
+                buckets.ReleaseInFlightBytes(prefetched!.ByteSize, prefetched);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void SiblingBuckets_OrderedL1IdleSweepPrefersOldestLruThenElevatorOrder()
+        {
+            long fakeNow = 200;
+            var buckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: 1000,
+                globalMaxBufferedBytes: 100_000,
+                bufferPageTargetBytes: 128,
+                maxGroupFlushBytes: 3000,
+                internalFlushBytes: 4000)
+            {
+                TimestampProviderForTests = () => fakeNow
+            };
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, 2000);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 2) };
+                // Bucket 10 committed at t=200 (newer, at cursor index 0).
+                var order1 = new List<long>();
+                buckets.AttachRoutedToL1Buckets(slices, new List<(int, long, long, int, int)> { (0, 10, -1, 0, 1) }, new List<long> { 10, 20 }, parentId: 1, groupSize: 1, order1);
+                var spill1 = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(order1, spill1, out _);
+                buckets.CommitSpilledPages(spill1, new[] { new List<BEpsilonBufferPageRef> { new(10, 0) } }, new long[] { 0 }, new long[] { 400 }, isFinalWatermarkFlush: false);
+
+                // Bucket 20 committed at t=100 (older, at cursor index 1).
+                fakeNow = 100;
+                var order2 = new List<long>();
+                buckets.AttachRoutedToL1Buckets(slices, new List<(int, long, long, int, int)> { (0, 20, 10, 1, 1) }, new List<long> { 10, 20 }, parentId: 1, groupSize: 1, order2);
+                var spill2 = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(order2, spill2, out _);
+                buckets.CommitSpilledPages(spill2, new[] { new List<BEpsilonBufferPageRef> { new(20, 0) } }, new long[] { 0 }, new long[] { 400 }, isFinalWatermarkFlush: false);
+
+                // Even though cursor starts at bucket 10, older bucket 20 (t=100) must drain first.
+                var first = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(first);
+                Assert.Equal(20, first!.Pages[0].PageId);
+                buckets.ReleaseInFlightBytes(first.ByteSize, first);
+
+                var second = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(second);
+                Assert.Equal(10, second!.Pages[0].PageId);
+                buckets.ReleaseInFlightBytes(second.ByteSize, second);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void SiblingBuckets_PartialStealMultiJoinProbeBoundsAndEmptyProbeInFlightItemsGate()
+        {
+            var buckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: 1000,
+                globalMaxBufferedBytes: 40_000,
+                bufferPageTargetBytes: 256,
+                maxGroupFlushBytes: 3000,
+                internalFlushBytes: 4000,
+                trackKeyBounds: true);
+            var batch = CreateIntStringBatch(new[] { (10L, "a", 1), (50L, "b", 1), (500L, "c", 1) }, _allocator!);
+            try
+            {
+                var parent = new BEpsilonBucket { BucketId = 200, ParentId = 300, HeightAboveLeaves = 2, FlushThresholdBytes = 4000 };
+                for (int i = 0; i < 10; i++)
+                {
+                    var work = new BEpsilonSpillWorkItem(parent, new List<BEpsilonMemSlice>(), memBytes: 0, memRows: 1);
+                    buckets.CommitSpilledPages(
+                        new List<BEpsilonSpillWorkItem> { work },
+                        new[] { new List<BEpsilonBufferPageRef> { new(100 + i, 0, 2000, 1) } },
+                        new long[] { 0 },
+                        new long[] { 2000 },
+                        isFinalWatermarkFlush: false,
+                        new[] { new IDataValue[] { new Int64Value(10L) } },
+                        new[] { new IDataValue[] { new Int64Value(50L) } });
+                }
+
+                // Partial steal leaves remaining pages on parent with conservative [10, 50] bounds.
+                var partial = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(partial);
+                Assert.Equal(2, partial!.HeightAboveLeaves);
+                Assert.Equal(4, partial.Pages.Count);
+                Assert.Equal(8000L, partial.ByteSize);
+
+                // Even if partial release drains InFlightBytes to 0, _inFlightItems still tracks the item.
+                buckets.ReleasePartialInFlightBytes(partial.ByteSize);
+                Assert.Equal(0L, buckets.InFlightBytes);
+
+                var stolen = new List<BEpsilonWorkItem>();
+                var scratch = new DataValueContainer();
+
+                // Empty-probe path must still request full flush because _inFlightItems.Count > 0 (F12).
+                buckets.TryStealOverlappingBuckets(batch.EventBatchData, new[] { 0 }, ReadOnlySpan<int>.Empty, scratch, stolen, out bool emptyFullFlush, out _);
+                Assert.True(emptyFullFlush);
+
+                // Overlapping probe [10] sees remaining parent [10..50] (1 live bucket <= 4 -> shouldFullFlush).
+                // Add 5 disjoint non-overlapping buckets so selective path runs.
+                for (int b = 0; b < 5; b++)
+                {
+                    var other = new BEpsilonBucket { BucketId = 300 + b, ParentId = 1, HeightAboveLeaves = 1, FlushThresholdBytes = 1000 };
+                    var w = new BEpsilonSpillWorkItem(other, new List<BEpsilonMemSlice>(), memBytes: 0, memRows: 1);
+                    buckets.CommitSpilledPages(
+                        new List<BEpsilonSpillWorkItem> { w },
+                        new[] { new List<BEpsilonBufferPageRef> { new(300 + b, 0, 500, 1) } },
+                        new long[] { 0 },
+                        new long[] { 500 },
+                        isFinalWatermarkFlush: false,
+                        new[] { new IDataValue[] { new Int64Value(1000L + b * 100) } },
+                        new[] { new IDataValue[] { new Int64Value(1050L + b * 100) } });
+                }
+
+                // Probe key 500 (disjoint from [10..50] and [1000..1450]) -> neither waits nor flushes.
+                bool stoleDisjoint = buckets.TryStealOverlappingBuckets(batch.EventBatchData, new[] { 0 }, new[] { 2 }, scratch, stolen, out bool disjointFull, out var disjointWait);
+                Assert.False(stoleDisjoint);
+                Assert.False(disjointFull);
+                Assert.Null(disjointWait);
+
+                // Probe key 10 (overlaps in-flight partial steal AND remaining parent) -> waits on in-flight item.
+                bool stoleOverlap = buckets.TryStealOverlappingBuckets(batch.EventBatchData, new[] { 0 }, new[] { 0 }, scratch, stolen, out bool overlapFull, out var overlapWait);
+                Assert.False(stoleOverlap);
+                Assert.False(overlapFull);
+                Assert.NotNull(overlapWait);
+
+                // Complete in-flight partial steal -> wait completes; probe key 10 now steals remaining parent pages!
+                buckets.ReleaseInFlightBytes(0, partial);
+                Assert.True(overlapWait!.IsCompleted);
+
+                stolen.Clear();
+                bool stoleRem = buckets.TryStealOverlappingBuckets(batch.EventBatchData, new[] { 0 }, new[] { 0 }, scratch, stolen, out bool remFull, out var remWait);
+                Assert.True(stoleRem);
+                Assert.False(remFull);
+                Assert.Null(remWait);
+                Assert.Single(stolen);
+                Assert.Equal(6, stolen[0].Pages.Count);
+                Assert.Equal(12_000L, stolen[0].ByteSize);
+                buckets.ReleaseInFlightBytes(stolen[0].ByteSize, stolen[0]);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task SiblingBuckets_TakeNextBucketAsync_WakesImmediatelyOnIdleCommit()
+        {
+            var buckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: 2000,
+                globalMaxBufferedBytes: 100_000,
+                bufferPageTargetBytes: 256,
+                maxGroupFlushBytes: 6000,
+                internalFlushBytes: 8000);
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, 1000);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 1) };
+
+                // Commit sub-floor 100B (< MinIdleL1=500B): TakeNextBucketAsync must wait.
+                var order1 = new List<long>();
+                buckets.AttachRoutedToL1Buckets(slices, new List<(int, long, long, int, int)> { (0, 10, -1, 0, 1) }, new List<long> { 10 }, parentId: 1, groupSize: 1, order1);
+                var spill1 = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(order1, spill1, out _);
+                buckets.CommitSpilledPages(spill1, new[] { new List<BEpsilonBufferPageRef> { new(70, 0) } }, new long[] { 0 }, new long[] { 100 }, isFinalWatermarkFlush: false);
+
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                var takeTask = buckets.TakeNextBucketAsync(cts.Token).AsTask();
+                Assert.False(takeTask.IsCompleted);
+
+                // Commit 600B more (total 700B >= MinIdleL1=500B): must wake immediately without watermark.
+                var order2 = new List<long>();
+                buckets.AttachRoutedToL1Buckets(slices, new List<(int, long, long, int, int)> { (0, 10, -1, 0, 1) }, new List<long> { 10 }, parentId: 1, groupSize: 1, order2);
+                var spill2 = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(order2, spill2, out _);
+                buckets.CommitSpilledPages(spill2, new[] { new List<BEpsilonBufferPageRef> { new(71, 0) } }, new long[] { 0 }, new long[] { 600 }, isFinalWatermarkFlush: false);
+
+                var item = await takeTask;
+                Assert.NotNull(item);
+                Assert.Equal(700L, item!.ByteSize);
+                buckets.ReleaseInFlightBytes(item.ByteSize, item);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void SiblingBuckets_GetTelemetrySnapshot_IsCoherentAndSeparatesL2AndL3Max()
+        {
+            const long mb = 1024L * 1024L;
+            var buckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: 4 * mb,
+                globalMaxBufferedBytes: 512 * mb,
+                bufferPageTargetBytes: 256 * 1024,
+                maxGroupFlushBytes: 12 * mb,
+                internalFlushBytes: 16 * mb);
+
+            var l2 = new BEpsilonBucket { BucketId = 200, ParentId = 300, HeightAboveLeaves = 2, FlushThresholdBytes = 16 * mb };
+            var l3 = new BEpsilonBucket { BucketId = 300, ParentId = 1, HeightAboveLeaves = 3, FlushThresholdBytes = 16 * mb };
+            buckets.CommitSpilledPages(
+                new List<BEpsilonSpillWorkItem> { new(l2, new List<BEpsilonMemSlice>(), 0, 1), new(l3, new List<BEpsilonMemSlice>(), 0, 1) },
+                new[] { new List<BEpsilonBufferPageRef> { new(1, 0, 2 * mb, 1) }, new List<BEpsilonBufferPageRef> { new(2, 0, 80 * mb, 1) } },
+                new long[] { 0, 0 },
+                new long[] { 2 * mb, 80 * mb },
+                isFinalWatermarkFlush: false);
+
+            var snap = buckets.GetTelemetrySnapshot();
+            Assert.Equal(82 * mb, snap.BufferedBytes);
+            Assert.Equal(0L, snap.InFlightBytes);
+            Assert.Equal(1, snap.LiveL2Buckets);
+            Assert.Equal(2 * mb, snap.MaxL2Bytes);
+            Assert.Equal(1, snap.LiveL3Buckets);
+            Assert.Equal(80 * mb, snap.MaxL3Bytes);
+        }
+
+        [Fact]
+        public async Task RunContinuousElevatorProducer_StreamingRunsIncrementalRelease_VariableWidthAndCancellation()
+        {
+            // Force two-pass streaming Runs (> 32 pages) with narrow prefix + wide suffix rows,
+            // verify conservative release + exact byte conservation, then verify mid-bucket cancellation cleanup.
+            for (int mode = 0; mode < 2; mode++)
+            {
+                bool cancelMidBucket = mode == 1;
+                var client = _stateManager!.GetOrCreateClient($"beps_stream_inc_{mode}_{Guid.NewGuid():N}");
+                var stage = new BEpsilonTreeStage(
+                    client,
+                    _allocator!,
+                    new List<int> { 0 },
+                    2,
+                    $"stream_inc_{mode}",
+                    keepZeroWeightTombstones: false,
+                    alignChunksToKeyOrder: false,
+                    rootFlushBytes: 256 * 1024,
+                    l1FlushBytes: 4096,
+                    globalMaxBufferedBytes: 4 * 1024 * 1024,
+                    bufferPageTargetBytes: 512,
+                    scheduler: TaskScheduler.Default,
+                    emitChunkRows: 20);
+                try
+                {
+                    var wide = new string('W', 120);
+                    // 40 separate narrow/wide batches so SpillAndCommitPlanAsync writes > 32 pages -> triggers Pass 1 streaming Runs!
+                    var rows = new List<(long, string, int)>(400);
+                    for (int i = 0; i < 200; i++) rows.Add((i, "a", 1));
+                    for (int i = 200; i < 400; i++) rows.Add((i, wide, 1));
+                    var batch = CreateIntStringBatch(rows, _allocator!);
+                    try
+                    {
+                        long bytes = StagedTree.GetCopiedBatchByteSizeForCoordinator(batch.EventBatchData, batch.Count) + batch.Count * (long)sizeof(int);
+                        stage.AddBatch(batch, bytes);
+                    }
+                    finally { batch.Return(); }
+
+                    var plan = stage.DetachLiveBatchesToPlan();
+                    plan.DirectLeafFallback = true;
+                    await stage.SpillAndCommitPlanAsync(plan, isFinalWatermarkFlush: true, _allocator!, CancellationToken.None);
+                    long initialBuffered = stage.TotalBufferedBytes;
+
+                    using var cts = new CancellationTokenSource();
+                    var channel = BEpsilonTreeStage.CreateContinuousChunkChannel();
+                    var producer = Task.Run(() => stage.RunContinuousElevatorProducerAsync(channel.Writer, _allocator!, cts.Token, incrementalInFlightRelease: true));
+
+                    long totalPartial = 0;
+                    long totalSentinel = 0;
+                    long totalRows = 0;
+                    int chunksWithRelease = 0;
+                    bool canceledTriggered = false;
+                    long remainingAfterNarrowPrefix = -1;
+                    try
+                    {
+                        await foreach (var item in channel.Reader.ReadAllAsync())
+                        {
+                            if (item.Chunk == null)
+                            {
+                                if (item.ReleaseBytes > 0)
+                                {
+                                    totalSentinel += item.ReleaseBytes;
+                                    stage.ReleaseInFlightBytes(item.ReleaseBytes);
+                                }
+                                continue;
+                            }
+                            try
+                            {
+                                totalRows += item.Chunk.Count;
+                                if (item.ReleaseBytes > 0)
+                                {
+                                    chunksWithRelease++;
+                                    totalPartial += item.ReleaseBytes;
+                                    stage.ReleasePartialInFlightBytes(item.ReleaseBytes);
+                                    if (cancelMidBucket && !canceledTriggered)
+                                    {
+                                        // Deterministically wait until the producer has queued at least one follow-up chunk in the channel before cancelling.
+                                        SpinWait.SpinUntil(() => channel.Reader.Count > 0, TimeSpan.FromSeconds(5));
+                                        canceledTriggered = true;
+                                        cts.Cancel();
+                                        break;
+                                    }
+                                }
+                                if (!cancelMidBucket && remainingAfterNarrowPrefix < 0 && totalRows >= 200)
+                                {
+                                    remainingAfterNarrowPrefix = stage.InFlightBytes;
+                                }
+                            }
+                            finally
+                            {
+                                item.Chunk.Return();
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException) when (cancelMidBucket) { }
+
+                    if (cancelMidBucket)
+                    {
+                        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => producer);
+                        int queuedChunks = 0;
+                        long queuedReleaseBytes = 0;
+                        // Drain any remaining queued chunks and return native memory.
+                        while (channel.Reader.TryRead(out var rem))
+                        {
+                            if (rem.Chunk != null)
+                            {
+                                queuedChunks++;
+                                rem.Chunk.Return();
+                                if (rem.ReleaseBytes > 0)
+                                {
+                                    queuedReleaseBytes += rem.ReleaseBytes;
+                                    stage.ReleasePartialInFlightBytes(rem.ReleaseBytes);
+                                }
+                            }
+                            else if (rem.ReleaseBytes > 0)
+                            {
+                                queuedReleaseBytes += rem.ReleaseBytes;
+                                stage.ReleaseInFlightBytes(rem.ReleaseBytes);
+                            }
+                        }
+                        Assert.True(canceledTriggered);
+                        Assert.True(queuedChunks >= 1, $"Expected >= 1 queued chunk at cancellation, got {queuedChunks}");
+                        Assert.True(totalPartial > 0, "Expected at least one partial release before cancellation.");
+                        Assert.Equal(0L, stage.InFlightBytes);
+                    }
+                    else
+                    {
+                        await producer;
+                        Assert.Equal(400, totalRows);
+                        Assert.True(stage.Pass1CompactionCountForTests >= 1, "Expected two-pass streaming Runs path.");
+                        Assert.True(chunksWithRelease >= 4, $"Expected >= 4 partial releases across streaming runs, got {chunksWithRelease}");
+                        // 200 narrow rows (~3.2 KB) vs 200 wide rows (~25+ KB): conservative release must keep >65% of initialBuffered in flight after narrow prefix
+                        // (row-proportional would release ~50% here).
+                        Assert.True(
+                            remainingAfterNarrowPrefix > initialBuffered * 65 / 100,
+                            $"Streaming Runs granted premature cap credit after narrow prefix: initial={initialBuffered}, remainingAfter200Narrow={remainingAfterNarrowPrefix}");
+                        Assert.Equal(initialBuffered, totalPartial + totalSentinel);
+                        Assert.Equal(0L, stage.InFlightBytes);
+                    }
+                }
+                finally
+                {
+                    await stage.ClearOnAbortAsync();
+                    await stage.DisposeAsync();
+                }
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task CascadeInternalWorkItemAsync_IncrementalProgressReleaseTimestampForwardingAndFaultRollback()
+        {
+            string runDir = Path.Combine(Path.GetTempPath(), $"beps_casc_inc_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(runDir);
+            try
+            {
+                using var storage = new FileCachePersistentStorage(new FileCacheOptions { DirectoryPath = Path.Combine(runDir, "p") });
+                var mem = new StreamMemoryManager("casc_inc");
+                using var smMeter = new Meter($"sm_casc_inc_{Guid.NewGuid():N}");
+                using var sm = new StateManagerSync<object>(
+                    new StateManagerOptions
+                    {
+                        PersistentStorage = storage,
+                        CachePageCount = 256,
+                        MinCachePageCount = 64,
+                        DefaultBPlusTreePageSizeBytes = 1024,
+                        TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = Path.Combine(runDir, "tmp") }
+                    },
+                    NullLoggerFactory.Instance,
+                    smMeter,
+                    "casc_inc",
+                    mem);
+                await sm.InitializeAsync();
+                var client = sm.GetOrCreateClient("casc_op");
+                var alloc = new OperatorMemoryManager("casc", "op1", smMeter, mem);
+
+                var mainTree = await MultiJoinInputState.CreateWriter(
+                    client,
+                    "casc_main",
+                    new List<int> { 0 },
+                    2,
+                    alloc,
+                    ephemeral: false,
+                    pageSizeBytes: 512);
+                var host = (IBPlusTreeUpperLevelGuardHost)mainTree.Tree;
+                var upper = new BEpsilonUpperLevelLock();
+                host.UpperLevelGuard = upper;
+
+                // Seed mainTree until RoutingDepth >= 3 (1 KB pages reach Depth 3 in ~1,500 rows).
+                string pad = new string('p', 96);
+                long seedKey = 0;
+                while (host.RoutingDepth < 3 && seedKey < 10_000)
+                {
+                    var rows = new List<(long, string, int)>(64);
+                    for (int i = 0; i < 64; i++) rows.Add((seedKey++ * 100L, $"{pad}_{seedKey}", 1));
+                    var batch = CreateIntStringBatch(rows, GlobalMemoryManager.Instance);
+                    try
+                    {
+                        mainTree.Prepare(batch.EventBatchData, batch.Count);
+                        for (int i = 0; i < batch.Count; i++) mainTree.Values[i] = new MultiJoinWeight(1);
+                        await mainTree.Inserter.ApplyBatch(mainTree.Refs, mainTree.Values, batch.Count, mainTree.Sorted, mainTree.Tags, new MultiJoinSecondaryMutator(2), batch.Count * 120);
+                        mainTree.Release(batch.Count);
+                    }
+                    finally { batch.Return(); }
+                }
+                Assert.True(host.RoutingDepth >= 3, $"Expected Depth >= 3, got {host.RoutingDepth}");
+
+                // Part 1: Verify mid-cascade incremental InFlightBytes release AND real-router SourceLastTouchedTicks forwarding.
+                long nowTicks = 5_000L;
+                var stage = new BEpsilonTreeStage(
+                    client,
+                    alloc,
+                    new List<int> { 0 },
+                    2,
+                    "casc_stage",
+                    keepZeroWeightTombstones: false,
+                    alignChunksToKeyOrder: false,
+                    rootFlushBytes: 4 * 1024,
+                    l1FlushBytes: 256 * 1024,
+                    globalMaxBufferedBytes: 64L * 1024 * 1024,
+                    bufferPageTargetBytes: 512,
+                    scheduler: TaskScheduler.Default,
+                    emitChunkRows: 16);
+                stage.SetKeyRouter((IBPlusTreeKeyRouter<ColumnRowReference>)mainTree.Tree);
+                stage.SetUpperLevelCascadeGuard(upper, host);
+                stage.SetMultiLevelBufferingForTests(true);
+
+                var buckets = (BEpsilonSiblingBuckets)typeof(BEpsilonTreeStage)
+                    .GetField("_buckets", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+                    .GetValue(stage)!;
+                buckets.TimestampProviderForTests = () => Volatile.Read(ref nowTicks);
+
+                try
+                {
+                    // Stage rows spanning the seeded keyspace so they land in L2 internal bucket(s) at t=5000.
+                    var stageRows = new List<(long, string, int)>(400);
+                    for (int i = 0; i < 400; i++)
+                    {
+                        long k = (i % (int)Math.Max(1, seedKey)) * 100L + 50;
+                        stageRows.Add((k, $"casc_{i}_" + new string('v', 48), 1));
+                    }
+                    var batch = CreateIntStringBatch(stageRows, GlobalMemoryManager.Instance);
+                    try
+                    {
+                        long bytes = StagedTree.GetCopiedBatchByteSizeForCoordinator(batch.EventBatchData, batch.Count) + batch.Count * (long)sizeof(int);
+                        stage.AddBatch(batch, bytes);
+                    }
+                    finally { batch.Return(); }
+
+                    var plan = stage.DetachLiveBatchesToPlan();
+                    await upper.EnterReadAsync();
+                    try { plan = await stage.RoutePlanAsync(plan, CancellationToken.None); }
+                    finally { upper.ExitRead(); }
+                    Assert.False(plan.DirectLeafFallback);
+                    await stage.SpillAndCommitPlanAsync(plan, isFinalWatermarkFlush: false, alloc, CancellationToken.None);
+
+                    var snapBefore = stage.GetTelemetrySnapshot();
+                    Assert.True(snapBefore.L2Bytes > 0, $"Expected L2 bytes > 0 before cascade, got L1={snapBefore.L1Bytes}, L2={snapBefore.L2Bytes}, L3={snapBefore.L3Bytes}");
+
+                    // Advance clock before cascading so forwarded SourceLastTouchedTicks (5000) is clearly distinct from nowTicks (90000).
+                    Volatile.Write(ref nowTicks, 90_000L);
+
+                    // Steal an internal L2 item and run CascadeInternalWorkItemAsync directly while observing mid-cascade InFlightBytes drops.
+                    var internalItem = buckets.TryTakeNextBucketImmediate();
+                    if (internalItem == null)
+                    {
+                        buckets.MarkDrainingToWatermark();
+                        internalItem = buckets.TryTakeNextBucketImmediate();
+                    }
+                    Assert.NotNull(internalItem);
+                    Assert.True(internalItem!.HeightAboveLeaves >= 2, $"Expected internal item (H>=2), got H={internalItem.HeightAboveLeaves}");
+                    Assert.Equal(5_000L, internalItem.SourceLastTouchedTicks);
+
+                    long initialInFlight = stage.InFlightBytes;
+                    long minObservedInFlightDuringSpill = initialInFlight;
+                    int spillHookCalls = 0;
+                    stage.OnSpillWorkItemForTests = _ =>
+                    {
+                        Interlocked.Increment(ref spillHookCalls);
+                        long cur = stage.InFlightBytes;
+                        if (cur > 0 && cur < minObservedInFlightDuringSpill)
+                        {
+                            minObservedInFlightDuringSpill = cur;
+                        }
+                    };
+
+                    var stores = (MultiJoinTreeWriter[])typeof(BEpsilonTreeStage)
+                        .GetField("_bufferStores", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+                        .GetValue(stage)!;
+                    var ch = BEpsilonTreeStage.CreateContinuousChunkChannel();
+                    var cascadeMethod = typeof(BEpsilonTreeStage).GetMethod(
+                        "CascadeInternalWorkItemAsync",
+                        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+                    await (Task)cascadeMethod.Invoke(stage, new object[] { stores, internalItem, ch.Writer, alloc, CancellationToken.None })!;
+
+                    Assert.True(spillHookCalls >= 2, $"Expected multiple cascade chunk spills, got {spillHookCalls}");
+                    Assert.True(
+                        minObservedInFlightDuringSpill < initialInFlight,
+                        $"Expected InFlightBytes to drop mid-cascade (initial={initialInFlight}, minDuringSpill={minObservedInFlightDuringSpill}).");
+                    Assert.Equal(0L, stage.InFlightBytes);
+
+                    // Verify real-router timestamp forwarding: cascaded L1 buckets must inherit 5_000L (NOT 90_000L and NOT 0).
+                    var bucketDict = (Dictionary<long, BEpsilonBucket>)typeof(BEpsilonSiblingBuckets)
+                        .GetField("_buckets", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+                        .GetValue(buckets)!;
+                    int l1Checked = 0;
+                    foreach (var kv in bucketDict)
+                    {
+                        if (kv.Value.HeightAboveLeaves == 1 && kv.Value.DiskBytes > 0)
+                        {
+                            Assert.Equal(5_000L, kv.Value.LastTouchedTicks);
+                            l1Checked++;
+                        }
+                    }
+                    Assert.True(l1Checked > 0, "Expected at least one cascaded L1 bucket.");
+
+                    // Part 2: Fault mid-cascade after partial release and verify rollback leaves InFlightBytes == 0 and no leaked memory.
+                    stage.OnSpillWorkItemForTests = null;
+                    await stage.ClearOnAbortAsync();
+
+                    var batch2 = CreateIntStringBatch(stageRows, GlobalMemoryManager.Instance);
+                    try
+                    {
+                        long bytes = StagedTree.GetCopiedBatchByteSizeForCoordinator(batch2.EventBatchData, batch2.Count) + batch2.Count * (long)sizeof(int);
+                        stage.AddBatch(batch2, bytes);
+                    }
+                    finally { batch2.Return(); }
+                    var plan2 = stage.DetachLiveBatchesToPlan();
+                    await upper.EnterReadAsync();
+                    try { plan2 = await stage.RoutePlanAsync(plan2, CancellationToken.None); }
+                    finally { upper.ExitRead(); }
+                    await stage.SpillAndCommitPlanAsync(plan2, isFinalWatermarkFlush: false, alloc, CancellationToken.None);
+
+                    buckets.MarkDrainingToWatermark();
+                    var internalItem2 = buckets.TryTakeNextBucketImmediate();
+                    Assert.NotNull(internalItem2);
+                    Assert.True(internalItem2!.HeightAboveLeaves >= 2);
+
+                    long initialInFlight2 = stage.InFlightBytes;
+                    bool sawPartialReleaseBeforeFault = false;
+                    stage.OnSpillWorkItemForTests = _ =>
+                    {
+                        if (stage.InFlightBytes < initialInFlight2)
+                        {
+                            sawPartialReleaseBeforeFault = true;
+                            throw new InvalidOperationException("Simulated cascade spill failure after partial release");
+                        }
+                    };
+
+                    var ch2 = BEpsilonTreeStage.CreateContinuousChunkChannel();
+                    await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                    {
+                        await (Task)cascadeMethod.Invoke(stage, new object[] { stores, internalItem2, ch2.Writer, alloc, CancellationToken.None })!;
+                    });
+                    Assert.True(sawPartialReleaseBeforeFault, "Fault must deterministically trigger after at least one mid-cascade partial release.");
+                    Assert.Equal(0L, stage.InFlightBytes);
+                }
+                finally
+                {
+                    stage.OnSpillWorkItemForTests = null;
+                    await stage.ClearOnAbortAsync();
+                    await stage.DisposeAsync();
+                    await mainTree.Tree.Clear();
+                }
+
+                Assert.Equal(0L, mem.GetAllocatedMemory());
+            }
+            finally
+            {
+                try { Directory.Delete(runDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task SiblingBuckets_ProbeWaitCompletionWakesParkedIdleDrainer()
+        {
+            var buckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: 16_000,
+                globalMaxBufferedBytes: 1_000_000,
+                bufferPageTargetBytes: 256,
+                maxGroupFlushBytes: 48_000,
+                internalFlushBytes: 32_000,
+                trackKeyBounds: true);
+
+            const int bucketCount = 3;
+            var rows = new List<(long, string, int)>(bucketCount);
+            for (int i = 0; i < bucketCount; i++) rows.Add((i * 100L, "v", 1));
+            var batch = CreateIntStringBatch(rows, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, bucketCount * 100);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, bucketCount) };
+                var routed = new List<(int, long, long, int, int)>(bucketCount);
+                var order = new List<long>(bucketCount);
+                for (int i = 0; i < bucketCount; i++)
+                {
+                    long cid = 100 + i;
+                    routed.Add((0, cid, i == 0 ? -1 : cid - 1, i, 1));
+                    order.Add(cid);
+                }
+                var outOrder = new List<long>();
+                buckets.AttachRoutedToL1Buckets(slices, routed, order, parentId: 1, groupSize: 1, outOrder);
+                var spill = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(outOrder, spill, out _);
+                var pages = new List<BEpsilonBufferPageRef>[spill.Count];
+                var bytes = new long[spill.Count];
+                var minKeys = new IDataValue[]?[spill.Count];
+                var maxKeys = new IDataValue[]?[spill.Count];
+                for (int i = 0; i < spill.Count; i++)
+                {
+                    long bid = spill[i].Target.BucketId;
+                    int idx = (int)(bid - 100);
+                    pages[i] = new List<BEpsilonBufferPageRef> { new(bid, 0) };
+                    bytes[i] = 5_000;
+                    minKeys[i] = new IDataValue[] { new Int64Value(idx * 100L) };
+                    maxKeys[i] = new IDataValue[] { new Int64Value(idx * 100L + 50L) };
+                }
+                buckets.CommitSpilledPages(spill, pages, new long[spill.Count], bytes, isFinalWatermarkFlush: false, minKeys, maxKeys);
+
+                // Stage 2 idle-drains one bucket (Step 4a).
+                var first = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(first);
+
+                // Sparse probe on that bucket's min key overlaps only the in-flight item, so it waits.
+                int probeRow = (int)(first!.Pages[0].PageId - 100);
+                var stolen = new List<BEpsilonWorkItem>();
+                var scratch = new DataValueContainer();
+                buckets.TryStealOverlappingBuckets(batch.EventBatchData, new[] { 0 }, new[] { probeRow }, scratch, stolen, out bool fullFlush, out var probeWait);
+                Assert.False(fullFlush);
+                Assert.NotNull(probeWait);
+
+                // Stage 2 asks for more work while the probe waits: Step 4a is suppressed, so it parks.
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                var takeTask = buckets.TakeNextBucketAsync(cts.Token).AsTask();
+                Assert.False(takeTask.IsCompleted);
+
+                // Final release ends the probe wait; SignalInFlightDoneLocked must wake the parked idle drainer without a new commit.
+                buckets.ReleaseInFlightBytes(first.ByteSize, first);
+                await probeWait!.WaitAsync(TimeSpan.FromSeconds(5));
+                var next = await takeTask.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.NotNull(next);
+                buckets.ReleaseInFlightBytes(next!.ByteSize, next);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task PageMerger_DirectSourceByteTracking_HandlesSingleCursorFastPathAndEmptyMemSlice()
+        {
+            var client = _stateManager!.GetOrCreateClient($"pm_srcbytes_{Guid.NewGuid():N}");
+            var store = await MultiJoinInputState.CreateWriter(client, $"pm_srcbytes_store_{Guid.NewGuid():N}", new List<int> { 0 }, 1, _allocator!, ephemeral: true);
+            var rows = new[] { (1L, "a", 1), (2L, "b", 1), (3L, "c", 1), (4L, "d", 1) };
+            var batch = CreateIntStringBatch(rows, _allocator!);
+            try
+            {
+                // 1. Single-page direct merger hitting the single-active-cursor fast path must credit ConsumedSourceBytes == TotalSourceBytes on exhaustion (F39/F42).
+                long pageId1 = StoreInt64Page(store, (1, 1), (2, 1), (3, 1), (4, 1));
+                var page1 = await store.Staging.ReadAndFreeBufferPageDirectAsync(pageId1);
+                var pageRefs = new List<BEpsilonBufferPageRef> { new(pageId1, 0, byteSize: 1_000, rowCount: 4) };
+                using (var merger = new BEpsilonPageMerger(
+                    new List<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>> { page1 },
+                    null,
+                    columnCount: 1,
+                    keyCol0: 0,
+                    remainingCols: Array.Empty<int>(),
+                    keepZeroWeightTombstones: false,
+                    allocator: _allocator!,
+                    sourcePageRefs: pageRefs))
+                {
+                    Assert.Equal(1_000L, merger.TotalSourceBytes);
+                    Assert.Equal(0L, merger.ConsumedSourceBytes);
+
+                    var c1 = merger.ReadNextChunk(2, alignChunksToKeyOrder: false, null);
+                    Assert.NotNull(c1.Chunk);
+                    c1.Chunk!.Return();
+                    Assert.Equal(0L, merger.ConsumedSourceBytes);
+
+                    var c2 = merger.ReadNextChunk(2, alignChunksToKeyOrder: false, null);
+                    Assert.NotNull(c2.Chunk);
+                    c2.Chunk!.Return();
+                    Assert.Equal(1_000L, merger.ConsumedSourceBytes);
+                }
+
+                // 2. Direct merger with 1 non-empty page + 1 empty BEpsilonMemSlice + sourcePageRefs must NOT double-count page 0 (F37/F43).
+                long pageId2 = StoreInt64Page(store, (1, 1), (2, 1), (3, 1), (4, 1));
+                var page2 = await store.Staging.ReadAndFreeBufferPageDirectAsync(pageId2);
+                var batch1Col = CreateIntStringBatch(rows, _allocator!);
+                try
+                {
+                    using var inc = WrapIncoming(batch1Col, 100);
+                    var emptySlices = new List<BEpsilonMemSlice> { new(inc, 0, 0) };
+                    using (var merger2 = new BEpsilonPageMerger(
+                        new List<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>> { page2 },
+                        emptySlices,
+                        columnCount: 1,
+                        keyCol0: 0,
+                        remainingCols: Array.Empty<int>(),
+                        keepZeroWeightTombstones: false,
+                        allocator: _allocator!,
+                        sourcePageRefs: pageRefs))
+                    {
+                        Assert.Equal(1_000L, merger2.TotalSourceBytes);
+                        Assert.Equal(0L, merger2.ConsumedSourceBytes);
+
+                        var c = merger2.ReadNextChunk(10, alignChunksToKeyOrder: false, null);
+                        Assert.NotNull(c.Chunk);
+                        c.Chunk!.Return();
+                        Assert.Equal(1_000L, merger2.ConsumedSourceBytes);
+                    }
+                }
+                finally
+                {
+                    batch1Col.Return();
+                }
+            }
+            finally
+            {
+                batch.Return();
+                await store.Tree.Clear();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void SiblingBuckets_FullStealResetsLastTouchedTicks_NonCascadeSmallSpill()
+        {
+            long fakeNow = 1_000;
+            var buckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: 4_000,
+                globalMaxBufferedBytes: 500_000,
+                bufferPageTargetBytes: 128,
+                internalFlushBytes: 16_000)
+            {
+                TimestampProviderForTests = () => fakeNow
+            };
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1), (3L, "c", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, 100);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 1) };
+                var touched = new List<BEpsilonBucket>();
+                var touchedSet = new HashSet<long>();
+                buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 201, -1, 0, 1) }, parentId: 1, childHeight: 2, touched, touchedSet);
+                var spill1 = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(new List<long>(), spill1, out _);
+                buckets.CommitSpilledPages(spill1, new[] { new List<BEpsilonBufferPageRef> { new(1, 0, 18_000, 1) } }, new long[] { 0 }, new long[] { 18_000 }, isFinalWatermarkFlush: false);
+
+                // Attach a pending spill to 201 so 201 remains in _buckets across a full steal.
+                buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 201, -1, 0, 1) }, parentId: 1, childHeight: 2, touched, touchedSet);
+                var spillPending = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(new List<long>(), spillPending, out _);
+
+                var stolen1 = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(stolen1);
+                buckets.ReleaseInFlightBytes(stolen1!.ByteSize, stolen1);
+
+                // Bucket 202 commits at t=2000 (older than 201's subsequent non-cascade refill at t=50000).
+                fakeNow = 2_000;
+                buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 202, -1, 0, 1) }, parentId: 1, childHeight: 2, touched, touchedSet);
+                var spill2 = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(new List<long>(), spill2, out _);
+                buckets.CommitSpilledPages(spill2, new[] { new List<BEpsilonBufferPageRef> { new(2, 0, 5_000, 1) } }, new long[] { 0 }, new long[] { 5_000 }, isFinalWatermarkFlush: false);
+
+                // Refill 201 via a NON-CASCADE small spill (< internalFlush/16 = 1000 B) at t=50000 (then bring above minReadyInternal).
+                // Without F9 reset, LastTouchedTicks stays stuck at stale 1000 (since 200 B < 1000 B doesn't refresh touch)!
+                fakeNow = 50_000;
+                buckets.CommitSpilledPages(spillPending, new[] { new List<BEpsilonBufferPageRef> { new(3, 0, 200, 1) } }, new long[] { 0 }, new long[] { 200 }, isFinalWatermarkFlush: false);
+                // Top up 201 via small non-cascade spills at t=50000 to reach >= minReadyInternal (4000) without triggering touch refresh (each < 1000 B).
+                for (int k = 0; k < 5; k++)
+                {
+                    buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 201, -1, 0, 1) }, parentId: 1, childHeight: 2, touched, touchedSet);
+                    var sp = new List<BEpsilonSpillWorkItem>();
+                    buckets.RefreshOrderAndDetachSpillWork(new List<long>(), sp, out _);
+                    buckets.CommitSpilledPages(sp, new[] { new List<BEpsilonBufferPageRef> { new(10 + k, 0, 900, 1) } }, new long[] { 0 }, new long[] { 900 }, isFinalWatermarkFlush: false);
+                }
+
+                // Bucket 202 (t=2000) must drain before 201 (t=50000).
+                var next = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(next);
+                Assert.Equal(2, next!.Pages[0].PageId);
+                buckets.ReleaseInFlightBytes(next.ByteSize, next);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void SiblingBuckets_CascadeCommitAdvancesExistingBucketTimestampAndHonorsStep1b3bPin()
+        {
+            long fakeNow = 1_000;
+            var buckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: 4_000,
+                globalMaxBufferedBytes: 500_000,
+                bufferPageTargetBytes: 1_000,
+                internalFlushBytes: 8_000)
+            {
+                TimestampProviderForTests = () => fakeNow
+            };
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, 100);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 1) };
+                var touched = new List<BEpsilonBucket>();
+                var touchedSet = new HashSet<long>();
+
+                // Part 1: Cascade into an existing bucket (t=1000) with newer sourceLastTouchedTicks=5000 must advance LastTouchedTicks to 5000 (F30).
+                var target301 = new BEpsilonBucket { BucketId = 301, ParentId = 1, HeightAboveLeaves = 2, FlushThresholdBytes = 8_000 };
+                var w1 = new BEpsilonSpillWorkItem(target301, new List<BEpsilonMemSlice>(), memBytes: 0, memRows: 1, fromCascade: true, sourceLastTouchedTicks: 1_000);
+                buckets.CommitSpilledPages(new List<BEpsilonSpillWorkItem> { w1 }, new[] { new List<BEpsilonBufferPageRef> { new(1, 0, 2_000, 1) } }, new long[] { 0 }, new long[] { 2_000 }, isFinalWatermarkFlush: false);
+
+                fakeNow = 9_000;
+                var w2 = new BEpsilonSpillWorkItem(target301, new List<BEpsilonMemSlice>(), memBytes: 0, memRows: 1, fromCascade: true, sourceLastTouchedTicks: 5_000);
+                buckets.CommitSpilledPages(new List<BEpsilonSpillWorkItem> { w2 }, new[] { new List<BEpsilonBufferPageRef> { new(2, 0, 2_000, 1) } }, new long[] { 0 }, new long[] { 2_000 }, isFinalWatermarkFlush: false);
+                Assert.Equal(5_000L, target301.LastTouchedTicks);
+
+                // Part 2: Step 3b/1b pin override: partially steal bucket A (401), then make bucket B (402) heavier;
+                // next Step 3b steal must still finish pinned bucket A before switching to heavier B (F30).
+                buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 401, -1, 0, 1) }, parentId: 1, childHeight: 2, touched, touchedSet);
+                var spA = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(new List<long>(), spA, out _);
+                // 36 KB in A: first partial steal takes 16 KB (2x internalFlush), leaving 20 KB (>= 2x internalFlush=16 KB) pinned in A!
+                var pagesA = Enumerable.Range(100, 36).Select(id => new BEpsilonBufferPageRef(id, 0, 1_000, 1)).ToList();
+                buckets.CommitSpilledPages(spA, new[] { pagesA }, new long[] { 0 }, new long[] { 36_000 }, isFinalWatermarkFlush: false);
+
+                var firstSlice = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(firstSlice);
+                Assert.InRange(firstSlice!.Pages[0].PageId, 100, 135);
+                buckets.ReleaseInFlightBytes(firstSlice.ByteSize, firstSlice);
+
+                // Add bucket B (402) heavier than A's remainder (20 KB remaining in A vs 24 KB in B).
+                buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 402, -1, 0, 1) }, parentId: 1, childHeight: 2, touched, touchedSet);
+                var spB = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(new List<long>(), spB, out _);
+                var pagesB = Enumerable.Range(200, 24).Select(id => new BEpsilonBufferPageRef(id, 0, 1_000, 1)).ToList();
+                buckets.CommitSpilledPages(spB, new[] { pagesB }, new long[] { 0 }, new long[] { 24_000 }, isFinalWatermarkFlush: false);
+
+                // Step 3b must prefer pinned bucket A (pages 100..135) over heavier unpinned bucket B (pages 200..223).
+                var secondSlice = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(secondSlice);
+                Assert.InRange(secondSlice!.Pages[0].PageId, 100, 135);
+                buckets.ReleaseInFlightBytes(secondSlice.ByteSize, secondSlice);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
         }
 
         private sealed class FailOnLargeReallocAllocator : IMemoryAllocator
