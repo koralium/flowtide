@@ -52,5 +52,10 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
 
         public Meter Meter { get; }
         public IMemoryAllocationStats MemoryAllocationStats { get; }
+
+        /// <summary>
+        /// Stream-level callback invoked when an idle deep clean completes, including when the cache is empty.
+        /// </summary>
+        public Action? IdleDeepClean { get; set; }
     }
 }

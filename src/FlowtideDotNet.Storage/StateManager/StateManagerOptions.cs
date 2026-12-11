@@ -12,6 +12,7 @@
 
 using FlowtideDotNet.Storage.FileCache;
 using FlowtideDotNet.Storage.Persistence;
+using FlowtideDotNet.Storage.Spill;
 
 namespace FlowtideDotNet.Storage.StateManager
 {
@@ -57,11 +58,15 @@ namespace FlowtideDotNet.Storage.StateManager
         public StateSerializeOptions SerializeOptions { get; set; } = new StateSerializeOptions();
 
         /// <summary>
-        /// Uses temporary cache as a read cache.
-        /// This can help increase performance and lower I/O against persistence storage.
-        /// Useful if persistent storage is not on disk and instead in a remote location.
+        /// Configuration for the per-stream temporary spill store and shared codec workspace pool.
         /// </summary>
-        public bool UseReadCache { get; set; } = false;
+        public SpillStoreOptions SpillStoreOptions { get; set; } = new SpillStoreOptions();
+
+        /// <summary>
+        /// Invoked at most once per failure epoch when storage enters a terminal failure state
+        /// (for example, an impossible spill victim or terminal background flush failure).
+        /// </summary>
+        public Func<Exception, Task>? OnStorageFailure { get; set; }
 
         /// <summary>
         /// Writes committed pages on a background task while the operator keeps running.

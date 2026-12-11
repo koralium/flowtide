@@ -10,9 +10,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-using FlowtideDotNet.Storage.FileCache;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Persistence;
+using FlowtideDotNet.Storage.Spill;
 using System.Diagnostics.Metrics;
 
 namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
@@ -34,14 +34,13 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             StateClientMetadata<TMetadata> metadata,
             IPersistentStorageSession session,
             StateClientOptions<V> options,
-            IFileCacheFactory fileCacheFactory,
+            ISpillTree spillTree,
             Meter meter,
-            bool useReadCache,
             bool backgroundCommit,
             int bplusTreePageSize,
             int bplusTreePageSizeBytes,
             IMemoryAllocator memoryAllocator)
-            : base(stateManager, name, metadataId, metadata, session, options, fileCacheFactory, meter, useReadCache, backgroundCommit, bplusTreePageSize, bplusTreePageSizeBytes, memoryAllocator)
+            : base(stateManager, name, metadataId, metadata, session, options, spillTree, meter, backgroundCommit, bplusTreePageSize, bplusTreePageSizeBytes, memoryAllocator)
         {
         }
 

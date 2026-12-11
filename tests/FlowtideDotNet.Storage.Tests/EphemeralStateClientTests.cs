@@ -176,12 +176,10 @@ namespace FlowtideDotNet.Storage.Tests
             }
         }
 
-        [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task EvictionSpillsEveryLiveEphemeralPage(bool useReadCache)
+        [Fact]
+        public async Task EvictionSpillsEveryLiveEphemeralPage()
         {
-            using var harness = await EphemeralHarness.Create($"c5_{useReadCache}", cachePageCount: 0, useReadCache: useReadCache);
+            using var harness = await EphemeralHarness.Create("c5", cachePageCount: 0);
             var client = await CreateClient(harness, "client", ephemeral: true);
             var sync = Sync(client);
             var keys = AddPages(client, 200);
@@ -341,12 +339,10 @@ namespace FlowtideDotNet.Storage.Tests
             Assert.Equal(hits + 1, sync.LookupTableHitsForTests);
         }
 
-        [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task VictimCapturedBeforeAnEphemeralDeleteWritesNothing(bool useReadCache)
+        [Fact]
+        public async Task VictimCapturedBeforeAnEphemeralDeleteWritesNothing()
         {
-            using var harness = await EphemeralHarness.Create($"c10_{useReadCache}", useReadCache: useReadCache);
+            using var harness = await EphemeralHarness.Create("c10");
             var client = await CreateClient(harness, "client", ephemeral: true);
             var sync = Sync(client);
             var key = AddPages(client, 1)[0];

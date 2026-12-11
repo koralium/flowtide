@@ -19,13 +19,6 @@ namespace FlowtideDotNet.DependencyInjection
     public interface IFlowtideStorageBuilder
     {
         /// <summary>
-        /// If read cache is enabled, persistent storage will be stored temporarily on disk.
-        /// This helps to reduce the amount of requests to the persistent storage.
-        /// Default: false
-        /// </summary>
-        bool UseReadCache { get; set; }
-
-        /// <summary>
         /// The max amount of memory (in bytes) the process should use, default: 80% of the total memory
         /// </summary>
         long? MaxProcessMemory { get; set; }

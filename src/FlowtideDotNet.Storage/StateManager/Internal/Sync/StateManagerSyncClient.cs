@@ -102,7 +102,12 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             CompressedStateSerializer<V>? compressedSerializer = null;
             if (stateManager.SerializeOptions.CompressionType == CompressionType.Zstd && stateManager.SerializeOptions.CompressionMethod == CompressionMethod.Page)
             {
-                compressedSerializer = new CompressedStateSerializer<V>(serializer, stateManager.SerializeOptions.CompressionLevel.HasValue ? stateManager.SerializeOptions.CompressionLevel.Value : 3, memoryAllocator);
+                compressedSerializer = new CompressedStateSerializer<V>(
+                    serializer,
+                    stateManager.SerializeOptions.CompressionLevel.HasValue ? stateManager.SerializeOptions.CompressionLevel.Value : 3,
+                    memoryAllocator,
+                    stateManager.CodecWorkspacePool,
+                    stateManager.SpillStoreOptions.MaxRecordBytes);
                 serializer = compressedSerializer;
             }
 
@@ -148,8 +153,9 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             {
                 int level = stateManager.SerializeOptions.CompressionLevel.HasValue ? stateManager.SerializeOptions.CompressionLevel.Value : 3;
                 var factory = options.SerializerFactory;
-                // Each reader gets its own compression context
-                pageOptions = new ImmutablePageClientOptions<V>(() => new CompressedStateSerializer<V>(factory(), level, memoryAllocator))
+                var codecPool = stateManager.CodecWorkspacePool;
+                var maxRecordBytes = stateManager.SpillStoreOptions.MaxRecordBytes;
+                pageOptions = new ImmutablePageClientOptions<V>(() => new CompressedStateSerializer<V>(factory(), level, memoryAllocator, codecPool, maxRecordBytes))
                 {
                     WriteQueueCapacity = options.WriteQueueCapacity,
                     WindowSize = options.WindowSize

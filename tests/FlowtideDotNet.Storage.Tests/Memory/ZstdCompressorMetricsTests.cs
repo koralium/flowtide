@@ -12,6 +12,7 @@
 
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.StateManager.Internal;
+using System.Reflection;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -86,6 +87,23 @@ namespace FlowtideDotNet.Storage.Tests.Memory
                 compressor.Wrap(src, dest);
                 Assert.Equal(afterFirst, stream.GetAllocatedMemory());
             }
+        }
+
+        [Fact]
+        public void ResetContextsClearsFreedNativeHandlesBeforeReinitialization()
+        {
+            using var compressor = new FlowtideZstdCompressor(GlobalMemoryManager.Instance, 3);
+            compressor.Wrap(new byte[4096], new byte[8192]);
+
+            var decoderField = typeof(FlowtideZstdCompressor).GetField("_dctx", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var encoderField = typeof(FlowtideZstdCompressor).GetField("_cctx", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            Assert.NotEqual(nint.Zero, (nint)Pointer.Unbox(decoderField.GetValue(compressor)!));
+            Assert.NotEqual(nint.Zero, (nint)Pointer.Unbox(encoderField.GetValue(compressor)!));
+
+            compressor.ResetContexts();
+
+            Assert.Equal(nint.Zero, (nint)Pointer.Unbox(decoderField.GetValue(compressor)!));
+            Assert.Equal(nint.Zero, (nint)Pointer.Unbox(encoderField.GetValue(compressor)!));
         }
 
         [Fact]

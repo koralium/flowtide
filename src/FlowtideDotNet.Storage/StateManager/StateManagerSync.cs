@@ -15,6 +15,7 @@ using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Persistence;
 using FlowtideDotNet.Storage.Persistence.CacheStorage;
 using FlowtideDotNet.Storage.Persistence.Reservoir.Internal;
+using FlowtideDotNet.Storage.Spill;
 using FlowtideDotNet.Storage.StateManager.Internal;
 using FlowtideDotNet.Storage.StateManager.Internal.ObjectState;
 using FlowtideDotNet.Storage.StateManager.Internal.Sync;
@@ -29,7 +30,13 @@ namespace FlowtideDotNet.Storage.StateManager
 {
     public class StateManagerSync<TMetadata> : StateManagerSync
     {
-        public StateManagerSync(StateManagerOptions options, ILoggerFactory loggerFactory, Meter meter, string streamName, IStreamMemoryManager streamMemoryManager) : base(new StateManagerMetadataSerializer<TMetadata>(), options, loggerFactory, meter, streamName, streamMemoryManager)
+        public StateManagerSync(StateManagerOptions options, ILoggerFactory loggerFactory, Meter meter, string streamName, IStreamMemoryManager streamMemoryManager)
+            : this(options, loggerFactory, meter, streamName, streamMemoryManager, engineStorageFailureHandler: null)
+        {
+        }
+
+        public StateManagerSync(StateManagerOptions options, ILoggerFactory loggerFactory, Meter meter, string streamName, IStreamMemoryManager streamMemoryManager, Func<Exception, Task>? engineStorageFailureHandler)
+            : base(new StateManagerMetadataSerializer<TMetadata>(), options, loggerFactory, meter, streamName, streamMemoryManager, engineStorageFailureHandler)
         {
         }
 
@@ -80,11 +87,17 @@ namespace FlowtideDotNet.Storage.StateManager
         private readonly string m_meterName;
         private readonly string streamName;
         private readonly IStreamMemoryManager _streamMemoryManager;
+        private readonly Func<Exception, Task>? m_engineStorageFailure;
+        private readonly Func<Exception, Task>? m_userStorageFailure;
         private readonly object m_lock = new object();
+        private readonly object m_failureLock = new object();
         internal StateManagerMetadata? m_metadata;
         //private Functions m_functions;
         private FileCacheOptions? m_fileCacheOptions;
         private IFileCacheFactory? m_fileCacheFactory;
+        private CodecWorkspacePool? m_codecWorkspacePool;
+        private Exception? m_storageFailure;
+        private int m_evictionAdmissionClosed;
         private bool disposedValue;
         private bool m_ownsPersistentStorage;
 
@@ -175,6 +188,103 @@ namespace FlowtideDotNet.Storage.StateManager
 
         internal StateSerializeOptions SerializeOptions => options?.SerializeOptions ?? throw new InvalidOperationException("Manager must be initialized before getting serialize options");
 
+        internal SpillStoreOptions SpillStoreOptions => options.SpillStoreOptions ??= new SpillStoreOptions();
+
+        internal CodecWorkspacePool CodecWorkspacePool => m_codecWorkspacePool ?? throw new InvalidOperationException("Manager must be initialized before getting codec workspace pool");
+
+        internal bool IsEvictionAdmissionClosed => Volatile.Read(ref m_evictionAdmissionClosed) != 0;
+
+        internal Exception? StorageFailure => Volatile.Read(ref m_storageFailure);
+
+        /// <summary>
+        /// Closes eviction admission, marks all registered clients faulted, and fires storage failure callbacks once per epoch.
+        /// </summary>
+        internal void FailStorage(Exception error)
+        {
+            lock (m_failureLock)
+            {
+                Volatile.Write(ref m_evictionAdmissionClosed, 1);
+                if (Interlocked.CompareExchange(ref m_storageFailure, error, null) != null)
+                {
+                    return;
+                }
+            }
+
+            List<StateClient> stateClients;
+            lock (m_lock)
+            {
+                stateClients = _stateClients.Values.ToList();
+            }
+            foreach (var stateClient in stateClients)
+            {
+                stateClient.MarkCommitFault(error);
+            }
+
+            logger.LogError(error, "Terminal storage failure on stream {stream}; eviction admission closed pending recovery.", streamName);
+
+            var engineCallback = m_engineStorageFailure;
+            var userCallback = m_userStorageFailure;
+            if (engineCallback != null || userCallback != null)
+            {
+                _ = Task.Factory.StartNew(static state =>
+                {
+                    var (engineCb, userCb, err, log, stream) = ((Func<Exception, Task>?, Func<Exception, Task>?, Exception, ILogger, string))state!;
+                    return InvokeStorageFailureCallbacksAsync(engineCb, userCb, err, log, stream);
+                }, (engineCallback, userCallback, error, logger, streamName), CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default).Unwrap();
+            }
+        }
+
+        private static async Task InvokeStorageFailureCallbacksAsync(
+            Func<Exception, Task>? engineCallback,
+            Func<Exception, Task>? userCallback,
+            Exception error,
+            ILogger log,
+            string stream)
+        {
+            if (engineCallback != null)
+            {
+                try
+                {
+                    await engineCallback(error).ConfigureAwait(false);
+                }
+                catch (Exception e)
+                {
+                    try
+                    {
+                        log.LogError(e, "Engine storage failure callback faulted for stream {stream}.", stream);
+                    }
+                    catch
+                    {
+                        // Avoid unobserved exceptions from a failing logger.
+                    }
+                }
+            }
+
+            if (userCallback != null && !ReferenceEquals(userCallback, engineCallback))
+            {
+                try
+                {
+                    await userCallback(error).ConfigureAwait(false);
+                }
+                catch (Exception e)
+                {
+                    try
+                    {
+                        log.LogError(e, "User storage failure callback faulted for stream {stream}.", stream);
+                    }
+                    catch
+                    {
+                        // Avoid unobserved exceptions from a failing logger.
+                    }
+                }
+            }
+        }
+
+        private void OnIdleDeepClean()
+        {
+            m_codecWorkspacePool?.TrimIdle();
+        }
+
         public ulong PageCommits => m_metadata != null ? Volatile.Read(ref m_metadata.PageCommits) : throw new InvalidOperationException("Manager must be initialized before getting page commits");
 
         public ulong PageCommitsAtLastCompaction => m_metadata != null ? m_metadata.PageCommitsAtLastCompaction : throw new InvalidOperationException("Manager must be initialized before getting page commits");
@@ -259,7 +369,8 @@ namespace FlowtideDotNet.Storage.StateManager
             ILoggerFactory loggerFactory, 
             Meter meter, 
             string streamName,
-            IStreamMemoryManager streamMemoryManager)
+            IStreamMemoryManager streamMemoryManager,
+            Func<Exception, Task>? engineStorageFailureHandler = null)
         {
             this.m_metadataSerializer = metadataSerializer;
             this.options = options;
@@ -269,6 +380,9 @@ namespace FlowtideDotNet.Storage.StateManager
             this.m_meterName = meter.Name;
             this.streamName = streamName;
             this._streamMemoryManager = streamMemoryManager;
+            // Copy delegates at construction so shared options cannot redirect failures or get mutated.
+            this.m_engineStorageFailure = engineStorageFailureHandler;
+            this.m_userStorageFailure = options.OnStorageFailure;
         }
 
         private void Setup()
@@ -289,8 +403,23 @@ namespace FlowtideDotNet.Storage.StateManager
                     MaxMemoryUsageInBytes = options.MaxProcessMemory,
                     MinSize = options.MinCachePageCount,
                     DrainSmallQueueEarly = options.DrainSmallQueueEarly,
-                    AdaptiveSmallQueueSize = options.AdaptiveSmallQueueSize
+                    AdaptiveSmallQueueSize = options.AdaptiveSmallQueueSize,
+                    IdleDeepClean = OnIdleDeepClean
                 });
+            }
+
+            if (m_codecWorkspacePool == null)
+            {
+                var spillOptions = SpillStoreOptions;
+                long effectiveCodecBudget = spillOptions.ResolveEffectiveCodecPoolBytes(options.MaxProcessMemory);
+                var codecAllocator = _streamMemoryManager.CreateOperatorMemoryManager("spill_codec_pool");
+                m_codecWorkspacePool = new CodecWorkspacePool(
+                    codecAllocator,
+                    effectiveCodecBudget,
+                    spillOptions.MaxRecordBytes,
+                    spillOptions.MaxOneOffWorkspaces,
+                    meter,
+                    streamName);
             }
 
             if (m_persistentStorage != null)
@@ -348,16 +477,22 @@ namespace FlowtideDotNet.Storage.StateManager
             return TableForClients.Add(key, value, evictHandler, out entry);
         }
 
+        internal bool AddOrUpdate<V>(in long key, in V value, in ICacheEvictHandler evictHandler, out S3FifoCacheEntry entry, out bool hadSpillCopy, out bool insertedNew)
+            where V : ICacheObject
+        {
+            return TableForClients.Add(key, value, evictHandler, out entry, out hadSpillCopy, out insertedNew);
+        }
+
         internal bool AddIfAbsent<V>(in long key, in V value, in ICacheEvictHandler evictHandler, out S3FifoCacheEntry entry)
             where V : ICacheObject
         {
             return TableForClients.AddIfAbsent(key, value, evictHandler, out entry);
         }
 
-        internal bool TryAddIfAbsentNoSpin<V>(in long key, in V value, in ICacheEvictHandler evictHandler)
+        internal bool TryAddIfAbsentNoSpin<V>(in long key, in V value, in ICacheEvictHandler evictHandler, bool hasSpillCopy = false)
             where V : ICacheObject
         {
-            return TableForClients.TryAddIfAbsentNoSpin(key, value, evictHandler);
+            return TableForClients.TryAddIfAbsentNoSpin(key, value, evictHandler, hasSpillCopy);
         }
 
         internal Task WaitForNotFullAsync()
@@ -434,6 +569,12 @@ namespace FlowtideDotNet.Storage.StateManager
                 throw new ObjectDisposedException(nameof(StateManagerSync));
             }
 
+            var initialStorageFailure = Volatile.Read(ref m_storageFailure);
+            if (initialStorageFailure != null)
+            {
+                throw new Exception("Storage entered a terminal failure state.", initialStorageFailure);
+            }
+
             List<StateClient> stateClients;
             lock (m_lock)
             {
@@ -454,6 +595,11 @@ namespace FlowtideDotNet.Storage.StateManager
                     // Faulted commit on state client aborts checkpoint.
                     throw new Exception("Commit failed on state client.", stateClient.CommitFault);
                 }
+            }
+            var postStorageFailure = Volatile.Read(ref m_storageFailure);
+            if (postStorageFailure != null)
+            {
+                throw new Exception("Storage entered a terminal failure state.", postStorageFailure);
             }
             if (disposedValue)
             {
@@ -522,7 +668,7 @@ namespace FlowtideDotNet.Storage.StateManager
                     var stateClient = new ObjectStateClient<T>(location, metadata, persistentSession);
                     lock (m_lock)
                     {
-                        _stateClients.Add(client, stateClient);
+                        RegisterStateClient_Locked(client, stateClient);
                     }
                     return ValueTask.FromResult<IObjectState<T>>(stateClient);
                 }
@@ -534,7 +680,7 @@ namespace FlowtideDotNet.Storage.StateManager
                     var stateClient = new ObjectStateClient<T>(location, clientMetadata, persistentSession);
                     lock (m_lock)
                     {
-                        _stateClients.Add(client, stateClient);
+                        RegisterStateClient_Locked(client, stateClient);
                     }
                     return ValueTask.FromResult<IObjectState<T>>(stateClient);
                 }
@@ -555,7 +701,7 @@ namespace FlowtideDotNet.Storage.StateManager
                 {
                     var session = m_persistentStorage.CreateSession();
                     var stateClient = new ObjectStateClient<T>(clientMetadataPageId, clientMetadata, session);
-                    _stateClients.Add(client, stateClient);
+                    RegisterStateClient_Locked(client, stateClient);
                     return ValueTask.FromResult<IObjectState<T>>(stateClient);
                 }
             }
@@ -618,7 +764,7 @@ namespace FlowtideDotNet.Storage.StateManager
 
                     lock (m_lock)
                     {
-                        _stateClients.Add(client, stateClient);
+                        RegisterStateClient_Locked(client, stateClient);
                     }
                     return ValueTask.FromResult<IStateClient<TValue, TMetadata>>(stateClient);
                 }
@@ -630,7 +776,7 @@ namespace FlowtideDotNet.Storage.StateManager
                     var stateClient = NewSyncStateClient(ephemeral, client, location, clientMetadata, persistentSession, options, memoryAllocator);
                     lock (m_lock)
                     {
-                        _stateClients.Add(client, stateClient);
+                        RegisterStateClient_Locked(client, stateClient);
                     }
                     return ValueTask.FromResult<IStateClient<TValue, TMetadata>>(stateClient);
                 }
@@ -647,7 +793,7 @@ namespace FlowtideDotNet.Storage.StateManager
                 {
                     var session = m_persistentStorage.CreateSession();
                     var stateClient = NewSyncStateClient(ephemeral, client, clientMetadataPageId, clientMetadata, session, options, memoryAllocator);
-                    _stateClients.Add(client, stateClient);
+                    RegisterStateClient_Locked(client, stateClient);
                     return ValueTask.FromResult<IStateClient<TValue, TMetadata>>(stateClient);
                 }
             }
@@ -713,7 +859,7 @@ namespace FlowtideDotNet.Storage.StateManager
                 try
                 {
                     var pageClient = new ImmutablePageClient<TValue>(TableForClients, client, metadataId, session, reservoir.ReadConcurrentAsync, reservoir.IsStored, options, meter);
-                    _stateClients.Add(client, pageClient);
+                    RegisterStateClient_Locked(client, pageClient);
                     created = true;
                     return pageClient;
                 }
@@ -745,16 +891,39 @@ namespace FlowtideDotNet.Storage.StateManager
             return new InvalidOperationException($"State '{client}' is already open with the other lifecycle, ephemeral and persisted state cannot share a name.");
         }
 
+        private void RegisterStateClient_Locked(string clientName, StateClient stateClient)
+        {
+            Debug.Assert(Monitor.IsEntered(m_lock));
+            _stateClients.Add(clientName, stateClient);
+            // Clients registered during an active terminal failure epoch inherit the fault until recovery completes.
+            var failure = Volatile.Read(ref m_storageFailure);
+            if (failure != null)
+            {
+                stateClient.MarkCommitFault(failure);
+            }
+        }
+
+        private ISpillTree CreateSpillTree(string client, IMemoryAllocator memoryAllocator, bool useOverlappedFileCacheReads)
+        {
+            Debug.Assert(m_fileCacheFactory != null);
+            if (useOverlappedFileCacheReads && m_fileCacheFactory is DefaultFileCacheFactory defaultFactory)
+            {
+                var overlapped = defaultFactory.CreateForOverlappedReads(client, memoryAllocator);
+                return new FileCacheSpillTree(overlapped, overlapped);
+            }
+            return new FileCacheSpillTree(m_fileCacheFactory.Create(client, memoryAllocator));
+        }
+
         private SyncStateClient<TValue, TMetadata> NewSyncStateClient<TValue, TMetadata>(bool ephemeral, string client, long metadataId, StateClientMetadata<TMetadata> metadata, IPersistentStorageSession session, StateClientOptions<TValue> options, IMemoryAllocator memoryAllocator)
             where TValue : ICacheObject
             where TMetadata : class, IStorageMetadata
         {
-            Debug.Assert(m_fileCacheFactory != null);
+            var spillTree = CreateSpillTree(client, memoryAllocator, options.UseOverlappedFileCacheReads);
             if (ephemeral)
             {
-                return new EphemeralSyncStateClient<TValue, TMetadata>(this, client, metadataId, metadata, session, options, m_fileCacheFactory, meter, this.options.UseReadCache, this.options.BackgroundCommit, this.options.DefaultBPlusTreePageSize, this.options.DefaultBPlusTreePageSizeBytes, memoryAllocator);
+                return new EphemeralSyncStateClient<TValue, TMetadata>(this, client, metadataId, metadata, session, options, spillTree, meter, this.options.BackgroundCommit, this.options.DefaultBPlusTreePageSize, this.options.DefaultBPlusTreePageSizeBytes, memoryAllocator);
             }
-            return new SyncStateClient<TValue, TMetadata>(this, client, metadataId, metadata, session, options, m_fileCacheFactory, meter, this.options.UseReadCache, this.options.BackgroundCommit, this.options.DefaultBPlusTreePageSize, this.options.DefaultBPlusTreePageSizeBytes, memoryAllocator);
+            return new SyncStateClient<TValue, TMetadata>(this, client, metadataId, metadata, session, options, spillTree, meter, this.options.BackgroundCommit, this.options.DefaultBPlusTreePageSize, this.options.DefaultBPlusTreePageSizeBytes, memoryAllocator);
         }
 
         public IStateManagerClient GetOrCreateClient(string name, TagList tagList = default)
@@ -799,6 +968,7 @@ namespace FlowtideDotNet.Storage.StateManager
                 m_pendingDisposals = null;
             }
 
+            var priorStorageFailure = Volatile.Read(ref m_storageFailure);
             // Pause eviction for the whole reset. An in-flight eviction could otherwise write a
             // stale page after the reset and route later reads to it.
             // The instance is captured, the finally must resume the table it paused.
@@ -915,7 +1085,7 @@ namespace FlowtideDotNet.Storage.StateManager
                     }
                 }
 
-                // Reset cached values in the state clients
+                // Reset cached values in the state clients before clearing any commit faults.
                 foreach (var stateClient in stateClients)
                 {
                     var metadataMissing = newMetadata || !m_persistentStorage.TryGetValue(stateClient.MetadataId, out _);
@@ -924,8 +1094,38 @@ namespace FlowtideDotNet.Storage.StateManager
                     {
                         stateClient.ForgetCheckpointedMetadata();
                     }
-                    // Rolled back, the aborted epoch's failed commit no longer applies.
-                    stateClient.ClearCommitFault();
+                }
+                // Clear faults and reopen admission only after all resets succeed and no newer failure arrived.
+                bool clearedEpoch = false;
+                lock (m_failureLock)
+                {
+                    if (Interlocked.CompareExchange(ref m_storageFailure, null, priorStorageFailure) == priorStorageFailure)
+                    {
+                        clearedEpoch = true;
+                    }
+                }
+                if (clearedEpoch)
+                {
+                    foreach (var stateClient in stateClients)
+                    {
+                        stateClient.ClearCommitFault();
+                    }
+                    Exception? concurrentFailure;
+                    lock (m_failureLock)
+                    {
+                        concurrentFailure = Volatile.Read(ref m_storageFailure);
+                        if (concurrentFailure == null)
+                        {
+                            Volatile.Write(ref m_evictionAdmissionClosed, 0);
+                        }
+                    }
+                    if (concurrentFailure != null)
+                    {
+                        foreach (var stateClient in stateClients)
+                        {
+                            stateClient.MarkCommitFault(concurrentFailure);
+                        }
+                    }
                 }
                 LastCompletedCheckpointVersion = restoreVersion;
             }
@@ -1031,6 +1231,39 @@ namespace FlowtideDotNet.Storage.StateManager
                                     }
                                 }
                             }, (ownedStorage, logger), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+                        }
+                    }
+
+                    // Dispose the shared codec pool after any abandoned walks have finished using it.
+                    if (m_codecWorkspacePool != null)
+                    {
+                        var codecPool = m_codecWorkspacePool;
+                        m_codecWorkspacePool = null;
+                        if (m_pendingDisposals == null)
+                        {
+                            codecPool.Dispose();
+                        }
+                        else
+                        {
+                            m_pendingDisposals = m_pendingDisposals.ContinueWith(static (_, state) =>
+                            {
+                                var (pool, disposalLogger) = ((CodecWorkspacePool, ILogger))state!;
+                                try
+                                {
+                                    pool.Dispose();
+                                }
+                                catch (Exception e)
+                                {
+                                    try
+                                    {
+                                        disposalLogger.LogWarning(e, "Disposing the state manager's codec workspace pool after an abandoned commit failed.");
+                                    }
+                                    catch
+                                    {
+                                        // Avoid faulting the continuation if the logger throws.
+                                    }
+                                }
+                            }, (codecPool, logger), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
                         }
                     }
 

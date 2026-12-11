@@ -129,7 +129,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             }
             AgeMainQueue(currentCount);
 
-            PlanEviction(currentCount, out var toBeRemovedCount, out var isCleanup);
+            PlanEviction(currentCount, out var toBeRemovedCount, out var isCleanup, out var isIdleDeepClean);
             try
             {
                 await CleanupCore(currentCount, toBeRemovedCount, isCleanup);
@@ -140,6 +140,10 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 {
                     // A deep clean hands back what was freed, an idle table at the floor has nothing to give.
                     CollectIfPagesFreed();
+                }
+                if (isIdleDeepClean)
+                {
+                    tableOptions.IdleDeepClean?.Invoke();
                 }
             }
         }
@@ -341,10 +345,11 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         /// Covers the idle deep clean and the memory driven resize.
         /// Idle on hits plans nothing, the drain below the threshold still runs.
         /// </summary>
-        private void PlanEviction(int currentCount, out int toBeRemovedCount, out bool isCleanup)
+        private void PlanEviction(int currentCount, out int toBeRemovedCount, out bool isCleanup, out bool isIdleDeepClean)
         {
             int cleanupStartLocal = cleanupStart;
             isCleanup = false;
+            isIdleDeepClean = false;
             if (currentCount <= cleanupStartLocal)
             {
                 // Fast path hits count, that stream is active and not idle.
@@ -356,6 +361,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                     {
                         // No cache hits during a long time, clear the entire cache
                         isCleanup = true;
+                        isIdleDeepClean = true;
                         cleanupStartLocal = tableOptions.MinSize;
                         m_sameCacheHitsCount = 0;
                     }
@@ -365,6 +371,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                         {
                             // Idle with an empty cache, hand the freed pages back to the OS.
                             CollectIfPagesFreed();
+                            isIdleDeepClean = true;
                             m_sameCacheHitsCount = 0;
                         }
                         toBeRemovedCount = 0;

@@ -429,7 +429,7 @@ namespace FlowtideDotNet.Storage.Tests
 
         private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
 
-        internal static async Task<(StateManagerSync<StateManagerMetadata> manager, RecordingStorage storage)> CreateManager(string name, int cachePageCount = 1000, bool useReadCache = false, bool backgroundCommit = true, bool? threadSafeSession = null, bool reservoir = true, TimeSpan? recoveryCommitWaitTimeout = null, IFileCacheFactory? fileCacheFactory = null, IReservoirStorageProvider? fileProvider = null)
+        internal static async Task<(StateManagerSync<StateManagerMetadata> manager, RecordingStorage storage)> CreateManager(string name, int cachePageCount = 1000, bool backgroundCommit = true, bool? threadSafeSession = null, bool reservoir = true, TimeSpan? recoveryCommitWaitTimeout = null, IFileCacheFactory? fileCacheFactory = null, IReservoirStorageProvider? fileProvider = null)
         {
             IPersistentStorage inner = reservoir
                 ? new ReservoirPersistentStorage(new ReservoirStorageOptions() { FileProvider = fileProvider ?? new MemoryFileProvider() })
@@ -443,7 +443,6 @@ namespace FlowtideDotNet.Storage.Tests
                 PersistentStorage = storage,
                 CachePageCount = cachePageCount,
                 MinCachePageCount = cachePageCount,
-                UseReadCache = useReadCache,
                 BackgroundCommit = backgroundCommit,
                 RecoveryCommitWaitTimeout = recoveryCommitWaitTimeout ?? TimeSpan.FromSeconds(10),
                 TemporaryStorageOptions = new FileCacheOptions() { DirectoryPath = $"./data/bgcommit_{name}/temp" },
@@ -3744,31 +3743,31 @@ namespace FlowtideDotNet.Storage.Tests
         }
 
         /// <summary>
-        /// Read cache must not return stale modified page.
+        /// Spill must not return stale modified page.
         /// </summary>
         [Fact]
-        public async Task ReadCacheModeDoesNotReturnStaleVersionAfterPageIsModified()
+        public async Task SpillDoesNotReturnStaleVersionAfterPageIsModified()
         {
-            var (manager, storage) = await CreateManager("p1_2_stale", useReadCache: true, cachePageCount: 0);
+            var (manager, storage) = await CreateManager("p1_2_stale", cachePageCount: 0);
             using var storageLifetime = storage;
             var (client, session, keys) = await CreateClientWithPages(manager, storage, "p1_2_stale", 1);
             var key = keys[0];
 
-            // Initial commit and checkpoint in read cache mode.
+            // Initial commit and checkpoint.
             await client.Commit().AsTask().WaitAsync(Timeout);
             await manager.CheckpointAsync().AsTask().WaitAsync(Timeout);
 
-            // Foreground update modifies page after read cache populate.
+            // Foreground update modifies page after reload.
             var page = await client.GetValue(key);
             Assert.NotNull(page);
             page.Value = 999;
             client.AddOrUpdate(key, page);
             page.Return();
 
-            // Eviction forces read cache fetch on next lookup.
+            // Eviction forces spill fetch on next lookup.
             await manager.CacheTable.ForceCleanup();
 
-            // Read cache must not return obsolete stale version.
+            // Spill must not return obsolete stale version.
             var fetched = await client.GetValue(key);
             Assert.NotNull(fetched);
             Assert.Equal(999, fetched.Value);

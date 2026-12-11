@@ -843,6 +843,11 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
 
         internal override Exception? CommitFault => Volatile.Read(ref _writeFault);
 
+        internal override void MarkCommitFault(Exception error)
+        {
+            Interlocked.CompareExchange(ref _writeFault, error, null);
+        }
+
         internal override void ClearCommitFault()
         {
             Volatile.Write(ref _writeFault, null);

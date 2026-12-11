@@ -440,9 +440,9 @@ namespace FlowtideDotNet.Storage.Tests
             return result;
         }
 
-        public static async Task<ChurnResult> RunT1(TreeShape shape, bool useReadCache, bool zstd, bool ephemeral, string name, int liveKeys = 20_000, int window = 4_000, int randomDeletes = 1_000, int minRounds = 50, int maxRounds = 400, int seed = 1, bool directIO = false)
+        public static async Task<ChurnResult> RunT1(TreeShape shape, bool zstd, bool ephemeral, string name, int liveKeys = 20_000, int window = 4_000, int randomDeletes = 1_000, int minRounds = 50, int maxRounds = 400, int seed = 1, bool directIO = false)
         {
-            using var harness = await EphemeralHarness.Create(name, cachePageCount: CachePageCount, useReadCache: useReadCache, zstd: zstd, directIO: directIO);
+            using var harness = await EphemeralHarness.Create(name, cachePageCount: CachePageCount, zstd: zstd, directIO: directIO);
             var node = harness.Manager.GetOrCreateClient("node");
             if (shape == TreeShape.CountBased)
             {

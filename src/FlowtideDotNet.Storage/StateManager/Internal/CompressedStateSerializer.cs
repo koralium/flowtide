@@ -11,6 +11,7 @@
 // limitations under the License.
 
 using FlowtideDotNet.Storage.Memory;
+using FlowtideDotNet.Storage.Spill;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Reflection.Metadata;
@@ -34,7 +35,8 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
         private ZSTD_CCtx_s* _cctx;
         private bool _disposedValue;
         private readonly IMemoryAllocator _memoryAllocator;
-        private readonly int _compressionLevel;
+        private int _compressionLevel;
+        private long _nativeBytes;
         private GCHandle _handle;
         // Compression and decompression run under separate locks, so context creation needs
         // its own. Volatile publishes the two contexts before the flag that guards them.
@@ -55,6 +57,24 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
             _handle = GCHandle.Alloc(this);
             _isInitialized = false;
             _allocatedSizes = FlowtideMemoryAllocation.CanQueryAllocationSize ? null : new Dictionary<nint, int>();
+        }
+
+        internal long NativeBytes => Volatile.Read(ref _nativeBytes);
+
+        internal void EnsureCompressionLevel(int compressionLevel)
+        {
+            if (_compressionLevel == compressionLevel)
+            {
+                return;
+            }
+            lock (_contextsLock)
+            {
+                if (_isInitialized)
+                {
+                    SetParameter(ZSTD_cParameter.ZSTD_c_compressionLevel, compressionLevel);
+                }
+                _compressionLevel = compressionLevel;
+            }
         }
 
         private void SetParameter(ZSTD_cParameter parameter, int value)
@@ -92,11 +112,37 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
                 opaque = (void*)GCHandle.ToIntPtr(_handle)
 #pragma warning restore RS0042
             };
-            _dctx = Methods.ZSTD_createDCtx_advanced(customMem);
-            _cctx = Methods.ZSTD_createCCtx_advanced(customMem);
-
-            SetParameter(ZSTD_cParameter.ZSTD_c_compressionLevel, _compressionLevel);
-            _isInitialized = true;
+            ZSTD_DCtx_s* dctx = null;
+            ZSTD_CCtx_s* cctx = null;
+            try
+            {
+                dctx = Methods.ZSTD_createDCtx_advanced(customMem);
+                if (dctx == null)
+                {
+                    throw new OutOfMemoryException("Failed to allocate Zstd decompression context.");
+                }
+                cctx = Methods.ZSTD_createCCtx_advanced(customMem);
+                if (cctx == null)
+                {
+                    throw new OutOfMemoryException("Failed to allocate Zstd compression context.");
+                }
+                Methods.ZSTD_CCtx_setParameter(cctx, ZSTD_cParameter.ZSTD_c_compressionLevel, _compressionLevel).EnsureZstdSuccess();
+                _dctx = dctx;
+                _cctx = cctx;
+                _isInitialized = true;
+            }
+            catch
+            {
+                if (dctx != null)
+                {
+                    Methods.ZSTD_freeDCtx(dctx);
+                }
+                if (cctx != null)
+                {
+                    Methods.ZSTD_freeCCtx(cctx);
+                }
+                throw;
+            }
         }
 
         /// <summary>
@@ -111,6 +157,8 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
                 {
                     Methods.ZSTD_freeDCtx(_dctx);
                     Methods.ZSTD_freeCCtx(_cctx);
+                    _dctx = null;
+                    _cctx = null;
                 }
                 _isInitialized = false;
             }
@@ -141,6 +189,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
                     instance._allocatedSizes[(nint)allocated.ptr] = registered;
                 }
             }
+            Interlocked.Add(ref instance._nativeBytes, registered);
             instance._memoryAllocator.RegisterAllocationToMetrics(registered);
             return allocated.ptr;
         }
@@ -174,6 +223,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
 
             if (size > 0)
             {
+                Interlocked.Add(ref instance._nativeBytes, -size);
                 instance._memoryAllocator.RegisterFreeToMetrics(size);
             }
             FlowtideMemoryAllocation.FreeAligned(ptr, ZstdAllocAlignment);
@@ -253,13 +303,33 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
         private readonly IStateSerializer<TValue> _serializer;
         private readonly object _writeLock = new object();
         private readonly object _readLock = new object();
-        private ArrayBufferWriter<byte> _bufferWriter = new ArrayBufferWriter<byte>();
-        private FlowtideZstdCompressor _compressor;
+        private readonly CodecWorkspacePool? _workspacePool;
+        private readonly int _compressionLevel;
+        private readonly long _maxRecordBytes;
+        private ArrayBufferWriter<byte>? _bufferWriter;
+        private FlowtideZstdCompressor? _compressor;
 
         public CompressedStateSerializer(IStateSerializer<TValue> serializer, int compressionLevel, IMemoryAllocator memoryAllocator)
+            : this(serializer, compressionLevel, memoryAllocator, workspacePool: null, maxRecordBytes: SpillStoreOptions.DefaultMaxRecordBytes)
+        {
+        }
+
+        internal CompressedStateSerializer(
+            IStateSerializer<TValue> serializer,
+            int compressionLevel,
+            IMemoryAllocator memoryAllocator,
+            CodecWorkspacePool? workspacePool,
+            long maxRecordBytes = SpillStoreOptions.DefaultMaxRecordBytes)
         {
             _serializer = serializer;
-            _compressor = new FlowtideZstdCompressor(memoryAllocator, compressionLevel);
+            _compressionLevel = compressionLevel;
+            _workspacePool = workspacePool;
+            _maxRecordBytes = maxRecordBytes > 0 ? maxRecordBytes : SpillStoreOptions.DefaultMaxRecordBytes;
+            if (workspacePool == null)
+            {
+                _bufferWriter = new ArrayBufferWriter<byte>();
+                _compressor = new FlowtideZstdCompressor(memoryAllocator, compressionLevel);
+            }
         }
 
         internal int BufferCapacityForTests
@@ -268,7 +338,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
             {
                 lock (_writeLock)
                 {
-                    return _bufferWriter.Capacity;
+                    return _bufferWriter?.Capacity ?? 0;
                 }
             }
         }
@@ -281,13 +351,16 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
 
         public void ClearTemporaryAllocations()
         {
-            lock (_readLock)
+            if (_workspacePool == null)
             {
-                lock (_writeLock)
+                lock (_readLock)
                 {
-                    _compressor.ResetContexts();
-                    // Create a new empty buffer writer with an empty size
-                    _bufferWriter = new ArrayBufferWriter<byte>();
+                    lock (_writeLock)
+                    {
+                        _compressor!.ResetContexts();
+                        // Create a new empty buffer writer with an empty size
+                        _bufferWriter = new ArrayBufferWriter<byte>();
+                    }
                 }
             }
 
@@ -307,6 +380,19 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
                 if (!reader.TryReadLittleEndian(out int originalLength))
                 {
                     throw new Exception("Could not read original length");
+                }
+
+                if (originalLength < 0 || originalLength > _maxRecordBytes)
+                {
+                    throw new SpillCapacityException("MaxRecordBytes", originalLength, _maxRecordBytes);
+                }
+                if (writtenLength < 0 || (long)writtenLength + 8 > _maxRecordBytes)
+                {
+                    throw new SpillCapacityException("MaxRecordBytes", (long)writtenLength + 8, _maxRecordBytes);
+                }
+                if (writtenLength > reader.Remaining)
+                {
+                    throw new InvalidDataException($"Truncated compressed frame: declared {writtenLength} bytes, remaining {reader.Remaining} bytes.");
                 }
 
                 var temporaryDestination = ArrayPool<byte>.Shared.Rent(originalLength);
@@ -330,7 +416,15 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
                         data = reader.CurrentSpan.Slice(reader.CurrentSpanIndex, writtenLength);
                     }
 
-                    _compressor.Unwrap(data, temporaryDestination);
+                    if (_workspacePool != null)
+                    {
+                        using var lease = _workspacePool.Acquire(_compressionLevel, declinable: false);
+                        lease.Compressor.Unwrap(data, temporaryDestination.AsSpan(0, originalLength));
+                    }
+                    else
+                    {
+                        _compressor!.Unwrap(data, temporaryDestination.AsSpan(0, originalLength));
+                    }
                     return _serializer.Deserialize(new ReadOnlySequence<byte>(temporaryDestination.AsMemory().Slice(0, originalLength)), originalLength);
                 }
                 finally
@@ -352,7 +446,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
 
         public void Dispose()
         {
-            _compressor.Dispose();
+            _compressor?.Dispose();
             _serializer.Dispose();
         }
 
@@ -365,16 +459,37 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
         {
             lock (_writeLock)
             {
-                _bufferWriter.ResetWrittenCount();
-                _serializer.Serialize(_bufferWriter, value);
-                var span = _bufferWriter.WrittenSpan;
-                var compressBound = Compressor.GetCompressBound(span.Length + 8);
-                var destinationSpan = bufferWriter.GetSpan(compressBound);
-                var writtenLength = _compressor.Wrap(span, destinationSpan.Slice(8));
-                BinaryPrimitives.WriteInt32LittleEndian(destinationSpan, writtenLength);
-                BinaryPrimitives.WriteInt32LittleEndian(destinationSpan.Slice(4), span.Length);
-                bufferWriter.Advance(writtenLength + 8);
+                if (_workspacePool != null)
+                {
+                    using var lease = _workspacePool.Acquire(_compressionLevel, declinable: CodecWorkspacePool.IsInDeclinableScope);
+                    SerializeWith(bufferWriter, value, lease.BufferWriter, lease.Compressor);
+                }
+                else
+                {
+                    SerializeWith(bufferWriter, value, _bufferWriter!, _compressor!);
+                }
             }
+        }
+
+        private void SerializeWith(in IBufferWriter<byte> bufferWriter, in TValue value, ArrayBufferWriter<byte> scratch, FlowtideZstdCompressor compressor)
+        {
+            scratch.ResetWrittenCount();
+            _serializer.Serialize(scratch, value);
+            var span = scratch.WrittenSpan;
+            if (span.Length > _maxRecordBytes)
+            {
+                throw new SpillCapacityException("MaxRecordBytes", span.Length, _maxRecordBytes);
+            }
+            var compressBound = Compressor.GetCompressBound(span.Length + 8);
+            var destinationSpan = bufferWriter.GetSpan(compressBound);
+            var writtenLength = compressor.Wrap(span, destinationSpan.Slice(8));
+            if ((long)writtenLength + 8 > _maxRecordBytes)
+            {
+                throw new SpillCapacityException("MaxRecordBytes", (long)writtenLength + 8, _maxRecordBytes);
+            }
+            BinaryPrimitives.WriteInt32LittleEndian(destinationSpan, writtenLength);
+            BinaryPrimitives.WriteInt32LittleEndian(destinationSpan.Slice(4), span.Length);
+            bufferWriter.Advance(writtenLength + 8);
         }
 
         public void Serialize(in IBufferWriter<byte> bufferWriter, in ICacheObject value)
