@@ -34,6 +34,7 @@ using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Globalization;
+using System.Reflection;
 using System.Threading.Tasks.Dataflow;
 
 namespace FlowtideDotNet.Benchmarks.Write
@@ -47,9 +48,12 @@ namespace FlowtideDotNet.Benchmarks.Write
             "Usage: --sink-bepsilon " +
             "[--rows 3000000] [--cols 16] [--payload-bytes 24] [--cache-pages 1500] " +
             "[--batch-size 4096] [--window 500000] [--staged-mb 0] [--min-swap-mb 32] " +
-            "[--l1-flush-mb 0] [--max-group-mb 0] [--root-wait-ms -1] [--upper-lock 1] [--chunk-delay-ms 0] [--timeout-sec 600] [--seed 42]\n" +
+            "[--l1-flush-mb 0] [--max-group-mb 0] [--root-wait-ms -1] [--upper-lock 1] [--chunk-delay-ms 0] [--sample-ms 0] [--prepop-rows 0] [--skip-upload 0] [--timeout-sec 600] [--seed 42]\n" +
             "  --chunk-delay-ms N : drainer sleeps N ms per chunk while holding the L1 lock (only until ingest completes),\n" +
-            "                       simulating slow leaf writes so root-flush stalls on the foreground become visible.";
+            "                       simulating slow leaf writes so root-flush stalls on the foreground become visible.\n" +
+            "  --sample-ms N      : print live ingest/drain telemetry every N ms while ingest is running (e.g. 1000).\n" +
+            "  --prepop-rows N    : pre-populate m_tree with N sorted evenly-spaced rows + watermark before timed random ingest.\n" +
+            "  --skip-upload 0|1  : skip enumerating UploadChanges (useful when focusing on ingest/drain).";
 
         private sealed class Options
         {
@@ -66,6 +70,13 @@ namespace FlowtideDotNet.Benchmarks.Write
             public int RootWaitMs { get; set; } = -1;
             public bool UpperLock { get; set; } = true;
             public int ChunkDelayMs { get; set; }
+            public int SampleMs { get; set; }
+            public long PrepopRows { get; set; }
+            public bool SkipUpload { get; set; }
+            public bool ForceTopLevel { get; set; }
+            public long BurstRows { get; set; }
+            public long TrickleRps { get; set; }
+            public bool SplitKeyspace { get; set; }
             public int TimeoutSec { get; set; } = 600;
             public long Seed { get; set; } = 42;
 
@@ -99,6 +110,13 @@ namespace FlowtideDotNet.Benchmarks.Write
                         case "--root-wait-ms": opt.RootWaitMs = int.Parse(val, CultureInfo.InvariantCulture); break;
                         case "--upper-lock": opt.UpperLock = int.Parse(val, CultureInfo.InvariantCulture) != 0; break;
                         case "--chunk-delay-ms": opt.ChunkDelayMs = int.Parse(val, CultureInfo.InvariantCulture); break;
+                        case "--sample-ms": opt.SampleMs = int.Parse(val, CultureInfo.InvariantCulture); break;
+                        case "--prepop-rows": opt.PrepopRows = long.Parse(val, CultureInfo.InvariantCulture); break;
+                        case "--skip-upload": opt.SkipUpload = int.Parse(val, CultureInfo.InvariantCulture) != 0; break;
+                        case "--force-top-level": opt.ForceTopLevel = int.Parse(val, CultureInfo.InvariantCulture) != 0; break;
+                        case "--burst-rows": opt.BurstRows = long.Parse(val, CultureInfo.InvariantCulture); break;
+                        case "--trickle-rps": opt.TrickleRps = long.Parse(val, CultureInfo.InvariantCulture); break;
+                        case "--split-keyspace": opt.SplitKeyspace = int.Parse(val, CultureInfo.InvariantCulture) != 0; break;
                         case "--timeout-sec": opt.TimeoutSec = int.Parse(val, CultureInfo.InvariantCulture); break;
                         case "--seed": opt.Seed = long.Parse(val, CultureInfo.InvariantCulture); break;
                         default: throw new ArgumentException($"Unknown option '{arg}'.\n{Usage}");
@@ -126,13 +144,15 @@ namespace FlowtideDotNet.Benchmarks.Write
             private readonly Options _opt;
             private readonly byte[][] _stringPool;
             private readonly TaskCompletionSource _ingestDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private readonly Task _prepopGate;
             public long StartTs;
             public long GenTicks;
 
-            public BenchSource(Options opt)
+            public BenchSource(Options opt, Task prepopGate)
                 : base(new DataflowBlockOptions { BoundedCapacity = 16 })
             {
                 _opt = opt;
+                _prepopGate = prepopGate;
                 _stringPool = PrebuildStringPool(opt.PayloadBytes);
             }
 
@@ -153,15 +173,80 @@ namespace FlowtideDotNet.Benchmarks.Write
 
             private async Task ProduceAsync(IngressOutput<StreamEventBatch> output, object? state)
             {
-                StartTs = Stopwatch.GetTimestamp();
                 ulong rngState = (ulong)_opt.Seed;
-                long sent = 0;
 
                 await output.EnterCheckpointLock();
                 try
                 {
+                    if (_opt.PrepopRows > 0)
+                    {
+                        long prepopSent = 0;
+                        long step = Math.Max(1L, long.MaxValue / (_opt.PrepopRows + 1));
+                        while (prepopSent < _opt.PrepopRows && !output.CancellationToken.IsCancellationRequested)
+                        {
+                            int count = (int)Math.Min(_opt.BatchSize, _opt.PrepopRows - prepopSent);
+                            var columns = new IColumn[_opt.Cols];
+                            for (int c = 0; c < _opt.Cols; c++)
+                            {
+                                columns[c] = Column.Create(MemoryAllocator);
+                            }
+                            var weights = new PrimitiveList<int>(MemoryAllocator, count);
+                            var iterations = new PrimitiveList<uint>(MemoryAllocator, count);
+
+                            for (int i = 0; i < count; i++)
+                            {
+                                long seq = prepopSent + i + 1;
+                                long pk = seq * step;
+                                ulong z = (ulong)seq * 0x9E3779B97F4A7C15UL;
+                                columns[0].Add(new Int64Value(pk));
+                                for (int c = 1; c < _opt.Cols; c++)
+                                {
+                                    if ((c & 1) == 1)
+                                    {
+                                        columns[c].Add(new StringValue(_stringPool[(int)((z >> ((c % 5) * 8)) & 1023)]));
+                                    }
+                                    else
+                                    {
+                                        columns[c].Add(new Int64Value((long)(z ^ (ulong)(c * 31))));
+                                    }
+                                }
+                                weights.Add(1);
+                                iterations.Add(0);
+                            }
+                            var batch = new StreamEventBatch(new EventBatchWeighted(weights, iterations, new EventBatchData(columns)));
+                            await output.SendAsync(batch);
+                            prepopSent += count;
+                        }
+                        await output.SendWatermark(new Watermark("src", LongWatermarkValue.Create(1)));
+                        await _prepopGate.WaitAsync(output.CancellationToken);
+                    }
+
+                    StartTs = Stopwatch.GetTimestamp();
+                    long sent = 0;
+                    long trickleStartTs = 0;
+                    long trickleSent = 0;
+                    const long HalfKeyspace = 1L << 62;
                     while (sent < _opt.Rows && !output.CancellationToken.IsCancellationRequested)
                     {
+                        bool inTrickle = _opt.TrickleRps > 0 && sent >= _opt.BurstRows;
+                        if (inTrickle)
+                        {
+                            if (trickleStartTs == 0)
+                            {
+                                trickleStartTs = Stopwatch.GetTimestamp();
+                            }
+                            double targetSec = (double)trickleSent / _opt.TrickleRps;
+                            double elapsedSec = Stopwatch.GetElapsedTime(trickleStartTs).TotalSeconds;
+                            if (targetSec > elapsedSec)
+                            {
+                                int delayMs = (int)Math.Ceiling((targetSec - elapsedSec) * 1000.0);
+                                if (delayMs > 0)
+                                {
+                                    await Task.Delay(delayMs, output.CancellationToken);
+                                }
+                            }
+                        }
+
                         long tGen = Stopwatch.GetTimestamp();
                         int count = (int)Math.Min(_opt.BatchSize, _opt.Rows - sent);
                         var columns = new IColumn[_opt.Cols];
@@ -179,6 +264,11 @@ namespace FlowtideDotNet.Benchmarks.Write
                             z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
                             z ^= z >> 31;
                             long pk = (long)(z & 0x7FFF_FFFF_FFFF_FFFFUL);
+                            if (_opt.SplitKeyspace)
+                            {
+                                long halfVal = pk & (HalfKeyspace - 1);
+                                pk = inTrickle ? (HalfKeyspace + halfVal) : halfVal;
+                            }
 
                             columns[0].Add(new Int64Value(pk));
                             for (int c = 1; c < _opt.Cols; c++)
@@ -200,10 +290,14 @@ namespace FlowtideDotNet.Benchmarks.Write
                         GenTicks += Stopwatch.GetTimestamp() - tGen;
                         await output.SendAsync(batch);
                         sent += count;
+                        if (inTrickle)
+                        {
+                            trickleSent += count;
+                        }
                     }
 
                     _ingestDone.TrySetResult();
-                    await output.SendWatermark(new Watermark("src", LongWatermarkValue.Create(1)));
+                    await output.SendWatermark(new Watermark("src", LongWatermarkValue.Create(_opt.PrepopRows > 0 ? 2 : 1)));
                 }
                 catch (Exception ex)
                 {
@@ -223,6 +317,10 @@ namespace FlowtideDotNet.Benchmarks.Write
             private readonly Options _opt;
             private readonly StorageMetricsCollector _collector;
             private readonly TaskCompletionSource _watermarkDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private readonly TaskCompletionSource _prepopDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private int _inPrepop;
+            private long _prepopIngested;
+            private long _prepopStartTs;
             private long _ingested;
             private long _nextReport;
             private long _startTs;
@@ -235,7 +333,87 @@ namespace FlowtideDotNet.Benchmarks.Write
             public long IngestStartTs => _startTs;
             public long IngestEndTs;
             private int _ingestComplete;
+            private long _activeReceiveStartTs;
             private readonly List<long> _receiveTicks = new(1024);
+            public long IngestedRows => Volatile.Read(ref _ingested);
+            public bool IsIngestComplete => Volatile.Read(ref _ingestComplete) != 0;
+            public bool IsPrepopActive => Volatile.Read(ref _inPrepop) != 0;
+            public Task PrepopDone => _prepopDone.Task;
+            public double ActiveReceiveMs
+            {
+                get
+                {
+                    long s = Volatile.Read(ref _activeReceiveStartTs);
+                    return s == 0 ? 0 : Stopwatch.GetElapsedTime(s).TotalMilliseconds;
+                }
+            }
+
+            public void CancelPrepopGate() => _prepopDone.TrySetCanceled();
+
+            public (long BufferedBytes, long InFlightBytes, long CapBytes, long LiveRawBytes, int LiveL1Buckets, long L1Bytes, long MaxL1Bytes, int LiveL2Buckets, long L2Bytes, long MaxL2Bytes, int LiveL3Buckets, long L3Bytes, long MaxL3Bytes) SampleBEpsilonDetail()
+            {
+                var coord = typeof(ColumnGroupedWriteOperator).GetField("_stagedCoordinator", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(this);
+                if (coord == null) return default;
+                var arr = coord.GetType().GetField("_bEpsilon", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(coord) as Array;
+                var beps = arr != null && arr.Length > 0 ? arr.GetValue(0) : null;
+                if (beps == null) return default;
+                var bt = beps.GetType();
+                long raw = (long)(bt.GetProperty("LiveRawBytes")?.GetValue(beps) ?? 0L);
+                var snapMethod = bt.GetMethod("GetTelemetrySnapshot", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+                if (snapMethod == null) return default;
+                var snap = snapMethod.Invoke(beps, null);
+                if (snap == null) return default;
+                var st = snap.GetType();
+                return (
+                    (long)(st.GetField("BufferedBytes")?.GetValue(snap) ?? 0L),
+                    (long)(st.GetField("InFlightBytes")?.GetValue(snap) ?? 0L),
+                    (long)(st.GetField("CapBytes")?.GetValue(snap) ?? 0L),
+                    raw,
+                    (int)(st.GetField("LiveL1Buckets")?.GetValue(snap) ?? 0),
+                    (long)(st.GetField("L1Bytes")?.GetValue(snap) ?? 0L),
+                    (long)(st.GetField("MaxL1Bytes")?.GetValue(snap) ?? 0L),
+                    (int)(st.GetField("LiveL2Buckets")?.GetValue(snap) ?? 0),
+                    (long)(st.GetField("L2Bytes")?.GetValue(snap) ?? 0L),
+                    (long)(st.GetField("MaxL2Bytes")?.GetValue(snap) ?? 0L),
+                    (int)(st.GetField("LiveL3Buckets")?.GetValue(snap) ?? 0),
+                    (long)(st.GetField("L3Bytes")?.GetValue(snap) ?? 0L),
+                    (long)(st.GetField("MaxL3Bytes")?.GetValue(snap) ?? 0L));
+            }
+
+            public string DescribeTreeGeometry()
+            {
+                var tree = typeof(ColumnGroupedWriteOperator).GetField("m_tree", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(this);
+                if (tree == null) return "tree=null";
+                int depth = (int)(tree.GetType().GetProperty("RoutingDepth")?.GetValue(tree) ?? -1);
+                var stateClient = tree.GetType().GetField("m_stateClient", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(tree);
+                var meta = stateClient?.GetType().GetProperty("Metadata")?.GetValue(stateClient);
+                int metaDepth = (int)(meta?.GetType().GetProperty("Depth")?.GetValue(meta) ?? -1);
+                long rootId = (long)(meta?.GetType().GetProperty("Root")?.GetValue(meta) ?? -1L);
+                int rootChildren = -1;
+                if (stateClient != null && rootId >= 0)
+                {
+                    var getVal = stateClient.GetType().GetMethod("TryGetCachedValue", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (getVal != null)
+                    {
+                        object?[] invokeArgs = [rootId, null];
+                        if ((bool)(getVal.Invoke(stateClient, invokeArgs) ?? false) && invokeArgs[1] != null)
+                        {
+                            var node = invokeArgs[1]!;
+                            try
+                            {
+                                var childrenProp = node.GetType().GetField("children");
+                                var childrenVal = childrenProp?.GetValue(node);
+                                rootChildren = (int)(childrenVal?.GetType().GetProperty("Count")?.GetValue(childrenVal) ?? -1);
+                            }
+                            finally
+                            {
+                                node.GetType().GetMethod("Return")?.Invoke(node, null);
+                            }
+                        }
+                    }
+                }
+                return $"depth={metaDepth} (routingDepth={depth}) rootChildren={rootChildren}";
+            }
 
             public BenchGroupedSink(WriteRelation relation, IReadOnlyList<int> primaryKeys, Options opt, StorageMetricsCollector collector)
                 : base(ExecutionMode.OnWatermark, relation, new ExecutionDataflowBlockOptions { BoundedCapacity = 16, MaxDegreeOfParallelism = 1 })
@@ -244,13 +422,14 @@ namespace FlowtideDotNet.Benchmarks.Write
                 _opt = opt;
                 _collector = collector;
                 _nextReport = opt.WindowRows;
+                _inPrepop = opt.PrepopRows > 0 ? 1 : 0;
                 if (opt.ChunkDelayMs > 0)
                 {
                     int delay = opt.ChunkDelayMs;
                     // Runs inside the drainer while it holds the L1 lock, before the chunk is written to the tree.
                     StagedDrainChunkHookForTests = _ =>
                     {
-                        if (Volatile.Read(ref _ingestComplete) == 0)
+                        if (Volatile.Read(ref _inPrepop) == 0 && Volatile.Read(ref _ingestComplete) == 0)
                         {
                             Thread.Sleep(delay);
                         }
@@ -275,10 +454,35 @@ namespace FlowtideDotNet.Benchmarks.Write
             protected override ValueTask<IReadOnlyList<int>> GetPrimaryKeyColumns() => ValueTask.FromResult(_primaryKeys);
             protected override void Checkpoint(long checkpointTime) { }
 
+            private bool _appliedForceTopLevel;
+
+            private void MaybeApplyForceTopLevel()
+            {
+                if (!_opt.ForceTopLevel || _appliedForceTopLevel) return;
+                var coord = typeof(ColumnGroupedWriteOperator).GetField("_stagedCoordinator", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(this);
+                var arr = coord?.GetType().GetField("_bEpsilon", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(coord) as Array;
+                var beps = arr != null && arr.Length > 0 ? arr.GetValue(0) : null;
+                if (beps != null)
+                {
+                    beps.GetType().GetMethod("SetMultiLevelBufferingForTests", BindingFlags.NonPublic | BindingFlags.Instance)?.Invoke(beps, [true]);
+                    _appliedForceTopLevel = true;
+                }
+            }
+
             protected override async Task OnRecieve(StreamEventBatch msg, long time)
             {
                 try
                 {
+                    if (Volatile.Read(ref _inPrepop) != 0)
+                    {
+                        if (_prepopStartTs == 0)
+                        {
+                            _prepopStartTs = Stopwatch.GetTimestamp();
+                        }
+                        await base.OnRecieve(msg, time);
+                        _prepopIngested += msg.Data.Weights.Count;
+                        return;
+                    }
                     if (_startTs == 0)
                     {
                         _startTs = Stopwatch.GetTimestamp();
@@ -286,10 +490,19 @@ namespace FlowtideDotNet.Benchmarks.Write
                     }
                     int batchCount = msg.Data.Weights.Count;
                     long recvStart = Stopwatch.GetTimestamp();
-                    await base.OnRecieve(msg, time);
+                    Volatile.Write(ref _activeReceiveStartTs, recvStart);
+                    try
+                    {
+                        await base.OnRecieve(msg, time);
+                        MaybeApplyForceTopLevel();
+                    }
+                    finally
+                    {
+                        Volatile.Write(ref _activeReceiveStartTs, 0);
+                    }
                     long recvEnd = Stopwatch.GetTimestamp();
                     _receiveTicks.Add(recvEnd - recvStart);
-                    _ingested += batchCount;
+                    Interlocked.Add(ref _ingested, batchCount);
                     _winRows += batchCount;
                     if (_ingested >= _opt.Rows && IngestEndTs == 0)
                     {
@@ -333,6 +546,10 @@ namespace FlowtideDotNet.Benchmarks.Write
                 }
                 catch (Exception ex)
                 {
+                    if (Volatile.Read(ref _inPrepop) != 0)
+                    {
+                        _prepopDone.TrySetException(ex);
+                    }
                     _watermarkDone.TrySetException(ex);
                     throw;
                 }
@@ -340,6 +557,32 @@ namespace FlowtideDotNet.Benchmarks.Write
 
             protected override async Task OnWatermark(Watermark watermark)
             {
+                if (Volatile.Read(ref _inPrepop) != 0)
+                {
+                    try
+                    {
+                        await base.OnWatermark(watermark);
+                        double prepopSec = _prepopStartTs > 0 ? Stopwatch.GetElapsedTime(_prepopStartTs).TotalSeconds : 0;
+                        Console.WriteLine(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "  [prepop done] rows={0:N0} in {1:F2}s ({2:N0} rows/s) | {3}",
+                            _prepopIngested,
+                            prepopSec,
+                            _prepopIngested / Math.Max(1e-6, prepopSec),
+                            DescribeTreeGeometry()));
+                        BEpsilonStats.Reset();
+                        Volatile.Write(ref _uploadStarted, 0);
+                        Volatile.Write(ref _inPrepop, 0);
+                        _prepopDone.TrySetResult();
+                    }
+                    catch (Exception ex)
+                    {
+                        _prepopDone.TrySetException(ex);
+                        _watermarkDone.TrySetException(ex);
+                        throw;
+                    }
+                    return;
+                }
                 using var drainTickerCts = new CancellationTokenSource();
                 Task? drainTicker = null;
                 try
@@ -393,6 +636,10 @@ namespace FlowtideDotNet.Benchmarks.Write
                 }
                 catch (Exception ex)
                 {
+                    if (Volatile.Read(ref _inPrepop) != 0)
+                    {
+                        _prepopDone.TrySetException(ex);
+                    }
                     _watermarkDone.TrySetException(ex);
                     throw;
                 }
@@ -410,6 +657,12 @@ namespace FlowtideDotNet.Benchmarks.Write
 
             protected override async Task UploadChanges(IAsyncEnumerable<ColumnWriteOperation> rows, Watermark watermark, bool isInitialData, CancellationToken cancellationToken)
             {
+                if (Volatile.Read(ref _inPrepop) != 0 || _opt.SkipUpload)
+                {
+                    Volatile.Write(ref _uploadStarted, 1);
+                    UploadStartTs = Stopwatch.GetTimestamp();
+                    return;
+                }
                 Volatile.Write(ref _uploadStarted, 1);
                 UploadStartTs = Stopwatch.GetTimestamp();
                 await foreach (var _ in rows)
@@ -650,13 +903,13 @@ namespace FlowtideDotNet.Benchmarks.Write
                     FileProvider = new MemoryFileProvider()
                 });
 
-                var source = new BenchSource(opt);
                 var sink = new BenchGroupedSink(MakeWriteRelation(opt.Cols), new[] { 0 }, opt, collector);
+                var source = new BenchSource(opt, opt.PrepopRows > 0 ? sink.PrepopDone : Task.CompletedTask);
                 source.LinkTo(sink);
 
                 int approxRowBytes = 8 + ((opt.Cols - 1) / 2) * opt.PayloadBytes + (opt.Cols / 2) * 8;
                 Console.WriteLine($"Sink B-Epsilon Benchmark (ColumnGroupedWriteOperator)");
-                Console.WriteLine($"  rows={opt.Rows:N0}  cols={opt.Cols} (~{approxRowBytes} B/row)  batch={opt.BatchSize:N0}  cachePages={opt.CachePages:N0}");
+                Console.WriteLine($"  prepop={opt.PrepopRows:N0}  rows={opt.Rows:N0}  cols={opt.Cols} (~{approxRowBytes} B/row)  batch={opt.BatchSize:N0}  cachePages={opt.CachePages:N0}");
                 Console.WriteLine($"  minSwap={opt.MinSwapMb} MB  l1Flush={effectiveL1FlushMb} MB  maxGroup={effectiveMaxGroupMb} MB  rootFlushL1WaitMs={effectiveRootWait}  upperLock={(opt.UpperLock ? "on" : "off")}  chunkDelayMs={opt.ChunkDelayMs}  stagedCap={(opt.StagedMb > 0 ? opt.StagedMb + " MB" : "default (auto-scaled)")}");
                 Console.WriteLine();
                 Console.WriteLine(
@@ -683,9 +936,69 @@ namespace FlowtideDotNet.Benchmarks.Write
 
                 (long Size, long MaxSize, double HitPct, long TotalHits, long TotalMisses, double TmpReadMs, long TmpReadCount, double TmpWriteMs, long TmpWriteCount) endSnap;
                 Dictionary<string, (double ReadMs, long ReadOps, double WriteMs, long WriteOps)> clientSnaps;
+                using var samplerCts = new CancellationTokenSource();
+                Task? samplerTask = null;
                 try
                 {
                     await stream.StartAsync();
+                    if (opt.SampleMs > 0)
+                    {
+                        int interval = opt.SampleMs;
+                        samplerTask = Task.Run(async () =>
+                        {
+                            long prevIng = 0;
+                            long prevDef = 0;
+                            long t0 = Stopwatch.GetTimestamp();
+                            try
+                            {
+                                while (!samplerCts.IsCancellationRequested && !sink.IsIngestComplete)
+                                {
+                                    await Task.Delay(interval, samplerCts.Token).ConfigureAwait(false);
+                                    if (sink.IsPrepopActive)
+                                    {
+                                        t0 = Stopwatch.GetTimestamp();
+                                        continue;
+                                    }
+                                    if (sink.IsIngestComplete) break;
+                                    double sec = Stopwatch.GetElapsedTime(t0).TotalSeconds;
+                                    long ing = sink.IngestedRows;
+                                    long def = sink.DeferredRowsForTests;
+                                    var d = sink.SampleBEpsilonDetail();
+                                    double inRecv = sink.ActiveReceiveMs;
+                                    Console.WriteLine(string.Format(
+                                        CultureInfo.InvariantCulture,
+                                        "  [t={0,5:F1}s] +ing={1,8:N0} | def={2,10:N0} (d={3,9:+#,0;-#,0;0}) | buf={4,5:F0}MB inf={5,4:F0}MB cap={6,5:F0}MB | L1={7,4}({8,4:F0}MB max={9,3:F0}) L2={10,3}({11,4:F0}MB max={12,3:F0}) L3={13,2}({14,4:F0}MB max={19,3:F0}) | L2C={15,3} L1D={16,4} P1={17,4} | inRecv={18,6:F0}ms",
+                                        sec,
+                                        ing - prevIng,
+                                        def,
+                                        def - prevDef,
+                                        d.BufferedBytes / (1024.0 * 1024.0),
+                                        d.InFlightBytes / (1024.0 * 1024.0),
+                                        d.CapBytes / (1024.0 * 1024.0),
+                                        d.LiveL1Buckets,
+                                        d.L1Bytes / (1024.0 * 1024.0),
+                                        d.MaxL1Bytes / (1024.0 * 1024.0),
+                                        d.LiveL2Buckets,
+                                        d.L2Bytes / (1024.0 * 1024.0),
+                                        d.MaxL2Bytes / (1024.0 * 1024.0),
+                                        d.LiveL3Buckets,
+                                        d.L3Bytes / (1024.0 * 1024.0),
+                                        Volatile.Read(ref BEpsilonStats.InternalCascades),
+                                        Volatile.Read(ref BEpsilonStats.L1NodeFlushes),
+                                        Volatile.Read(ref BEpsilonStats.Pass1Compactions),
+                                        inRecv,
+                                        d.MaxL3Bytes / (1024.0 * 1024.0)));
+                                    prevIng = ing;
+                                    prevDef = def;
+                                }
+                            }
+                            catch (OperationCanceledException) { }
+                            catch (Exception ex)
+                            {
+                                Console.WriteLine($"  [sampler error] {ex.GetType().Name}: {ex.Message}");
+                            }
+                        });
+                    }
                     var sourceFailure = source.IngestDone.ContinueWith(
                         static t => t.IsFaulted ? t : Task.Delay(Timeout.Infinite),
                         TaskScheduler.Default).Unwrap();
@@ -702,6 +1015,12 @@ namespace FlowtideDotNet.Benchmarks.Write
                 }
                 finally
                 {
+                    sink.CancelPrepopGate();
+                    samplerCts.Cancel();
+                    if (samplerTask != null)
+                    {
+                        try { await samplerTask; } catch { }
+                    }
                     await stream.DisposeAsync();
                 }
 

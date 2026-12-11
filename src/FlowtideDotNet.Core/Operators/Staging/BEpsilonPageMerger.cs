@@ -1130,7 +1130,38 @@ namespace FlowtideDotNet.Core.Operators
         private int _carriedWeight;
         private int _carriedRunCursor = -1;
         private BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>? _carriedPage;
+        private readonly long[]? _cursorSourceBytes;
+        private readonly long[]? _runCurrentPageBytes;
+        private readonly long[]? _runPrefetchedPageBytes;
+        private readonly List<long>? _retiredPageBytes;
+        private readonly long _totalSourceBytes;
+        private long _exhaustedSourceBytes;
+        private long _carriedPageSourceBytes;
         private bool _disposed;
+
+        public long TotalSourceBytes => _totalSourceBytes;
+
+        public long ConsumedSourceBytes
+        {
+            get
+            {
+                if (!_hasCarriedRow)
+                {
+                    return _exhaustedSourceBytes;
+                }
+                if (_runs != null)
+                {
+                    return Math.Max(0, _exhaustedSourceBytes - _carriedPageSourceBytes);
+                }
+                if (_cursorSourceBytes != null &&
+                    (uint)_carriedBatchSlot < (uint)_cursorSourceBytes.Length &&
+                    _cursors[_carriedBatchSlot].Exhausted)
+                {
+                    return Math.Max(0, _exhaustedSourceBytes - _cursorSourceBytes[_carriedBatchSlot]);
+                }
+                return _exhaustedSourceBytes;
+            }
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private unsafe int GetTreeRoot() => ((int*)_treePtr)[0];
@@ -1177,7 +1208,8 @@ namespace FlowtideDotNet.Core.Operators
             int keyCol0,
             int[] remainingCols,
             bool keepZeroWeightTombstones,
-            IMemoryAllocator allocator)
+            IMemoryAllocator allocator,
+            IReadOnlyList<BEpsilonBufferPageRef>? sourcePageRefs = null)
         {
             _pages = pages;
             _memSlices = memSlices;
@@ -1191,6 +1223,19 @@ namespace FlowtideDotNet.Core.Operators
             int sliceCount = memSlices?.Count ?? 0;
             int totalCursors = pageCount + sliceCount;
             _cursorCount = totalCursors;
+
+            if (sourcePageRefs != null && pageCount > 0 && sourcePageRefs.Count == pageCount)
+            {
+                _cursorSourceBytes = new long[pageCount];
+                long sumBytes = 0;
+                for (int i = 0; i < pageCount; i++)
+                {
+                    long pb = Math.Max(0, sourcePageRefs[i].ByteSize);
+                    _cursorSourceBytes[i] = pb;
+                    sumBytes += pb;
+                }
+                _totalSourceBytes = sumBytes;
+            }
 
             if (totalCursors == 0)
             {
@@ -1236,6 +1281,10 @@ namespace FlowtideDotNet.Core.Operators
                     else
                     {
                         cur.Exhausted = true;
+                        if (_cursorSourceBytes != null && i < _cursorSourceBytes.Length)
+                        {
+                            _exhaustedSourceBytes += _cursorSourceBytes[i];
+                        }
                     }
                     idx++;
                 }
@@ -1281,6 +1330,9 @@ namespace FlowtideDotNet.Core.Operators
             List<List<BEpsilonBufferPageRef>> runs,
             MultiJoinTreeWriter[] stores,
             BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>?[] initialPages,
+            long[] initialPageBytes,
+            long totalRunSourceBytes,
+            long skippedEmptyRunBytes,
             int[] nextPageIdx,
             int columnCount,
             int keyCol0,
@@ -1292,6 +1344,9 @@ namespace FlowtideDotNet.Core.Operators
             _runs = runs;
             _stores = stores;
             _runCurrentPages = initialPages;
+            _runCurrentPageBytes = initialPageBytes;
+            _totalSourceBytes = totalRunSourceBytes;
+            _exhaustedSourceBytes = skippedEmptyRunBytes;
             _runNextPageIdx = nextPageIdx;
             _prefetchScheduler = prefetchScheduler;
             _columnCount = columnCount;
@@ -1314,7 +1369,9 @@ namespace FlowtideDotNet.Core.Operators
 
             _chunkBatches = new List<EventBatchData>(totalCursors + 4);
             _retiredPages = new List<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>>(4);
+            _retiredPageBytes = new List<long>(4);
             _runPrefetchTasks = new Task<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>?>?[totalCursors];
+            _runPrefetchedPageBytes = new long[totalCursors];
             // Cap lookahead prefetch to at most 4 pages (and only for production-sized multi-page runs)
             // so Pass-2 stays tightly bounded within native memory budgets.
             int multiPageRuns = 0;
@@ -1407,6 +1464,7 @@ namespace FlowtideDotNet.Core.Operators
             // leaves run[idx] unconsumed and owned by Dispose/DisposeAsync.
             _runNextPageIdx[cursorIdx] = idx + 1;
             _activeRunPrefetches++;
+            _runPrefetchedPageBytes![cursorIdx] = Math.Max(0, pr.ByteSize);
             _runPrefetchTasks[cursorIdx] = task;
         }
 
@@ -1429,7 +1487,18 @@ namespace FlowtideDotNet.Core.Operators
             int n = runs.Count;
             var effectiveScheduler = scheduler ?? TaskScheduler.Default;
             var initialPages = new BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>?[n];
+            var initialPageBytes = new long[n];
             var nextPageIdx = new int[n];
+            long totalRunSourceBytes = 0;
+            for (int i = 0; i < n; i++)
+            {
+                var run = runs[i];
+                for (int j = 0; j < run.Count; j++)
+                {
+                    totalRunSourceBytes += Math.Max(0, run[j].ByteSize);
+                }
+            }
+            long skippedEmptyRunBytes = 0;
             long tRead = Stopwatch.GetTimestamp();
             int pagesRead = 0;
             try
@@ -1455,8 +1524,10 @@ namespace FlowtideDotNet.Core.Operators
                             if (page.Keys.Count > 0)
                             {
                                 initialPages[i] = page;
+                                initialPageBytes[i] = Math.Max(0, pr.ByteSize);
                                 break;
                             }
+                            skippedEmptyRunBytes += Math.Max(0, pr.ByteSize);
                             page.Dispose();
                         }
                     }
@@ -1492,8 +1563,10 @@ namespace FlowtideDotNet.Core.Operators
                                             if (page.Keys.Count > 0)
                                             {
                                                 initialPages[i] = page;
+                                                initialPageBytes[i] = Math.Max(0, pr.ByteSize);
                                                 break;
                                             }
+                                            Interlocked.Add(ref skippedEmptyRunBytes, Math.Max(0, pr.ByteSize));
                                             page.Dispose();
                                         }
                                     }
@@ -1544,7 +1617,7 @@ namespace FlowtideDotNet.Core.Operators
                     BEpsilonStats.Add(ref BEpsilonStats.BufferPagesRead, pagesRead);
                     BEpsilonStats.Add(ref BEpsilonStats.BufferReadTicks, Stopwatch.GetTimestamp() - tRead);
                 }
-                return new BEpsilonPageMerger(runs, stores, initialPages, nextPageIdx, columnCount, keyCol0, remainingCols, keepZeroWeightTombstones, allocator, effectiveScheduler);
+                return new BEpsilonPageMerger(runs, stores, initialPages, initialPageBytes, totalRunSourceBytes, Volatile.Read(ref skippedEmptyRunBytes), nextPageIdx, columnCount, keyCol0, remainingCols, keepZeroWeightTombstones, allocator, effectiveScheduler);
             }
             catch
             {
@@ -1791,6 +1864,10 @@ namespace FlowtideDotNet.Core.Operators
             {
                 win.Exhausted = true;
                 _activeCount--;
+                if (_cursorSourceBytes != null && (uint)winIdx < (uint)_cursorSourceBytes.Length)
+                {
+                    _exhaustedSourceBytes += _cursorSourceBytes[winIdx];
+                }
             }
             ReplayFrom(winIdx);
 
@@ -1834,6 +1911,10 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     next.Exhausted = true;
                     _activeCount--;
+                    if (_cursorSourceBytes != null && (uint)nextIdx < (uint)_cursorSourceBytes.Length)
+                    {
+                        _exhaustedSourceBytes += _cursorSourceBytes[nextIdx];
+                    }
                 }
                 ReplayFrom(nextIdx);
             }
@@ -2094,6 +2175,10 @@ namespace FlowtideDotNet.Core.Operators
                 if (win.Pos >= win.EndPos)
                 {
                     win.Exhausted = true;
+                    if (_cursorSourceBytes != null && winIdx < _cursorSourceBytes.Length)
+                    {
+                        _exhaustedSourceBytes += _cursorSourceBytes[winIdx];
+                    }
                     _activeCount--;
                     tree[0] = -1;
                 }
@@ -2234,30 +2319,31 @@ namespace FlowtideDotNet.Core.Operators
             {
                 return;
             }
-            // Replace with a guaranteed-live batch (never leave a disposed batch for AppendGatheredFromBatches).
-            EventBatchData? live = null;
-            for (int i = 0; i < _cursorCount; i++)
+            // Leave disposed slots null during streaming so accidental reads fail fast and no borrowed aliases can go stale.
+            _chunkBatches[deadSlot] = null!;
+            (_freeChunkBatchSlots ??= new Stack<int>(8)).Push(deadSlot);
+        }
+
+        private void FillFreeChunkBatchSlotsForGather()
+        {
+            if (_chunkBatches == null || _freeChunkBatchSlots == null || _freeChunkBatchSlots.Count == 0)
             {
-                var p = _runCurrentPages![i];
-                if (p.HasValue)
+                return;
+            }
+            // Column.AppendGatheredFromBatches inspects every slot in _chunkBatches[0..Count-1].
+            // Fill free slots once right before gathering with a batch guaranteed live and referenced by the picks.
+            var liveBatch = _chunkBatches[GetPick(0).BatchId];
+            while (_freeChunkBatchSlots.Count > 0)
+            {
+                int freeSlot = _freeChunkBatchSlots.Pop();
+                if ((uint)freeSlot < (uint)_chunkBatches.Count)
                 {
-                    live = p.Value.Keys._data;
-                    break;
+                    if (_chunkBatches[freeSlot] != null)
+                    {
+                        throw new InvalidOperationException($"Free chunk batch slot {freeSlot} was unexpectedly occupied.");
+                    }
+                    _chunkBatches[freeSlot] = liveBatch;
                 }
-            }
-            if (live == null && _retiredPages != null && _retiredPages.Count > 0)
-            {
-                live = _retiredPages[0].Keys._data;
-            }
-            if (live != null)
-            {
-                _chunkBatches[deadSlot] = live;
-                (_freeChunkBatchSlots ??= new Stack<int>(8)).Push(deadSlot);
-            }
-            else
-            {
-                _chunkBatches.Clear();
-                _freeChunkBatchSlots?.Clear();
             }
         }
 
@@ -2274,14 +2360,22 @@ namespace FlowtideDotNet.Core.Operators
             if (oldPage.HasValue)
             {
                 _runCurrentPages[cursorIdx] = null;
+                long oldPageBytes = _runCurrentPageBytes![cursorIdx];
+                _runCurrentPageBytes[cursorIdx] = 0;
+                _exhaustedSourceBytes += oldPageBytes;
                 if (_cursors[cursorIdx].PageHasPicks || keepPageForCurrentWinner)
                 {
                     _retiredPages!.Add(oldPage.Value);
+                    _retiredPageBytes!.Add(oldPageBytes);
                 }
                 else
                 {
                     oldPage.Value.Dispose();
                     disposedDirectly = true;
+                    if (oldBatchSlot >= 0 && oldBatchSlot < _chunkBatches!.Count)
+                    {
+                        _chunkBatches[oldBatchSlot] = null!;
+                    }
                 }
             }
 
@@ -2289,6 +2383,7 @@ namespace FlowtideDotNet.Core.Operators
             while (true)
             {
                 BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer> nextPage;
+                long nextPageBytes;
                 var prefetch = _runPrefetchTasks != null ? _runPrefetchTasks[cursorIdx] : null;
                 if (prefetch != null)
                 {
@@ -2297,6 +2392,8 @@ namespace FlowtideDotNet.Core.Operators
                     {
                         _runPrefetchTasks![cursorIdx] = null;
                         _activeRunPrefetches--;
+                        nextPageBytes = _runPrefetchedPageBytes![cursorIdx];
+                        _runPrefetchedPageBytes[cursorIdx] = 0;
                         prefetched = await prefetch;
                     }
                     else
@@ -2306,9 +2403,12 @@ namespace FlowtideDotNet.Core.Operators
                         prefetched = await prefetch.WaitAsync(ct);
                         _runPrefetchTasks![cursorIdx] = null;
                         _activeRunPrefetches--;
+                        nextPageBytes = _runPrefetchedPageBytes![cursorIdx];
+                        _runPrefetchedPageBytes[cursorIdx] = 0;
                     }
                     if (!prefetched.HasValue)
                     {
+                        _exhaustedSourceBytes += nextPageBytes;
                         if (_runNextPageIdx![cursorIdx] < run.Count)
                         {
                             StartRunPrefetch(cursorIdx);
@@ -2327,6 +2427,7 @@ namespace FlowtideDotNet.Core.Operators
                     ct.ThrowIfCancellationRequested();
                     long tRead = Stopwatch.GetTimestamp();
                     var pr = run[_runNextPageIdx[cursorIdx]++];
+                    nextPageBytes = Math.Max(0, pr.ByteSize);
                     nextPage = await _stores![pr.StoreIdx].Staging.ReadAndFreeBufferPageDirectAsync(pr.PageId);
                     BEpsilonStats.Add(ref BEpsilonStats.BufferPagesRead, 1);
                     BEpsilonStats.Add(ref BEpsilonStats.BufferReadTicks, Stopwatch.GetTimestamp() - tRead);
@@ -2334,6 +2435,7 @@ namespace FlowtideDotNet.Core.Operators
 
                 if (nextPage.Keys.Count == 0)
                 {
+                    _exhaustedSourceBytes += nextPageBytes;
                     nextPage.Dispose();
                     if (_runNextPageIdx![cursorIdx] < run.Count)
                     {
@@ -2342,6 +2444,7 @@ namespace FlowtideDotNet.Core.Operators
                     }
                     break;
                 }
+                _runCurrentPageBytes![cursorIdx] = nextPageBytes;
                 ReplaceChunkBatchSlot(cursorIdx, nextPage, disposedDirectly ? oldBatchSlot : -1);
                 StartRunPrefetch(cursorIdx);
                 return;
@@ -2386,6 +2489,8 @@ namespace FlowtideDotNet.Core.Operators
                     {
                         _carriedPage = _retiredPages[r];
                         _retiredPages.RemoveAt(r);
+                        _carriedPageSourceBytes = _retiredPageBytes![r];
+                        _retiredPageBytes.RemoveAt(r);
                         break;
                     }
                 }
@@ -2439,11 +2544,14 @@ namespace FlowtideDotNet.Core.Operators
                     var cp = _carriedPage.Value;
                     _carriedPage = null;
                     _retiredPages!.Add(cp);
+                    _retiredPageBytes!.Add(_carriedPageSourceBytes);
+                    _carriedPageSourceBytes = 0;
                     batchSlot = _chunkBatches!.Count;
                     _chunkBatches.Add(cp.Keys._data);
                 }
                 else
                 {
+                    _carriedPageSourceBytes = 0;
                     batchSlot = _cursors[_carriedRunCursor].BatchSlot;
                     _cursors[_carriedRunCursor].PageHasPicks = true;
                     _carriedRunCursor = -1;
@@ -2670,6 +2778,7 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     _retiredPages[winRetiredIdx].Dispose();
                     _retiredPages.RemoveAt(winRetiredIdx);
+                    _retiredPageBytes!.RemoveAt(winRetiredIdx);
                     ClearDisposedChunkBatchSlot(winBatchSlot);
                 }
                 canceled += duplicates + 1;
@@ -2688,6 +2797,7 @@ namespace FlowtideDotNet.Core.Operators
                 _retiredPages[i].Dispose();
             }
             _retiredPages.Clear();
+            _retiredPageBytes?.Clear();
             _freeChunkBatchSlots?.Clear();
 
             _chunkBatches!.Clear();
@@ -2748,6 +2858,7 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     weights = new PrimitiveList<int>(_allocator, pickCount);
                     weights.MoveAtIndex(0, pickCount);
+                    FillFreeChunkBatchSlotsForGather();
                     GatherAndCopyPicked(_chunkBatches!, pickCount, cols, weights.Span.Slice(0, pickCount));
                     iters = new PrimitiveList<uint>(_allocator, pickCount);
                     iters.InsertStaticRange(0, 0u, pickCount);
@@ -2813,6 +2924,7 @@ namespace FlowtideDotNet.Core.Operators
                     {
                         wMem = _allocator.AllocateMemory(pickCount * sizeof(int));
                         wMemOwned = true;
+                        FillFreeChunkBatchSlotsForGather();
                         GatherAndCopyPicked(_chunkBatches!, pickCount, cols, MemoryMarshal.Cast<byte, int>(wMem.Span));
                         ReleaseRetiredStreamingPages();
                         retiredReleased = true;
@@ -2821,8 +2933,10 @@ namespace FlowtideDotNet.Core.Operators
                         wMemOwned = false;
                         transferredToStore = true;
 
+                        long pageBytes = Math.Max(16L, (long)keyContainer.GetByteSize() + (long)pickCount * sizeof(int));
+
                         long pageId = store.Staging.StoreBufferPageDirect(keyContainer, valContainer);
-                        outPages.Add(new BEpsilonBufferPageRef(pageId, storeIdx));
+                        outPages.Add(new BEpsilonBufferPageRef(pageId, storeIdx, pageBytes, pickCount));
                         pagesWritten++;
                     }
                     catch
@@ -2903,7 +3017,7 @@ namespace FlowtideDotNet.Core.Operators
                     long pageBytes = Math.Max(16L, (long)keyContainer.GetByteSize() + (long)pickCount * sizeof(int));
 
                     long pageId = store.Staging.StoreBufferPageDirect(keyContainer, valContainer);
-                    outPages.Add(new BEpsilonBufferPageRef(pageId, storeIdx));
+                    outPages.Add(new BEpsilonBufferPageRef(pageId, storeIdx, pageBytes, pickCount));
                     totalActualBytes += pageBytes;
                     pagesWritten++;
                 }
@@ -3005,7 +3119,7 @@ namespace FlowtideDotNet.Core.Operators
                     long pageBytes = Math.Max(16L, (long)keyContainer.GetByteSize() + (long)pickCount * sizeof(int));
 
                     long pageId = store.Staging.StoreBufferPageDirect(keyContainer, valContainer);
-                    outPages.Add(new BEpsilonBufferPageRef(pageId, storeIdx));
+                    outPages.Add(new BEpsilonBufferPageRef(pageId, storeIdx, pageBytes, pickCount));
                     totalActualBytes += pageBytes;
                     pagesWritten++;
                 }

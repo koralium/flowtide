@@ -3946,5 +3946,77 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 _pageSizeBytes = null;
             }
         }
+
+        [Fact]
+        public async Task SecondaryStage_IncrementalReleaseDropsInFlightMidBucket()
+        {
+            var allocator = new CountingAllocator();
+            using var persistent = new FileCachePersistentStorage(new FileCacheOptions() { DirectoryPath = $"{_directory}/sec_inc_p_{Guid.NewGuid():N}" });
+            var smOpts = new StateManagerOptions()
+            {
+                PersistentStorage = persistent,
+                TemporaryStorageOptions = new FileCacheOptions() { DirectoryPath = $"{_directory}/sec_inc_t_{Guid.NewGuid():N}" },
+                DefaultBPlusTreePageSizeBytes = 1024
+            };
+            using (var meter = new Meter("sec_inc_sm"))
+            using (var stateManager = new StateManagerSync<StreamState>(smOpts, NullLoggerFactory.Instance, meter, "stream", GlobalMemoryManager.Instance))
+            {
+                await stateManager.InitializeAsync();
+                var client = stateManager.GetOrCreateClient("sec_inc");
+                var allCols = new List<int> { 0, 1 };
+                var writer = await MultiJoinInputState.CreateWriter(client, "s0_inc", allCols, 2, GlobalMemoryManager.Instance);
+                var writeCols = new IColumn[2];
+                var secIndex = new MultiJoinSecondaryIndex()
+                {
+                    Layout = new[] { 1, 0 },
+                    Writer = writer,
+                    AllColumns = allCols,
+                    WriteColumns = writeCols,
+                    WriteBatch = new EventBatchData(writeCols)
+                };
+
+                await using var stage = new MultiJoinSecondaryStage(0, 0, secIndex, 1, client, allocator, TaskScheduler.Default);
+                stage.MaxBytesOverrideForTests = 2 * 1024 * 1024;
+                stage.RootFlushBytesOverrideForTests = 256 * 1024;
+                stage.L1FlushBytesOverrideForTests = 512;
+                stage.BufferPageBytesOverrideForTests = 512;
+                stage.EmitChunkRowsOverrideForTests = 16;
+
+                long firstInFlight = 0;
+                bool sawMidBucketDrop = false;
+                stage.DrainChunkHookForTests = (_, _) =>
+                {
+                    long inf = stage.InFlightBytesForTests;
+                    if (firstInFlight == 0 && inf > 0)
+                    {
+                        firstInFlight = inf;
+                    }
+                    else if (firstInFlight > 0 && inf > 0 && inf < firstInFlight)
+                    {
+                        sawMidBucketDrop = true;
+                    }
+                };
+
+                var batchMsg = CreateMessage(
+                    Enumerable.Range(0, 300).Select(i => (new object?[] { (long)i, $"sec_{i:D4}_" + new string('x', 24) }, 1)).ToList(),
+                    2);
+                using var changed = new PrimitiveList<int>(GlobalMemoryManager.Instance, 300);
+                var deltas = new int[300];
+                for (int i = 0; i < 300; i++) { changed.Add(i); deltas[i] = 1; }
+                try
+                {
+                    await stage.StageChangedBatchAsync(batchMsg.Data.Data.EventBatchData, changed, deltas, 300, 300, allocator, CancellationToken.None);
+                    await stage.FlushAllAsync(CancellationToken.None);
+
+                    Assert.True(sawMidBucketDrop, $"Expected MultiJoinSecondaryStage consumer to release InFlightBytes mid-bucket (firstInFlight={firstInFlight}).");
+                    Assert.Equal(0L, stage.InFlightBytesForTests);
+                }
+                finally
+                {
+                    batchMsg.Data.Data.Return();
+                }
+            }
+            Assert.Equal(0L, allocator.OutstandingBytes);
+        }
     }
 }

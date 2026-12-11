@@ -419,6 +419,23 @@ namespace FlowtideDotNet.Core.Operators
 
         internal long TotalBufferedBytesForTests => GetTotalBufferedBytes();
 
+        internal long InFlightBytesForTests
+        {
+            get
+            {
+                long total = 0;
+                for (int i = 0; i < _bEpsilon.Length; i++)
+                {
+                    var stage = Volatile.Read(ref _bEpsilon[i]);
+                    if (stage != null)
+                    {
+                        total += stage.InFlightBytes;
+                    }
+                }
+                return total;
+            }
+        }
+
         internal long TotalBucketCountForTests => GetTotalBucketCount();
 
         internal long ParallelSpillCountForTests(int input) => Volatile.Read(ref _bEpsilon[input])?.ParallelSpillCountForTests ?? 0;
@@ -495,6 +512,8 @@ namespace FlowtideDotNet.Core.Operators
         }
 
         internal bool IsAbortedForTests => _aborted;
+
+        internal bool IsAbandonRequestedForTests => _abandonCts?.IsCancellationRequested ?? false;
 
         internal Task? GetDrainTaskForTests(int targetId = 0) => _staged[targetId].DrainTask;
 
@@ -904,6 +923,10 @@ namespace FlowtideDotNet.Core.Operators
 
         public IAsyncEnumerable<StreamEventBatch> OnWatermark()
         {
+            if (_aborted)
+            {
+                throw new InvalidOperationException("Staged drain was aborted before completion; operator must be restored before emitting a watermark.");
+            }
             if (!_hasStagedData && _drainingCount == 0 && !HasAnyPendingTier2() && !HasExtraStagedData())
             {
                 for (int i = 0; i < _defers.Length; i++)
@@ -2361,6 +2384,10 @@ namespace FlowtideDotNet.Core.Operators
                             }
                         }
                         Interlocked.Add(ref _deferredRows, -chunk.Count);
+                        if (item.ReleaseBytes > 0)
+                        {
+                            beps.ReleasePartialInFlightBytes(item.ReleaseBytes);
+                        }
                     }
                     finally
                     {
@@ -2458,6 +2485,10 @@ namespace FlowtideDotNet.Core.Operators
                             }
                         }
                         Interlocked.Add(ref _deferredRows, -chunk.Count);
+                        if (item.ReleaseBytes > 0)
+                        {
+                            beps.ReleasePartialInFlightBytes(item.ReleaseBytes);
+                        }
                     }
                     finally
                     {
@@ -2502,7 +2533,7 @@ namespace FlowtideDotNet.Core.Operators
                 chunkChannel = BEpsilonTreeStage.CreateContinuousChunkChannel();
                 producerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 producerTask = Task.Factory.StartNew(
-                    () => beps.RunContinuousElevatorProducerAsync(chunkChannel.Writer, _allocator!, producerCts.Token),
+                    () => beps.RunContinuousElevatorProducerAsync(chunkChannel.Writer, _allocator!, producerCts.Token, incrementalInFlightRelease: true),
                     CancellationToken.None,
                     TaskCreationOptions.None,
                     _scheduler).Unwrap();
@@ -2735,7 +2766,7 @@ namespace FlowtideDotNet.Core.Operators
             {
                 var ct = _abandonCts!.Token;
 
-                if (beps.LiveRawBytes > 0)
+                if (beps.HasLiveRawBatches)
                 {
                     await foreach (var part in FlushBEpsilonRootAsync(targetId, beps, isFinalWatermarkFlush: true, ct))
                     {
@@ -2762,11 +2793,12 @@ namespace FlowtideDotNet.Core.Operators
                 long rem = beps.TotalStagedRows;
                 if (rem != 0 || beps.HasData)
                 {
+                    // Fail before emitting a watermark that misses rows.
+                    bool wasAborted = _aborted;
                     _aborted = true;
-                    if (rem != 0)
-                    {
-                        Interlocked.Add(ref _deferredRows, -rem);
-                    }
+                    _abandonCts?.Cancel();
+                    throw new InvalidOperationException(
+                        $"Staged data remained after the final watermark drain of input {targetId} ({rem} rows, earlier abort: {wasAborted}).");
                 }
                 beps.ResetForNextWatermark();
             }
