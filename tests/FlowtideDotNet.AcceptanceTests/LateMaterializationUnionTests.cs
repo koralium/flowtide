@@ -70,12 +70,12 @@ namespace FlowtideDotNet.AcceptanceTests
 
             GenerateOrders(50);
             GenerateUsers(20);
-            await WaitForUpdate();
+            await WaitForCurrentData();
             AssertRows();
 
             DeleteOrder(Orders.First());
             DeleteUser(Users.First());
-            await WaitForUpdate();
+            await WaitForCurrentData();
             AssertRows();
 
             await Crash();

@@ -825,6 +825,41 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
             waitCounter = updateCounter;
         }
 
+        /// <summary>
+        /// Waits until the sink has published every change made to the source tables.
+        /// </summary>
+        public async Task WaitForCurrentData()
+        {
+            var watch = Stopwatch.StartNew();
+            var sinceAsked = Stopwatch.StartNew();
+            while (!CurrentDataCheckpointed())
+            {
+                Assert.True(watch.Elapsed < TimeSpan.FromSeconds(60), $"The changes did not reach the sink: {DescribePublishedOffsets()}");
+                await SchedulerTick();
+                await Task.Delay(10);
+                if (sinceAsked.Elapsed > TimeSpan.FromMilliseconds(500))
+                {
+                    // A restarted source reports its offset only when it has changes
+                    sinceAsked.Restart();
+                    await Trigger("send_empty_batch");
+                }
+            }
+        }
+
+        // The sink publishes inside its checkpoint, the update counter moves when that checkpoint completes
+        private bool CurrentDataCheckpointed()
+        {
+            lock (_lock)
+            {
+                if (_dataUpdated || !PublishedDataIsCurrent())
+                {
+                    return false;
+                }
+                waitCounter = updateCounter;
+                return true;
+            }
+        }
+
         private bool _immutableSource = false;
 
         public void SourceImmutable()

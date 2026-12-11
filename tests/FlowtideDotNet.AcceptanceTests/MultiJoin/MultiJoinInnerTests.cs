@@ -123,7 +123,7 @@ namespace FlowtideDotNet.AcceptanceTests.MultiJoin
             var user = Users[40];
             user.FirstName = "changed";
             AddOrUpdateUser(user);
-            await WaitForUpdate();
+            await WaitForCurrentData();
             AssertCurrentDataEqual(Expected());
         }
 

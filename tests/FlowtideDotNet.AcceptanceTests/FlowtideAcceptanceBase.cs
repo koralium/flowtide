@@ -215,6 +215,12 @@ namespace FlowtideDotNet.AcceptanceTests
             return flowtideTestStream.WaitForUpdate();
         }
 
+        // For changes to several tables, their sources can land in different checkpoints
+        protected Task WaitForCurrentData()
+        {
+            return flowtideTestStream.WaitForCurrentData();
+        }
+
         public void WaitForUpdateDoesNotRequireDataChange()
         {
             flowtideTestStream.WaitForUpdateDoesNotRequireDataChange();
