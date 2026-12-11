@@ -92,7 +92,7 @@
 
   <h1 id="FlowtideDotNet_Storage_StateManager_StateManagerSync_1" data-uid="FlowtideDotNet.Storage.StateManager.StateManagerSync`1" class="text-break">
     <span dir="auto">Class StateManagerSync&lt;TMetadata&gt;</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerSync.cs/#L30"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerSync.cs/#L31"><i class="bi bi-code-slash"></i></a>
   </h1>
 
   <div class="facts text-secondary">
@@ -220,7 +220,7 @@
 
   <h3 id="FlowtideDotNet_Storage_StateManager_StateManagerSync_1__ctor_FlowtideDotNet_Storage_StateManager_StateManagerOptions_Microsoft_Extensions_Logging_ILoggerFactory_System_Diagnostics_Metrics_Meter_System_String_FlowtideDotNet_Storage_Memory_IStreamMemoryManager_" data-uid="FlowtideDotNet.Storage.StateManager.StateManagerSync`1.#ctor(FlowtideDotNet.Storage.StateManager.StateManagerOptions,Microsoft.Extensions.Logging.ILoggerFactory,System.Diagnostics.Metrics.Meter,System.String,FlowtideDotNet.Storage.Memory.IStreamMemoryManager)">
     <span dir="auto">StateManagerSync(StateManagerOptions, ILoggerFactory, Meter, string, IStreamMemoryManager)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerSync.cs/#L32"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerSync.cs/#L33"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -255,6 +255,47 @@
 
 
 
+  <a id="FlowtideDotNet_Storage_StateManager_StateManagerSync_1__ctor_" data-uid="FlowtideDotNet.Storage.StateManager.StateManagerSync`1.#ctor*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Storage_StateManager_StateManagerSync_1__ctor_FlowtideDotNet_Storage_StateManager_StateManagerOptions_Microsoft_Extensions_Logging_ILoggerFactory_System_Diagnostics_Metrics_Meter_System_String_FlowtideDotNet_Storage_Memory_IStreamMemoryManager_System_Func_System_Exception_System_Threading_Tasks_Task__" data-uid="FlowtideDotNet.Storage.StateManager.StateManagerSync`1.#ctor(FlowtideDotNet.Storage.StateManager.StateManagerOptions,Microsoft.Extensions.Logging.ILoggerFactory,System.Diagnostics.Metrics.Meter,System.String,FlowtideDotNet.Storage.Memory.IStreamMemoryManager,System.Func{System.Exception,System.Threading.Tasks.Task})">
+    <span dir="auto">StateManagerSync(StateManagerOptions, ILoggerFactory, Meter, string, IStreamMemoryManager, Func&lt;Exception, Task&gt;?)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerSync.cs/#L38"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"></div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public StateManagerSync(StateManagerOptions options, ILoggerFactory loggerFactory, Meter meter, string streamName, IStreamMemoryManager streamMemoryManager, Func&lt;Exception, Task&gt;? engineStorageFailureHandler)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>options</code> <a class="xref" href="FlowtideDotNet.Storage.StateManager.StateManagerOptions.html">StateManagerOptions</a></dt>
+    <dd></dd>
+    <dt><code>loggerFactory</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/microsoft.extensions.logging.iloggerfactory">ILoggerFactory</a></dt>
+    <dd></dd>
+    <dt><code>meter</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.diagnostics.metrics.meter">Meter</a></dt>
+    <dd></dd>
+    <dt><code>streamName</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></dt>
+    <dd></dd>
+    <dt><code>streamMemoryManager</code> <a class="xref" href="FlowtideDotNet.Storage.Memory.IStreamMemoryManager.html">IStreamMemoryManager</a></dt>
+    <dd></dd>
+    <dt><code>engineStorageFailureHandler</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.func-2">Func</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.exception">Exception</a>, <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.tasks.task">Task</a>&gt;</dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
+
   <h2 class="section" id="properties">Properties
 </h2>
 
@@ -263,7 +304,7 @@
 
   <h3 id="FlowtideDotNet_Storage_StateManager_StateManagerSync_1_Metadata" data-uid="FlowtideDotNet.Storage.StateManager.StateManagerSync`1.Metadata">
     <span dir="auto">Metadata</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerSync.cs/#L36"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerSync.cs/#L43"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -294,7 +335,7 @@
 </article>
 
         <div class="contribution d-print-none">
-          <a href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerSync.cs/#L30" class="edit-link">Edit this page</a>
+          <a href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerSync.cs/#L31" class="edit-link">Edit this page</a>
         </div>
 
 

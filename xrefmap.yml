@@ -39846,19 +39846,6 @@ references:
   fullName.vb: FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.SetPersistentStorage(Of TStorage)()
   nameWithType: IFlowtideStorageBuilder.SetPersistentStorage<TStorage>()
   nameWithType.vb: IFlowtideStorageBuilder.SetPersistentStorage(Of TStorage)()
-- uid: FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.UseReadCache
-  name: UseReadCache
-  href: api/FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.html#FlowtideDotNet_DependencyInjection_IFlowtideStorageBuilder_UseReadCache
-  commentId: P:FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.UseReadCache
-  fullName: FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.UseReadCache
-  nameWithType: IFlowtideStorageBuilder.UseReadCache
-- uid: FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.UseReadCache*
-  name: UseReadCache
-  href: api/FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.html#FlowtideDotNet_DependencyInjection_IFlowtideStorageBuilder_UseReadCache_
-  commentId: Overload:FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.UseReadCache
-  isSpec: "True"
-  fullName: FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.UseReadCache
-  nameWithType: IFlowtideStorageBuilder.UseReadCache
 - uid: FlowtideDotNet.Engine.FailureStrategies
   name: FlowtideDotNet.Engine.FailureStrategies
   href: api/FlowtideDotNet.Engine.FailureStrategies.html
@@ -49124,6 +49111,268 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Serializers.ValueListSerializer(Of V).Serialize
   nameWithType: ValueListSerializer<V>.Serialize
   nameWithType.vb: ValueListSerializer(Of V).Serialize
+- uid: FlowtideDotNet.Storage.Spill
+  name: FlowtideDotNet.Storage.Spill
+  href: api/FlowtideDotNet.Storage.Spill.html
+  commentId: N:FlowtideDotNet.Storage.Spill
+  fullName: FlowtideDotNet.Storage.Spill
+  nameWithType: FlowtideDotNet.Storage.Spill
+- uid: FlowtideDotNet.Storage.Spill.SpillCapacityException
+  name: SpillCapacityException
+  href: api/FlowtideDotNet.Storage.Spill.SpillCapacityException.html
+  commentId: T:FlowtideDotNet.Storage.Spill.SpillCapacityException
+  fullName: FlowtideDotNet.Storage.Spill.SpillCapacityException
+  nameWithType: SpillCapacityException
+- uid: FlowtideDotNet.Storage.Spill.SpillCapacityException.#ctor(System.String,System.Int64,System.Int64,System.Nullable{System.Int64},System.String,System.Exception)
+  name: SpillCapacityException(string, long, long, long?, string?, Exception?)
+  href: api/FlowtideDotNet.Storage.Spill.SpillCapacityException.html#FlowtideDotNet_Storage_Spill_SpillCapacityException__ctor_System_String_System_Int64_System_Int64_System_Nullable_System_Int64__System_String_System_Exception_
+  commentId: M:FlowtideDotNet.Storage.Spill.SpillCapacityException.#ctor(System.String,System.Int64,System.Int64,System.Nullable{System.Int64},System.String,System.Exception)
+  name.vb: New(String, Long, Long, Long?, String, Exception)
+  fullName: FlowtideDotNet.Storage.Spill.SpillCapacityException.SpillCapacityException(string, long, long, long?, string?, System.Exception?)
+  fullName.vb: FlowtideDotNet.Storage.Spill.SpillCapacityException.New(String, Long, Long, Long?, String, System.Exception)
+  nameWithType: SpillCapacityException.SpillCapacityException(string, long, long, long?, string?, Exception?)
+  nameWithType.vb: SpillCapacityException.New(String, Long, Long, Long?, String, Exception)
+- uid: FlowtideDotNet.Storage.Spill.SpillCapacityException.#ctor*
+  name: SpillCapacityException
+  href: api/FlowtideDotNet.Storage.Spill.SpillCapacityException.html#FlowtideDotNet_Storage_Spill_SpillCapacityException__ctor_
+  commentId: Overload:FlowtideDotNet.Storage.Spill.SpillCapacityException.#ctor
+  isSpec: "True"
+  name.vb: New
+  fullName: FlowtideDotNet.Storage.Spill.SpillCapacityException.SpillCapacityException
+  fullName.vb: FlowtideDotNet.Storage.Spill.SpillCapacityException.New
+  nameWithType: SpillCapacityException.SpillCapacityException
+  nameWithType.vb: SpillCapacityException.New
+- uid: FlowtideDotNet.Storage.Spill.SpillCapacityException.BudgetName
+  name: BudgetName
+  href: api/FlowtideDotNet.Storage.Spill.SpillCapacityException.html#FlowtideDotNet_Storage_Spill_SpillCapacityException_BudgetName
+  commentId: P:FlowtideDotNet.Storage.Spill.SpillCapacityException.BudgetName
+  fullName: FlowtideDotNet.Storage.Spill.SpillCapacityException.BudgetName
+  nameWithType: SpillCapacityException.BudgetName
+- uid: FlowtideDotNet.Storage.Spill.SpillCapacityException.BudgetName*
+  name: BudgetName
+  href: api/FlowtideDotNet.Storage.Spill.SpillCapacityException.html#FlowtideDotNet_Storage_Spill_SpillCapacityException_BudgetName_
+  commentId: Overload:FlowtideDotNet.Storage.Spill.SpillCapacityException.BudgetName
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Spill.SpillCapacityException.BudgetName
+  nameWithType: SpillCapacityException.BudgetName
+- uid: FlowtideDotNet.Storage.Spill.SpillCapacityException.LimitBytes
+  name: LimitBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillCapacityException.html#FlowtideDotNet_Storage_Spill_SpillCapacityException_LimitBytes
+  commentId: P:FlowtideDotNet.Storage.Spill.SpillCapacityException.LimitBytes
+  fullName: FlowtideDotNet.Storage.Spill.SpillCapacityException.LimitBytes
+  nameWithType: SpillCapacityException.LimitBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillCapacityException.LimitBytes*
+  name: LimitBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillCapacityException.html#FlowtideDotNet_Storage_Spill_SpillCapacityException_LimitBytes_
+  commentId: Overload:FlowtideDotNet.Storage.Spill.SpillCapacityException.LimitBytes
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Spill.SpillCapacityException.LimitBytes
+  nameWithType: SpillCapacityException.LimitBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillCapacityException.PageKey
+  name: PageKey
+  href: api/FlowtideDotNet.Storage.Spill.SpillCapacityException.html#FlowtideDotNet_Storage_Spill_SpillCapacityException_PageKey
+  commentId: P:FlowtideDotNet.Storage.Spill.SpillCapacityException.PageKey
+  fullName: FlowtideDotNet.Storage.Spill.SpillCapacityException.PageKey
+  nameWithType: SpillCapacityException.PageKey
+- uid: FlowtideDotNet.Storage.Spill.SpillCapacityException.PageKey*
+  name: PageKey
+  href: api/FlowtideDotNet.Storage.Spill.SpillCapacityException.html#FlowtideDotNet_Storage_Spill_SpillCapacityException_PageKey_
+  commentId: Overload:FlowtideDotNet.Storage.Spill.SpillCapacityException.PageKey
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Spill.SpillCapacityException.PageKey
+  nameWithType: SpillCapacityException.PageKey
+- uid: FlowtideDotNet.Storage.Spill.SpillCapacityException.RequestedBytes
+  name: RequestedBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillCapacityException.html#FlowtideDotNet_Storage_Spill_SpillCapacityException_RequestedBytes
+  commentId: P:FlowtideDotNet.Storage.Spill.SpillCapacityException.RequestedBytes
+  fullName: FlowtideDotNet.Storage.Spill.SpillCapacityException.RequestedBytes
+  nameWithType: SpillCapacityException.RequestedBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillCapacityException.RequestedBytes*
+  name: RequestedBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillCapacityException.html#FlowtideDotNet_Storage_Spill_SpillCapacityException_RequestedBytes_
+  commentId: Overload:FlowtideDotNet.Storage.Spill.SpillCapacityException.RequestedBytes
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Spill.SpillCapacityException.RequestedBytes
+  nameWithType: SpillCapacityException.RequestedBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions
+  name: SpillStoreOptions
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html
+  commentId: T:FlowtideDotNet.Storage.Spill.SpillStoreOptions
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions
+  nameWithType: SpillStoreOptions
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.BufferBytes
+  name: BufferBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_BufferBytes
+  commentId: P:FlowtideDotNet.Storage.Spill.SpillStoreOptions.BufferBytes
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.BufferBytes
+  nameWithType: SpillStoreOptions.BufferBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.BufferBytes*
+  name: BufferBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_BufferBytes_
+  commentId: Overload:FlowtideDotNet.Storage.Spill.SpillStoreOptions.BufferBytes
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.BufferBytes
+  nameWithType: SpillStoreOptions.BufferBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.CodecPoolBytes
+  name: CodecPoolBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_CodecPoolBytes
+  commentId: P:FlowtideDotNet.Storage.Spill.SpillStoreOptions.CodecPoolBytes
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.CodecPoolBytes
+  nameWithType: SpillStoreOptions.CodecPoolBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.CodecPoolBytes*
+  name: CodecPoolBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_CodecPoolBytes_
+  commentId: Overload:FlowtideDotNet.Storage.Spill.SpillStoreOptions.CodecPoolBytes
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.CodecPoolBytes
+  nameWithType: SpillStoreOptions.CodecPoolBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultBufferBytes
+  name: DefaultBufferBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_DefaultBufferBytes
+  commentId: F:FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultBufferBytes
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultBufferBytes
+  nameWithType: SpillStoreOptions.DefaultBufferBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultCodecPoolBytes
+  name: DefaultCodecPoolBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_DefaultCodecPoolBytes
+  commentId: F:FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultCodecPoolBytes
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultCodecPoolBytes
+  nameWithType: SpillStoreOptions.DefaultCodecPoolBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultLocalOffloadTargetBytes
+  name: DefaultLocalOffloadTargetBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_DefaultLocalOffloadTargetBytes
+  commentId: F:FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultLocalOffloadTargetBytes
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultLocalOffloadTargetBytes
+  nameWithType: SpillStoreOptions.DefaultLocalOffloadTargetBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultMaxRecordBytes
+  name: DefaultMaxRecordBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_DefaultMaxRecordBytes
+  commentId: F:FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultMaxRecordBytes
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultMaxRecordBytes
+  nameWithType: SpillStoreOptions.DefaultMaxRecordBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultScratchBytes
+  name: DefaultScratchBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_DefaultScratchBytes
+  commentId: F:FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultScratchBytes
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultScratchBytes
+  nameWithType: SpillStoreOptions.DefaultScratchBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.DisableRemoteSpill
+  name: DisableRemoteSpill
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_DisableRemoteSpill
+  commentId: P:FlowtideDotNet.Storage.Spill.SpillStoreOptions.DisableRemoteSpill
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.DisableRemoteSpill
+  nameWithType: SpillStoreOptions.DisableRemoteSpill
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.DisableRemoteSpill*
+  name: DisableRemoteSpill
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_DisableRemoteSpill_
+  commentId: Overload:FlowtideDotNet.Storage.Spill.SpillStoreOptions.DisableRemoteSpill
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.DisableRemoteSpill
+  nameWithType: SpillStoreOptions.DisableRemoteSpill
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.LocalDirectory
+  name: LocalDirectory
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_LocalDirectory
+  commentId: P:FlowtideDotNet.Storage.Spill.SpillStoreOptions.LocalDirectory
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.LocalDirectory
+  nameWithType: SpillStoreOptions.LocalDirectory
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.LocalDirectory*
+  name: LocalDirectory
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_LocalDirectory_
+  commentId: Overload:FlowtideDotNet.Storage.Spill.SpillStoreOptions.LocalDirectory
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.LocalDirectory
+  nameWithType: SpillStoreOptions.LocalDirectory
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.LocalOffloadTargetBytes
+  name: LocalOffloadTargetBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_LocalOffloadTargetBytes
+  commentId: P:FlowtideDotNet.Storage.Spill.SpillStoreOptions.LocalOffloadTargetBytes
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.LocalOffloadTargetBytes
+  nameWithType: SpillStoreOptions.LocalOffloadTargetBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.LocalOffloadTargetBytes*
+  name: LocalOffloadTargetBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_LocalOffloadTargetBytes_
+  commentId: Overload:FlowtideDotNet.Storage.Spill.SpillStoreOptions.LocalOffloadTargetBytes
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.LocalOffloadTargetBytes
+  nameWithType: SpillStoreOptions.LocalOffloadTargetBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxLocalDiskBytes
+  name: MaxLocalDiskBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_MaxLocalDiskBytes
+  commentId: P:FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxLocalDiskBytes
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxLocalDiskBytes
+  nameWithType: SpillStoreOptions.MaxLocalDiskBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxLocalDiskBytes*
+  name: MaxLocalDiskBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_MaxLocalDiskBytes_
+  commentId: Overload:FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxLocalDiskBytes
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxLocalDiskBytes
+  nameWithType: SpillStoreOptions.MaxLocalDiskBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxOneOffWorkspaces
+  name: MaxOneOffWorkspaces
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_MaxOneOffWorkspaces
+  commentId: P:FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxOneOffWorkspaces
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxOneOffWorkspaces
+  nameWithType: SpillStoreOptions.MaxOneOffWorkspaces
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxOneOffWorkspaces*
+  name: MaxOneOffWorkspaces
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_MaxOneOffWorkspaces_
+  commentId: Overload:FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxOneOffWorkspaces
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxOneOffWorkspaces
+  nameWithType: SpillStoreOptions.MaxOneOffWorkspaces
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxRecordBytes
+  name: MaxRecordBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_MaxRecordBytes
+  commentId: P:FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxRecordBytes
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxRecordBytes
+  nameWithType: SpillStoreOptions.MaxRecordBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxRecordBytes*
+  name: MaxRecordBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_MaxRecordBytes_
+  commentId: Overload:FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxRecordBytes
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxRecordBytes
+  nameWithType: SpillStoreOptions.MaxRecordBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxRemoteBytes
+  name: MaxRemoteBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_MaxRemoteBytes
+  commentId: P:FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxRemoteBytes
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxRemoteBytes
+  nameWithType: SpillStoreOptions.MaxRemoteBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxRemoteBytes*
+  name: MaxRemoteBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_MaxRemoteBytes_
+  commentId: Overload:FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxRemoteBytes
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MaxRemoteBytes
+  nameWithType: SpillStoreOptions.MaxRemoteBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MetadataBytes
+  name: MetadataBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_MetadataBytes
+  commentId: P:FlowtideDotNet.Storage.Spill.SpillStoreOptions.MetadataBytes
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MetadataBytes
+  nameWithType: SpillStoreOptions.MetadataBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MetadataBytes*
+  name: MetadataBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_MetadataBytes_
+  commentId: Overload:FlowtideDotNet.Storage.Spill.SpillStoreOptions.MetadataBytes
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MetadataBytes
+  nameWithType: SpillStoreOptions.MetadataBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.ScratchBytes
+  name: ScratchBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_ScratchBytes
+  commentId: P:FlowtideDotNet.Storage.Spill.SpillStoreOptions.ScratchBytes
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.ScratchBytes
+  nameWithType: SpillStoreOptions.ScratchBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.ScratchBytes*
+  name: ScratchBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_ScratchBytes_
+  commentId: Overload:FlowtideDotNet.Storage.Spill.SpillStoreOptions.ScratchBytes
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.ScratchBytes
+  nameWithType: SpillStoreOptions.ScratchBytes
 - uid: FlowtideDotNet.Storage.SqlServer
   name: FlowtideDotNet.Storage.SqlServer
   href: api/FlowtideDotNet.Storage.SqlServer.html
@@ -51101,6 +51350,19 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Storage.StateManager.StateManagerOptions.MinCachePageCount
   nameWithType: StateManagerOptions.MinCachePageCount
+- uid: FlowtideDotNet.Storage.StateManager.StateManagerOptions.OnStorageFailure
+  name: OnStorageFailure
+  href: api/FlowtideDotNet.Storage.StateManager.StateManagerOptions.html#FlowtideDotNet_Storage_StateManager_StateManagerOptions_OnStorageFailure
+  commentId: P:FlowtideDotNet.Storage.StateManager.StateManagerOptions.OnStorageFailure
+  fullName: FlowtideDotNet.Storage.StateManager.StateManagerOptions.OnStorageFailure
+  nameWithType: StateManagerOptions.OnStorageFailure
+- uid: FlowtideDotNet.Storage.StateManager.StateManagerOptions.OnStorageFailure*
+  name: OnStorageFailure
+  href: api/FlowtideDotNet.Storage.StateManager.StateManagerOptions.html#FlowtideDotNet_Storage_StateManager_StateManagerOptions_OnStorageFailure_
+  commentId: Overload:FlowtideDotNet.Storage.StateManager.StateManagerOptions.OnStorageFailure
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.StateManager.StateManagerOptions.OnStorageFailure
+  nameWithType: StateManagerOptions.OnStorageFailure
 - uid: FlowtideDotNet.Storage.StateManager.StateManagerOptions.PersistentStorage
   name: PersistentStorage
   href: api/FlowtideDotNet.Storage.StateManager.StateManagerOptions.html#FlowtideDotNet_Storage_StateManager_StateManagerOptions_PersistentStorage
@@ -51140,6 +51402,19 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Storage.StateManager.StateManagerOptions.SerializeOptions
   nameWithType: StateManagerOptions.SerializeOptions
+- uid: FlowtideDotNet.Storage.StateManager.StateManagerOptions.SpillStoreOptions
+  name: SpillStoreOptions
+  href: api/FlowtideDotNet.Storage.StateManager.StateManagerOptions.html#FlowtideDotNet_Storage_StateManager_StateManagerOptions_SpillStoreOptions
+  commentId: P:FlowtideDotNet.Storage.StateManager.StateManagerOptions.SpillStoreOptions
+  fullName: FlowtideDotNet.Storage.StateManager.StateManagerOptions.SpillStoreOptions
+  nameWithType: StateManagerOptions.SpillStoreOptions
+- uid: FlowtideDotNet.Storage.StateManager.StateManagerOptions.SpillStoreOptions*
+  name: SpillStoreOptions
+  href: api/FlowtideDotNet.Storage.StateManager.StateManagerOptions.html#FlowtideDotNet_Storage_StateManager_StateManagerOptions_SpillStoreOptions_
+  commentId: Overload:FlowtideDotNet.Storage.StateManager.StateManagerOptions.SpillStoreOptions
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.StateManager.StateManagerOptions.SpillStoreOptions
+  nameWithType: StateManagerOptions.SpillStoreOptions
 - uid: FlowtideDotNet.Storage.StateManager.StateManagerOptions.TemporaryStorageOptions
   name: TemporaryStorageOptions
   href: api/FlowtideDotNet.Storage.StateManager.StateManagerOptions.html#FlowtideDotNet_Storage_StateManager_StateManagerOptions_TemporaryStorageOptions
@@ -51166,19 +51441,6 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Storage.StateManager.StateManagerOptions.TreeDiagnostics
   nameWithType: StateManagerOptions.TreeDiagnostics
-- uid: FlowtideDotNet.Storage.StateManager.StateManagerOptions.UseReadCache
-  name: UseReadCache
-  href: api/FlowtideDotNet.Storage.StateManager.StateManagerOptions.html#FlowtideDotNet_Storage_StateManager_StateManagerOptions_UseReadCache
-  commentId: P:FlowtideDotNet.Storage.StateManager.StateManagerOptions.UseReadCache
-  fullName: FlowtideDotNet.Storage.StateManager.StateManagerOptions.UseReadCache
-  nameWithType: StateManagerOptions.UseReadCache
-- uid: FlowtideDotNet.Storage.StateManager.StateManagerOptions.UseReadCache*
-  name: UseReadCache
-  href: api/FlowtideDotNet.Storage.StateManager.StateManagerOptions.html#FlowtideDotNet_Storage_StateManager_StateManagerOptions_UseReadCache_
-  commentId: Overload:FlowtideDotNet.Storage.StateManager.StateManagerOptions.UseReadCache
-  isSpec: "True"
-  fullName: FlowtideDotNet.Storage.StateManager.StateManagerOptions.UseReadCache
-  nameWithType: StateManagerOptions.UseReadCache
 - uid: FlowtideDotNet.Storage.StateManager.StateManagerSync
   name: StateManagerSync
   href: api/FlowtideDotNet.Storage.StateManager.StateManagerSync.html
@@ -51416,6 +51678,15 @@ references:
   fullName.vb: FlowtideDotNet.Storage.StateManager.StateManagerSync(Of TMetadata).New(FlowtideDotNet.Storage.StateManager.StateManagerOptions, Microsoft.Extensions.Logging.ILoggerFactory, System.Diagnostics.Metrics.Meter, String, FlowtideDotNet.Storage.Memory.IStreamMemoryManager)
   nameWithType: StateManagerSync<TMetadata>.StateManagerSync(StateManagerOptions, ILoggerFactory, Meter, string, IStreamMemoryManager)
   nameWithType.vb: StateManagerSync(Of TMetadata).New(StateManagerOptions, ILoggerFactory, Meter, String, IStreamMemoryManager)
+- uid: FlowtideDotNet.Storage.StateManager.StateManagerSync`1.#ctor(FlowtideDotNet.Storage.StateManager.StateManagerOptions,Microsoft.Extensions.Logging.ILoggerFactory,System.Diagnostics.Metrics.Meter,System.String,FlowtideDotNet.Storage.Memory.IStreamMemoryManager,System.Func{System.Exception,System.Threading.Tasks.Task})
+  name: StateManagerSync(StateManagerOptions, ILoggerFactory, Meter, string, IStreamMemoryManager, Func<Exception, Task>?)
+  href: api/FlowtideDotNet.Storage.StateManager.StateManagerSync-1.html#FlowtideDotNet_Storage_StateManager_StateManagerSync_1__ctor_FlowtideDotNet_Storage_StateManager_StateManagerOptions_Microsoft_Extensions_Logging_ILoggerFactory_System_Diagnostics_Metrics_Meter_System_String_FlowtideDotNet_Storage_Memory_IStreamMemoryManager_System_Func_System_Exception_System_Threading_Tasks_Task__
+  commentId: M:FlowtideDotNet.Storage.StateManager.StateManagerSync`1.#ctor(FlowtideDotNet.Storage.StateManager.StateManagerOptions,Microsoft.Extensions.Logging.ILoggerFactory,System.Diagnostics.Metrics.Meter,System.String,FlowtideDotNet.Storage.Memory.IStreamMemoryManager,System.Func{System.Exception,System.Threading.Tasks.Task})
+  name.vb: New(StateManagerOptions, ILoggerFactory, Meter, String, IStreamMemoryManager, Func(Of Exception, Task))
+  fullName: FlowtideDotNet.Storage.StateManager.StateManagerSync<TMetadata>.StateManagerSync(FlowtideDotNet.Storage.StateManager.StateManagerOptions, Microsoft.Extensions.Logging.ILoggerFactory, System.Diagnostics.Metrics.Meter, string, FlowtideDotNet.Storage.Memory.IStreamMemoryManager, System.Func<System.Exception, System.Threading.Tasks.Task>?)
+  fullName.vb: FlowtideDotNet.Storage.StateManager.StateManagerSync(Of TMetadata).New(FlowtideDotNet.Storage.StateManager.StateManagerOptions, Microsoft.Extensions.Logging.ILoggerFactory, System.Diagnostics.Metrics.Meter, String, FlowtideDotNet.Storage.Memory.IStreamMemoryManager, System.Func(Of System.Exception, System.Threading.Tasks.Task))
+  nameWithType: StateManagerSync<TMetadata>.StateManagerSync(StateManagerOptions, ILoggerFactory, Meter, string, IStreamMemoryManager, Func<Exception, Task>?)
+  nameWithType.vb: StateManagerSync(Of TMetadata).New(StateManagerOptions, ILoggerFactory, Meter, String, IStreamMemoryManager, Func(Of Exception, Task))
 - uid: FlowtideDotNet.Storage.StateManager.StateManagerSync`1.#ctor*
   name: StateManagerSync
   href: api/FlowtideDotNet.Storage.StateManager.StateManagerSync-1.html#FlowtideDotNet_Storage_StateManager_StateManagerSync_1__ctor_
