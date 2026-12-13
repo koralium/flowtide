@@ -222,6 +222,100 @@ namespace FlowtideDotNet.Core.Tests.Operators
         }
 
         [Fact]
+        public void SiblingBuckets_InteriorAndBoundarySplitsAbsorbWithoutSpawningOrphans()
+        {
+            var buckets = new BEpsilonSiblingBuckets(l1FlushBytes: 4096, globalMaxBufferedBytes: 256 * 1024, bufferPageTargetBytes: 1024);
+            var batch1 = CreateIntStringBatch(new[]
+            {
+                (1L, "a", 1), (2L, "b", 1), (3L, "c", 1), (4L, "d", 1),
+                (5L, "e", 1), (6L, "f", 1), (7L, "g", 1), (8L, "h", 1)
+            }, _allocator!);
+            var batch2 = CreateIntStringBatch(new[]
+            {
+                (10L, "i", 1), (11L, "j", 1), (12L, "k", 1), (13L, "l", 1),
+                (14L, "m", 1), (15L, "n", 1), (16L, "o", 1), (17L, "p", 1),
+                (18L, "q", 1), (19L, "r", 1), (20L, "s", 1)
+            }, _allocator!);
+
+            try
+            {
+                using var inc1 = WrapIncoming(batch1, 800);
+                using var inc2 = WrapIncoming(batch2, 1100);
+
+                // Round 1: 8 children packed into 2 full buckets of groupSize = 4: [10,20,30,40] and [50,60,70,80].
+                var slices1 = new List<BEpsilonMemSlice> { new(inc1, 0, 8) };
+                var routed1 = new List<(int, long, long, int, int)>
+                {
+                    (0, 10, -1, 0, 1), (0, 20, 10, 1, 1), (0, 30, 20, 2, 1), (0, 40, 30, 3, 1),
+                    (0, 50, 40, 4, 1), (0, 60, 50, 5, 1), (0, 70, 60, 6, 1), (0, 80, 70, 7, 1)
+                };
+                var children1 = new List<long> { 10, 20, 30, 40, 50, 60, 70, 80 };
+                var order1 = new List<long>();
+                buckets.AttachRoutedToL1Buckets(slices1, routed1, children1, parentId: 1, groupSize: 4, order1);
+                Assert.Equal(2, order1.Count);
+
+                var spill1 = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(order1, spill1, out _);
+                Assert.Equal(2, spill1.Count);
+                var pages1 = new[]
+                {
+                    new List<BEpsilonBufferPageRef> { new(3001, 0, 400, 4) },
+                    new List<BEpsilonBufferPageRef> { new(3002, 0, 400, 4) }
+                };
+                buckets.CommitSpilledPages(spill1, pages1, new long[2], isFinalWatermarkFlush: false);
+
+                // Round 2: interior splits inside BOTH full buckets (25 between 20 and 30; 65 between 60 and 70)
+                // plus a right-edge split (45 between 40 and 50). None may spawn tiny 1-child orphan buckets
+                // or duplicate group IDs in left-to-right order.
+                var slices2 = new List<BEpsilonMemSlice> { new(inc2, 0, 11) };
+                var children2 = new List<long> { 10, 20, 25, 30, 40, 45, 50, 60, 65, 70, 80 };
+                var routed2 = new List<(int, long, long, int, int)>(11);
+                for (int i = 0; i < children2.Count; i++)
+                {
+                    routed2.Add((0, children2[i], i == 0 ? -1 : children2[i - 1], i, 1));
+                }
+                var order2 = new List<long>();
+                buckets.AttachRoutedToL1Buckets(slices2, routed2, children2, parentId: 1, groupSize: 4, order2);
+
+                Assert.Equal(2, order2.Count);
+                Assert.Equal(order2.Count, order2.Distinct().Count());
+                Assert.Equal(2, buckets.BucketCount);
+
+                var spill2 = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(order2, spill2, out _);
+                Assert.Equal(2, spill2.Count);
+                var pages2 = new[]
+                {
+                    new List<BEpsilonBufferPageRef> { new(3003, 1, 600, 6) },
+                    new List<BEpsilonBufferPageRef> { new(3004, 1, 500, 5) }
+                };
+                buckets.CommitSpilledPages(spill2, pages2, new long[2], isFinalWatermarkFlush: true);
+
+                var drainedPages = new HashSet<long>();
+                while (true)
+                {
+                    var item = buckets.TryTakeNextBucketImmediate();
+                    if (item == null) break;
+                    foreach (var p in item.Pages)
+                    {
+                        Assert.True(drainedPages.Add(p.PageId), $"Duplicate page {p.PageId}");
+                    }
+                    buckets.ReleaseInFlightBytes(item.ByteSize);
+                }
+
+                Assert.Equal(4, drainedPages.Count);
+                Assert.Equal(0, buckets.TotalBufferedBytes);
+            }
+            finally
+            {
+                batch1.Return();
+                batch2.Return();
+            }
+
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
         public async Task SiblingBuckets_HotBucketPreemptAndBackpressureSafetyValveWorkWithoutDeadlock()
         {
             // l1FlushBytes = 2000, globalMaxBufferedBytes = 1500 (smaller than l1FlushBytes to exercise safety valve!)
@@ -4274,6 +4368,823 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 int oldLen = memory.Length;
                 _inner.Free(ref memory);
                 Interlocked.Add(ref _outstanding, -oldLen);
+            }
+        }
+
+        private sealed class FrontierCacheMockRouter : IBPlusTreeKeyRouter<ColumnRowReference>, IBPlusTreeUpperLevelGuardHost
+        {
+            private readonly int _l2Count;
+            private readonly int _cacheCapacity;
+            private readonly bool _pinRoot;
+            private readonly Queue<long> _fifo = new();
+            private readonly HashSet<long> _cached = new();
+
+            public int BatchWarmCalls { get; private set; }
+            public int SingleWarmCalls { get; private set; }
+            public int ChildRouteCalls { get; private set; }
+            public IBPlusTreeUpperLevelGuard? UpperLevelGuard { get; set; }
+            public int RoutingDepth => 3;
+            public bool SupportsConcurrentRouting => true;
+
+            public FrontierCacheMockRouter(int l2Count, int cacheCapacity, bool pinRoot = true)
+            {
+                _l2Count = l2Count;
+                _cacheCapacity = cacheCapacity;
+                _pinRoot = pinRoot;
+            }
+
+            public bool IsRoutingNodeCached(long pageId) => (_pinRoot && (pageId < 0 || pageId == 1)) || _cached.Contains(pageId < 0 ? 1 : pageId);
+
+            public ValueTask WarmRoutingNodeAsync(long pageId)
+            {
+                SingleWarmCalls++;
+                Admit(pageId);
+                return ValueTask.CompletedTask;
+            }
+
+            public ValueTask WarmRoutingNodesAsync(ReadOnlyMemory<long> pageIds, CancellationToken cancellationToken = default)
+            {
+                BatchWarmCalls++;
+                var span = pageIds.Span;
+                for (int i = 0; i < span.Length; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    Admit(span[i]);
+                }
+                return ValueTask.CompletedTask;
+            }
+
+            private void Admit(long pageId)
+            {
+                if ((_pinRoot && pageId == 1) || _cached.Contains(pageId))
+                {
+                    return;
+                }
+                while (_cached.Count >= _cacheCapacity && _fifo.Count > 0)
+                {
+                    _cached.Remove(_fifo.Dequeue());
+                }
+                if (_cacheCapacity > 0)
+                {
+                    _cached.Add(pageId);
+                    _fifo.Enqueue(pageId);
+                }
+            }
+
+            public ValueTask<(long NodeId, int Depth, int ChildCount)> RouteSingleLevelBatchAsync(
+                long nodeId,
+                ReadOnlyMemory<(ColumnRowReference BatchRepKey, ReadOnlyMemory<byte> SortedIndicesBytes, int Offset, int Length)> inputSlices,
+                List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> outputSlices,
+                List<long>? orderedChildren = null)
+            {
+                TryRouteSingleLevelBatchFromCache(nodeId, inputSlices.Span, outputSlices, orderedChildren, out long resolved, out int depth, out int count, out _);
+                return ValueTask.FromResult((resolved, depth, count));
+            }
+
+            public bool TryRouteSingleLevelBatchFromCache(
+                long nodeId,
+                ReadOnlySpan<(ColumnRowReference BatchRepKey, ReadOnlyMemory<byte> SortedIndicesBytes, int Offset, int Length)> inputSlices,
+                List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> outputSlices,
+                List<long>? orderedChildren,
+                out long resolvedNodeId,
+                out int depth,
+                out int childCount,
+                out long missingPageId)
+            {
+                outputSlices.Clear();
+                orderedChildren?.Clear();
+
+                if (nodeId < 0 || nodeId == 1)
+                {
+                    resolvedNodeId = 1;
+                    depth = 3;
+                    if (!_pinRoot && !_cached.Contains(1))
+                    {
+                        childCount = 0;
+                        missingPageId = 1;
+                        return false;
+                    }
+                    childCount = _l2Count;
+                    missingPageId = -1;
+                    for (int c = 0; c < _l2Count; c++)
+                    {
+                        orderedChildren?.Add(100 + c);
+                    }
+                    // Partition each input slice evenly across all _l2Count L2 nodes.
+                    for (int s = 0; s < inputSlices.Length; s++)
+                    {
+                        int len = inputSlices[s].Length;
+                        int per = Math.Max(1, len / _l2Count);
+                        int off = 0;
+                        for (int c = 0; c < _l2Count && off < len; c++)
+                        {
+                            int take = c == _l2Count - 1 ? len - off : Math.Min(per, len - off);
+                            outputSlices.Add((s, 100 + c, c == 0 ? -1 : 99 + c, off, take));
+                            off += take;
+                        }
+                    }
+                    return true;
+                }
+
+                resolvedNodeId = nodeId;
+                depth = 2;
+                if (!_cached.Contains(nodeId))
+                {
+                    childCount = 0;
+                    missingPageId = nodeId;
+                    return false;
+                }
+                ChildRouteCalls++;
+                missingPageId = -1;
+                long l1Child = 10_000 + (nodeId - 100);
+                orderedChildren?.Add(l1Child);
+                childCount = 1;
+                for (int s = 0; s < inputSlices.Length; s++)
+                {
+                    outputSlices.Add((s, l1Child, -1, 0, inputSlices[s].Length));
+                }
+                return true;
+            }
+        }
+
+        [Fact]
+        public async Task ColdRootEvictedByFrontierWarm_CoordinatorKeepsInternalFrontier()
+        {
+            const int l2Count = 25;
+            var client = _stateManager!.GetOrCreateClient($"cold_root_frontier_{Guid.NewGuid():N}");
+            using var metrics = new StreamMetrics($"cold_root_frontier_{Guid.NewGuid():N}");
+            await using var coordinator = new StagedTreeCoordinator(
+                new[] { new StagedTreeInputSpec(new List<int> { 0 }, 2, "cold_root_frontier") },
+                new StagedTreeDefaults { Buffering = true, UpperLevelLocking = true },
+                TaskScheduler.Default,
+                (_, _, _) => throw new InvalidOperationException("Direct processing must not run."),
+                (_, _, _) => throw new InvalidOperationException("Drain processing must not run."));
+            await coordinator.InitializeOrRestore(client, _allocator!, metrics.GetOrCreateVertexMeter("v", () => ""));
+            var router = new FrontierCacheMockRouter(l2Count, cacheCapacity: 8, pinRoot: false);
+            coordinator.SetKeyRouter(0, router);
+            await using var stage = new BEpsilonTreeStage(
+                client,
+                _allocator!,
+                new List<int> { 0 },
+                columnCount: 2,
+                $"cold_root_frontier_stage_{Guid.NewGuid():N}",
+                keepZeroWeightTombstones: false,
+                alignChunksToKeyOrder: false,
+                rootFlushBytes: 1024,
+                l1FlushBytes: 4096,
+                globalMaxBufferedBytes: 1_000_000,
+                bufferPageTargetBytes: 1024,
+                TaskScheduler.Default);
+            stage.SetKeyRouter(router);
+            stage.SetUpperLevelCascadeGuard(coordinator.UpperLevelLockForTests(0), router);
+            var rows = Enumerable.Range(0, l2Count * 4).Select(i => ((long)i, $"v_{i}", 1)).ToList();
+            var batch = CreateIntStringBatch(rows, _allocator!);
+            try
+            {
+                stage.AddBatch(batch, rows.Count * 32L);
+            }
+            finally
+            {
+                batch.Return();
+            }
+
+            // Select the production foreground route while a drain is active, without starting a worker.
+            var staged = coordinator.GetStaged(0);
+            staged.DrainTask = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously).Task;
+            var drainingCount = typeof(StagedTreeCoordinator).GetField("_drainingCount", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            drainingCount.SetValue(coordinator, 1);
+            try
+            {
+                var flushMethod = typeof(StagedTreeCoordinator).GetMethod("FlushBEpsilonRootAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+                var flush = (IAsyncEnumerable<FlowtideDotNet.Core.StreamEventBatch>)flushMethod.Invoke(coordinator, new object[] { 0, stage, false, CancellationToken.None })!;
+                await foreach (var _ in flush)
+                {
+                    Assert.Fail("No drain output was queued.");
+                }
+
+                Assert.Equal(1, router.BatchWarmCalls);
+                Assert.Equal(0, coordinator.StagedDirectFallbacksCountForTests);
+                Assert.Equal(l2Count, stage.BucketCount);
+            }
+            finally
+            {
+                staged.DrainTask = null;
+                drainingCount.SetValue(coordinator, 0);
+            }
+        }
+
+        [Fact]
+        public async Task ColdFrontier_BatchWarmsAllNodesInOneRound_AndFallsBackToFrontierOnTinyCache()
+        {
+            const int l2Count = 25; // Exceeds old MaxColdWarms = 16 while staying below MinRootChildrenForMultiLevelBuffering = 32
+            var client = _stateManager!.GetOrCreateClient($"cold_frontier_{Guid.NewGuid():N}");
+            var rows = Enumerable.Range(0, l2Count * 4).Select(i => ((long)i, $"v_{i}", 1)).ToList();
+
+            // Part 1: Cache holds all 25 L2 nodes -> 1 batch warm + 1 retry routes cleanly to L1 with 0 DirectLeafFallback.
+            var routerFull = new FrontierCacheMockRouter(l2Count, cacheCapacity: 32);
+            var upperFull = new BEpsilonUpperLevelLock();
+            await using (var stage = new BEpsilonTreeStage(
+                client,
+                _allocator!,
+                new List<int> { 0 },
+                columnCount: 2,
+                $"cf_full_{Guid.NewGuid():N}",
+                keepZeroWeightTombstones: false,
+                alignChunksToKeyOrder: false,
+                rootFlushBytes: 1024,
+                l1FlushBytes: 4096,
+                globalMaxBufferedBytes: 1_000_000,
+                bufferPageTargetBytes: 1024,
+                TaskScheduler.Default))
+            {
+                stage.SetKeyRouter(routerFull);
+                stage.SetUpperLevelCascadeGuard(upperFull, routerFull);
+                var batch = CreateIntStringBatch(rows, _allocator!);
+                try
+                {
+                    stage.AddBatch(batch, rows.Count * 32L);
+                }
+                finally { batch.Return(); }
+
+                var plan = stage.DetachLiveBatchesToPlan();
+                try
+                {
+                    var missingIds = new List<long>();
+                    HashSet<long>? warmed = null;
+
+                    // Pass 0: collects ALL 25 cold L2 nodes in one zero-I/O pass without routing any child.
+                    Assert.False(stage.TryRoutePlanFromCache(ref plan, CancellationToken.None, missingIds, allowFrontierFallback: false));
+                    Assert.Equal(l2Count, missingIds.Count);
+                    Assert.Equal(0, routerFull.ChildRouteCalls);
+                    Assert.True(BEpsilonTreeStage.RecordWarmBatchIfProgress(missingIds, ref warmed));
+
+                    await stage.WarmKeyRouterNodesAsync(missingIds);
+                    Assert.Equal(1, routerFull.BatchWarmCalls);
+
+                    // Pass 1: all 25 L2 nodes are warm -> routes directly to L1 buckets on first retry.
+                    Assert.True(stage.TryRoutePlanFromCache(ref plan, CancellationToken.None, missingIds, allowFrontierFallback: false));
+                    Assert.False(plan.DirectLeafFallback);
+                    Assert.Equal(l2Count, routerFull.ChildRouteCalls);
+                    Assert.NotNull(plan.SpillWork);
+                    Assert.Equal(l2Count, plan.SpillWork!.Count);
+                    Assert.All(plan.SpillWork, w => Assert.Equal(1, w.Target.HeightAboveLeaves));
+                }
+                finally
+                {
+                    stage.DisposePlan(ref plan);
+                }
+            }
+
+            // Part 2: Tiny cache (holds only 8 of 25 L2 nodes) -> detects thrash on retry and gracefully buffers at
+            // the 25 already-routed L2 internal buckets (HeightAboveLeaves == 2) instead of collapsing to DirectLeafFallback.
+            var routerTiny = new FrontierCacheMockRouter(l2Count, cacheCapacity: 8);
+            var upperTiny = new BEpsilonUpperLevelLock();
+            await using (var stage = new BEpsilonTreeStage(
+                client,
+                _allocator!,
+                new List<int> { 0 },
+                columnCount: 2,
+                $"cf_tiny_{Guid.NewGuid():N}",
+                keepZeroWeightTombstones: false,
+                alignChunksToKeyOrder: false,
+                rootFlushBytes: 1024,
+                l1FlushBytes: 4096,
+                globalMaxBufferedBytes: 1_000_000,
+                bufferPageTargetBytes: 1024,
+                TaskScheduler.Default))
+            {
+                stage.SetKeyRouter(routerTiny);
+                stage.SetUpperLevelCascadeGuard(upperTiny, routerTiny);
+                var batch = CreateIntStringBatch(rows, _allocator!);
+                try
+                {
+                    stage.AddBatch(batch, rows.Count * 32L);
+                }
+                finally { batch.Return(); }
+
+                var plan = stage.DetachLiveBatchesToPlan();
+                try
+                {
+                    var missingIds = new List<long>();
+                    HashSet<long>? warmed = null;
+
+                    Assert.False(stage.TryRoutePlanFromCache(ref plan, CancellationToken.None, missingIds, allowFrontierFallback: false));
+                    Assert.Equal(l2Count, missingIds.Count);
+                    Assert.True(BEpsilonTreeStage.RecordWarmBatchIfProgress(missingIds, ref warmed));
+                    await stage.WarmKeyRouterNodesAsync(missingIds);
+
+                    // Retry sees 17 already-evicted nodes from the batch we just warmed -> RecordWarmBatchIfProgress stops thrashing immediately.
+                    Assert.False(stage.TryRoutePlanFromCache(ref plan, CancellationToken.None, missingIds, allowFrontierFallback: false));
+                    Assert.Equal(l2Count - 8, missingIds.Count);
+                    Assert.False(BEpsilonTreeStage.RecordWarmBatchIfProgress(missingIds, ref warmed));
+
+                    // Final pass with allowFrontierFallback=true keeps all 25 L2 internal buckets (0 DirectLeafFallback).
+                    Assert.True(stage.TryRoutePlanFromCache(ref plan, CancellationToken.None, missingIds, allowFrontierFallback: true));
+                    Assert.False(plan.DirectLeafFallback);
+                    Assert.NotNull(plan.SpillWork);
+                    Assert.Equal(l2Count, plan.SpillWork!.Count);
+                    Assert.All(plan.SpillWork, w => Assert.Equal(2, w.Target.HeightAboveLeaves));
+                }
+                finally
+                {
+                    stage.DisposePlan(ref plan);
+                }
+            }
+
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        private sealed class EvictionRaceMockRouter : IBPlusTreeKeyRouter<ColumnRowReference>, IBPlusTreeUpperLevelGuardHost
+        {
+            private readonly int _l2Count;
+            private readonly long _evictedNodeId;
+            private bool _evictOnRoute = true;
+
+            public IBPlusTreeUpperLevelGuard? UpperLevelGuard { get; set; }
+            public int RoutingDepth => 3;
+            public bool SupportsConcurrentRouting => true;
+
+            public EvictionRaceMockRouter(int l2Count, long evictedNodeId)
+            {
+                _l2Count = l2Count;
+                _evictedNodeId = evictedNodeId;
+            }
+
+            // Returns true during pre-scan even for _evictedNodeId, simulating eviction between pre-scan and routing.
+            public bool IsRoutingNodeCached(long pageId) => true;
+
+            public ValueTask WarmRoutingNodeAsync(long pageId)
+            {
+                if (pageId == _evictedNodeId)
+                {
+                    _evictOnRoute = false;
+                }
+                return ValueTask.CompletedTask;
+            }
+
+            public ValueTask<(long NodeId, int Depth, int ChildCount)> RouteSingleLevelBatchAsync(
+                long nodeId,
+                ReadOnlyMemory<(ColumnRowReference BatchRepKey, ReadOnlyMemory<byte> SortedIndicesBytes, int Offset, int Length)> inputSlices,
+                List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> outputSlices,
+                List<long>? orderedChildren = null)
+            {
+                TryRouteSingleLevelBatchFromCache(nodeId, inputSlices.Span, outputSlices, orderedChildren, out long resolved, out int depth, out int count, out _);
+                return ValueTask.FromResult((resolved, depth, count));
+            }
+
+            public bool TryRouteSingleLevelBatchFromCache(
+                long nodeId,
+                ReadOnlySpan<(ColumnRowReference BatchRepKey, ReadOnlyMemory<byte> SortedIndicesBytes, int Offset, int Length)> inputSlices,
+                List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> outputSlices,
+                List<long>? orderedChildren,
+                out long resolvedNodeId,
+                out int depth,
+                out int childCount,
+                out long missingPageId)
+            {
+                outputSlices.Clear();
+                orderedChildren?.Clear();
+                if (nodeId < 0 || nodeId == 1)
+                {
+                    resolvedNodeId = 1;
+                    depth = 3;
+                    missingPageId = -1;
+                    childCount = _l2Count;
+                    for (int c = 0; c < _l2Count; c++)
+                    {
+                        orderedChildren?.Add(100 + c);
+                    }
+                    for (int s = 0; s < inputSlices.Length; s++)
+                    {
+                        int len = inputSlices[s].Length;
+                        int per = Math.Max(1, len / _l2Count);
+                        int off = 0;
+                        for (int c = 0; c < _l2Count && off < len; c++)
+                        {
+                            int take = c == _l2Count - 1 ? len - off : Math.Min(per, len - off);
+                            outputSlices.Add((s, 100 + c, c == 0 ? -1 : 99 + c, off, take));
+                            off += take;
+                        }
+                    }
+                    return true;
+                }
+
+                resolvedNodeId = nodeId;
+                depth = 2;
+                if (_evictOnRoute && nodeId == _evictedNodeId)
+                {
+                    childCount = 0;
+                    missingPageId = nodeId;
+                    return false;
+                }
+                missingPageId = -1;
+                long l1Child = 10_000 + (nodeId - 100);
+                orderedChildren?.Add(l1Child);
+                childCount = 1;
+                for (int s = 0; s < inputSlices.Length; s++)
+                {
+                    outputSlices.Add((s, l1Child, -1, 0, inputSlices[s].Length));
+                }
+                return true;
+            }
+        }
+
+        [Fact]
+        public async Task ColdFrontier_MidLoopEvictionRace_PreservesAllRowsUnderFallbackAndRetry()
+        {
+            const int l2Count = 10;
+            const long evictedId = 105;
+            var client = _stateManager!.GetOrCreateClient($"evict_race_{Guid.NewGuid():N}");
+            var rows = Enumerable.Range(0, l2Count * 4).Select(i => ((long)i, $"v_{i}", 1)).ToList();
+
+            // 1. allowFrontierFallback=false retries cleanly after warming the mid-loop evicted node; allowFrontierFallback=true with multi-level OFF returns false.
+            var routerRetry = new EvictionRaceMockRouter(l2Count, evictedId);
+            await using (var stage = new BEpsilonTreeStage(
+                client, _allocator!, new List<int> { 0 }, 2, $"er_retry_{Guid.NewGuid():N}",
+                false, false, 1024, 4096, 1_000_000, 1024, TaskScheduler.Default))
+            {
+                stage.SetKeyRouter(routerRetry); // Multi-level buffering intentionally OFF.
+                var batch = CreateIntStringBatch(rows, _allocator!);
+                try { stage.AddBatch(batch, rows.Count * 32L); }
+                finally { batch.Return(); }
+
+                var plan = stage.DetachLiveBatchesToPlan();
+                try
+                {
+                    var missingIds = new List<long>();
+                    // Even with allowFrontierFallback=true, multi-level OFF must return false and report evictedId.
+                    Assert.False(stage.TryRoutePlanFromCache(ref plan, CancellationToken.None, missingIds, allowFrontierFallback: true));
+                    Assert.Contains(evictedId, missingIds);
+
+                    await stage.WarmKeyRouterNodesAsync(missingIds, CancellationToken.None);
+                    Assert.True(stage.TryRoutePlanFromCache(ref plan, CancellationToken.None, missingIds, allowFrontierFallback: false));
+                    Assert.NotNull(plan.SpillWork);
+                    Assert.Equal(rows.Count, plan.SpillWork!.Sum(w => w.MemRows));
+                    Assert.All(plan.SpillWork, w => Assert.Equal(1, w.Target.HeightAboveLeaves));
+                }
+                finally { stage.DisposePlan(ref plan); }
+            }
+
+            // 2. allowFrontierFallback=true with multi-level ON: evicted node stays at height 2 while siblings descend to height 1, conserving 100% of rows.
+            var routerFb = new EvictionRaceMockRouter(l2Count, evictedId);
+            var upper = new BEpsilonUpperLevelLock();
+            await using (var stage = new BEpsilonTreeStage(
+                client, _allocator!, new List<int> { 0 }, 2, $"er_fb_{Guid.NewGuid():N}",
+                false, false, 1024, 4096, 1_000_000, 1024, TaskScheduler.Default))
+            {
+                stage.SetKeyRouter(routerFb);
+                stage.SetUpperLevelCascadeGuard(upper, routerFb);
+                var batch = CreateIntStringBatch(rows, _allocator!);
+                try { stage.AddBatch(batch, rows.Count * 32L); }
+                finally { batch.Return(); }
+
+                var plan = stage.DetachLiveBatchesToPlan();
+                try
+                {
+                    var missingIds = new List<long>();
+                    Assert.True(stage.TryRoutePlanFromCache(ref plan, CancellationToken.None, missingIds, allowFrontierFallback: true));
+                    Assert.False(plan.DirectLeafFallback);
+                    Assert.NotNull(plan.SpillWork);
+                    Assert.Equal(rows.Count, plan.SpillWork!.Sum(w => w.MemRows));
+                    Assert.Single(plan.SpillWork, w => w.Target.HeightAboveLeaves == 2 && w.Target.BucketId == evictedId);
+                    Assert.Equal(l2Count - 1, plan.SpillWork.Count(w => w.Target.HeightAboveLeaves == 1));
+                }
+                finally { stage.DisposePlan(ref plan); }
+            }
+
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        private sealed class Depth4CascadeMockRouter : IBPlusTreeKeyRouter<ColumnRowReference>, IBPlusTreeUpperLevelGuardHost
+        {
+            private readonly int _l3Count;
+            private readonly int _l2PerL3;
+            private readonly HashSet<long> _cached = new() { 1 };
+
+            public int BatchWarmCalls { get; private set; }
+            public int LastBatchWarmSize { get; private set; }
+            public int L3RouteCallsBeforeFirstBatchWarm { get; private set; }
+            public IBPlusTreeUpperLevelGuard? UpperLevelGuard { get; set; }
+            public int RoutingDepth => 4;
+            public bool SupportsConcurrentRouting => true;
+
+            public Depth4CascadeMockRouter(int l3Count, int l2PerL3, params long[] preCachedIds)
+            {
+                _l3Count = l3Count;
+                _l2PerL3 = l2PerL3;
+                foreach (var id in preCachedIds)
+                {
+                    _cached.Add(id);
+                }
+            }
+
+            public bool IsRoutingNodeCached(long pageId) => _cached.Contains(pageId < 0 ? 1 : pageId);
+
+            public ValueTask WarmRoutingNodeAsync(long pageId)
+            {
+                _cached.Add(pageId < 0 ? 1 : pageId);
+                return ValueTask.CompletedTask;
+            }
+
+            public ValueTask WarmRoutingNodesAsync(ReadOnlyMemory<long> pageIds, CancellationToken cancellationToken = default)
+            {
+                BatchWarmCalls++;
+                LastBatchWarmSize = pageIds.Length;
+                var span = pageIds.Span;
+                for (int i = 0; i < span.Length; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    _cached.Add(span[i] < 0 ? 1 : span[i]);
+                }
+                return ValueTask.CompletedTask;
+            }
+
+            public ValueTask<(long NodeId, int Depth, int ChildCount)> RouteSingleLevelBatchAsync(
+                long nodeId,
+                ReadOnlyMemory<(ColumnRowReference BatchRepKey, ReadOnlyMemory<byte> SortedIndicesBytes, int Offset, int Length)> inputSlices,
+                List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> outputSlices,
+                List<long>? orderedChildren = null)
+            {
+                TryRouteSingleLevelBatchFromCache(nodeId, inputSlices.Span, outputSlices, orderedChildren, out long resolved, out int depth, out int count, out _);
+                return ValueTask.FromResult((resolved, depth, count));
+            }
+
+            public bool TryRouteSingleLevelBatchFromCache(
+                long nodeId,
+                ReadOnlySpan<(ColumnRowReference BatchRepKey, ReadOnlyMemory<byte> SortedIndicesBytes, int Offset, int Length)> inputSlices,
+                List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> outputSlices,
+                List<long>? orderedChildren,
+                out long resolvedNodeId,
+                out int depth,
+                out int childCount,
+                out long missingPageId)
+            {
+                outputSlices.Clear();
+                orderedChildren?.Clear();
+                long id = nodeId < 0 ? 1 : nodeId;
+                if (id >= 200 && id < 300 && BatchWarmCalls == 0)
+                {
+                    L3RouteCallsBeforeFirstBatchWarm++;
+                }
+                if (!_cached.Contains(id))
+                {
+                    resolvedNodeId = id;
+                    depth = id == 1 ? 4 : (id < 300 ? 3 : 2);
+                    childCount = 0;
+                    missingPageId = id;
+                    return false;
+                }
+                missingPageId = -1;
+                if (id == 1)
+                {
+                    resolvedNodeId = 1;
+                    depth = 4;
+                    childCount = _l3Count;
+                    for (int c = 0; c < _l3Count; c++) orderedChildren?.Add(200 + c);
+                    for (int s = 0; s < inputSlices.Length; s++)
+                    {
+                        int len = inputSlices[s].Length;
+                        int per = Math.Max(1, len / _l3Count);
+                        int off = 0;
+                        for (int c = 0; c < _l3Count && off < len; c++)
+                        {
+                            int take = c == _l3Count - 1 ? len - off : Math.Min(per, len - off);
+                            outputSlices.Add((s, 200 + c, c == 0 ? -1 : 199 + c, off, take));
+                            off += take;
+                        }
+                    }
+                    return true;
+                }
+                if (id >= 200 && id < 300)
+                {
+                    int l3Idx = (int)(id - 200);
+                    resolvedNodeId = id;
+                    depth = 3;
+                    childCount = _l2PerL3;
+                    long firstL2 = 300 + l3Idx * _l2PerL3;
+                    for (int c = 0; c < _l2PerL3; c++) orderedChildren?.Add(firstL2 + c);
+                    for (int s = 0; s < inputSlices.Length; s++)
+                    {
+                        int len = inputSlices[s].Length;
+                        int per = Math.Max(1, len / _l2PerL3);
+                        int off = 0;
+                        for (int c = 0; c < _l2PerL3 && off < len; c++)
+                        {
+                            int take = c == _l2PerL3 - 1 ? len - off : Math.Min(per, len - off);
+                            outputSlices.Add((s, firstL2 + c, c == 0 ? -1 : firstL2 + c - 1, off, take));
+                            off += take;
+                        }
+                    }
+                    return true;
+                }
+                resolvedNodeId = id;
+                depth = 2;
+                long l1Child = 10_000 + id;
+                orderedChildren?.Add(l1Child);
+                childCount = 1;
+                for (int s = 0; s < inputSlices.Length; s++)
+                {
+                    outputSlices.Add((s, l1Child, -1, 0, inputSlices[s].Length));
+                }
+                return true;
+            }
+        }
+
+        [Fact]
+        public async Task CascadeBucketDownOneLevelAsync_Depth4ColdFrontier_PreScansAndBatchWarmsPerLevel()
+        {
+            const int l3Count = 4;
+            const int l2PerL3 = 2;
+            var client = _stateManager!.GetOrCreateClient($"cascade_d4_{Guid.NewGuid():N}");
+            using var opStreamMem = new StreamMemoryManager($"cascade_d4_op_{Guid.NewGuid():N}");
+            var opAlloc = new OperatorMemoryManager("cascade_d4", "op_merge", _meter!, opStreamMem);
+            var router = new Depth4CascadeMockRouter(l3Count, l2PerL3);
+            var upper = new BEpsilonUpperLevelLock();
+
+            await using (var stage = new BEpsilonTreeStage(
+                client, _allocator!, new List<int> { 0 }, 2, $"cd4_{Guid.NewGuid():N}",
+                false, false, 1024, 4096, 1_000_000, 1024, TaskScheduler.Default))
+            {
+                stage.SetKeyRouter(router);
+                stage.SetUpperLevelCascadeGuard(upper, router);
+                stage.SetMultiLevelBufferingForTests(true);
+
+                var rows = Enumerable.Range(0, 64).Select(i => ((long)i, $"v_{i}", 1)).ToList();
+                var batch = CreateIntStringBatch(rows, opAlloc);
+                try { stage.AddBatch(batch, rows.Count * 32L); }
+                finally { batch.Return(); }
+
+                // Route root to height-3 buckets (L3 nodes 200..203 stay cold) and spill as watermark.
+                var plan = stage.DetachLiveBatchesToPlan();
+                var missingIds = new List<long>();
+                Assert.True(stage.TryRoutePlanFromCache(ref plan, CancellationToken.None, missingIds, allowFrontierFallback: false));
+                Assert.Equal(l3Count, plan.SpillWork!.Count);
+                Assert.All(plan.SpillWork, w => Assert.Equal(3, w.Target.HeightAboveLeaves));
+                await stage.SpillAndCommitPlanAsync(plan, isFinalWatermarkFlush: true, _allocator!, CancellationToken.None);
+
+                // Drain cascades height 3 -> height 2 -> height 1 -> leaves; the cascade pre-scan must batch-warm cold L3/L2 nodes.
+                var chunkChannel = BEpsilonTreeStage.CreateContinuousChunkChannel();
+                var producer = Task.Run(() => stage.RunContinuousElevatorProducerAsync(chunkChannel.Writer, opAlloc, CancellationToken.None));
+                var actual = new Dictionary<(long, string), long>();
+                var dv = new DataValueContainer();
+                await foreach (var item in chunkChannel.Reader.ReadAllAsync())
+                {
+                    if (item.Chunk == null)
+                    {
+                        if (item.ReleaseBytes > 0) stage.ReleaseInFlightBytes(item.ReleaseBytes);
+                        continue;
+                    }
+                    try
+                    {
+                        for (int r = 0; r < item.Chunk.Count; r++)
+                        {
+                            item.Chunk.EventBatchData.Columns[0].GetValueAt(r, dv, default);
+                            long k = dv.AsLong;
+                            item.Chunk.EventBatchData.Columns[1].GetValueAt(r, dv, default);
+                            string v = dv.AsString.ToString();
+                            actual[(k, v)] = (actual.TryGetValue((k, v), out long cur) ? cur : 0) + item.Chunk.Weights[r];
+                        }
+                    }
+                    finally { item.Chunk.Return(); }
+                }
+                await producer;
+
+                Assert.True(router.BatchWarmCalls >= 1, "Expected cascade pre-scan to batch-warm cold internal nodes.");
+                Assert.Equal(0, router.L3RouteCallsBeforeFirstBatchWarm);
+                Assert.Equal(rows.Count, actual.Count);
+                foreach (var (k, v, w) in rows)
+                {
+                    Assert.Equal(w, actual[(k, v)]);
+                }
+            }
+            Assert.Equal(0L, opStreamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task CascadeBucketDownOneLevelAsync_PartiallyWarmLevel_PreScanWarmsBeforeRoutingCachedGroups()
+        {
+            const int l3Count = 4;
+            const int l2PerL3 = 2;
+            var client = _stateManager!.GetOrCreateClient($"cascade_d4_warm_{Guid.NewGuid():N}");
+            using var opStreamMem = new StreamMemoryManager($"cascade_d4_warm_op_{Guid.NewGuid():N}");
+            var opAlloc = new OperatorMemoryManager("cascade_d4_warm", "op_merge", _meter!, opStreamMem);
+            // L3 node 200 is resident and 201..203 are cold, so only the pre-scan can avoid routing 200 before the warm.
+            var router = new Depth4CascadeMockRouter(l3Count, l2PerL3, 200);
+            var upper = new BEpsilonUpperLevelLock();
+
+            await using (var stage = new BEpsilonTreeStage(
+                client, _allocator!, new List<int> { 0 }, 2, $"cd4w_{Guid.NewGuid():N}",
+                false, false, 1024, 4096, 1_000_000, 1024, TaskScheduler.Default))
+            {
+                stage.SetKeyRouter(router);
+                stage.SetUpperLevelCascadeGuard(upper, router);
+                stage.SetMultiLevelBufferingForTests(true);
+
+                var rows = Enumerable.Range(0, 64).Select(i => ((long)i, $"v_{i}", 1)).ToList();
+                var batch = CreateIntStringBatch(rows, opAlloc);
+                try { stage.AddBatch(batch, rows.Count * 32L); }
+                finally { batch.Return(); }
+
+                var plan = stage.DetachLiveBatchesToPlan();
+                var missingIds = new List<long>();
+                Assert.True(stage.TryRoutePlanFromCache(ref plan, CancellationToken.None, missingIds, allowFrontierFallback: false));
+                Assert.Equal(l3Count, plan.SpillWork!.Count);
+                await stage.SpillAndCommitPlanAsync(plan, isFinalWatermarkFlush: true, _allocator!, CancellationToken.None);
+
+                var chunkChannel = BEpsilonTreeStage.CreateContinuousChunkChannel();
+                var producer = Task.Run(() => stage.RunContinuousElevatorProducerAsync(chunkChannel.Writer, opAlloc, CancellationToken.None));
+                var actual = new Dictionary<(long, string), long>();
+                var dv = new DataValueContainer();
+                await foreach (var item in chunkChannel.Reader.ReadAllAsync())
+                {
+                    if (item.Chunk == null)
+                    {
+                        if (item.ReleaseBytes > 0) stage.ReleaseInFlightBytes(item.ReleaseBytes);
+                        continue;
+                    }
+                    try
+                    {
+                        for (int r = 0; r < item.Chunk.Count; r++)
+                        {
+                            item.Chunk.EventBatchData.Columns[0].GetValueAt(r, dv, default);
+                            long k = dv.AsLong;
+                            item.Chunk.EventBatchData.Columns[1].GetValueAt(r, dv, default);
+                            string v = dv.AsString.ToString();
+                            actual[(k, v)] = (actual.TryGetValue((k, v), out long cur) ? cur : 0) + item.Chunk.Weights[r];
+                        }
+                    }
+                    finally { item.Chunk.Return(); }
+                }
+                await producer;
+
+                Assert.True(router.BatchWarmCalls >= 1);
+                Assert.Equal(0, router.L3RouteCallsBeforeFirstBatchWarm);
+                Assert.Equal(rows.Count, actual.Count);
+                foreach (var (k, v, w) in rows)
+                {
+                    Assert.Equal(w, actual[(k, v)]);
+                }
+            }
+            Assert.Equal(0L, opStreamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task MultiJoinSecondaryStage_ColdRootEvictedByFrontierWarm_KeepsInternalFrontier()
+        {
+            const int l2Count = 25;
+            var client = _stateManager!.GetOrCreateClient($"mj_cold_root_{Guid.NewGuid():N}");
+            var writer = await MultiJoinInputState.CreateWriter(client, $"mj_sec_{Guid.NewGuid():N}", new List<int> { 0 }, 2, _allocator!, ephemeral: false);
+            var dummyCols = new IColumn[] { Column.Create(_allocator!), Column.Create(_allocator!) };
+            var writeBatch = new EventBatchData(dummyCols);
+            var secIndex = new MultiJoinSecondaryIndex
+            {
+                Layout = new[] { 0, 1 },
+                Writer = writer,
+                AllColumns = new List<int> { 0, 1 },
+                WriteColumns = dummyCols,
+                WriteBatch = writeBatch
+            };
+
+            try
+            {
+                await using var beps = new BEpsilonTreeStage(
+                    client, _allocator!, new List<int> { 0 }, 2, $"mj_beps_{Guid.NewGuid():N}",
+                    false, false, 1024, 4096, 1_000_000, 1024, TaskScheduler.Default);
+                await using var secStage = new MultiJoinSecondaryStage(0, 0, secIndex, keyLength: 1, client, _allocator!, TaskScheduler.Default);
+                var router = new FrontierCacheMockRouter(l2Count, cacheCapacity: 8, pinRoot: false);
+                var upperLock = new BEpsilonUpperLevelLock();
+
+                beps.SetKeyRouter(router);
+                beps.SetUpperLevelCascadeGuard(upperLock, router);
+
+                typeof(MultiJoinSecondaryStage).GetField("_upperLock", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(secStage, upperLock);
+                typeof(MultiJoinSecondaryStage).GetField("_upperHost", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(secStage, router);
+
+                var rows = Enumerable.Range(0, l2Count * 4).Select(i => ((long)i, $"v_{i}", 1)).ToList();
+                var batch = CreateIntStringBatch(rows, _allocator!);
+                try { beps.AddBatch(batch, rows.Count * 32L); }
+                finally { batch.Return(); }
+
+                // Park _drainTask so FlushLiveRawToBucketsAsync does not spawn a background drain worker during the test.
+                var drainTaskField = typeof(MultiJoinSecondaryStage).GetField("_drainTask", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                drainTaskField.SetValue(secStage, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously).Task);
+                try
+                {
+                    var flushMethod = typeof(MultiJoinSecondaryStage).GetMethod("FlushLiveRawToBucketsAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                    await (Task)flushMethod.Invoke(secStage, new object[] { beps, false, CancellationToken.None })!;
+
+                    Assert.Equal(1, router.BatchWarmCalls);
+                    Assert.Equal(l2Count, beps.BucketCount);
+                }
+                finally
+                {
+                    drainTaskField.SetValue(secStage, null);
+                }
+            }
+            finally
+            {
+                writeBatch.Dispose();
+                await writer.Tree.Clear();
             }
         }
     }

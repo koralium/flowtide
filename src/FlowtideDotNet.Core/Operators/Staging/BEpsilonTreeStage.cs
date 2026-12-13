@@ -306,7 +306,22 @@ namespace FlowtideDotNet.Core.Operators
         /// </summary>
         public bool TryRoutePlanFromCache(ref RootFlushPlan plan, CancellationToken ct, out long missingPageId)
         {
-            missingPageId = -1;
+            var missingPageIds = new List<long>(4);
+            bool routed = TryRoutePlanFromCache(ref plan, ct, missingPageIds, allowFrontierFallback: false);
+            missingPageId = missingPageIds.Count > 0 ? missingPageIds[0] : -1;
+            return routed;
+        }
+
+        /// <summary>
+        /// Synchronously routes a detached plan using only cached internal nodes, collecting all cold frontier node IDs or stopping at the deepest resident internal frontier when <paramref name="allowFrontierFallback"/> is true.
+        /// </summary>
+        public bool TryRoutePlanFromCache(
+            ref RootFlushPlan plan,
+            CancellationToken ct,
+            List<long> missingPageIds,
+            bool allowFrontierFallback = false)
+        {
+            missingPageIds.Clear();
             if (plan.RootSlices == null || plan.RootSlices.Count == 0)
             {
                 return true;
@@ -323,8 +338,12 @@ namespace FlowtideDotNet.Core.Operators
                 var newOrderedGroupIds = new List<long>(256);
                 var outSlices = new List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)>(rootSlices.Count * 8);
                 var orderedChildren = new List<long>(256);
-                if (!TryRouteMemSlicesSingleLevelFromCache(-1, rootSlices, outSlices, orderedChildren, out long rootId, out int routedDepth, out int rootChildCount, out missingPageId))
+                if (!TryRouteMemSlicesSingleLevelFromCache(-1, rootSlices, outSlices, orderedChildren, out long rootId, out int routedDepth, out int rootChildCount, out long rootMissingId))
                 {
+                    if (rootMissingId >= 0)
+                    {
+                        missingPageIds.Add(rootMissingId);
+                    }
                     return false;
                 }
 
@@ -363,6 +382,40 @@ namespace FlowtideDotNet.Core.Operators
                             break;
                         }
                         ct.ThrowIfCancellationRequested();
+
+                        // Pre-scan all cold frontier nodes before detaching so one warm round covers the entire level.
+                        missingPageIds.Clear();
+                        HashSet<long>? missingSet = null;
+                        for (int i = 0; i < frontier.Count; i++)
+                        {
+                            var nb = frontier[i];
+                            if (nb.MemSlices.Count == 0 || _buckets.HasPagesOrPendingSpill(nb))
+                            {
+                                continue;
+                            }
+                            if (!_keyRouter.IsRoutingNodeCached(nb.BucketId))
+                            {
+                                if ((missingSet ??= new HashSet<long>()).Add(nb.BucketId))
+                                {
+                                    missingPageIds.Add(nb.BucketId);
+                                }
+                            }
+                        }
+                        if (missingPageIds.Count > 0)
+                        {
+                            if (allowFrontierFallback && IsMultiLevelBufferingActive)
+                            {
+                                // Keep the already-routed internal buckets at currentHeight >= 2 for cascade drain.
+                                missingPageIds.Clear();
+                                break;
+                            }
+                            _buckets.DiscardUnspilledMemSlices();
+                            plan.DirectFallbackSlices = null;
+                            plan.DirectFallbackBytes = 0;
+                            plan.DirectFallbackRows = 0;
+                            return false;
+                        }
+
                         int nextHeight = currentHeight - 1;
                         var nextFrontier = new List<BEpsilonBucket>();
                         var nextFrontierSet = new HashSet<long>();
@@ -395,8 +448,33 @@ namespace FlowtideDotNet.Core.Operators
                                 out long resolvedId,
                                 out _,
                                 out int childCount,
-                                out missingPageId))
+                                out long nodeMissingId))
                             {
+                                if (allowFrontierFallback && IsMultiLevelBufferingActive)
+                                {
+                                    // Node was evicted concurrently after pre-scan; leave nb buffered at currentHeight >= 2.
+                                    continue;
+                                }
+                                missingPageIds.Clear();
+                                missingSet = null;
+                                if (nodeMissingId >= 0)
+                                {
+                                    (missingSet ??= new HashSet<long>()).Add(nodeMissingId);
+                                    missingPageIds.Add(nodeMissingId);
+                                }
+                                for (int j = i + 1; j < frontier.Count; j++)
+                                {
+                                    var rem = frontier[j];
+                                    if (rem.MemSlices.Count == 0 || _buckets.HasPagesOrPendingSpill(rem))
+                                    {
+                                        continue;
+                                    }
+                                    if (!_keyRouter.IsRoutingNodeCached(rem.BucketId) &&
+                                        (missingSet ??= new HashSet<long>()).Add(rem.BucketId))
+                                    {
+                                        missingPageIds.Add(rem.BucketId);
+                                    }
+                                }
                                 _buckets.DiscardUnspilledMemSlices();
                                 plan.DirectFallbackSlices = null;
                                 plan.DirectFallbackBytes = 0;
@@ -462,6 +540,71 @@ namespace FlowtideDotNet.Core.Operators
         public ValueTask WarmKeyRouterNodeAsync(long pageId)
         {
             return _keyRouter != null ? _keyRouter.WarmRoutingNodeAsync(pageId) : ValueTask.CompletedTask;
+        }
+
+        /// <summary>
+        /// Warms a batch of cold internal routing nodes into the cache outside any tree lock.
+        /// </summary>
+        public async ValueTask WarmKeyRouterNodesAsync(List<long> pageIds, CancellationToken cancellationToken = default)
+        {
+            if (_keyRouter == null || pageIds.Count == 0)
+            {
+                return;
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            if (pageIds.Count == 1)
+            {
+                await _keyRouter.WarmRoutingNodeAsync(pageIds[0]).ConfigureAwait(false);
+                return;
+            }
+            var rented = ArrayPool<long>.Shared.Rent(pageIds.Count);
+            try
+            {
+                pageIds.CopyTo(rented, 0);
+                await _keyRouter.WarmRoutingNodesAsync(rented.AsMemory(0, pageIds.Count), cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                ArrayPool<long>.Shared.Return(rented);
+            }
+        }
+
+        /// <summary>
+        /// Returns true and records <paramref name="missingPageIds"/> in <paramref name="previouslyWarmed"/> when every ID is valid and unseen, stopping thrashing on repeated evictions.
+        /// </summary>
+        internal static bool RecordWarmBatchIfProgress(List<long> missingPageIds, ref HashSet<long>? previouslyWarmed)
+        {
+            if (missingPageIds.Count == 0)
+            {
+                return false;
+            }
+            if (previouslyWarmed != null)
+            {
+                for (int i = 0; i < missingPageIds.Count; i++)
+                {
+                    long id = missingPageIds[i];
+                    if (id < 0 || previouslyWarmed.Contains(id))
+                    {
+                        return false;
+                    }
+                }
+            }
+            else
+            {
+                for (int i = 0; i < missingPageIds.Count; i++)
+                {
+                    if (missingPageIds[i] < 0)
+                    {
+                        return false;
+                    }
+                }
+                previouslyWarmed = new HashSet<long>(missingPageIds.Count);
+            }
+            for (int i = 0; i < missingPageIds.Count; i++)
+            {
+                previouslyWarmed.Add(missingPageIds[i]);
+            }
+            return true;
         }
 
         /// <summary>
@@ -1022,7 +1165,8 @@ namespace FlowtideDotNet.Core.Operators
         private int ComputeMaxRowsPerPage(long totalBytes, long totalRows)
         {
             long avgRowBytes = Math.Max(16, totalRows > 0 ? totalBytes / totalRows : 64);
-            return (int)Math.Clamp(_bufferPageTargetBytes / avgRowBytes, 1, 65536);
+            // Give the row cap +25% headroom so PageByteTracker enforces _bufferPageTargetBytes without premature cutoffs.
+            return (int)Math.Clamp(((long)_bufferPageTargetBytes + _bufferPageTargetBytes / 4) / avgRowBytes, 1, 65536);
         }
 
         private readonly struct PreparedBucket
@@ -1085,26 +1229,33 @@ namespace FlowtideDotNet.Core.Operators
                 return new PreparedBucket(loaded, null, 0, item.ByteSize, item, leasedMergeBytes: 0);
             }
 
-            // Single-pass direct merge above the base 32-page budget is gated by the stream's shared
-            // merge memory budget (sized from MaxProcessMemory / CachePageCount) so many concurrent operators
-            // in the same stream stay bounded and transparently fall back to Pass-1 streaming when busy.
+            // Single-pass direct merge above 32 pages is gated by byte size and the shared merge memory budget.
             if (_bufferPageTargetBytes >= 128 * 1024 &&
                 item.Pages.Count <= ProductionMaxMergeRamPages &&
-                item.ByteSize <= ProductionMaxDirectMergeBytes &&
-                _client is IStreamMergeMemoryBudget mergeBudget)
+                item.ByteSize <= ProductionMaxDirectMergeBytes)
             {
-                long extraBytes = Math.Max(0, item.ByteSize - baseDirectBytes);
-                if (extraBytes > 0 && mergeBudget.TryAcquireMergeMemory(extraBytes))
+                if (item.ByteSize <= baseDirectBytes)
                 {
-                    try
+                    // Partial pages within baseDirectBytes need 0 extra lease bytes and skip Pass-1 compaction.
+                    var loaded = await ReadPagesAsync(stores, item.Pages, ct);
+                    return new PreparedBucket(loaded, null, 0, item.ByteSize, item, leasedMergeBytes: 0);
+                }
+
+                if (_client is IStreamMergeMemoryBudget mergeBudget)
+                {
+                    long extraBytes = item.ByteSize - baseDirectBytes;
+                    if (mergeBudget.TryAcquireMergeMemory(extraBytes))
                     {
-                        var loaded = await ReadPagesAsync(stores, item.Pages, ct);
-                        return new PreparedBucket(loaded, null, 0, item.ByteSize, item, leasedMergeBytes: extraBytes);
-                    }
-                    catch
-                    {
-                        mergeBudget.ReleaseMergeMemory(extraBytes);
-                        throw;
+                        try
+                        {
+                            var loaded = await ReadPagesAsync(stores, item.Pages, ct);
+                            return new PreparedBucket(loaded, null, 0, item.ByteSize, item, leasedMergeBytes: extraBytes);
+                        }
+                        catch
+                        {
+                            mergeBudget.ReleaseMergeMemory(extraBytes);
+                            throw;
+                        }
                     }
                 }
             }
@@ -1569,15 +1720,16 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     var outSlices = new List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)>(16);
                     var orderedChildren = new List<long>(128);
-                    const int MaxWarmRestarts = 32;
-                    long prevMissingNodeId = -1;
+                    const int MaxWarmRounds = 32;
+                    var missingPageIds = new List<long>(8);
+                    HashSet<long>? previouslyWarmed = null;
                     bool routedFullDescent = false;
                     List<(List<BEpsilonMemSlice> Slices, List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> Routed, List<long> OrderedChildren, long ParentId, long Bytes)>? preparedTargetGroups = null;
 
-                    for (int attempt = 0; attempt <= MaxWarmRestarts; attempt++)
+                    for (int attempt = 0; attempt <= MaxWarmRounds; attempt++)
                     {
                         ct.ThrowIfCancellationRequested();
-                        long missingPageId = -1;
+                        missingPageIds.Clear();
                         bool depthTooShallow = false;
 
                         await upperLock.EnterReadAsync(ct);
@@ -1587,9 +1739,13 @@ namespace FlowtideDotNet.Core.Operators
                             {
                                 depthTooShallow = true;
                             }
-                            else if (!TryRouteMemSlicesSingleLevelFromCache(-1, rootSlices, outSlices, orderedChildren, out long rootId, out int rootDepth, out _, out missingPageId))
+                            else if (!TryRouteMemSlicesSingleLevelFromCache(-1, rootSlices, outSlices, orderedChildren, out long rootId, out int rootDepth, out _, out long rootMissingId))
                             {
                                 // Cold root miss; warm outside lock and restart from root.
+                                if (rootMissingId >= 0)
+                                {
+                                    missingPageIds.Add(rootMissingId);
+                                }
                             }
                             else if (rootDepth <= 1 || outSlices.Count == 0)
                             {
@@ -1615,9 +1771,7 @@ namespace FlowtideDotNet.Core.Operators
                                 }
                                 else
                                 {
-                                    // Descend from Root down to effectiveTargetHeight inside one uninterrupted read-lock session.
-                                    // Defer PrepareChildSpillWorkForCascade until every visited node hits cache so warming a cold
-                                    // node outside the lock cleanly restarts from root with zero stale node IDs or partial spills.
+                                    // Descend from Root to effectiveTargetHeight in one read-lock pass, deferring PrepareChildSpillWorkForCascade until all nodes hit and pre-scanning cold nodes per level.
                                     var levelGroups = GroupRoutedSlicesByChild(rootSlices, outSlices);
                                     preparedTargetGroups?.Clear();
                                     preparedTargetGroups ??= new List<(List<BEpsilonMemSlice>, List<(int, long, long, int, int)>, List<long>, long, long)>(levelGroups.Count);
@@ -1625,6 +1779,22 @@ namespace FlowtideDotNet.Core.Operators
 
                                     while (currentChildHeight > effectiveTargetHeight && levelGroups.Count > 0)
                                     {
+                                        HashSet<long>? missingSet = null;
+                                        for (int g = 0; g < levelGroups.Count; g++)
+                                        {
+                                            long gid = levelGroups[g].NodeId;
+                                            if (!_keyRouter.IsRoutingNodeCached(gid) &&
+                                                (missingSet ??= new HashSet<long>()).Add(gid))
+                                            {
+                                                missingPageIds.Add(gid);
+                                            }
+                                        }
+                                        if (missingPageIds.Count > 0)
+                                        {
+                                            allHit = false;
+                                            break;
+                                        }
+
                                         int nextChildHeight = currentChildHeight - 1;
                                         var nextLevelGroups = nextChildHeight > effectiveTargetHeight
                                             ? new List<(long NodeId, List<BEpsilonMemSlice> Slices, long Bytes)>(levelGroups.Count * 2)
@@ -1633,15 +1803,29 @@ namespace FlowtideDotNet.Core.Operators
                                         for (int g = 0; g < levelGroups.Count; g++)
                                         {
                                             var (nodeId, gSlices, gBytes) = levelGroups[g];
-                                            if (!TryRouteMemSlicesSingleLevelFromCache(nodeId, gSlices, outSlices, orderedChildren, out long resolvedId, out _, out int childCount, out missingPageId))
+                                            if (!TryRouteMemSlicesSingleLevelFromCache(nodeId, gSlices, outSlices, orderedChildren, out long resolvedId, out _, out int childCount, out long groupMissingId))
                                             {
                                                 allHit = false;
+                                                if (groupMissingId >= 0)
+                                                {
+                                                    (missingSet ??= new HashSet<long>()).Add(groupMissingId);
+                                                    missingPageIds.Add(groupMissingId);
+                                                }
+                                                for (int j = g + 1; j < levelGroups.Count; j++)
+                                                {
+                                                    long remId = levelGroups[j].NodeId;
+                                                    if (!_keyRouter.IsRoutingNodeCached(remId) &&
+                                                        (missingSet ??= new HashSet<long>()).Add(remId))
+                                                    {
+                                                        missingPageIds.Add(remId);
+                                                    }
+                                                }
                                                 break;
                                             }
                                             if (childCount <= 0 || outSlices.Count == 0)
                                             {
                                                 allHit = false;
-                                                missingPageId = -1;
+                                                missingPageIds.Clear();
                                                 break;
                                             }
                                             if (nextChildHeight == effectiveTargetHeight)
@@ -1693,12 +1877,11 @@ namespace FlowtideDotNet.Core.Operators
                         {
                             break;
                         }
-                        if (attempt == MaxWarmRestarts || missingPageId < 0 || missingPageId == prevMissingNodeId)
+                        if (attempt == MaxWarmRounds || !RecordWarmBatchIfProgress(missingPageIds, ref previouslyWarmed))
                         {
                             break;
                         }
-                        prevMissingNodeId = missingPageId;
-                        await WarmKeyRouterNodeAsync(missingPageId);
+                        await WarmKeyRouterNodesAsync(missingPageIds, ct);
                     }
 
                     if (!routedFullDescent)

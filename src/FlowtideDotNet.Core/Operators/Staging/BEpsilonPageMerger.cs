@@ -54,6 +54,11 @@ namespace FlowtideDotNet.Core.Operators
             public nint Key0OffsetsPtr;
             public byte Key0IntWidth;
             public DataValueContainer Key0;
+            public bool Key1IsInt64;
+            public long Key1Int64;
+            public nint Key1IntPtr;
+            public nint Key1OffsetsPtr;
+            public byte Key1IntWidth;
         }
 
         private const int MaxRetiredStreamingPages = 8;
@@ -1109,6 +1114,7 @@ namespace FlowtideDotNet.Core.Operators
         private readonly int _leafBase;
         private readonly int _columnCount;
         private readonly int _keyCol0;
+        private readonly int _keyCol1;
         private readonly int[] _remainingCols;
         private readonly bool _keepZeroWeightTombstones;
         private readonly IMemoryAllocator _allocator;
@@ -1215,6 +1221,7 @@ namespace FlowtideDotNet.Core.Operators
             _memSlices = memSlices;
             _columnCount = columnCount;
             _keyCol0 = keyCol0;
+            _keyCol1 = remainingCols.Length > 0 ? remainingCols[0] : -1;
             _remainingCols = remainingCols;
             _keepZeroWeightTombstones = keepZeroWeightTombstones;
             _allocator = allocator;
@@ -1351,6 +1358,7 @@ namespace FlowtideDotNet.Core.Operators
             _prefetchScheduler = prefetchScheduler;
             _columnCount = columnCount;
             _keyCol0 = keyCol0;
+            _keyCol1 = remainingCols.Length > 0 ? remainingCols[0] : -1;
             _remainingCols = remainingCols;
             _keepZeroWeightTombstones = keepZeroWeightTombstones;
             _allocator = allocator;
@@ -1679,11 +1687,59 @@ namespace FlowtideDotNet.Core.Operators
                     cur.Key0IsInt64 = false;
                 }
             }
+
+            if (_keyCol1 >= 0)
+            {
+                Column? concrete1 = null;
+                nint offsetsPtr1 = 0;
+                var col1 = cur.Batch.Columns[_keyCol1];
+                if (col1 is Column directCol1)
+                {
+                    concrete1 = directCol1;
+                }
+                else if (col1 is ColumnWithOffset view1 &&
+                         view1.InnerColumn is Column innerCol1 &&
+                         !view1.HasNullOffsets_ReadOnly())
+                {
+                    concrete1 = innerCol1;
+                    offsetsPtr1 = (nint)view1.Offsets.GetPointer_Unsafe();
+                }
+
+                if (concrete1 != null &&
+                    concrete1.TryGetNonNullIntegerPointer_Unsafe(out void* ptr1, out byte width1))
+                {
+                    cur.Key1IsInt64 = true;
+                    cur.Key1IntPtr = (nint)ptr1;
+                    cur.Key1OffsetsPtr = offsetsPtr1;
+                    cur.Key1IntWidth = width1;
+                    int actualRow1 = offsetsPtr1 != 0 ? ((int*)offsetsPtr1)[cur.RowIndex] : cur.RowIndex;
+                    cur.Key1Int64 = IntegerList.ReadSignedAt(ptr1, width1, actualRow1);
+                }
+                else
+                {
+                    cur.Key1IsInt64 = false;
+                    cur.Key1IntPtr = 0;
+                    cur.Key1OffsetsPtr = 0;
+                    cur.Key1IntWidth = 0;
+                }
+            }
+            else
+            {
+                cur.Key1IsInt64 = false;
+                cur.Key1IntPtr = 0;
+                cur.Key1OffsetsPtr = 0;
+                cur.Key1IntWidth = 0;
+            }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private unsafe void RefreshCursorKey0(ref PageCursor cur)
         {
+            if (cur.Key1IntPtr != 0)
+            {
+                int actualRow1 = cur.Key1OffsetsPtr != 0 ? ((int*)cur.Key1OffsetsPtr)[cur.RowIndex] : cur.RowIndex;
+                cur.Key1Int64 = IntegerList.ReadSignedAt((void*)cur.Key1IntPtr, cur.Key1IntWidth, actualRow1);
+            }
             if (cur.Key0IntPtr != 0)
             {
                 int actualRow = cur.Key0OffsetsPtr != 0 ? ((int*)cur.Key0OffsetsPtr)[cur.RowIndex] : cur.RowIndex;
@@ -1725,11 +1781,20 @@ namespace FlowtideDotNet.Core.Operators
                 if (cmp != 0) return cmp;
             }
 
+            int startCol = 0;
+            if (a.Key1IsInt64 && b.Key1IsInt64)
+            {
+                long k1a = a.Key1Int64;
+                long k1b = b.Key1Int64;
+                if (k1a != k1b) return k1a < k1b ? -1 : 1;
+                startCol = 1;
+            }
+
             var aCols = a.Batch.Columns;
             var bCols = b.Batch.Columns;
             int aRow = a.RowIndex;
             int bRow = b.RowIndex;
-            for (int i = 0; i < _remainingCols.Length; i++)
+            for (int i = startCol; i < _remainingCols.Length; i++)
             {
                 int col = _remainingCols[i];
                 aCols[col].GetValueAt(aRow, _valA, default);
@@ -1741,11 +1806,11 @@ namespace FlowtideDotNet.Core.Operators
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private bool EqualRemaining(EventBatchData aBatch, int aRow, EventBatchData bBatch, int bRow)
+        private bool EqualRemaining(EventBatchData aBatch, int aRow, EventBatchData bBatch, int bRow, int startCol = 0)
         {
             var aCols = aBatch.Columns;
             var bCols = bBatch.Columns;
-            for (int i = 0; i < _remainingCols.Length; i++)
+            for (int i = startCol; i < _remainingCols.Length; i++)
             {
                 int col = _remainingCols[i];
                 aCols[col].GetValueAt(aRow, _valA, default);
@@ -1849,6 +1914,8 @@ namespace FlowtideDotNet.Core.Operators
             int sumWeight = win.PermWeights != null ? win.PermWeights[winPos] : win.DiskWeights!.Get(winRow).Value;
             bool key0IsInt64 = win.Key0IsInt64;
             long key0Int64 = win.Key0Int64;
+            bool key1IsInt64 = win.Key1IsInt64;
+            long key1Int64 = win.Key1Int64;
             if (!key0IsInt64)
             {
                 winBatch.Columns[_keyCol0].GetValueAt(winRow, _savedKey0, default);
@@ -1876,10 +1943,10 @@ namespace FlowtideDotNet.Core.Operators
             {
                 int nextIdx = tree[0];
                 ref var next = ref _cursors[nextIdx];
-                bool eq;
+                bool key0Eq;
                 if (key0IsInt64 && next.Key0IsInt64)
                 {
-                    eq = key0Int64 == next.Key0Int64 && EqualRemaining(winBatch, winRow, next.Batch, next.RowIndex);
+                    key0Eq = key0Int64 == next.Key0Int64;
                 }
                 else
                 {
@@ -1892,7 +1959,20 @@ namespace FlowtideDotNet.Core.Operators
                     {
                         next.Batch.Columns[_keyCol0].GetValueAt(next.RowIndex, next.Key0, default);
                     }
-                    eq = DataValueComparer.CompareTo(_savedKey0, next.Key0) == 0 && EqualRemaining(winBatch, winRow, next.Batch, next.RowIndex);
+                    key0Eq = DataValueComparer.CompareTo(_savedKey0, next.Key0) == 0;
+                }
+                if (!key0Eq)
+                {
+                    break;
+                }
+                bool eq;
+                if (key1IsInt64 && next.Key1IsInt64)
+                {
+                    eq = key1Int64 == next.Key1Int64 && EqualRemaining(winBatch, winRow, next.Batch, next.RowIndex, startCol: 1);
+                }
+                else
+                {
+                    eq = EqualRemaining(winBatch, winRow, next.Batch, next.RowIndex, startCol: 0);
                 }
                 if (!eq)
                 {
@@ -2465,8 +2545,14 @@ namespace FlowtideDotNet.Core.Operators
             exhaustedCur.BatchSlot = -1;
             exhaustedCur.Batch = null!;
             exhaustedCur.DiskWeights = null;
+            exhaustedCur.Key0IsInt64 = false;
             exhaustedCur.Key0IntPtr = 0;
             exhaustedCur.Key0OffsetsPtr = 0;
+            exhaustedCur.Key0IntWidth = 0;
+            exhaustedCur.Key1IsInt64 = false;
+            exhaustedCur.Key1IntPtr = 0;
+            exhaustedCur.Key1OffsetsPtr = 0;
+            exhaustedCur.Key1IntWidth = 0;
             _activeCount--;
             ReplayFrom(cursorIdx);
         }
@@ -2686,7 +2772,7 @@ namespace FlowtideDotNet.Core.Operators
             return (pickCount, canceled, lastGroupContinues);
         }
 
-        private (int WinRow, int WinBatchSlot, EventBatchData WinBatch, int Weight, bool Key0IsInt64, long Key0Int64) ReadStreamingWinner(int winIdx)
+        private (int WinRow, int WinBatchSlot, EventBatchData WinBatch, int Weight, bool Key0IsInt64, long Key0Int64, bool Key1IsInt64, long Key1Int64) ReadStreamingWinner(int winIdx)
         {
             ref var win = ref _cursors[winIdx];
             int winRow = win.RowIndex;
@@ -2696,7 +2782,7 @@ namespace FlowtideDotNet.Core.Operators
             {
                 winBatch.Columns[_keyCol0].GetValueAt(winRow, _savedKey0, default);
             }
-            return (winRow, win.BatchSlot, winBatch, win.DiskWeights!.Get(winRow).Value, key0IsInt64, win.Key0Int64);
+            return (winRow, win.BatchSlot, winBatch, win.DiskWeights!.Get(winRow).Value, key0IsInt64, win.Key0Int64, win.Key1IsInt64, win.Key1Int64);
         }
 
         private bool TryMatchStreamingDuplicate(
@@ -2705,13 +2791,15 @@ namespace FlowtideDotNet.Core.Operators
             int winRow,
             ref bool key0IsInt64,
             long key0Int64,
+            bool key1IsInt64,
+            long key1Int64,
             out int nextWeight)
         {
             ref var next = ref _cursors[nextIdx];
-            bool eq;
+            bool key0Eq;
             if (key0IsInt64 && next.Key0IsInt64)
             {
-                eq = key0Int64 == next.Key0Int64 && EqualRemaining(winBatch, winRow, next.Batch, next.RowIndex);
+                key0Eq = key0Int64 == next.Key0Int64;
             }
             else
             {
@@ -2724,7 +2812,20 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     next.Batch.Columns[_keyCol0].GetValueAt(next.RowIndex, next.Key0, default);
                 }
-                eq = DataValueComparer.CompareTo(_savedKey0, next.Key0) == 0 && EqualRemaining(winBatch, winRow, next.Batch, next.RowIndex);
+                key0Eq = DataValueComparer.CompareTo(_savedKey0, next.Key0) == 0;
+            }
+            bool eq;
+            if (!key0Eq)
+            {
+                eq = false;
+            }
+            else if (key1IsInt64 && next.Key1IsInt64)
+            {
+                eq = key1Int64 == next.Key1Int64 && EqualRemaining(winBatch, winRow, next.Batch, next.RowIndex, startCol: 1);
+            }
+            else
+            {
+                eq = EqualRemaining(winBatch, winRow, next.Batch, next.RowIndex, startCol: 0);
             }
             if (!eq)
             {
@@ -2741,7 +2842,7 @@ namespace FlowtideDotNet.Core.Operators
             CancellationToken ct)
         {
             int winIdx = GetTreeRoot();
-            var (winRow, winBatchSlot, winBatch, sumWeight, key0IsInt64, key0Int64) = ReadStreamingWinner(winIdx);
+            var (winRow, winBatchSlot, winBatch, sumWeight, key0IsInt64, key0Int64, key1IsInt64, key1Int64) = ReadStreamingWinner(winIdx);
 
             bool winHadPriorPicks = _cursors[winIdx].PageHasPicks;
             int retiredBefore = _retiredPages!.Count;
@@ -2753,7 +2854,7 @@ namespace FlowtideDotNet.Core.Operators
             while (GetTreeRoot() >= 0)
             {
                 int nextIdx = GetTreeRoot();
-                if (!TryMatchStreamingDuplicate(nextIdx, winBatch, winRow, ref key0IsInt64, key0Int64, out int nextWeight))
+                if (!TryMatchStreamingDuplicate(nextIdx, winBatch, winRow, ref key0IsInt64, key0Int64, key1IsInt64, key1Int64, out int nextWeight))
                 {
                     break;
                 }

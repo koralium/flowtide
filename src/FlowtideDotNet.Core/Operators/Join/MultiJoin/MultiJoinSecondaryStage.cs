@@ -805,18 +805,21 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                         var upperHost = _upperHost;
                         if (upperLock != null && upperHost != null && ReferenceEquals(beps.KeyRouter, upperHost))
                         {
-                            const int MaxColdWarms = 16;
-                            long prevMissingPageId = -1;
+                            const int MaxWarmRounds = 32;
+                            var missingPageIds = new List<long>(8);
+                            HashSet<long>? previouslyWarmed = null;
                             bool countedRoute = false;
-                            for (int attempt = 0; attempt <= MaxColdWarms; attempt++)
+                            bool depthTooShallow = false;
+                            for (int attempt = 0; attempt <= MaxWarmRounds; attempt++)
                             {
-                                long missingPageId = -1;
+                                missingPageIds.Clear();
                                 ThrowIfFaulted();
                                 await upperLock.EnterReadAsync(ct);
                                 try
                                 {
                                     if (upperHost.RoutingDepth < 2)
                                     {
+                                        depthTooShallow = true;
                                         break;
                                     }
                                     if (!countedRoute)
@@ -824,7 +827,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                                         countedRoute = true;
                                         BEpsilonStats.Increment(ref BEpsilonStats.UpperLockRoutes);
                                     }
-                                    routed = beps.TryRoutePlanFromCache(ref plan, ct, out missingPageId);
+                                    routed = beps.TryRoutePlanFromCache(ref plan, ct, missingPageIds, allowFrontierFallback: false);
                                 }
                                 finally
                                 {
@@ -834,27 +837,58 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                                 {
                                     break;
                                 }
-                                if (attempt == MaxColdWarms || missingPageId < 0 || missingPageId == prevMissingPageId)
+                                if (attempt == MaxWarmRounds || !BEpsilonTreeStage.RecordWarmBatchIfProgress(missingPageIds, ref previouslyWarmed))
                                 {
                                     break;
                                 }
-                                prevMissingPageId = missingPageId;
-                                await beps.WarmKeyRouterNodeAsync(missingPageId);
+                                await beps.WarmKeyRouterNodesAsync(missingPageIds, ct);
+                            }
+                            if (!routed && !depthTooShallow && beps.IsMultiLevelBufferingActive)
+                            {
+                                for (int fallbackAttempt = 0; fallbackAttempt < 2 && !routed; fallbackAttempt++)
+                                {
+                                    missingPageIds.Clear();
+                                    ThrowIfFaulted();
+                                    await upperLock.EnterReadAsync(ct);
+                                    try
+                                    {
+                                        if (upperHost.RoutingDepth < 2)
+                                        {
+                                            depthTooShallow = true;
+                                            break;
+                                        }
+                                        routed = beps.TryRoutePlanFromCache(ref plan, ct, missingPageIds, allowFrontierFallback: true);
+                                    }
+                                    finally
+                                    {
+                                        upperLock.ExitRead();
+                                    }
+                                    if (!routed && fallbackAttempt == 0 && missingPageIds.Count == 1 && missingPageIds[0] >= 0)
+                                    {
+                                        ct.ThrowIfCancellationRequested();
+                                        await beps.WarmKeyRouterNodeAsync(missingPageIds[0]);
+                                    }
+                                    else
+                                    {
+                                        break;
+                                    }
+                                }
                             }
                         }
                         else
                         {
                             var secLock = EnsureLock();
-                            const int MaxColdWarms = 16;
-                            long prevMissingPageId = -1;
-                            for (int attempt = 0; attempt <= MaxColdWarms; attempt++)
+                            const int MaxWarmRounds = 32;
+                            var missingPageIds = new List<long>(8);
+                            HashSet<long>? previouslyWarmed = null;
+                            for (int attempt = 0; attempt <= MaxWarmRounds; attempt++)
                             {
-                                long missingPageId = -1;
+                                missingPageIds.Clear();
                                 await secLock.WaitAsync(ct);
                                 try
                                 {
                                     ThrowIfFaulted();
-                                    routed = beps.TryRoutePlanFromCache(ref plan, ct, out missingPageId);
+                                    routed = beps.TryRoutePlanFromCache(ref plan, ct, missingPageIds, allowFrontierFallback: false);
                                 }
                                 finally
                                 {
@@ -864,12 +898,11 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                                 {
                                     break;
                                 }
-                                if (attempt == MaxColdWarms || missingPageId < 0 || missingPageId == prevMissingPageId || IsDraining)
+                                if (attempt == MaxWarmRounds || IsDraining || !BEpsilonTreeStage.RecordWarmBatchIfProgress(missingPageIds, ref previouslyWarmed))
                                 {
                                     break;
                                 }
-                                prevMissingPageId = missingPageId;
-                                await beps.WarmKeyRouterNodeAsync(missingPageId);
+                                await beps.WarmKeyRouterNodesAsync(missingPageIds, ct);
                             }
                         }
                         if (!routed)

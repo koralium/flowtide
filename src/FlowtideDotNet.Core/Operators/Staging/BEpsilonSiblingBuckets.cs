@@ -50,6 +50,7 @@ namespace FlowtideDotNet.Core.Operators
         private readonly object _bufLock = new();
         private readonly Dictionary<long, BEpsilonBucket> _buckets = new();
         private readonly Dictionary<long, BEpsilonBucket> _childToGroup = new();
+        private readonly Dictionary<BEpsilonBucket, int> _lastIndexByBucketScratch = new();
         private readonly List<long> _orderedGroupIds = new();
         private readonly Queue<BEpsilonWorkItem> _directQueue = new();
         private List<BEpsilonWorkItem>? _inFlightItems;
@@ -207,19 +208,15 @@ namespace FlowtideDotNet.Core.Operators
                 return 1;
             }
             bool productionScale = _l1FlushBytes >= 1L * 1024 * 1024;
-            long minBucketBytes = productionScale ? _bufferPageTargetBytes : (_bufferPageTargetBytes * 3L) / 4;
+            // Target ~75% of _bufferPageTargetBytes so each bucket fills most of a page without a tiny tail page.
+            long minBucketBytes = (_bufferPageTargetBytes * 3L) / 4;
             int maxGroup = productionScale ? 128 : 32;
             if (minBucketBytes <= 0 || parentBytes / childCount >= minBucketBytes)
             {
                 return 1;
             }
             int raw = (int)Math.Ceiling(((double)childCount * minBucketBytes) / Math.Max(1d, (double)parentBytes));
-            int p = 2;
-            while (p < raw && p < maxGroup)
-            {
-                p <<= 1;
-            }
-            return p;
+            return Math.Clamp(raw, 2, maxGroup);
         }
 
         public void AttachRoutedToL1Buckets(
@@ -412,41 +409,58 @@ namespace FlowtideDotNet.Core.Operators
                         }
                     }
 
-                    // Ensure every child in orderedChildren has an L1 bucket (preserving groupSize packing).
+                    // Record rightmost index of each existing bucket to detect interior B+Tree splits.
+                    Dictionary<BEpsilonBucket, int>? lastIndexByBucket = PopulateLastIndexByBucketLocked(orderedChildren);
+                    int absorbCap = gs <= 1 ? 1 : gs + Math.Max(1, gs / 2);
+
+                    // Ensure every child in orderedChildren has an L1 bucket while preserving contiguous ranges.
                     var newlyCreated = (List<BEpsilonBucket>?)null;
                     BEpsilonBucket? prevGroup = null;
-                    for (int c = 0; c < orderedChildren.Count; c++)
+                    try
                     {
-                        long cid = orderedChildren[c];
-                        if (_childToGroup.TryGetValue(cid, out var cur))
+                        for (int c = 0; c < orderedChildren.Count; c++)
                         {
-                            cur.ParentId = parentId;
-                            cur.FlushThresholdBytes = threshold;
-                            prevGroup = cur;
-                        }
-                        else if (gs > 1 && prevGroup != null && prevGroup.MemberChildIds.Count < gs)
-                        {
-                            prevGroup.MemberChildIds.Add(cid);
-                            prevGroup.FlushThresholdBytes = threshold;
-                            _childToGroup[cid] = prevGroup;
-                        }
-                        else
-                        {
-                            long bucketKey = gs <= 1 ? cid : -(_nextGroupId++);
-                            var created = new BEpsilonBucket
+                            long cid = orderedChildren[c];
+                            if (_childToGroup.TryGetValue(cid, out var cur))
                             {
-                                BucketId = bucketKey,
-                                ParentId = parentId,
-                                HeightAboveLeaves = 1,
-                                FlushThresholdBytes = threshold
-                            };
-                            created.MemberChildIds.Add(cid);
-                            _buckets.Add(bucketKey, created);
-                            _childToGroup[cid] = created;
-                            newlyCreated ??= new List<BEpsilonBucket>();
-                            newlyCreated.Add(created);
-                            prevGroup = created;
+                                cur.ParentId = parentId;
+                                cur.FlushThresholdBytes = threshold;
+                                bool curIsInteriorToPrev = prevGroup != null &&
+                                                           !ReferenceEquals(prevGroup, cur) &&
+                                                           lastIndexByBucket != null &&
+                                                           lastIndexByBucket.TryGetValue(prevGroup, out int prevLast) &&
+                                                           c < prevLast;
+                                if (!curIsInteriorToPrev)
+                                {
+                                    prevGroup = cur;
+                                }
+                            }
+                            else if (TryAbsorbUnmappedChildLocked(orderedChildren, c, cid, gs, absorbCap, threshold, lastIndexByBucket, ref prevGroup))
+                            {
+                                // Absorbed into prevGroup or nextGroup.
+                            }
+                            else
+                            {
+                                long bucketKey = gs <= 1 ? cid : -(_nextGroupId++);
+                                var created = new BEpsilonBucket
+                                {
+                                    BucketId = bucketKey,
+                                    ParentId = parentId,
+                                    HeightAboveLeaves = 1,
+                                    FlushThresholdBytes = threshold
+                                };
+                                created.MemberChildIds.Add(cid);
+                                _buckets.Add(bucketKey, created);
+                                _childToGroup[cid] = created;
+                                newlyCreated ??= new List<BEpsilonBucket>();
+                                newlyCreated.Add(created);
+                                prevGroup = created;
+                            }
                         }
+                    }
+                    finally
+                    {
+                        _lastIndexByBucketScratch.Clear();
                     }
 
                     var perBucket = new Dictionary<BEpsilonBucket, (List<BEpsilonMemSlice> Slices, long Bytes, long Rows)>(orderedChildren.Count);
@@ -1264,6 +1278,91 @@ namespace FlowtideDotNet.Core.Operators
             }
         }
 
+        private Dictionary<BEpsilonBucket, int>? PopulateLastIndexByBucketLocked(List<long> orderedChildren)
+        {
+            _lastIndexByBucketScratch.Clear();
+            if (orderedChildren.Count <= 1 || _childToGroup.Count == 0)
+            {
+                return null;
+            }
+            for (int c = 0; c < orderedChildren.Count; c++)
+            {
+                if (_childToGroup.TryGetValue(orderedChildren[c], out var b))
+                {
+                    _lastIndexByBucketScratch[b] = c;
+                }
+            }
+            return _lastIndexByBucketScratch.Count > 0 ? _lastIndexByBucketScratch : null;
+        }
+
+        /// <summary>
+        /// Absorbs an unmapped L1 child into an adjacent bucket on interior splits, normal group fill, or short boundary runs.
+        /// </summary>
+        private bool TryAbsorbUnmappedChildLocked(
+            List<long> orderedChildren,
+            int index,
+            long cid,
+            int groupSize,
+            int absorbCap,
+            long threshold,
+            Dictionary<BEpsilonBucket, int>? lastIndexByBucket,
+            ref BEpsilonBucket? prevGroup)
+        {
+            // 1. Interior B+Tree split: always absorb into prevGroup so its key range remains contiguous and disjoint.
+            if (prevGroup != null &&
+                lastIndexByBucket != null &&
+                lastIndexByBucket.TryGetValue(prevGroup, out int prevLast) &&
+                index < prevLast)
+            {
+                prevGroup.MemberChildIds.Add(cid);
+                prevGroup.FlushThresholdBytes = threshold;
+                _childToGroup[cid] = prevGroup;
+                return true;
+            }
+            if (groupSize <= 1)
+            {
+                return false;
+            }
+            // 2. Normal fill while prevGroup is still below target groupSize.
+            if (prevGroup != null && prevGroup.MemberChildIds.Count < groupSize)
+            {
+                prevGroup.MemberChildIds.Add(cid);
+                prevGroup.FlushThresholdBytes = threshold;
+                _childToGroup[cid] = prevGroup;
+                return true;
+            }
+            // 3. Short unmapped run (<= groupSize / 2): absorb into prevGroup or nextGroup up to absorbCap.
+            int shortRunLimit = Math.Max(1, groupSize / 2);
+            int runLen = 1;
+            while (runLen <= shortRunLimit &&
+                   index + runLen < orderedChildren.Count &&
+                   !_childToGroup.ContainsKey(orderedChildren[index + runLen]))
+            {
+                runLen++;
+            }
+            if (runLen <= shortRunLimit)
+            {
+                if (prevGroup != null && prevGroup.MemberChildIds.Count + runLen <= absorbCap)
+                {
+                    prevGroup.MemberChildIds.Add(cid);
+                    prevGroup.FlushThresholdBytes = threshold;
+                    _childToGroup[cid] = prevGroup;
+                    return true;
+                }
+                if (index + runLen < orderedChildren.Count &&
+                    _childToGroup.TryGetValue(orderedChildren[index + runLen], out var nextGroup) &&
+                    nextGroup.MemberChildIds.Count + runLen <= absorbCap)
+                {
+                    nextGroup.MemberChildIds.Add(cid);
+                    nextGroup.FlushThresholdBytes = threshold;
+                    _childToGroup[cid] = nextGroup;
+                    prevGroup = nextGroup;
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private void AttachRoutedToL1BucketsLocked(
             List<BEpsilonMemSlice> sourceSlices,
             List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> routed,
@@ -1275,6 +1374,14 @@ namespace FlowtideDotNet.Core.Operators
             long threshold = groupSize <= 1
                 ? _l1FlushBytes
                 : Math.Min(_maxGroupFlushBytes, _l1FlushBytes * groupSize);
+            bool productionScale = _l1FlushBytes >= 1L * 1024 * 1024;
+            long normalMergeByteCap = threshold * 2;
+            long healingMergeByteCap = productionScale
+                ? Math.Max(normalMergeByteCap, 48L * 1024 * 1024)
+                : normalMergeByteCap;
+            const int MaxMergedPages = 512;
+            int absorbCap = groupSize <= 1 ? 1 : groupSize + Math.Max(1, groupSize / 2);
+            int smallBucketLimit = Math.Max(1, groupSize / 2);
 
             // Step 0: Prune any buckets emptied by the background elevator drain so contiguous L1s
             // cleanly re-pack into full groupSize buckets (prevents half-sized bucket bloat after splits).
@@ -1289,92 +1396,126 @@ namespace FlowtideDotNet.Core.Operators
                 }
             }
 
+            // Step 0.5: Record each existing bucket's rightmost position to detect interior splits and heal orphans.
+            Dictionary<BEpsilonBucket, int>? lastIndexByBucket = PopulateLastIndexByBucketLocked(orderedChildren);
+
             // Step 1: Left-to-right contiguous pass over L2's ordered children[].
             List<BEpsilonBucket>? newlyCreated = null;
             BEpsilonBucket? prevGroup = null;
-            for (int c = 0; c < orderedChildren.Count; c++)
+            try
             {
-                long cid = orderedChildren[c];
-                if (_childToGroup.TryGetValue(cid, out var cur))
+                for (int c = 0; c < orderedChildren.Count; c++)
                 {
-                    if (groupSize > 1 &&
-                        prevGroup != null &&
-                        !ReferenceEquals(prevGroup, cur) &&
-                        cur.PendingSpillCount == 0 &&
-                        prevGroup.MemberChildIds.Count + cur.MemberChildIds.Count <= groupSize &&
-                        prevGroup.TotalBytes + cur.TotalBytes < threshold * 2)
+                    long cid = orderedChildren[c];
+                    if (_childToGroup.TryGetValue(cid, out var cur))
                     {
-                        bool curHadPages = cur.Pages.Count > 0;
-                        if (curHadPages)
+                        bool curIsInteriorToPrev = prevGroup != null &&
+                                                   !ReferenceEquals(prevGroup, cur) &&
+                                                   lastIndexByBucket != null &&
+                                                   lastIndexByBucket.TryGetValue(prevGroup, out int prevLast) &&
+                                                   c < prevLast;
+                        bool canMerge = false;
+                        if (prevGroup != null &&
+                            !ReferenceEquals(prevGroup, cur) &&
+                            cur.PendingSpillCount == 0 &&
+                            prevGroup.Pages.Count + cur.Pages.Count <= MaxMergedPages)
                         {
-                            prevGroup.Pages.AddRange(cur.Pages);
-                            cur.Pages.Clear();
+                            int prevCount = prevGroup.MemberChildIds.Count;
+                            int curCount = cur.MemberChildIds.Count;
+                            int combined = prevCount + curCount;
+                            long mergedBytes = prevGroup.TotalBytes + cur.TotalBytes;
+                            if (curIsInteriorToPrev)
+                            {
+                                canMerge = mergedBytes < healingMergeByteCap;
+                            }
+                            else if (groupSize > 1 && mergedBytes < normalMergeByteCap)
+                            {
+                                canMerge = combined <= groupSize ||
+                                           (Math.Min(prevCount, curCount) <= smallBucketLimit && combined <= absorbCap);
+                            }
                         }
-                        if (cur.MemSlices.Count > 0)
+                        if (canMerge)
                         {
-                            prevGroup.MemSlices.AddRange(cur.MemSlices);
-                            cur.MemSlices.Clear();
+                            bool curHadPages = cur.Pages.Count > 0;
+                            if (curHadPages)
+                            {
+                                prevGroup!.Pages.AddRange(cur.Pages);
+                                cur.Pages.Clear();
+                            }
+                            if (cur.MemSlices.Count > 0)
+                            {
+                                prevGroup!.MemSlices.AddRange(cur.MemSlices);
+                                cur.MemSlices.Clear();
+                            }
+                            prevGroup!.DiskBytes += cur.DiskBytes;
+                            prevGroup.MemBytes += cur.MemBytes;
+                            prevGroup.DiskRows += cur.DiskRows;
+                            prevGroup.MemRows += cur.MemRows;
+                            prevGroup.TotalRows += cur.TotalRows;
+                            if (cur.LastTouchedTicks > prevGroup.LastTouchedTicks)
+                            {
+                                prevGroup.LastTouchedTicks = cur.LastTouchedTicks;
+                            }
+                            if (_trackKeyBounds && (curHadPages || cur.DiskRows > 0 || cur.MinKey != null || cur.HasUnboundedKeys))
+                            {
+                                prevGroup.MergeKeyRange(cur.MinKey, cur.MaxKey, cur.HasUnboundedKeys);
+                            }
+                            cur.ClearKeyRange();
+                            prevGroup.FlushThresholdBytes = threshold;
+                            for (int m = 0; m < cur.MemberChildIds.Count; m++)
+                            {
+                                long mid = cur.MemberChildIds[m];
+                                prevGroup.MemberChildIds.Add(mid);
+                                _childToGroup[mid] = prevGroup;
+                            }
+                            if (lastIndexByBucket != null && lastIndexByBucket.TryGetValue(cur, out int curLast))
+                            {
+                                if (!lastIndexByBucket.TryGetValue(prevGroup, out int pLast) || curLast > pLast)
+                                {
+                                    lastIndexByBucket[prevGroup] = curLast;
+                                }
+                                lastIndexByBucket.Remove(cur);
+                            }
+                            cur.MemberChildIds.Clear();
+                            _buckets.Remove(cur.BucketId);
+                            cur = prevGroup;
+                            prevGroup = cur;
                         }
-                        prevGroup.DiskBytes += cur.DiskBytes;
-                        prevGroup.MemBytes += cur.MemBytes;
-                        prevGroup.DiskRows += cur.DiskRows;
-                        prevGroup.MemRows += cur.MemRows;
-                        prevGroup.TotalRows += cur.TotalRows;
-                        if (cur.LastTouchedTicks > prevGroup.LastTouchedTicks)
+                        else
                         {
-                            prevGroup.LastTouchedTicks = cur.LastTouchedTicks;
+                            cur.ParentId = parentId;
+                            cur.FlushThresholdBytes = threshold;
+                            if (!curIsInteriorToPrev)
+                            {
+                                prevGroup = cur;
+                            }
                         }
-                        if (_trackKeyBounds && (curHadPages || cur.DiskRows > 0 || cur.MinKey != null || cur.HasUnboundedKeys))
-                        {
-                            prevGroup.MergeKeyRange(cur.MinKey, cur.MaxKey, cur.HasUnboundedKeys);
-                        }
-                        cur.ClearKeyRange();
-                        prevGroup.FlushThresholdBytes = threshold;
-                        for (int m = 0; m < cur.MemberChildIds.Count; m++)
-                        {
-                            long mid = cur.MemberChildIds[m];
-                            prevGroup.MemberChildIds.Add(mid);
-                            _childToGroup[mid] = prevGroup;
-                        }
-                        cur.MemberChildIds.Clear();
-                        _buckets.Remove(cur.BucketId);
-                        cur = prevGroup;
                     }
                     else
                     {
-                        cur.ParentId = parentId;
-                        cur.FlushThresholdBytes = threshold;
-                    }
-                    prevGroup = cur;
-                }
-                else
-                {
-                    if (groupSize > 1 &&
-                        prevGroup != null &&
-                        prevGroup.MemberChildIds.Count < groupSize)
-                    {
-                        prevGroup.MemberChildIds.Add(cid);
-                        prevGroup.FlushThresholdBytes = threshold;
-                        _childToGroup[cid] = prevGroup;
-                    }
-                    else
-                    {
-                        long bucketKey = groupSize <= 1 ? cid : -(_nextGroupId++);
-                        var created = new BEpsilonBucket
+                        if (!TryAbsorbUnmappedChildLocked(orderedChildren, c, cid, groupSize, absorbCap, threshold, lastIndexByBucket, ref prevGroup))
                         {
-                            BucketId = bucketKey,
-                            ParentId = parentId,
-                            HeightAboveLeaves = 1,
-                            FlushThresholdBytes = threshold
-                        };
-                        created.MemberChildIds.Add(cid);
-                        _buckets.Add(bucketKey, created);
-                        _childToGroup[cid] = created;
-                        newlyCreated ??= new List<BEpsilonBucket>();
-                        newlyCreated.Add(created);
-                        prevGroup = created;
+                            long bucketKey = groupSize <= 1 ? cid : -(_nextGroupId++);
+                            var created = new BEpsilonBucket
+                            {
+                                BucketId = bucketKey,
+                                ParentId = parentId,
+                                HeightAboveLeaves = 1,
+                                FlushThresholdBytes = threshold
+                            };
+                            created.MemberChildIds.Add(cid);
+                            _buckets.Add(bucketKey, created);
+                            _childToGroup[cid] = created;
+                            newlyCreated ??= new List<BEpsilonBucket>();
+                            newlyCreated.Add(created);
+                            prevGroup = created;
+                        }
                     }
                 }
+            }
+            finally
+            {
+                _lastIndexByBucketScratch.Clear();
             }
 
             // Step 2: Attach routed slices into their contiguous sibling buckets, coalescing adjacent slices.
