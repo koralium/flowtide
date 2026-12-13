@@ -13,6 +13,7 @@
 using FlowtideDotNet.Storage.Exceptions;
 using System.Buffers;
 using System.Diagnostics;
+using System.Numerics;
 
 namespace FlowtideDotNet.Storage.Tree.Internal
 {
@@ -250,6 +251,218 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                     var internalChild = (InternalNode<K, V, TKeyContainer>)rawChildNode;
 
                     await RouteBatchInternalAsync(
+                        keys, sortedIndices, slice.offset, slice.length,
+                        internalChild, currentDepth - 1, searchComparer,
+                        mappings, workspace, workspaceStartIndex + sliceCount,
+                        lowerBoundsBuffer, upperBoundsBuffer, lookupBuffer);
+                }
+            }
+        }
+
+        internal async ValueTask RouteSortedBatchRootAsync(
+            K[] keys,
+            int batchLength,
+            int[] sortedIndices,
+            IBplusTreeComparer<K, TKeyContainer> searchComparer,
+            List<LeafBatchMapping> mappings,
+            int[] lowerBoundsBuffer,
+            int[] upperBoundsBuffer,
+            int[] lookupBuffer)
+        {
+            Debug.Assert(m_stateClient.Metadata != null);
+
+            int depth = m_stateClient.Metadata.Depth;
+
+            int safeArenaSize = depth == 0 ? 0 : depth * batchLength;
+            var workspace = depth > 0 ? ArrayPool<(long, int, int)>.Shared.Rent(safeArenaSize) : null;
+
+            try
+            {
+                if (depth == 0)
+                {
+                    mappings.Add(new LeafBatchMapping(m_stateClient.Metadata.Root, 0, batchLength, -1));
+                }
+                else
+                {
+                    var rootTask = m_stateClient.GetValue(m_stateClient.Metadata.Root);
+                    var root = (rootTask.IsCompletedSuccessfully ? rootTask.Result : await rootTask)
+                                as InternalNode<K, V, TKeyContainer>;
+
+                    await RouteSortedBatchInternalAsync(
+                        keys, sortedIndices, 0, batchLength,
+                        root!, depth, searchComparer, mappings, workspace!, 0, lowerBoundsBuffer, upperBoundsBuffer, lookupBuffer);
+                }
+            }
+            finally
+            {
+                if (workspace != null)
+                {
+                    ArrayPool<(long, int, int)>.Shared.Return(workspace);
+                }
+            }
+        }
+
+        private static int TryRouteSortedSlice(
+            K[] keys,
+            int[] sortedIndices,
+            int offset,
+            int length,
+            InternalNode<K, V, TKeyContainer> node,
+            IBplusTreeComparer<K, TKeyContainer> searchComparer,
+            (long pointer, int offset, int length)[] workspace,
+            int workspaceStartIndex)
+        {
+            int nodeKeyCount = node.keys.Count;
+            if (length < 16 || nodeKeyCount == 0)
+            {
+                return -1;
+            }
+
+            int end = offset + length;
+            int firstIdx = searchComparer.FindBoundries(in keys[sortedIndices[offset]], in node.keys, 0, nodeKeyCount - 1).lowerBounds;
+            if (firstIdx < 0) firstIdx = ~firstIdx;
+
+            int lastIdx;
+            if (firstIdx == nodeKeyCount)
+            {
+                lastIdx = nodeKeyCount;
+            }
+            else
+            {
+                lastIdx = searchComparer.FindBoundries(in keys[sortedIndices[end - 1]], in node.keys, firstIdx, nodeKeyCount - 1).lowerBounds;
+                if (lastIdx < 0) lastIdx = ~lastIdx;
+            }
+
+            if (firstIdx == lastIdx)
+            {
+                workspace[workspaceStartIndex] = (node.children[firstIdx], offset, length);
+                return 1;
+            }
+
+            int childSpan = lastIdx - firstIdx;
+            int logLen = BitOperations.Log2((uint)length) + 1;
+            if (childSpan <= 0 || (long)childSpan * logLen * 8 >= length)
+            {
+                return -1;
+            }
+
+            // Dense sorted range: binary-search each separator boundary in the sorted keys.
+            int sliceCount = 0;
+            int pos = offset;
+            for (int c = firstIdx; c < lastIdx && pos < end; c++)
+            {
+                if (c > firstIdx)
+                {
+                    int posLb = searchComparer.FindBoundries(in keys[sortedIndices[pos]], in node.keys, c, c).lowerBounds;
+                    if (posLb < 0 && ~posLb > c)
+                    {
+                        continue;
+                    }
+                }
+
+                int lo = pos + 1;
+                int hi = end;
+                while (lo < hi)
+                {
+                    int mid = lo + ((hi - lo) >> 1);
+                    int midLb = searchComparer.FindBoundries(in keys[sortedIndices[mid]], in node.keys, c, c).lowerBounds;
+                    if (midLb < 0 && ~midLb > c)
+                    {
+                        hi = mid;
+                    }
+                    else
+                    {
+                        lo = mid + 1;
+                    }
+                }
+                workspace[workspaceStartIndex + sliceCount] = (node.children[c], pos, lo - pos);
+                sliceCount++;
+                pos = lo;
+            }
+            if (pos < end)
+            {
+                workspace[workspaceStartIndex + sliceCount] = (node.children[lastIdx], pos, end - pos);
+                sliceCount++;
+            }
+            return sliceCount;
+        }
+
+        private async ValueTask RouteSortedBatchInternalAsync(
+            K[] keys,
+            int[] sortedIndices,
+            int offset,
+            int length,
+            InternalNode<K, V, TKeyContainer> node,
+            int currentDepth,
+            IBplusTreeComparer<K, TKeyContainer> searchComparer,
+            List<LeafBatchMapping> mappings,
+            (long pointer, int offset, int length)[] workspace,
+            int workspaceStartIndex,
+            int[] lowerBoundsBuffer,
+            int[] upperBoundsBuffer,
+            int[] lookupBuffer)
+        {
+            int sliceCount = TryRouteSortedSlice(keys, sortedIndices, offset, length, node, searchComparer, workspace, workspaceStartIndex);
+            if (sliceCount < 0)
+            {
+                sliceCount = 0;
+                int currentOffset = offset;
+                int end = offset + length;
+                int nodeKeyCount = node.keys.Count;
+
+                FindBoundries(keys, sortedIndices, offset, length, node, searchComparer, lowerBoundsBuffer, upperBoundsBuffer, lookupBuffer);
+                while (currentOffset < end)
+                {
+                    int targetChildIndex = lowerBoundsBuffer[currentOffset];
+                    if (targetChildIndex < 0) targetChildIndex = ~targetChildIndex;
+
+                    int itemsForThisChild;
+
+                    if (targetChildIndex == nodeKeyCount)
+                    {
+                        itemsForThisChild = end - currentOffset;
+                    }
+                    else
+                    {
+                        itemsForThisChild = 1;
+                        while (currentOffset + itemsForThisChild < end)
+                        {
+                            int nextChildIndex = lowerBoundsBuffer[currentOffset + itemsForThisChild];
+                            if (nextChildIndex < 0) nextChildIndex = ~nextChildIndex;
+
+                            if (nextChildIndex == targetChildIndex) itemsForThisChild++;
+                            else break;
+                        }
+                    }
+
+                    workspace[workspaceStartIndex + sliceCount] =
+                        (node.children[targetChildIndex], currentOffset, itemsForThisChild);
+
+                    sliceCount++;
+                    currentOffset += itemsForThisChild;
+                }
+            }
+
+            node.Return();
+
+            for (int i = 0; i < sliceCount; i++)
+            {
+                var slice = workspace[workspaceStartIndex + i];
+
+                if (currentDepth == 1)
+                {
+                    mappings.Add(new LeafBatchMapping(slice.pointer, slice.offset, slice.length, node.Id));
+                }
+                else
+                {
+                    var childNodeTask = m_stateClient.GetValue(slice.pointer);
+                    var rawChildNode = childNodeTask.IsCompletedSuccessfully
+                        ? childNodeTask.Result!
+                        : (await childNodeTask)!;
+
+                    var internalChild = (InternalNode<K, V, TKeyContainer>)rawChildNode;
+
+                    await RouteSortedBatchInternalAsync(
                         keys, sortedIndices, slice.offset, slice.length,
                         internalChild, currentDepth - 1, searchComparer,
                         mappings, workspace, workspaceStartIndex + sliceCount,

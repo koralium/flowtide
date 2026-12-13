@@ -178,7 +178,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 _lowerBounds = new int[keyLength];
                 _upperBounds = new int[keyLength];
             }
-            return _tree.RouteBatchRootAsync(keys, keyLength, sortedIndices, _tree.m_keyComparer, _mappings, _lowerBounds, _upperBounds, _lookupBuffer);
+            return _tree.RouteSortedBatchRootAsync(keys, keyLength, sortedIndices, _tree.m_keyComparer, _mappings, _lowerBounds, _upperBounds, _lookupBuffer);
         }
 
         private ValueTask StartBatch(K[] keys, V[] values, int keyLength)
@@ -224,7 +224,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 }
             }
 
-            return _tree.RouteBatchRootAsync(keys, keyLength, _sortedIndices, _tree.m_keyComparer, _mappings, _lowerBounds, _upperBounds, _lookupBuffer);
+            return _tree.RouteSortedBatchRootAsync(keys, keyLength, _sortedIndices, _tree.m_keyComparer, _mappings, _lowerBounds, _upperBounds, _lookupBuffer);
         }
 
         /// <summary>
@@ -498,16 +498,34 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             // if the key was never in the leaf, canceling is a no-op on the leaf.
             bool prevKeyExistsInLeaf = false;
 
-            var lowerBoundsSpan = _lowerBounds.AsSpan(0, mapping.Length);
-            var upperBoundsSpan = _upperBounds.AsSpan(0, mapping.Length);
-            var lookupBufferSpanSearch = _lookupBuffer.AsSpan(0, mapping.Length);
-            searchComparer.FindBoundriesBulk(
-                _keys, 
-                _sortedIndices.AsSpan(mapping.Offset, mapping.Length), 
-                leaf.keys, 
-                lowerBoundsSpan, 
-                upperBoundsSpan,
-                lookupBufferSpanSearch);
+            bool pureAppend = leafCount == 0;
+            if (!pureAppend && mapping.Length > 4)
+            {
+                // Skip bulk leaf search when all sorted keys are strictly after the last leaf key.
+                int lastLb = searchComparer.FindBoundries(in _keys[_sortedIndices[mapping.Offset]], in leaf.keys, leafCount - 1, leafCount - 1).lowerBounds;
+                if (lastLb < 0 && ~lastLb == leafCount)
+                {
+                    pureAppend = true;
+                }
+            }
+
+            if (pureAppend)
+            {
+                previousIndex = leafCount;
+            }
+            else
+            {
+                var lowerBoundsSpan = _lowerBounds.AsSpan(0, mapping.Length);
+                var upperBoundsSpan = _upperBounds.AsSpan(0, mapping.Length);
+                var lookupBufferSpanSearch = _lookupBuffer.AsSpan(0, mapping.Length);
+                searchComparer.FindBoundriesBulk(
+                    _keys,
+                    _sortedIndices.AsSpan(mapping.Offset, mapping.Length),
+                    leaf.keys,
+                    lowerBoundsSpan,
+                    upperBoundsSpan,
+                    lookupBufferSpanSearch);
+            }
             bool updated = false;
             for (int i = 0; i < mapping.Length; i++)
             {

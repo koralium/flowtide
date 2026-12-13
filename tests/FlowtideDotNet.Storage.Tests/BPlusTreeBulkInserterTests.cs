@@ -2214,6 +2214,941 @@ namespace FlowtideDotNet.Storage.Tests
             Assert.Equal(expected, rows);
         }
 
+        [Fact]
+        public async Task MonotonicFastRouteAndAppendFastPath_MatchesExpectedAcrossMultiLevelTree()
+        {
+            var bulkInserter = CreateBulkInserter();
+            var expected = new SortedDictionary<long, long>();
+
+            // Seed a multi-level tree (depth >= 2) with sparse keys spaced by 100 (also exercises empty-leaf pure append).
+            const int seedCount = 2_000;
+            var seedKeys = new long[seedCount];
+            var seedVals = new long[seedCount];
+            for (int i = 0; i < seedCount; i++)
+            {
+                long k = i * 100L;
+                seedKeys[i] = k;
+                seedVals[i] = k;
+                expected[k] = k;
+            }
+            await bulkInserter.ApplyBatch(seedKeys, seedVals, seedCount, new UpsertMutator(), seedCount * 8);
+            Assert.True(_tree.m_stateClient.Metadata!.Depth >= 2, "Expected multi-level B+Tree");
+
+            // 1. Dense sorted range spanning several leaves with updates, gaps, and duplicates.
+            var denseKeys = new List<long>();
+            var denseVals = new List<long>();
+            for (long k = 50_000; k < 51_500; k += 2)
+            {
+                denseKeys.Add(k);
+                denseVals.Add(k * 7);
+                expected[k] = k * 7;
+            }
+            // Duplicate key inside the dense range.
+            denseKeys.Add(50_100);
+            denseVals.Add(999_999);
+            expected[50_100] = 999_999;
+            await bulkInserter.ApplyBatch(denseKeys.ToArray(), denseVals.ToArray(), denseKeys.Count, new UpsertMutator(), denseKeys.Count * 8);
+
+            // 2. Pure append strictly beyond rightmost key with duplicate upsert.
+            var appKeys = new List<long>(410);
+            var appVals = new List<long>(410);
+            for (int i = 0; i < 400; i++)
+            {
+                long k = 300_000L + i;
+                appKeys.Add(k);
+                appVals.Add(k * 3);
+                expected[k] = k * 3;
+            }
+            appKeys.Add(300_050L);
+            appVals.Add(777_777L);
+            expected[300_050L] = 777_777L;
+            await bulkInserter.ApplyBatch(appKeys.ToArray(), appVals.ToArray(), appKeys.Count, new UpsertMutator(), appKeys.Count * 8);
+
+            // 2b. Pure append with non-existent deletes (zero mutations).
+            var delAppendKeys = new long[16];
+            var delAppendVals = new long[16];
+            for (int i = 0; i < 16; i++)
+            {
+                delAppendKeys[i] = 400_000L + i;
+                delAppendVals[i] = i;
+            }
+            await bulkInserter.ApplyBatch(delAppendKeys, delAppendVals, delAppendKeys.Length, new DeleteIfExistsMutator(), delAppendKeys.Length * 8);
+
+            // 2c. Pure append with ToggleMutator: duplicate cancel (2x) and re-insert (3x).
+            var toggleAppendKeys = new List<long>();
+            var toggleAppendVals = new List<long>();
+            for (int i = 0; i < 10; i++)
+            {
+                long k = 450_000L + i;
+                toggleAppendKeys.Add(k);
+                toggleAppendVals.Add(k * 2);
+                if (i % 3 == 0)
+                {
+                    toggleAppendKeys.Add(k);
+                    toggleAppendVals.Add(0);
+                }
+                else if (i % 3 == 1)
+                {
+                    toggleAppendKeys.Add(k);
+                    toggleAppendVals.Add(0);
+                    toggleAppendKeys.Add(k);
+                    toggleAppendVals.Add(k * 9);
+                    expected[k] = k * 9;
+                }
+                else
+                {
+                    expected[k] = k * 2;
+                }
+            }
+            await bulkInserter.ApplyBatch(toggleAppendKeys.ToArray(), toggleAppendVals.ToArray(), toggleAppendKeys.Count, new ToggleMutator(), toggleAppendKeys.Count * 8);
+
+            // 3. Single-child narrow cluster inside one leaf.
+            const int narrowCount = 40;
+            var narrowKeys = new long[narrowCount];
+            var narrowVals = new long[narrowCount];
+            for (int i = 0; i < narrowCount; i++)
+            {
+                long k = 10_001L + i;
+                narrowKeys[i] = k;
+                narrowVals[i] = k * 5;
+                expected[k] = k * 5;
+            }
+            await bulkInserter.ApplyBatch(narrowKeys, narrowVals, narrowCount, new UpsertMutator(), narrowCount * 8);
+
+            await AssertTreeContents(expected);
+            await AssertGetValueForAll(expected);
+        }
+
+        private sealed class CountingComparer : IBplusTreeComparer<long, PrimitiveListKeyContainer<long>>
+        {
+            private readonly PrimitiveListComparer<long> _inner = new();
+            private readonly bool _throwOnCompareTo;
+
+            public int FindBoundriesCalls { get; private set; }
+            public int FindBoundriesBulkCalls { get; private set; }
+
+            public CountingComparer(bool throwOnCompareTo = false)
+            {
+                _throwOnCompareTo = throwOnCompareTo;
+            }
+
+            public void ResetCounts()
+            {
+                FindBoundriesCalls = 0;
+                FindBoundriesBulkCalls = 0;
+            }
+
+            public bool SeekNextPageForValue => _inner.SeekNextPageForValue;
+
+            public int CompareTo(in long x, in long y)
+            {
+                if (_throwOnCompareTo)
+                {
+                    throw new NotImplementedException();
+                }
+                return _inner.CompareTo(in x, in y);
+            }
+
+            public int CompareTo(in long key, in PrimitiveListKeyContainer<long> keyContainer, in int index)
+                => _inner.CompareTo(in key, in keyContainer, in index);
+
+            public int FindIndex(in long key, in PrimitiveListKeyContainer<long> keyContainer)
+                => _inner.FindIndex(in key, in keyContainer);
+
+            public FindBoundriesResult FindBoundries(in long key, in PrimitiveListKeyContainer<long> keyContainer, int startIndex, int endIndex)
+            {
+                FindBoundriesCalls++;
+                return _inner.FindBoundries(in key, in keyContainer, startIndex, endIndex);
+            }
+
+            public void FindBoundriesBulk(
+                ReadOnlySpan<long> keys,
+                ReadOnlySpan<int> sortedLookup,
+                in PrimitiveListKeyContainer<long> keyContainer,
+                Span<int> lowerBounds,
+                Span<int> upperBounds,
+                Span<int> lookupBuffer)
+            {
+                FindBoundriesBulkCalls++;
+                ((IBplusTreeComparer<long, PrimitiveListKeyContainer<long>>)_inner).FindBoundriesBulk(
+                    keys, sortedLookup, in keyContainer, lowerBounds, upperBounds, lookupBuffer);
+            }
+        }
+
+        private sealed class CoarsePrefixComparer : IBplusTreeComparer<long, PrimitiveListKeyContainer<long>>
+        {
+            private readonly long _bucketSize;
+
+            public int FindBoundriesCalls { get; private set; }
+            public int FindBoundriesBulkCalls { get; private set; }
+
+            public CoarsePrefixComparer(long bucketSize)
+            {
+                _bucketSize = bucketSize;
+            }
+
+            public void ResetCounts()
+            {
+                FindBoundriesCalls = 0;
+                FindBoundriesBulkCalls = 0;
+            }
+
+            public bool SeekNextPageForValue => true;
+
+            public int CompareTo(in long x, in long y) => (x / _bucketSize).CompareTo(y / _bucketSize);
+
+            public int CompareTo(in long key, in PrimitiveListKeyContainer<long> keyContainer, in int index)
+                => (key / _bucketSize).CompareTo(keyContainer.Get(index) / _bucketSize);
+
+            public int FindIndex(in long key, in PrimitiveListKeyContainer<long> keyContainer)
+                => FindBoundries(in key, in keyContainer, 0, keyContainer.Count - 1).lowerBounds;
+
+            public FindBoundriesResult FindBoundries(in long key, in PrimitiveListKeyContainer<long> keyContainer, int startIndex, int endIndex)
+            {
+                FindBoundriesCalls++;
+                long target = key / _bucketSize;
+                int lo = startIndex;
+                int hi = endIndex;
+                int first = -1;
+                while (lo <= hi)
+                {
+                    int mid = lo + ((hi - lo) >> 1);
+                    long v = keyContainer.Get(mid) / _bucketSize;
+                    if (v == target)
+                    {
+                        first = mid;
+                        hi = mid - 1;
+                    }
+                    else if (v < target)
+                    {
+                        lo = mid + 1;
+                    }
+                    else
+                    {
+                        hi = mid - 1;
+                    }
+                }
+                if (first < 0)
+                {
+                    return new FindBoundriesResult(~lo, ~lo);
+                }
+                int last = first;
+                lo = first + 1;
+                hi = endIndex;
+                while (lo <= hi)
+                {
+                    int mid = lo + ((hi - lo) >> 1);
+                    if (keyContainer.Get(mid) / _bucketSize == target)
+                    {
+                        last = mid;
+                        lo = mid + 1;
+                    }
+                    else
+                    {
+                        hi = mid - 1;
+                    }
+                }
+                return new FindBoundriesResult(first, last);
+            }
+
+            public void FindBoundriesBulk(
+                ReadOnlySpan<long> keys,
+                ReadOnlySpan<int> sortedLookup,
+                in PrimitiveListKeyContainer<long> keyContainer,
+                Span<int> lowerBounds,
+                Span<int> upperBounds,
+                Span<int> lookupBuffer)
+            {
+                FindBoundriesBulkCalls++;
+                int currentStart = 0;
+                int maxEnd = keyContainer.Count - 1;
+                for (int i = 0; i < sortedLookup.Length; i++)
+                {
+                    var bounds = FindBoundries(in keys[sortedLookup[i]], in keyContainer, currentStart, maxEnd);
+                    lowerBounds[i] = bounds.lowerBounds;
+                    upperBounds[i] = bounds.upperBounds;
+                    currentStart = bounds.lowerBounds < 0 ? ~bounds.lowerBounds : bounds.lowerBounds;
+                }
+            }
+        }
+
+        private static (long[] permutedKeys, int[] sortedIndices) PermuteKeys(long[] sortedKeys)
+        {
+            int n = sortedKeys.Length;
+            var permuted = new long[n];
+            var sortedIndices = new int[n];
+            // Reverse order into storage array so sortedIndices is strictly non-identity.
+            for (int i = 0; i < n; i++)
+            {
+                int slot = n - 1 - i;
+                permuted[slot] = sortedKeys[i];
+                sortedIndices[i] = slot;
+            }
+            return (permuted, sortedIndices);
+        }
+
+        [Fact]
+        public async Task RouteSortedBatchRootAsync_MatchesBaselineMappingsExactly()
+        {
+            var bulkInserter = CreateBulkInserter();
+            const int seedCount = 2_000;
+            var seedKeys = new long[seedCount];
+            var seedVals = new long[seedCount];
+            for (int i = 0; i < seedCount; i++)
+            {
+                seedKeys[i] = i * 100L;
+                seedVals[i] = i;
+            }
+            await bulkInserter.ApplyBatch(seedKeys, seedVals, seedCount, new UpsertMutator(), seedCount * 8);
+            Assert.True(_tree.m_stateClient.Metadata!.Depth >= 2);
+
+            var comparer = new CountingComparer(throwOnCompareTo: true);
+            var testBatches = new (long[] keys, bool expectFastNoBulk, bool expectMultiLeaf)[]
+            {
+                // Dense contiguous across several leaves (separator binary search).
+                (Enumerable.Range(0, 1000).Select(i => 40_000L + i * 2).ToArray(), true, true),
+                // Two dense clusters separated by empty middle leaves (pos > sep continue path).
+                (Enumerable.Range(0, 500).Select(i => 10_000L + i).Concat(Enumerable.Range(0, 500).Select(i => 13_700L + i)).ToArray(), true, true),
+                // All-duplicate single key (firstIdx == lastIdx).
+                (Enumerable.Repeat(50_000L, 128).ToArray(), true, false),
+                // Pure append beyond rightmost separator (firstIdx == nodeKeyCount).
+                (Enumerable.Range(0, 128).Select(i => 500_000L + i).ToArray(), true, false),
+                // Wide sparse batch across entire tree.
+                (Enumerable.Range(0, 250).Select(i => i * 800L).ToArray(), false, true),
+                // Dense with duplicates at separator boundaries.
+                (Enumerable.Range(0, 800).Select(i => 20_000L + (i / 40) * 100L).ToArray(), true, true),
+                // Small boundary batch (length < 16).
+                (new long[] { -100, -50, -10, 0, 0, 100, 100, 199_900, 199_900, 200_000 }, false, true)
+            };
+
+            foreach (var (sortedKeys, expectFastNoBulk, expectMultiLeaf) in testBatches)
+            {
+                int n = sortedKeys.Length;
+                var permutations = new (long[] keys, int[] sorted)[]
+                {
+                    (sortedKeys, Enumerable.Range(0, n).ToArray()),
+                    PermuteKeys(sortedKeys)
+                };
+
+                foreach (var (keys, sorted) in permutations)
+                {
+                    var baseline = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+                    var fast = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+                    var lo = new int[n];
+                    var hi = new int[n];
+                    var lkp = new int[n];
+
+                    comparer.ResetCounts();
+                    await _tree.RouteBatchRootAsync(keys, n, sorted, comparer, baseline, lo, hi, lkp);
+                    Assert.True(comparer.FindBoundriesBulkCalls > 0);
+                    Assert.Equal(0, comparer.FindBoundriesCalls);
+
+                    comparer.ResetCounts();
+                    await _tree.RouteSortedBatchRootAsync(keys, n, sorted, comparer, fast, lo, hi, lkp);
+                    if (expectFastNoBulk)
+                    {
+                        Assert.Equal(0, comparer.FindBoundriesBulkCalls);
+                        Assert.True(comparer.FindBoundriesCalls > 0);
+                    }
+                    if (expectMultiLeaf)
+                    {
+                        Assert.True(fast.Count > 1);
+                    }
+                    else
+                    {
+                        Assert.Single(fast);
+                    }
+
+                    Assert.Equal(baseline.Count, fast.Count);
+                    for (int i = 0; i < baseline.Count; i++)
+                    {
+                        Assert.Equal(baseline[i].LeafId, fast[i].LeafId);
+                        Assert.Equal(baseline[i].Offset, fast[i].Offset);
+                        Assert.Equal(baseline[i].Length, fast[i].Length);
+                        Assert.Equal(baseline[i].ParentId, fast[i].ParentId);
+                    }
+                }
+            }
+        }
+
+        [Fact]
+        public async Task RouteSortedBatchRootAsync_DuplicateSeparatorsMatchLeftmostBaseline()
+        {
+            var bulkInserter = CreateBulkInserter();
+            const int seedCount = 2_000;
+            var seedKeys = new long[seedCount];
+            var seedVals = new long[seedCount];
+            for (int i = 0; i < seedCount; i++)
+            {
+                seedKeys[i] = i * 100L;
+                seedVals[i] = i;
+            }
+            await bulkInserter.ApplyBatch(seedKeys, seedVals, seedCount, new UpsertMutator(), seedCount * 8);
+            Assert.True(_tree.m_stateClient.Metadata!.Depth >= 2);
+
+            // Bucket size 2500 collapses adjacent L1 separators into equal coarse buckets within the dense budget.
+            var coarse = new CoarsePrefixComparer(2_500);
+            var rawKeys = Enumerable.Range(0, 1_000).Select(i => 10_000L + i * 5).ToArray();
+            var (keys, sorted) = PermuteKeys(rawKeys);
+            int n = keys.Length;
+            var baseline = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+            var fast = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+            var lo = new int[n];
+            var hi = new int[n];
+            var lkp = new int[n];
+
+            coarse.ResetCounts();
+            await _tree.RouteBatchRootAsync(keys, n, sorted, coarse, baseline, lo, hi, lkp);
+            Assert.True(coarse.FindBoundriesBulkCalls > 0);
+
+            coarse.ResetCounts();
+            await _tree.RouteSortedBatchRootAsync(keys, n, sorted, coarse, fast, lo, hi, lkp);
+            Assert.Equal(0, coarse.FindBoundriesBulkCalls);
+            Assert.True(coarse.FindBoundriesCalls > 0);
+            Assert.True(fast.Count > 1);
+
+            Assert.Equal(baseline.Count, fast.Count);
+            for (int i = 0; i < baseline.Count; i++)
+            {
+                Assert.Equal(baseline[i].LeafId, fast[i].LeafId);
+                Assert.Equal(baseline[i].Offset, fast[i].Offset);
+                Assert.Equal(baseline[i].Length, fast[i].Length);
+                Assert.Equal(baseline[i].ParentId, fast[i].ParentId);
+            }
+        }
+
+        [Fact]
+        public async Task RouteSortedBatchRootAsync_SparseFallbackAndSmallSliceBoundaries()
+        {
+            using var stateManager = new StateManagerSync<object>(new StateManagerOptions()
+            {
+                CachePageCount = 100000,
+                PersistentStorage = new FileCachePersistentStorage(new FileCacheOptions())
+            }, NullLoggerFactory.Instance, new Meter("sparse_boundary_test"), "sparse_boundary_test", GlobalMemoryManager.Instance);
+            await stateManager.InitializeAsync();
+
+            var nodeClient = stateManager.GetOrCreateClient("node1");
+            var tree = (BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>)
+                await nodeClient.GetOrCreateTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>("tree",
+                    new BPlusTreeOptions<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>()
+                    {
+                        PageSizeBytes = 4096,
+                        UseByteBasedPageSizes = true,
+                        Comparer = new PrimitiveListComparer<long>(),
+                        KeySerializer = new PrimitiveListKeyContainerSerializer<long>(GlobalMemoryManager.Instance),
+                        ValueSerializer = new PrimitiveListValueContainerSerializer<long>(GlobalMemoryManager.Instance),
+                        MemoryAllocator = GlobalMemoryManager.Instance
+                    });
+
+            var inserter = tree.CreateBulkInserter();
+            const int seedCount = 20_000;
+            var seedKeys = new long[seedCount];
+            var seedVals = new long[seedCount];
+            for (int i = 0; i < seedCount; i++)
+            {
+                seedKeys[i] = i * 10L;
+                seedVals[i] = i;
+            }
+            await inserter.ApplyBatch(seedKeys, seedVals, seedCount, new UpsertMutator(), seedCount * 8);
+            Assert.Equal(1, tree.m_stateClient.Metadata!.Depth);
+
+            var comparer = new CountingComparer(throwOnCompareTo: true);
+
+            async Task<List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>> RouteAndCompare(long[] sortedKeys)
+            {
+                var (keys, sorted) = PermuteKeys(sortedKeys);
+                int n = keys.Length;
+                var baseline = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+                var fast = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+                var lo = new int[n];
+                var hi = new int[n];
+                var lkp = new int[n];
+
+                comparer.ResetCounts();
+                await tree.RouteBatchRootAsync(keys, n, sorted, comparer, baseline, lo, hi, lkp);
+
+                comparer.ResetCounts();
+                await tree.RouteSortedBatchRootAsync(keys, n, sorted, comparer, fast, lo, hi, lkp);
+
+                Assert.Equal(baseline.Count, fast.Count);
+                for (int i = 0; i < baseline.Count; i++)
+                {
+                    Assert.Equal(baseline[i].LeafId, fast[i].LeafId);
+                    Assert.Equal(baseline[i].Offset, fast[i].Offset);
+                    Assert.Equal(baseline[i].Length, fast[i].Length);
+                    Assert.Equal(baseline[i].ParentId, fast[i].ParentId);
+                }
+                return fast;
+            }
+
+            // Lengths below minimum threshold (1, 2, 15) skip scalar probes entirely.
+            foreach (int smallLen in new[] { 1, 2, 15 })
+            {
+                await RouteAndCompare(Enumerable.Range(0, smallLen).Select(i => 10_000L + i).ToArray());
+                Assert.Equal(0, comparer.FindBoundriesCalls);
+                Assert.Equal(1, comparer.FindBoundriesBulkCalls);
+            }
+
+            // Length 16 landing in a single child uses the single-child short-circuit.
+            var single16 = await RouteAndCompare(Enumerable.Range(0, 16).Select(i => 10_000L + i).ToArray());
+            Assert.Single(single16);
+            Assert.Equal(2, comparer.FindBoundriesCalls);
+            Assert.Equal(0, comparer.FindBoundriesBulkCalls);
+
+            // Length 64 spanning many leaves exceeds the density budget and falls back deterministically on the root.
+            var sparse64 = await RouteAndCompare(Enumerable.Range(0, 64).Select(i => 1_000L + i * 2_000L).ToArray());
+            Assert.True(sparse64.Count > 10);
+            Assert.Equal(2, comparer.FindBoundriesCalls);
+            Assert.Equal(1, comparer.FindBoundriesBulkCalls);
+        }
+
+        [Fact]
+        public async Task LeafPureAppendFastPath_SkipsBulkSearchOnlyWhenStrictlyAfterLastKey()
+        {
+            var comparer = new CountingComparer(throwOnCompareTo: true);
+            using var stateManager = new StateManagerSync<object>(new StateManagerOptions()
+            {
+                CachePageCount = 100000,
+                PersistentStorage = new FileCachePersistentStorage(new FileCacheOptions())
+            }, NullLoggerFactory.Instance, new Meter("pure_append_test"), "pure_append_test", GlobalMemoryManager.Instance);
+            await stateManager.InitializeAsync();
+
+            var nodeClient = stateManager.GetOrCreateClient("node1");
+            var tree = (BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>)
+                await nodeClient.GetOrCreateTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>("tree",
+                    new BPlusTreeOptions<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>()
+                    {
+                        PageSizeBytes = 256,
+                        UseByteBasedPageSizes = true,
+                        Comparer = comparer,
+                        KeySerializer = new PrimitiveListKeyContainerSerializer<long>(GlobalMemoryManager.Instance),
+                        ValueSerializer = new PrimitiveListValueContainerSerializer<long>(GlobalMemoryManager.Instance),
+                        MemoryAllocator = GlobalMemoryManager.Instance
+                    });
+
+            var inserter = (BPlusTreeBulkInserter<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>)tree.CreateBulkInserter();
+            var expected = new SortedDictionary<long, long>();
+
+            async Task ApplyPreSortedPermuted<TMutator>(long[] sortedKeys, long[] sortedVals, TMutator mutator, Action<long, long> applyExpected)
+                where TMutator : IRowMutator<long, long>
+            {
+                int n = sortedKeys.Length;
+                var keys = new long[n];
+                var vals = new long[n];
+                var idx = new int[n];
+                var tags = new int[n];
+                int g = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    int slot = n - 1 - i;
+                    keys[slot] = sortedKeys[i];
+                    vals[slot] = sortedVals[i];
+                    idx[i] = slot;
+                    if (i > 0 && sortedKeys[i] != sortedKeys[i - 1]) g++;
+                    tags[i] = g;
+                }
+                await inserter.ApplyBatch(keys, vals, n, idx, tags, mutator, n * 8);
+                for (int i = 0; i < n; i++)
+                {
+                    applyExpected(sortedKeys[i], sortedVals[i]);
+                }
+            }
+
+            // 1. Empty leaf (leafCount == 0) with Delete, Toggle, and Upsert skips FindBoundriesBulk.
+            comparer.ResetCounts();
+            await ApplyPreSortedPermuted(new long[] { 50, 60 }, new long[] { 1, 2 }, new DeleteIfExistsMutator(), (_, _) => { });
+            Assert.Equal(0, comparer.FindBoundriesBulkCalls);
+
+            comparer.ResetCounts();
+            await ApplyPreSortedPermuted(new long[] { 70, 70 }, new long[] { 1, 2 }, new ToggleMutator(), (_, _) => { });
+            Assert.Equal(0, comparer.FindBoundriesBulkCalls);
+
+            comparer.ResetCounts();
+            await ApplyPreSortedPermuted(new long[] { 100 }, new long[] { 10 }, new UpsertMutator(), (k, v) => expected[k] = v);
+            Assert.Equal(0, comparer.FindBoundriesBulkCalls);
+            Assert.Equal(0, tree.m_stateClient.Metadata!.Depth);
+
+            // 2. Non-empty leaf pure append with mapping.Length == 4 uses FindBoundriesBulk.
+            comparer.ResetCounts();
+            await ApplyPreSortedPermuted(
+                new long[] { 110, 120, 130, 140 },
+                new long[] { 11, 12, 13, 14 },
+                new UpsertMutator(),
+                (k, v) => expected[k] = v);
+            Assert.Equal(1, comparer.FindBoundriesBulkCalls);
+
+            // 3. Non-empty leaf pure append with mapping.Length == 5 skips FindBoundriesBulk.
+            comparer.ResetCounts();
+            await ApplyPreSortedPermuted(
+                new long[] { 150, 160, 170, 180, 190 },
+                new long[] { 15, 16, 17, 18, 19 },
+                new UpsertMutator(),
+                (k, v) => expected[k] = v);
+            Assert.Equal(0, comparer.FindBoundriesBulkCalls);
+
+            // 4. First key strictly less than last leaf key (firstKey < lastLeafKey) uses FindBoundriesBulk.
+            comparer.ResetCounts();
+            await ApplyPreSortedPermuted(
+                new long[] { 155, 165, 175, 185, 195 },
+                new long[] { 155, 165, 175, 185, 195 },
+                new UpsertMutator(),
+                (k, v) => expected[k] = v);
+            Assert.Equal(1, comparer.FindBoundriesBulkCalls);
+
+            // 5. Boundary equality (firstKey == lastLeafKey == 195) uses FindBoundriesBulk.
+            comparer.ResetCounts();
+            await ApplyPreSortedPermuted(
+                new long[] { 195, 200, 210, 220, 230, 240 },
+                new long[] { 9999, 1, 2, 3, 4, 5 },
+                new UpsertMutator(),
+                (k, v) => expected[k] = v);
+            Assert.Equal(1, comparer.FindBoundriesBulkCalls);
+
+            // 6. Grow to Depth >= 2 and verify multi-level pure append skips FindBoundriesBulk everywhere.
+            await ApplyPreSortedPermuted(
+                Enumerable.Range(0, 1_500).Select(i => 1_000L + i * 10).ToArray(),
+                Enumerable.Range(0, 1_500).Select(i => 1_000L + i).ToArray(),
+                new UpsertMutator(),
+                (k, v) => expected[k] = v);
+            Assert.True(tree.m_stateClient.Metadata!.Depth >= 2);
+
+            comparer.ResetCounts();
+            await ApplyPreSortedPermuted(
+                Enumerable.Range(0, 100).Select(i => 50_000L + i).ToArray(),
+                Enumerable.Range(0, 100).Select(i => 50_000L + i * 3).ToArray(),
+                new UpsertMutator(),
+                (k, v) => expected[k] = v);
+            Assert.Equal(0, comparer.FindBoundriesBulkCalls);
+
+            // Verify full tree contents via iterator.
+            var actual = new List<(long, long)>();
+            using var it = tree.CreateIterator();
+            await it.SeekFirst();
+            await foreach (var page in it)
+            {
+                foreach (var kv in page)
+                {
+                    actual.Add((kv.Key, kv.Value));
+                }
+            }
+            Assert.Equal(expected.Select(kv => (kv.Key, kv.Value)).ToList(), actual);
+        }
+
+        [Fact]
+        public async Task RouteBatchRootAsync_SortedFastPath_DenseThresholdDoesNotExceedScalarCallBudget()
+        {
+            using var stateManager = new StateManagerSync<object>(new StateManagerOptions()
+            {
+                CachePageCount = 100000,
+                PersistentStorage = new FileCachePersistentStorage(new FileCacheOptions())
+            }, NullLoggerFactory.Instance, new Meter("dense_budget_test"), "dense_budget_test", GlobalMemoryManager.Instance);
+            await stateManager.InitializeAsync();
+
+            var nodeClient = stateManager.GetOrCreateClient("node1");
+            var tree = (BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>)
+                await nodeClient.GetOrCreateTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>("tree",
+                    new BPlusTreeOptions<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>()
+                    {
+                        PageSizeBytes = 4096,
+                        UseByteBasedPageSizes = true,
+                        Comparer = new PrimitiveListComparer<long>(),
+                        KeySerializer = new PrimitiveListKeyContainerSerializer<long>(GlobalMemoryManager.Instance),
+                        ValueSerializer = new PrimitiveListValueContainerSerializer<long>(GlobalMemoryManager.Instance),
+                        MemoryAllocator = GlobalMemoryManager.Instance
+                    });
+
+            var inserter = tree.CreateBulkInserter();
+            const int seedCount = 20_000;
+            var seedKeys = new long[seedCount];
+            var seedVals = new long[seedCount];
+            for (int i = 0; i < seedCount; i++)
+            {
+                seedKeys[i] = i * 10L;
+                seedVals[i] = i;
+            }
+            await inserter.ApplyBatch(seedKeys, seedVals, seedCount, new UpsertMutator(), seedCount * 8);
+            Assert.Equal(1, tree.m_stateClient.Metadata!.Depth);
+
+            // 1024 sorted keys spanning ~29 leaves of the single internal root.
+            const int batchLen = 1024;
+            var keys = new long[batchLen];
+            var sorted = new int[batchLen];
+            for (int i = 0; i < batchLen; i++)
+            {
+                keys[i] = 10_000L + (long)i * 140L;
+                sorted[i] = i;
+            }
+
+            var comparer = new CountingComparer(throwOnCompareTo: true);
+            var baseline = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+            var mappings = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+            var lo = new int[batchLen];
+            var hi = new int[batchLen];
+            var lkp = new int[batchLen];
+
+            await tree.RouteBatchRootAsync(keys, batchLen, sorted, comparer, baseline, lo, hi, lkp);
+
+            comparer.ResetCounts();
+            await tree.RouteSortedBatchRootAsync(keys, batchLen, sorted, comparer, mappings, lo, hi, lkp);
+
+            // Scalar probe budget stays well below batchLen / 4 so SIMD FindBoundriesBulk comparers do not regress.
+            Assert.True(
+                comparer.FindBoundriesCalls < batchLen / 4,
+                $"Expected < {batchLen / 4} scalar FindBoundries calls for {batchLen} keys spanning {mappings.Count} leaves, got {comparer.FindBoundriesCalls} (FindBoundriesBulkCalls={comparer.FindBoundriesBulkCalls})");
+            Assert.Equal(baseline.Count, mappings.Count);
+            for (int i = 0; i < baseline.Count; i++)
+            {
+                Assert.Equal(baseline[i].LeafId, mappings[i].LeafId);
+                Assert.Equal(baseline[i].Offset, mappings[i].Offset);
+                Assert.Equal(baseline[i].Length, mappings[i].Length);
+                Assert.Equal(baseline[i].ParentId, mappings[i].ParentId);
+            }
+        }
+
+        private static async Task<(BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>> tree, long[] separators)> CreateDepthOneTree(StateManagerSync stateManager, int seedCount)
+        {
+            var nodeClient = stateManager.GetOrCreateClient("node1");
+            var tree = (BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>)
+                await nodeClient.GetOrCreateTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>("tree",
+                    new BPlusTreeOptions<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>()
+                    {
+                        PageSizeBytes = 4096,
+                        UseByteBasedPageSizes = true,
+                        Comparer = new PrimitiveListComparer<long>(),
+                        KeySerializer = new PrimitiveListKeyContainerSerializer<long>(GlobalMemoryManager.Instance),
+                        ValueSerializer = new PrimitiveListValueContainerSerializer<long>(GlobalMemoryManager.Instance),
+                        MemoryAllocator = GlobalMemoryManager.Instance
+                    });
+
+            var seedKeys = new long[seedCount];
+            var seedVals = new long[seedCount];
+            for (int i = 0; i < seedCount; i++)
+            {
+                seedKeys[i] = i * 10L;
+                seedVals[i] = i;
+            }
+            await tree.CreateBulkInserter().ApplyBatch(seedKeys, seedVals, seedCount, new UpsertMutator(), seedCount * 8);
+            Assert.Equal(1, tree.m_stateClient.Metadata!.Depth);
+
+            var root = (InternalNode<long, long, PrimitiveListKeyContainer<long>>)(await tree.m_stateClient.GetValue(tree.m_stateClient.Metadata!.Root))!;
+            var separators = new long[root.keys.Count];
+            for (int i = 0; i < separators.Length; i++)
+            {
+                separators[i] = root.keys.Get(i);
+            }
+            root.Return();
+            return (tree, separators);
+        }
+
+        [Fact]
+        public async Task RouteSortedBatchRootAsync_DenseLoopSkipsEmptyMiddleChildren()
+        {
+            using var stateManager = new StateManagerSync<object>(new StateManagerOptions()
+            {
+                CachePageCount = 100000,
+                PersistentStorage = new FileCachePersistentStorage(new FileCacheOptions())
+            }, NullLoggerFactory.Instance, new Meter("skip_empty_child_test"), "skip_empty_child_test", GlobalMemoryManager.Instance);
+            await stateManager.InitializeAsync();
+
+            var (tree, seps) = await CreateDepthOneTree(stateManager, 20_000);
+            Assert.True(seps.Length >= 12);
+
+            var comparer = new CountingComparer(throwOnCompareTo: true);
+            // Clusters in children (4, 6) leave child 5 empty; clusters in (6, 10) leave children 7..9 empty.
+            foreach (var (leftChild, rightChild) in new[] { (4, 6), (6, 10) })
+            {
+                var sortedKeys = Enumerable.Range(1, 300).Select(i => seps[leftChild - 1] + i)
+                    .Concat(Enumerable.Range(1, 300).Select(i => seps[rightChild - 1] + i))
+                    .ToArray();
+                var (keys, sorted) = PermuteKeys(sortedKeys);
+                int n = keys.Length;
+                var baseline = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+                var fast = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+                var lo = new int[n];
+                var hi = new int[n];
+                var lkp = new int[n];
+
+                await tree.RouteBatchRootAsync(keys, n, sorted, comparer, baseline, lo, hi, lkp);
+                Assert.Equal(2, baseline.Count);
+
+                comparer.ResetCounts();
+                await tree.RouteSortedBatchRootAsync(keys, n, sorted, comparer, fast, lo, hi, lkp);
+                Assert.Equal(0, comparer.FindBoundriesBulkCalls);
+
+                Assert.Equal(baseline.Count, fast.Count);
+                for (int i = 0; i < baseline.Count; i++)
+                {
+                    Assert.Equal(baseline[i].LeafId, fast[i].LeafId);
+                    Assert.Equal(baseline[i].Offset, fast[i].Offset);
+                    Assert.Equal(baseline[i].Length, fast[i].Length);
+                    Assert.Equal(baseline[i].ParentId, fast[i].ParentId);
+                }
+            }
+        }
+
+        [Fact]
+        public async Task RouteSortedBatchRootAsync_DenseLoopSkipsEqualSeparators()
+        {
+            using var stateManager = new StateManagerSync<object>(new StateManagerOptions()
+            {
+                CachePageCount = 100000,
+                PersistentStorage = new FileCachePersistentStorage(new FileCacheOptions())
+            }, NullLoggerFactory.Instance, new Meter("skip_equal_sep_test"), "skip_equal_sep_test", GlobalMemoryManager.Instance);
+            await stateManager.InitializeAsync();
+
+            var (tree, seps) = await CreateDepthOneTree(stateManager, 20_000);
+            const long bucketSize = 20_000;
+            var coarse = new CoarsePrefixComparer(bucketSize);
+
+            // First separator that opens a bucket shared by its right neighbour.
+            int first = -1;
+            for (int i = 1; i + 1 < seps.Length; i++)
+            {
+                if (seps[i - 1] / bucketSize < seps[i] / bucketSize && seps[i + 1] / bucketSize == seps[i] / bucketSize)
+                {
+                    first = i;
+                    break;
+                }
+            }
+            Assert.True(first > 0);
+            long bucket = seps[first] / bucketSize;
+            int next = first;
+            while (next < seps.Length && seps[next] / bucketSize == bucket)
+            {
+                next++;
+            }
+            Assert.True(next - first >= 2);
+
+            var sortedKeys = Enumerable.Range(0, 300).Select(i => bucket * bucketSize + i)
+                .Concat(Enumerable.Range(0, 300).Select(i => (bucket + 1) * bucketSize + i))
+                .ToArray();
+            var (keys, sorted) = PermuteKeys(sortedKeys);
+            int n = keys.Length;
+            var baseline = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+            var fast = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+            var lo = new int[n];
+            var hi = new int[n];
+            var lkp = new int[n];
+
+            await tree.RouteBatchRootAsync(keys, n, sorted, coarse, baseline, lo, hi, lkp);
+            Assert.Equal(2, baseline.Count);
+
+            coarse.ResetCounts();
+            await tree.RouteSortedBatchRootAsync(keys, n, sorted, coarse, fast, lo, hi, lkp);
+            Assert.Equal(0, coarse.FindBoundriesBulkCalls);
+
+            Assert.Equal(baseline.Count, fast.Count);
+            for (int i = 0; i < baseline.Count; i++)
+            {
+                Assert.Equal(baseline[i].LeafId, fast[i].LeafId);
+                Assert.Equal(baseline[i].Offset, fast[i].Offset);
+                Assert.Equal(baseline[i].Length, fast[i].Length);
+                Assert.Equal(baseline[i].ParentId, fast[i].ParentId);
+            }
+        }
+
+        [Fact]
+        public async Task RouteSortedBatchRootAsync_DenseLoopRoutesSingleKeySlices()
+        {
+            using var stateManager = new StateManagerSync<object>(new StateManagerOptions()
+            {
+                CachePageCount = 100000,
+                PersistentStorage = new FileCachePersistentStorage(new FileCacheOptions())
+            }, NullLoggerFactory.Instance, new Meter("single_key_slice_test"), "single_key_slice_test", GlobalMemoryManager.Instance);
+            await stateManager.InitializeAsync();
+
+            var (tree, seps) = await CreateDepthOneTree(stateManager, 20_000);
+            Assert.True(seps.Length >= 12);
+
+            var comparer = new CountingComparer(throwOnCompareTo: true);
+            var cases = new long[][]
+            {
+                // One key equal to separator 3 alone in the first child.
+                new[] { seps[3] }.Concat(Enumerable.Range(1, 300).Select(i => seps[3] + i)).Concat(Enumerable.Range(1, 300).Select(i => seps[4] + i)).ToArray(),
+                // One key alone in a middle child.
+                Enumerable.Range(1, 300).Select(i => seps[3] + i).Concat(new[] { seps[4] + 1 }).Concat(Enumerable.Range(1, 300).Select(i => seps[5] + i)).ToArray(),
+                // One key equal to separator 6 alone in a middle child after an empty child.
+                Enumerable.Range(1, 300).Select(i => seps[3] + i).Concat(new[] { seps[6] }).Concat(Enumerable.Range(1, 300).Select(i => seps[6] + i)).ToArray(),
+            };
+            foreach (var sortedKeys in cases)
+            {
+                var (keys, sorted) = PermuteKeys(sortedKeys);
+                int n = keys.Length;
+                var baseline = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+                var fast = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+                var lo = new int[n];
+                var hi = new int[n];
+                var lkp = new int[n];
+
+                await tree.RouteBatchRootAsync(keys, n, sorted, comparer, baseline, lo, hi, lkp);
+                Assert.Equal(3, baseline.Count);
+                Assert.Contains(baseline, m => m.Length == 1);
+
+                comparer.ResetCounts();
+                await tree.RouteSortedBatchRootAsync(keys, n, sorted, comparer, fast, lo, hi, lkp);
+                Assert.Equal(0, comparer.FindBoundriesBulkCalls);
+
+                Assert.Equal(baseline.Count, fast.Count);
+                for (int i = 0; i < baseline.Count; i++)
+                {
+                    Assert.Equal(baseline[i].LeafId, fast[i].LeafId);
+                    Assert.Equal(baseline[i].Offset, fast[i].Offset);
+                    Assert.Equal(baseline[i].Length, fast[i].Length);
+                    Assert.Equal(baseline[i].ParentId, fast[i].ParentId);
+                }
+            }
+        }
+
+        [Fact]
+        public async Task RouteSortedBatchRootAsync_DenseLoopPreservesSingletonSlices()
+        {
+            using var stateManager = new StateManagerSync<object>(new StateManagerOptions()
+            {
+                CachePageCount = 100000,
+                PersistentStorage = new FileCachePersistentStorage(new FileCacheOptions())
+            }, NullLoggerFactory.Instance, new Meter("singleton_slice_test"), "singleton_slice_test", GlobalMemoryManager.Instance);
+            await stateManager.InitializeAsync();
+
+            var (tree, seps) = await CreateDepthOneTree(stateManager, 20_000);
+            Assert.True(seps.Length >= 9);
+            var comparer = new CountingComparer(throwOnCompareTo: true);
+
+            // Pin singleton groups at the first boundary, an interior boundary, and the final tail.
+            foreach (var expectedLengths in new[] { new[] { 1, 599 }, new[] { 300, 1, 299 }, new[] { 599, 1 } })
+            {
+                var sortedKeys = new List<long>();
+                for (int i = 0; i < expectedLengths.Length; i++)
+                {
+                    int child = 4 + i * 2;
+                    long key = seps[child - 1] + 1;
+                    Assert.True(key <= seps[child]);
+                    sortedKeys.AddRange(Enumerable.Repeat(key, expectedLengths[i]));
+                }
+                var (keys, sorted) = PermuteKeys(sortedKeys.ToArray());
+                int n = keys.Length;
+                var baseline = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+                var fast = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+                var lo = new int[n];
+                var hi = new int[n];
+                var lkp = new int[n];
+
+                await tree.RouteBatchRootAsync(keys, n, sorted, comparer, baseline, lo, hi, lkp);
+                Assert.Equal(expectedLengths, baseline.Select(mapping => mapping.Length).ToArray());
+
+                comparer.ResetCounts();
+                await tree.RouteSortedBatchRootAsync(keys, n, sorted, comparer, fast, lo, hi, lkp);
+                Assert.Equal(0, comparer.FindBoundriesBulkCalls);
+                Assert.Equal(baseline.Count, fast.Count);
+                for (int i = 0; i < baseline.Count; i++)
+                {
+                    Assert.Equal(baseline[i].LeafId, fast[i].LeafId);
+                    Assert.Equal(baseline[i].Offset, fast[i].Offset);
+                    Assert.Equal(baseline[i].Length, fast[i].Length);
+                    Assert.Equal(baseline[i].ParentId, fast[i].ParentId);
+                }
+            }
+        }
+
         public void Dispose()
         {
             _stateManager?.Dispose();
