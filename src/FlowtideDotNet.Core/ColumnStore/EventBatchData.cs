@@ -126,6 +126,34 @@ namespace FlowtideDotNet.Core.ColumnStore
             GC.SuppressFinalize(this);
         }
 
+        internal bool DisposeForPool()
+        {
+            if (disposedValue)
+            {
+                return false;
+            }
+            bool canReturn = true;
+            for (int i = 0; i < columns.Length; i++)
+            {
+                var column = columns[i];
+                columns[i] = null!;
+                if (column is Column col && col.IsContainerPooled)
+                {
+                    if (!col.DisposeForPool())
+                    {
+                        canReturn = false;
+                    }
+                }
+                else
+                {
+                    column?.Dispose();
+                    canReturn = false;
+                }
+            }
+            disposedValue = true;
+            return canReturn;
+        }
+
         public int GetByteSize()
         {
             int size = 0;

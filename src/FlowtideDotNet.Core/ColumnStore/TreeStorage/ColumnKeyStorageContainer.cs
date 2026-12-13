@@ -12,6 +12,7 @@
 
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Tree;
+using System.Runtime.CompilerServices;
 
 namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
 {
@@ -19,10 +20,18 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
     {
         private readonly int columnCount;
         internal EventBatchData _data;
-        private DataValueContainer _dataValueContainer;
+        private DataValueContainer? _dataValueContainer;
+        private readonly Column[]? _pooledShells;
+        private readonly ColumnShellPool? _pool;
+        private int _disposed;
         private int _count;
 
         public EventBatchData Data => _data;
+
+        private DataValueContainer DataValue => _dataValueContainer ?? CreateDataValueContainer();
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private DataValueContainer CreateDataValueContainer() => _dataValueContainer = new DataValueContainer();
 
         public ColumnKeyStorageContainer(int columnCount, IMemoryAllocator memoryAllocator)
         {
@@ -34,7 +43,6 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
             }
             _data = new EventBatchData(columns);
             this.columnCount = columnCount;
-            _dataValueContainer = new DataValueContainer();
             _count = 0;
         }
 
@@ -42,7 +50,20 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
         {
             this.columnCount = columnCount;
             _data = eventBatchData;
-            _dataValueContainer = new DataValueContainer();
+            _count = count;
+        }
+
+        internal ColumnKeyStorageContainer(Column[] pooledShells, ColumnShellPool pool, int count)
+        {
+            IColumn[] columns = new IColumn[pooledShells.Length];
+            for (int i = 0; i < pooledShells.Length; i++)
+            {
+                columns[i] = pooledShells[i];
+            }
+            _data = new EventBatchData(columns);
+            this.columnCount = pooledShells.Length;
+            _pooledShells = pooledShells;
+            _pool = pool;
             _count = count;
         }
 
@@ -50,10 +71,11 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
 
         public void Add(ColumnRowReference key)
         {
+            var dv = DataValue;
             for (int i = 0; i < columnCount; i++)
             {
-                key.referenceBatch.Columns[i].GetValueAt(key.RowIndex, _dataValueContainer, default);
-                _data.Columns[i].Add(_dataValueContainer);
+                key.referenceBatch.Columns[i].GetValueAt(key.RowIndex, dv, default);
+                _data.Columns[i].Add(dv);
             }
             _count++;
         }
@@ -81,11 +103,34 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
 
         ~ColumnKeyStorageContainer()
         {
-            Dispose();
+            if (_pool != null)
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                {
+                    _data.DisposeForPool();
+                }
+                return;
+            }
+            _data.Dispose();
         }
 
         public void Dispose()
         {
+            if (_pool != null)
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                {
+                    return;
+                }
+                bool canReturn = _data.DisposeForPool();
+                _count = 0;
+                GC.SuppressFinalize(this);
+                if (canReturn)
+                {
+                    _pool.Return(_pooledShells!);
+                }
+                return;
+            }
             _data.Dispose();
             GC.SuppressFinalize(this);
         }
@@ -101,20 +146,22 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
 
         public void Insert(int index, ColumnRowReference key)
         {
+            var dv = DataValue;
             for (int i = 0; i < columnCount; i++)
             {
-                key.referenceBatch.Columns[i].GetValueAt(key.RowIndex, _dataValueContainer, default);
-                _data.Columns[i].InsertAt(index, _dataValueContainer);
+                key.referenceBatch.Columns[i].GetValueAt(key.RowIndex, dv, default);
+                _data.Columns[i].InsertAt(index, dv);
             }
             _count++;
         }
 
         public void Insert_Internal(int index, ColumnRowReference key)
         {
+            var dv = DataValue;
             for (int i = 0; i < columnCount; i++)
             {
-                key.referenceBatch.Columns[i].GetValueAt(key.RowIndex, _dataValueContainer, default);
-                _data.Columns[i].InsertAt(index, _dataValueContainer);
+                key.referenceBatch.Columns[i].GetValueAt(key.RowIndex, dv, default);
+                _data.Columns[i].InsertAt(index, dv);
             }
             _count++;
         }
@@ -139,10 +186,11 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
 
         public void Update(int index, ColumnRowReference key)
         {
+            var dv = DataValue;
             for (int i = 0; i < columnCount; i++)
             {
-                key.referenceBatch.Columns[i].GetValueAt(key.RowIndex, _dataValueContainer, default);
-                _data.Columns[i].UpdateAt(index, _dataValueContainer);
+                key.referenceBatch.Columns[i].GetValueAt(key.RowIndex, dv, default);
+                _data.Columns[i].UpdateAt(index, dv);
             }
         }
 

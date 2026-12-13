@@ -100,7 +100,7 @@ public class PlainFullLoadOwnershipTests : OperatorTestBase
             var error = await Assert.ThrowsAsync<InvalidOperationException>(() => source.RunFull(output));
             Assert.Equal("the send failed", error.Message);
             await source.DisposeAsync();
-            Assert.True((bool)typeof(Column).GetField("disposedValue", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(key)!,
+            Assert.True((int)typeof(Column).GetField("_disposed", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(key)! != 0,
                 "The failed send and source disposal must release the full-load input column.");
         }
         finally

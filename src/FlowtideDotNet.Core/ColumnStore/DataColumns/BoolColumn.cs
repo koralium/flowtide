@@ -49,6 +49,16 @@ namespace FlowtideDotNet.Core.ColumnStore
             _data = new BitmapList(memory, count);
         }
 
+        internal void Reset(FlowtideMemory memory, int count)
+        {
+            _data = new BitmapList(memory, count);
+        }
+
+        internal void ResetEmpty()
+        {
+            _data = default;
+        }
+
         public int Count => _data.Count;
 
         public ArrowTypeId Type => ArrowTypeId.Boolean;
