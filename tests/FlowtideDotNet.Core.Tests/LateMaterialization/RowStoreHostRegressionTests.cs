@@ -411,8 +411,8 @@ public class RowStoreHostRegressionTests : OperatorTestBase
         }
     }
 
-    private static bool IsDisposed(IColumn column) => (bool)typeof(Column)
-        .GetField("disposedValue", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(column)!;
+    private static bool IsDisposed(IColumn column) => (int)typeof(Column)
+        .GetField("_disposed", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(column)! != 0;
 
     private static IngressOutput<StreamEventBatch> Output(Source source, ImmediateTarget target)
     {
