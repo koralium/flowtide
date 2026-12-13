@@ -45011,6 +45011,60 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Storage.Memory.FlowtideMemory.Span
   nameWithType: FlowtideMemory.Span
+- uid: FlowtideDotNet.Storage.Memory.FlowtideMemorySlab
+  name: FlowtideMemorySlab
+  href: api/FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.html
+  commentId: T:FlowtideDotNet.Storage.Memory.FlowtideMemorySlab
+  fullName: FlowtideDotNet.Storage.Memory.FlowtideMemorySlab
+  nameWithType: FlowtideMemorySlab
+- uid: FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.BodyLength
+  name: BodyLength
+  href: api/FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.html#FlowtideDotNet_Storage_Memory_FlowtideMemorySlab_BodyLength
+  commentId: F:FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.BodyLength
+  fullName: FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.BodyLength
+  nameWithType: FlowtideMemorySlab.BodyLength
+- uid: FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.CreateSlice(System.Int32,System.Int32)
+  name: CreateSlice(int, int)
+  href: api/FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.html#FlowtideDotNet_Storage_Memory_FlowtideMemorySlab_CreateSlice_System_Int32_System_Int32_
+  commentId: M:FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.CreateSlice(System.Int32,System.Int32)
+  name.vb: CreateSlice(Integer, Integer)
+  fullName: FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.CreateSlice(int, int)
+  fullName.vb: FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.CreateSlice(Integer, Integer)
+  nameWithType: FlowtideMemorySlab.CreateSlice(int, int)
+  nameWithType.vb: FlowtideMemorySlab.CreateSlice(Integer, Integer)
+- uid: FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.CreateSlice*
+  name: CreateSlice
+  href: api/FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.html#FlowtideDotNet_Storage_Memory_FlowtideMemorySlab_CreateSlice_
+  commentId: Overload:FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.CreateSlice
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.CreateSlice
+  nameWithType: FlowtideMemorySlab.CreateSlice
+- uid: FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.DataSpan
+  name: DataSpan
+  href: api/FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.html#FlowtideDotNet_Storage_Memory_FlowtideMemorySlab_DataSpan
+  commentId: P:FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.DataSpan
+  fullName: FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.DataSpan
+  nameWithType: FlowtideMemorySlab.DataSpan
+- uid: FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.DataSpan*
+  name: DataSpan
+  href: api/FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.html#FlowtideDotNet_Storage_Memory_FlowtideMemorySlab_DataSpan_
+  commentId: Overload:FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.DataSpan
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.DataSpan
+  nameWithType: FlowtideMemorySlab.DataSpan
+- uid: FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.IsNull
+  name: IsNull
+  href: api/FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.html#FlowtideDotNet_Storage_Memory_FlowtideMemorySlab_IsNull
+  commentId: P:FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.IsNull
+  fullName: FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.IsNull
+  nameWithType: FlowtideMemorySlab.IsNull
+- uid: FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.IsNull*
+  name: IsNull
+  href: api/FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.html#FlowtideDotNet_Storage_Memory_FlowtideMemorySlab_IsNull_
+  commentId: Overload:FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.IsNull
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.IsNull
+  nameWithType: FlowtideMemorySlab.IsNull
 - uid: FlowtideDotNet.Storage.Memory.GlobalMemoryManager
   name: GlobalMemoryManager
   href: api/FlowtideDotNet.Storage.Memory.GlobalMemoryManager.html
@@ -45129,6 +45183,19 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Storage.Memory.GlobalMemoryManager.RegisterFreeToMetrics
   nameWithType: GlobalMemoryManager.RegisterFreeToMetrics
+- uid: FlowtideDotNet.Storage.Memory.GlobalMemoryManager.SupportsSlab
+  name: SupportsSlab
+  href: api/FlowtideDotNet.Storage.Memory.GlobalMemoryManager.html#FlowtideDotNet_Storage_Memory_GlobalMemoryManager_SupportsSlab
+  commentId: P:FlowtideDotNet.Storage.Memory.GlobalMemoryManager.SupportsSlab
+  fullName: FlowtideDotNet.Storage.Memory.GlobalMemoryManager.SupportsSlab
+  nameWithType: GlobalMemoryManager.SupportsSlab
+- uid: FlowtideDotNet.Storage.Memory.GlobalMemoryManager.SupportsSlab*
+  name: SupportsSlab
+  href: api/FlowtideDotNet.Storage.Memory.GlobalMemoryManager.html#FlowtideDotNet_Storage_Memory_GlobalMemoryManager_SupportsSlab_
+  commentId: Overload:FlowtideDotNet.Storage.Memory.GlobalMemoryManager.SupportsSlab
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Memory.GlobalMemoryManager.SupportsSlab
+  nameWithType: GlobalMemoryManager.SupportsSlab
 - uid: FlowtideDotNet.Storage.Memory.IMemoryAllocationStats
   name: IMemoryAllocationStats
   href: api/FlowtideDotNet.Storage.Memory.IMemoryAllocationStats.html
@@ -45186,6 +45253,22 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Storage.Memory.IMemoryAllocator.AllocateMemory
   nameWithType: IMemoryAllocator.AllocateMemory
+- uid: FlowtideDotNet.Storage.Memory.IMemoryAllocator.AllocateSlab(System.Int32)
+  name: AllocateSlab(int)
+  href: api/FlowtideDotNet.Storage.Memory.IMemoryAllocator.html#FlowtideDotNet_Storage_Memory_IMemoryAllocator_AllocateSlab_System_Int32_
+  commentId: M:FlowtideDotNet.Storage.Memory.IMemoryAllocator.AllocateSlab(System.Int32)
+  name.vb: AllocateSlab(Integer)
+  fullName: FlowtideDotNet.Storage.Memory.IMemoryAllocator.AllocateSlab(int)
+  fullName.vb: FlowtideDotNet.Storage.Memory.IMemoryAllocator.AllocateSlab(Integer)
+  nameWithType: IMemoryAllocator.AllocateSlab(int)
+  nameWithType.vb: IMemoryAllocator.AllocateSlab(Integer)
+- uid: FlowtideDotNet.Storage.Memory.IMemoryAllocator.AllocateSlab*
+  name: AllocateSlab
+  href: api/FlowtideDotNet.Storage.Memory.IMemoryAllocator.html#FlowtideDotNet_Storage_Memory_IMemoryAllocator_AllocateSlab_
+  commentId: Overload:FlowtideDotNet.Storage.Memory.IMemoryAllocator.AllocateSlab
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Memory.IMemoryAllocator.AllocateSlab
+  nameWithType: IMemoryAllocator.AllocateSlab
 - uid: FlowtideDotNet.Storage.Memory.IMemoryAllocator.FlowtideMemoryAlignment
   name: FlowtideMemoryAlignment
   href: api/FlowtideDotNet.Storage.Memory.IMemoryAllocator.html#FlowtideDotNet_Storage_Memory_IMemoryAllocator_FlowtideMemoryAlignment
@@ -45208,6 +45291,12 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Storage.Memory.IMemoryAllocator.Free
   nameWithType: IMemoryAllocator.Free
+- uid: FlowtideDotNet.Storage.Memory.IMemoryAllocator.MaxSlabBodyLength
+  name: MaxSlabBodyLength
+  href: api/FlowtideDotNet.Storage.Memory.IMemoryAllocator.html#FlowtideDotNet_Storage_Memory_IMemoryAllocator_MaxSlabBodyLength
+  commentId: F:FlowtideDotNet.Storage.Memory.IMemoryAllocator.MaxSlabBodyLength
+  fullName: FlowtideDotNet.Storage.Memory.IMemoryAllocator.MaxSlabBodyLength
+  nameWithType: IMemoryAllocator.MaxSlabBodyLength
 - uid: FlowtideDotNet.Storage.Memory.IMemoryAllocator.Realloc(FlowtideDotNet.Storage.Memory.FlowtideMemory@,System.Int32)
   name: Realloc(ref FlowtideMemory, int)
   href: api/FlowtideDotNet.Storage.Memory.IMemoryAllocator.html#FlowtideDotNet_Storage_Memory_IMemoryAllocator_Realloc_FlowtideDotNet_Storage_Memory_FlowtideMemory__System_Int32_
@@ -45265,6 +45354,35 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Storage.Memory.IMemoryAllocator.RegisterFreeToMetrics
   nameWithType: IMemoryAllocator.RegisterFreeToMetrics
+- uid: FlowtideDotNet.Storage.Memory.IMemoryAllocator.ReleaseSlab(FlowtideDotNet.Storage.Memory.FlowtideMemorySlab@)
+  name: ReleaseSlab(ref FlowtideMemorySlab)
+  href: api/FlowtideDotNet.Storage.Memory.IMemoryAllocator.html#FlowtideDotNet_Storage_Memory_IMemoryAllocator_ReleaseSlab_FlowtideDotNet_Storage_Memory_FlowtideMemorySlab__
+  commentId: M:FlowtideDotNet.Storage.Memory.IMemoryAllocator.ReleaseSlab(FlowtideDotNet.Storage.Memory.FlowtideMemorySlab@)
+  name.vb: ReleaseSlab(FlowtideMemorySlab)
+  fullName: FlowtideDotNet.Storage.Memory.IMemoryAllocator.ReleaseSlab(ref FlowtideDotNet.Storage.Memory.FlowtideMemorySlab)
+  fullName.vb: FlowtideDotNet.Storage.Memory.IMemoryAllocator.ReleaseSlab(FlowtideDotNet.Storage.Memory.FlowtideMemorySlab)
+  nameWithType: IMemoryAllocator.ReleaseSlab(ref FlowtideMemorySlab)
+  nameWithType.vb: IMemoryAllocator.ReleaseSlab(FlowtideMemorySlab)
+- uid: FlowtideDotNet.Storage.Memory.IMemoryAllocator.ReleaseSlab*
+  name: ReleaseSlab
+  href: api/FlowtideDotNet.Storage.Memory.IMemoryAllocator.html#FlowtideDotNet_Storage_Memory_IMemoryAllocator_ReleaseSlab_
+  commentId: Overload:FlowtideDotNet.Storage.Memory.IMemoryAllocator.ReleaseSlab
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Memory.IMemoryAllocator.ReleaseSlab
+  nameWithType: IMemoryAllocator.ReleaseSlab
+- uid: FlowtideDotNet.Storage.Memory.IMemoryAllocator.SupportsSlab
+  name: SupportsSlab
+  href: api/FlowtideDotNet.Storage.Memory.IMemoryAllocator.html#FlowtideDotNet_Storage_Memory_IMemoryAllocator_SupportsSlab
+  commentId: P:FlowtideDotNet.Storage.Memory.IMemoryAllocator.SupportsSlab
+  fullName: FlowtideDotNet.Storage.Memory.IMemoryAllocator.SupportsSlab
+  nameWithType: IMemoryAllocator.SupportsSlab
+- uid: FlowtideDotNet.Storage.Memory.IMemoryAllocator.SupportsSlab*
+  name: SupportsSlab
+  href: api/FlowtideDotNet.Storage.Memory.IMemoryAllocator.html#FlowtideDotNet_Storage_Memory_IMemoryAllocator_SupportsSlab_
+  commentId: Overload:FlowtideDotNet.Storage.Memory.IMemoryAllocator.SupportsSlab
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Memory.IMemoryAllocator.SupportsSlab
+  nameWithType: IMemoryAllocator.SupportsSlab
 - uid: FlowtideDotNet.Storage.Memory.IOperatorMemoryManager
   name: IOperatorMemoryManager
   href: api/FlowtideDotNet.Storage.Memory.IOperatorMemoryManager.html

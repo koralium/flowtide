@@ -154,6 +154,71 @@
 
 
 
+
+  <h3 id="FlowtideDotNet_Storage_Memory_IMemoryAllocator_MaxSlabBodyLength" data-uid="FlowtideDotNet.Storage.Memory.IMemoryAllocator.MaxSlabBodyLength">
+    <span dir="auto">MaxSlabBodyLength</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Memory/IMemoryAllocator.cs/#L24"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"></div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public const int MaxSlabBodyLength = 2147418048</code></pre>
+  </div>
+
+
+
+
+  <h4 class="section">Field Value</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+  <h2 class="section" id="properties">Properties
+</h2>
+
+
+  <a id="FlowtideDotNet_Storage_Memory_IMemoryAllocator_SupportsSlab_" data-uid="FlowtideDotNet.Storage.Memory.IMemoryAllocator.SupportsSlab*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Storage_Memory_IMemoryAllocator_SupportsSlab" data-uid="FlowtideDotNet.Storage.Memory.IMemoryAllocator.SupportsSlab">
+    <span dir="auto">SupportsSlab</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Memory/IMemoryAllocator.cs/#L26"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"></div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">bool SupportsSlab { get; }</code></pre>
+  </div>
+
+
+
+
+
+  <h4 class="section">Property Value</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
   <h2 class="section" id="methods">Methods
 </h2>
 
@@ -162,7 +227,7 @@
 
   <h3 id="FlowtideDotNet_Storage_Memory_IMemoryAllocator_Allocate_System_Int32_System_Int32_" data-uid="FlowtideDotNet.Storage.Memory.IMemoryAllocator.Allocate(System.Int32,System.Int32)">
     <span dir="auto">Allocate(int, int)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Memory/IMemoryAllocator.cs/#L24"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Memory/IMemoryAllocator.cs/#L28"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -200,7 +265,7 @@
 
   <h3 id="FlowtideDotNet_Storage_Memory_IMemoryAllocator_AllocateMemory_System_Int32_" data-uid="FlowtideDotNet.Storage.Memory.IMemoryAllocator.AllocateMemory(System.Int32)">
     <span dir="auto">AllocateMemory(int)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Memory/IMemoryAllocator.cs/#L31"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Memory/IMemoryAllocator.cs/#L75"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Allocates a 64 byte aligned block.</p>
@@ -233,11 +298,47 @@
 
 
 
+  <a id="FlowtideDotNet_Storage_Memory_IMemoryAllocator_AllocateSlab_" data-uid="FlowtideDotNet.Storage.Memory.IMemoryAllocator.AllocateSlab*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Storage_Memory_IMemoryAllocator_AllocateSlab_System_Int32_" data-uid="FlowtideDotNet.Storage.Memory.IMemoryAllocator.AllocateSlab(System.Int32)">
+    <span dir="auto">AllocateSlab(int)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Memory/IMemoryAllocator.cs/#L32"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"></div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">FlowtideMemorySlab AllocateSlab(int bodyLength)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>bodyLength</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></dt>
+    <dd></dd>
+  </dl>
+
+  <h4 class="section">Returns</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.html">FlowtideMemorySlab</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
   <a id="FlowtideDotNet_Storage_Memory_IMemoryAllocator_Free_" data-uid="FlowtideDotNet.Storage.Memory.IMemoryAllocator.Free*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Storage_Memory_IMemoryAllocator_Free_FlowtideDotNet_Storage_Memory_FlowtideMemory__" data-uid="FlowtideDotNet.Storage.Memory.IMemoryAllocator.Free(FlowtideDotNet.Storage.Memory.FlowtideMemory@)">
     <span dir="auto">Free(ref FlowtideMemory)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Memory/IMemoryAllocator.cs/#L77"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Memory/IMemoryAllocator.cs/#L140"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Frees a block and resets it to default.</p>
@@ -269,7 +370,7 @@
 
   <h3 id="FlowtideDotNet_Storage_Memory_IMemoryAllocator_Realloc_FlowtideDotNet_Storage_Memory_FlowtideMemory__System_Int32_" data-uid="FlowtideDotNet.Storage.Memory.IMemoryAllocator.Realloc(FlowtideDotNet.Storage.Memory.FlowtideMemory@,System.Int32)">
     <span dir="auto">Realloc(ref FlowtideMemory, int)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Memory/IMemoryAllocator.cs/#L46"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Memory/IMemoryAllocator.cs/#L90"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Grows or shrinks a block in place.</p>
@@ -303,7 +404,7 @@
 
   <h3 id="FlowtideDotNet_Storage_Memory_IMemoryAllocator_Realloc_System_Buffers_IMemoryOwner_System_Byte__System_Int32_System_Int32_" data-uid="FlowtideDotNet.Storage.Memory.IMemoryAllocator.Realloc(System.Buffers.IMemoryOwner{System.Byte},System.Int32,System.Int32)">
     <span dir="auto">Realloc(IMemoryOwner&lt;byte&gt;, int, int)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Memory/IMemoryAllocator.cs/#L26"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Memory/IMemoryAllocator.cs/#L30"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -343,7 +444,7 @@
 
   <h3 id="FlowtideDotNet_Storage_Memory_IMemoryAllocator_RegisterAllocationToMetrics_System_Int32_" data-uid="FlowtideDotNet.Storage.Memory.IMemoryAllocator.RegisterAllocationToMetrics(System.Int32)">
     <span dir="auto">RegisterAllocationToMetrics(int)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Memory/IMemoryAllocator.cs/#L88"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Memory/IMemoryAllocator.cs/#L168"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -374,7 +475,7 @@
 
   <h3 id="FlowtideDotNet_Storage_Memory_IMemoryAllocator_RegisterFreeToMetrics_System_Int32_" data-uid="FlowtideDotNet.Storage.Memory.IMemoryAllocator.RegisterFreeToMetrics(System.Int32)">
     <span dir="auto">RegisterFreeToMetrics(int)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Memory/IMemoryAllocator.cs/#L90"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Memory/IMemoryAllocator.cs/#L170"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -387,6 +488,37 @@
   <h4 class="section">Parameters</h4>
   <dl class="parameters">
     <dt><code>size</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
+
+  <a id="FlowtideDotNet_Storage_Memory_IMemoryAllocator_ReleaseSlab_" data-uid="FlowtideDotNet.Storage.Memory.IMemoryAllocator.ReleaseSlab*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Storage_Memory_IMemoryAllocator_ReleaseSlab_FlowtideDotNet_Storage_Memory_FlowtideMemorySlab__" data-uid="FlowtideDotNet.Storage.Memory.IMemoryAllocator.ReleaseSlab(FlowtideDotNet.Storage.Memory.FlowtideMemorySlab@)">
+    <span dir="auto">ReleaseSlab(ref FlowtideMemorySlab)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Memory/IMemoryAllocator.cs/#L51"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"></div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">void ReleaseSlab(ref FlowtideMemorySlab slab)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>slab</code> <a class="xref" href="FlowtideDotNet.Storage.Memory.FlowtideMemorySlab.html">FlowtideMemorySlab</a></dt>
     <dd></dd>
   </dl>
 
