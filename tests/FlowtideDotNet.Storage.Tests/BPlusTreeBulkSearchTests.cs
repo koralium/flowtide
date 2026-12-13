@@ -789,8 +789,12 @@ namespace FlowtideDotNet.Storage.Tests
             public int CurrentObservedExternalRents()
             {
                 int total = 0;
-                foreach (var bn in _observedNodes.Values.OfType<BaseNode<long, PrimitiveListKeyContainer<long>>>().Where(n => n.RentCount > 1))
+                foreach (var node in _observedNodes.Values)
                 {
+                    if (node is not BaseNode<long, PrimitiveListKeyContainer<long>> bn || bn.RentCount <= 1)
+                    {
+                        continue;
+                    }
                     total += bn.RentCount - 1;
                 }
                 return total;
@@ -974,8 +978,14 @@ namespace FlowtideDotNet.Storage.Tests
                     while (await searcher.MoveNextLeaf())
                     {
                         visitedLeafIds.Add(searcher.CurrentLeaf.Id);
-                        foreach (var r in searcher.CurrentResults.Where(r => r.Found))
+                        var results = searcher.CurrentResults;
+                        for (int i = 0; i < results.Count; i++)
                         {
+                            var r = results[i];
+                            if (!r.Found)
+                            {
+                                continue;
+                            }
                             if (!foundByKey.TryGetValue(r.KeyIndex, out var list))
                             {
                                 list = new List<long>();
@@ -1067,9 +1077,14 @@ namespace FlowtideDotNet.Storage.Tests
                     var found = new Dictionary<int, long>();
                     while (await firstSearcher.MoveNextLeaf())
                     {
-                        foreach (var r in firstSearcher.CurrentResults.Where(r => r.Found))
+                        var results = firstSearcher.CurrentResults;
+                        for (int i = 0; i < results.Count; i++)
                         {
-                            found.Add(r.KeyIndex, firstSearcher.CurrentLeaf.values.Get(r.LowerBound));
+                            var r = results[i];
+                            if (r.Found)
+                            {
+                                found.Add(r.KeyIndex, firstSearcher.CurrentLeaf.values.Get(r.LowerBound));
+                            }
                         }
                     }
                     Assert.Equal(0, spy.CurrentObservedExternalRents());
@@ -1130,9 +1145,14 @@ namespace FlowtideDotNet.Storage.Tests
                     var found = new Dictionary<int, long>();
                     while (await backSearcher.MoveNextLeaf())
                     {
-                        foreach (var r in backSearcher.CurrentResults.Where(r => r.Found))
+                        var results = backSearcher.CurrentResults;
+                        for (int i = 0; i < results.Count; i++)
                         {
-                            found.Add(r.KeyIndex, backSearcher.CurrentLeaf.values.Get(r.LowerBound));
+                            var r = results[i];
+                            if (r.Found)
+                            {
+                                found.Add(r.KeyIndex, backSearcher.CurrentLeaf.values.Get(r.LowerBound));
+                            }
                         }
                     }
                     Assert.Equal(0, spy.CurrentObservedExternalRents());
@@ -1325,9 +1345,11 @@ namespace FlowtideDotNet.Storage.Tests
                 int matches = 0;
                 while (await searcher.MoveNextLeaf())
                 {
-                    foreach (var r in searcher.CurrentResults.Where(r => r.Found))
+                    var results = searcher.CurrentResults;
+                    for (int i = 0; i < results.Count; i++)
                     {
-                        matches += r.UpperBound - r.LowerBound + 1;
+                        var r = results[i];
+                        if (r.Found) matches += r.UpperBound - r.LowerBound + 1;
                     }
                 }
                 Assert.Equal(600, matches);
@@ -1340,9 +1362,10 @@ namespace FlowtideDotNet.Storage.Tests
                 int found = 0;
                 while (await firstSearcher.MoveNextLeaf())
                 {
-                    foreach (var r in firstSearcher.CurrentResults.Where(r => r.Found))
+                    var results = firstSearcher.CurrentResults;
+                    for (int i = 0; i < results.Count; i++)
                     {
-                        found++;
+                        if (results[i].Found) found++;
                     }
                 }
                 Assert.Equal(60, found);
@@ -1354,9 +1377,10 @@ namespace FlowtideDotNet.Storage.Tests
                 int found = 0;
                 while (await backSearcher.MoveNextLeaf())
                 {
-                    foreach (var r in backSearcher.CurrentResults.Where(r => r.Found))
+                    var results = backSearcher.CurrentResults;
+                    for (int i = 0; i < results.Count; i++)
                     {
-                        found++;
+                        if (results[i].Found) found++;
                     }
                 }
                 Assert.Equal(60, found);
@@ -1422,9 +1446,11 @@ namespace FlowtideDotNet.Storage.Tests
                 int matches = 0;
                 while (await searcher.MoveNextLeaf())
                 {
-                    foreach (var r in searcher.CurrentResults.Where(r => r.Found))
+                    var results = searcher.CurrentResults;
+                    for (int i = 0; i < results.Count; i++)
                     {
-                        matches += r.UpperBound - r.LowerBound + 1;
+                        var r = results[i];
+                        if (r.Found) matches += r.UpperBound - r.LowerBound + 1;
                     }
                 }
                 Assert.Equal(6000, matches);
