@@ -15,6 +15,7 @@ using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Persistence.CacheStorage;
 using FlowtideDotNet.Storage.Serializers;
 using FlowtideDotNet.Storage.StateManager;
+using FlowtideDotNet.Storage.StateManager.Internal;
 using FlowtideDotNet.Storage.Tree;
 using FlowtideDotNet.Storage.Tree.Internal;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -737,6 +738,730 @@ namespace FlowtideDotNet.Storage.Tests
 
             // It must seek the next page and not the previous
             Assert.Throws<ArgumentException>(() => tree.CreateFirstMatchBulkSearcher(new SeekFlagsComparer(seekNext, seekPrevious)));
+        }
+
+        private sealed class SpyStateClient : IStateClient<IBPlusTreeNode, BPlusTreeMetadata>
+        {
+            private readonly IStateClient<IBPlusTreeNode, BPlusTreeMetadata> _inner;
+            private readonly Dictionary<long, IBPlusTreeNode> _observedNodes = new();
+
+            public int BatchFetchCalls { get; private set; }
+            public int MaxBatchFetchSize { get; private set; }
+            public HashSet<long> BatchFetchedKeys { get; } = new();
+            public List<long[]> BatchFetchHistory { get; } = new();
+            public List<long> GetValueKeys { get; } = new();
+            public int MaxObservedExternalRents { get; private set; }
+            public bool ThrowPartialOnNextBatchFetch { get; set; }
+            public bool ForceCacheMisses { get; set; }
+            public HashSet<long>? ForcedMissIds { get; set; }
+            public bool ForceSpilled { get; set; }
+
+            public SpyStateClient(IStateClient<IBPlusTreeNode, BPlusTreeMetadata> inner)
+            {
+                _inner = inner;
+            }
+
+            public void ResetStats()
+            {
+                BatchFetchCalls = 0;
+                MaxBatchFetchSize = 0;
+                BatchFetchedKeys.Clear();
+                BatchFetchHistory.Clear();
+                GetValueKeys.Clear();
+                MaxObservedExternalRents = 0;
+                _observedNodes.Clear();
+                ThrowPartialOnNextBatchFetch = false;
+            }
+
+            private void TrackNode(long key, IBPlusTreeNode? node)
+            {
+                if (node != null)
+                {
+                    _observedNodes[key] = node;
+                    int rents = CurrentObservedExternalRents();
+                    if (rents > MaxObservedExternalRents)
+                    {
+                        MaxObservedExternalRents = rents;
+                    }
+                }
+            }
+
+            public int CurrentObservedExternalRents()
+            {
+                int total = 0;
+                foreach (var node in _observedNodes.Values)
+                {
+                    if (node is BaseNode<long, PrimitiveListKeyContainer<long>> bn && bn.RentCount > 1)
+                    {
+                        total += bn.RentCount - 1;
+                    }
+                }
+                return total;
+            }
+
+            public BPlusTreeMetadata? Metadata { get => _inner.Metadata; set => _inner.Metadata = value; }
+            public long GetNewPageId() => _inner.GetNewPageId();
+            public bool AddOrUpdate(in long key, IBPlusTreeNode value) => _inner.AddOrUpdate(in key, value);
+            public Task WaitForNotFullAsync() => _inner.WaitForNotFullAsync();
+
+            public ValueTask<IBPlusTreeNode?> GetValue(in long key)
+            {
+                return GetValueAsync(key);
+            }
+
+            private async ValueTask<IBPlusTreeNode?> GetValueAsync(long key)
+            {
+                GetValueKeys.Add(key);
+                var node = await _inner.GetValue(in key);
+                TrackNode(key, node);
+                return node;
+            }
+
+            public ValueTask Commit() => _inner.Commit();
+            public void Delete(in long key) => _inner.Delete(in key);
+            public ValueTask Reset(bool clearMetadata) => _inner.Reset(clearMetadata);
+            public int BPlusTreePageSize => _inner.BPlusTreePageSize;
+            public int BPlusTreePageSizeBytes => _inner.BPlusTreePageSizeBytes;
+            public long CacheMisses => _inner.CacheMisses;
+            public long DirectHits => _inner.DirectHits;
+            public void SetFetchCounters(Tree.Diagnostics.PageFetchCounters counters, Func<IBPlusTreeNode, int> kindOf) => _inner.SetFetchCounters(counters, kindOf);
+            public int MaxHeldPages => _inner.MaxHeldPages;
+
+            public bool TryGetCachedValue(in long key, out IBPlusTreeNode? value)
+            {
+                if (ForceCacheMisses || (ForcedMissIds != null && ForcedMissIds.Contains(key)))
+                {
+                    value = null;
+                    return false;
+                }
+                bool hit = _inner.TryGetCachedValue(in key, out value);
+                if (hit)
+                {
+                    TrackNode(key, value);
+                }
+                return hit;
+            }
+
+            public Task InitializeSerializerAsync() => _inner.InitializeSerializerAsync();
+            public bool HasSpilledPages => ForceSpilled || _inner.HasSpilledPages;
+            public ValueTask TryWarmPageAsync(long key) => _inner.TryWarmPageAsync(key);
+
+            public async ValueTask FetchUncachedBatchAsync(ReadOnlyMemory<long> keys, IBPlusTreeNode?[] results)
+            {
+                BatchFetchCalls++;
+                if (keys.Length > MaxBatchFetchSize)
+                {
+                    MaxBatchFetchSize = keys.Length;
+                }
+                var copy = keys.ToArray();
+                BatchFetchHistory.Add(copy);
+                for (int i = 0; i < copy.Length; i++)
+                {
+                    BatchFetchedKeys.Add(copy[i]);
+                }
+                if (ThrowPartialOnNextBatchFetch)
+                {
+                    ThrowPartialOnNextBatchFetch = false;
+                    // Rent the first page into results[0], then throw to verify caller cleanup.
+                    results[0] = await _inner.GetValue(keys.Span[0]);
+                    TrackNode(keys.Span[0], results[0]);
+                    throw new IOException("Simulated partial batch read failure");
+                }
+                await _inner.FetchUncachedBatchAsync(keys, results);
+                for (int i = 0; i < copy.Length; i++)
+                {
+                    TrackNode(copy[i], results[i]);
+                }
+            }
+        }
+
+        private sealed class BackwardPrimitiveComparer : IBplusTreeComparer<long, PrimitiveListKeyContainer<long>>
+        {
+            private readonly PrimitiveListComparer<long> _inner = new();
+            public bool SeekNextPageForValue => false;
+            public bool SeekPreviousPageForValue => true;
+            public int CompareTo(in long x, in long y) => _inner.CompareTo(in x, in y);
+            public int CompareTo(in long key, in PrimitiveListKeyContainer<long> keyContainer, in int index) => _inner.CompareTo(in key, in keyContainer, in index);
+            public int FindIndex(in long key, in PrimitiveListKeyContainer<long> keyContainer) => _inner.FindIndex(in key, in keyContainer);
+            public FindBoundriesResult FindBoundries(in long key, in PrimitiveListKeyContainer<long> keyContainer, int startIndex, int endIndex)
+                => _inner.FindBoundries(in key, in keyContainer, startIndex, endIndex);
+        }
+
+        private static async Task<(StateManagerSync stateManager, FileCachePersistentStorage persistent, StreamMemoryManager streamMem, BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>> tree, SpyStateClient spy)> CreateSpilledTestTree(
+            string localDir,
+            int cachePageCount,
+            bool usePreviousPointers,
+            int rowCount)
+        {
+            Directory.CreateDirectory(localDir);
+            var streamMem = new StreamMemoryManager("bulk_search_spill");
+            var alloc = streamMem.CreateOperatorMemoryManager("bulk_search_op");
+            var persistent = new FileCachePersistentStorage(new FileCacheOptions { DirectoryPath = Path.Combine(localDir, "p") });
+            var stateManager = new StateManagerSync<object>(
+                new StateManagerOptions
+                {
+                    CachePageCount = cachePageCount,
+                    MinCachePageCount = Math.Max(8, cachePageCount / 2),
+                    DefaultBPlusTreePageSizeBytes = 256,
+                    PersistentStorage = persistent,
+                    TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = Path.Combine(localDir, "t") }
+                },
+                NullLoggerFactory.Instance,
+                new Meter("bulk_search_spill_test"),
+                "bulk_search_spill",
+                GlobalMemoryManager.Instance);
+            await stateManager.InitializeAsync();
+
+            var client = stateManager.GetOrCreateClient("spill_node");
+            var options = new BPlusTreeOptions<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>
+            {
+                PageSizeBytes = 256,
+                UseByteBasedPageSizes = true,
+                UsePreviousPointers = usePreviousPointers,
+                Comparer = new PrimitiveListComparer<long>(),
+                KeySerializer = new PrimitiveListKeyContainerSerializer<long>(alloc),
+                ValueSerializer = new PrimitiveListValueContainerSerializer<long>(alloc),
+                MemoryAllocator = alloc
+            };
+            var rawTree = (BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>)
+                await client.GetOrCreateTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>("spill_tree", options);
+
+            for (long i = 0; i < rowCount; i++)
+            {
+                await rawTree.Upsert(i, i * 3);
+            }
+
+            var spy = new SpyStateClient(rawTree.m_stateClient);
+            var spiedTree = new BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>(spy, rawTree.m_options);
+            return (stateManager, persistent, streamMem, spiedTree, spy);
+        }
+
+        [Fact]
+        public async Task SpilledContinuationPrefetch_MultiLeafGroups_BatchesContinuationsAndHasZeroLeak()
+        {
+            string localDir = Path.Combine(Path.GetTempPath(), $"bulk_search_cont_{Guid.NewGuid():N}");
+            var (stateManager, persistent, streamMem, tree, spy) = await CreateSpilledTestTree(localDir, cachePageCount: 32, usePreviousPointers: false, rowCount: 2_400);
+            try
+            {
+                Assert.True(spy.HasSpilledPages);
+                Assert.True(tree.m_stateClient.Metadata!.Depth >= 2);
+
+                const long divisor = 60;
+                const int groupCount = 40;
+                var searchKeys = new List<long>();
+                for (int g = 0; g < groupCount; g += 2)
+                {
+                    searchKeys.Add(g * divisor);
+                }
+                searchKeys.Add(1 * divisor);
+                searchKeys.Add(3 * divisor);
+                searchKeys.Add(9999 * divisor);
+                var keyArr = searchKeys.ToArray();
+
+                // Collect direct-mapping and visit-plan leaf IDs to distinguish continuation and cross-L1 leaves.
+                var groupComparer = new GroupComparer(divisor);
+                var sorted = Enumerable.Range(0, keyArr.Length).ToArray();
+                Array.Sort(sorted, (a, b) => groupComparer.CompareTo(in keyArr[a], in keyArr[b]));
+                var directMappings = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+                var visitPlan = new List<long>();
+                await tree.RouteBatchWithVisitPlanRootAsync(keyArr, keyArr.Length, sorted, groupComparer, directMappings, new int[keyArr.Length], new int[keyArr.Length], new int[keyArr.Length], visitPlan);
+                var directLeafIds = directMappings.Select(m => m.LeafId).ToHashSet();
+                var plannedLeafIds = visitPlan.ToHashSet();
+
+                spy.ResetStats();
+                using (var searcher = tree.CreateBulkSearcher(groupComparer))
+                {
+                    await searcher.Start(keyArr, keyArr.Length);
+                    var foundByKey = new Dictionary<int, List<long>>();
+                    var visitedLeafIds = new List<long>();
+                    while (await searcher.MoveNextLeaf())
+                    {
+                        visitedLeafIds.Add(searcher.CurrentLeaf.Id);
+                        foreach (var r in searcher.CurrentResults)
+                        {
+                            if (r.Found)
+                            {
+                                if (!foundByKey.TryGetValue(r.KeyIndex, out var list))
+                                {
+                                    list = new List<long>();
+                                    foundByKey[r.KeyIndex] = list;
+                                }
+                                for (int idx = r.LowerBound; idx <= r.UpperBound; idx++)
+                                {
+                                    list.Add(searcher.CurrentLeaf.keys.Get(idx));
+                                }
+                            }
+                        }
+                    }
+
+                    // All rents must be released on MoveNextLeaf() == false before Dispose().
+                    Assert.Equal(0, spy.CurrentObservedExternalRents());
+                    Assert.True(visitedLeafIds.Count >= 80, $"Expected multi-leaf continuation traversal (>= 80 leaves), got {visitedLeafIds.Count}");
+                    Assert.True(spy.BatchFetchCalls > 0);
+                    Assert.True(spy.MaxBatchFetchSize >= 2);
+                    Assert.True(spy.MaxBatchFetchSize <= spy.MaxHeldPages - 1);
+                    Assert.True(spy.MaxObservedExternalRents <= spy.MaxHeldPages);
+                    Assert.Contains(spy.BatchFetchedKeys, id => !directLeafIds.Contains(id));
+                    // Verify cross-L1-parent continuation leaves outside visitPlan fell back to GetValue.
+                    var crossParentLeaves = visitedLeafIds.Where(id => !plannedLeafIds.Contains(id)).ToList();
+                    Assert.NotEmpty(crossParentLeaves);
+                    Assert.Contains(crossParentLeaves, id => spy.GetValueKeys.Contains(id));
+
+                    for (int k = 0; k < keyArr.Length; k++)
+                    {
+                        long group = keyArr[k] / divisor;
+                        if (group >= groupCount)
+                        {
+                            Assert.False(foundByKey.ContainsKey(k));
+                            continue;
+                        }
+                        Assert.True(foundByKey.TryGetValue(k, out var rows), $"Group {group} missing");
+                        Assert.Equal((int)divisor, rows!.Count);
+                        for (int r = 0; r < divisor; r++)
+                        {
+                            Assert.Equal(group * divisor + r, rows[r]);
+                        }
+                    }
+
+                    // Restart mid-wave and assert wave release before Dispose().
+                    spy.ResetStats();
+                    spy.ForceCacheMisses = true;
+                    await searcher.Start(keyArr, keyArr.Length);
+                    Assert.True(await searcher.MoveNextLeaf());
+                    Assert.True(spy.BatchFetchCalls > 0);
+                    Assert.True(spy.CurrentObservedExternalRents() >= 2);
+                    await searcher.Start(Array.Empty<long>(), 0);
+                    Assert.Equal(0, spy.CurrentObservedExternalRents());
+                    spy.ForceCacheMisses = false;
+                    await searcher.Start(new long[] { 10 * divisor, 20 * divisor }, 2);
+                    Assert.True(await searcher.MoveNextLeaf());
+                }
+
+                stateManager.Dispose();
+                persistent.Dispose();
+                Assert.Equal(0L, streamMem.GetAllocatedMemory());
+            }
+            finally
+            {
+                stateManager.Dispose();
+                persistent.Dispose();
+                streamMem.Dispose();
+                try { Directory.Delete(localDir, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task SpilledMappingPrefetch_FirstMatch_PrefetchesBeyondHeldLimitAndHasZeroLeak()
+        {
+            string localDir = Path.Combine(Path.GetTempPath(), $"bulk_search_first_{Guid.NewGuid():N}");
+            var (stateManager, persistent, streamMem, tree, spy) = await CreateSpilledTestTree(localDir, cachePageCount: 32, usePreviousPointers: false, rowCount: 2_400);
+            try
+            {
+                Assert.True(spy.HasSpilledPages);
+                // 80 keys spaced across ~200 leaves (> MaxHeldPages = 16).
+                var searchKeys = Enumerable.Range(0, 80).Select(i => i * 30L).Append(99_999L).ToArray();
+                var sorted = Enumerable.Range(0, searchKeys.Length).ToArray();
+                var mappings = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+                await tree.RouteBatchRootAsync(searchKeys, searchKeys.Length, sorted, new PrimitiveListComparer<long>(), mappings, new int[searchKeys.Length], new int[searchKeys.Length], new int[searchKeys.Length]);
+                Assert.True(mappings.Count > spy.MaxHeldPages * 2);
+                var beyondHeldIds = mappings.Skip(spy.MaxHeldPages).Select(m => m.LeafId).ToHashSet();
+
+                spy.ResetStats();
+                using (var firstSearcher = tree.CreateFirstMatchBulkSearcher(new PrimitiveListComparer<long>()))
+                {
+                    await firstSearcher.Start(searchKeys, searchKeys.Length);
+                    var found = new Dictionary<int, long>();
+                    while (await firstSearcher.MoveNextLeaf())
+                    {
+                        foreach (var r in firstSearcher.CurrentResults)
+                        {
+                            if (r.Found)
+                            {
+                                found.Add(r.KeyIndex, firstSearcher.CurrentLeaf.values.Get(r.LowerBound));
+                            }
+                        }
+                    }
+                    Assert.Equal(0, spy.CurrentObservedExternalRents());
+                    Assert.Equal(80, found.Count);
+                    for (int i = 0; i < 80; i++)
+                    {
+                        Assert.Equal(searchKeys[i] * 3, found[i]);
+                    }
+                    Assert.False(found.ContainsKey(80));
+                    Assert.True(spy.BatchFetchCalls > 0);
+                    Assert.True(spy.MaxBatchFetchSize >= 2);
+                    Assert.True(spy.MaxBatchFetchSize <= spy.MaxHeldPages - 1);
+                    Assert.True(spy.MaxObservedExternalRents <= spy.MaxHeldPages);
+                    // Prove multi-page prefetch fired strictly beyond the initial MaxHeldPages window.
+                    Assert.Contains(spy.BatchFetchHistory, batch => batch.Count(id => beyondHeldIds.Contains(id)) >= 2);
+                }
+
+                stateManager.Dispose();
+                persistent.Dispose();
+                Assert.Equal(0L, streamMem.GetAllocatedMemory());
+            }
+            finally
+            {
+                stateManager.Dispose();
+                persistent.Dispose();
+                streamMem.Dispose();
+                try { Directory.Delete(localDir, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task SpilledMappingPrefetch_BackwardSearch_PrefetchesBeyondHeldLimitAndHasZeroLeak()
+        {
+            string localDir = Path.Combine(Path.GetTempPath(), $"bulk_search_back_{Guid.NewGuid():N}");
+            var (stateManager, persistent, streamMem, tree, spy) = await CreateSpilledTestTree(localDir, cachePageCount: 32, usePreviousPointers: true, rowCount: 2_400);
+            try
+            {
+                Assert.True(spy.HasSpilledPages);
+                // 80 keys spaced across ~200 leaves (> MaxHeldPages = 16).
+                var searchKeys = Enumerable.Range(0, 80).Select(i => i * 30L).Append(99_999L).ToArray();
+                var backwardComparer = new BackwardPrimitiveComparer();
+                var sorted = Enumerable.Range(0, searchKeys.Length).ToArray();
+                var mappings = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+                await tree.RouteBatchRootAsync(searchKeys, searchKeys.Length, sorted, backwardComparer, mappings, new int[searchKeys.Length], new int[searchKeys.Length], new int[searchKeys.Length]);
+                mappings.Reverse();
+                Assert.True(mappings.Count > spy.MaxHeldPages * 2);
+                var reversedIndexByLeaf = new Dictionary<long, int>();
+                for (int i = 0; i < mappings.Count; i++)
+                {
+                    reversedIndexByLeaf[mappings[i].LeafId] = i;
+                }
+                var beyondHeldIds = mappings.Skip(spy.MaxHeldPages).Select(m => m.LeafId).ToHashSet();
+
+                spy.ResetStats();
+                using (var backSearcher = tree.CreateBulkSearcher(backwardComparer))
+                {
+                    await backSearcher.Start(searchKeys, searchKeys.Length);
+                    var found = new Dictionary<int, long>();
+                    while (await backSearcher.MoveNextLeaf())
+                    {
+                        foreach (var r in backSearcher.CurrentResults)
+                        {
+                            if (r.Found)
+                            {
+                                found.Add(r.KeyIndex, backSearcher.CurrentLeaf.values.Get(r.LowerBound));
+                            }
+                        }
+                    }
+                    Assert.Equal(0, spy.CurrentObservedExternalRents());
+                    Assert.Equal(80, found.Count);
+                    for (int i = 0; i < 80; i++)
+                    {
+                        Assert.Equal(searchKeys[i] * 3, found[i]);
+                    }
+                    Assert.False(found.ContainsKey(80));
+                    Assert.True(spy.BatchFetchCalls > 0);
+                    Assert.True(spy.MaxBatchFetchSize >= 2);
+                    Assert.True(spy.MaxBatchFetchSize <= spy.MaxHeldPages - 1);
+                    Assert.True(spy.MaxObservedExternalRents <= spy.MaxHeldPages);
+                    // Prove multi-page batches fire beyond MaxHeldPages and follow reversed traversal order.
+                    Assert.Contains(spy.BatchFetchHistory, batch => batch.Count(id => beyondHeldIds.Contains(id)) >= 2);
+                    foreach (var batch in spy.BatchFetchHistory)
+                    {
+                        for (int i = 1; i < batch.Length; i++)
+                        {
+                            Assert.True(reversedIndexByLeaf[batch[i - 1]] < reversedIndexByLeaf[batch[i]]);
+                        }
+                    }
+                }
+
+                stateManager.Dispose();
+                persistent.Dispose();
+                Assert.Equal(0L, streamMem.GetAllocatedMemory());
+            }
+            finally
+            {
+                stateManager.Dispose();
+                persistent.Dispose();
+                streamMem.Dispose();
+                try { Directory.Delete(localDir, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task SpilledPrefetch_WarmedEarlyMappedLeaves_StillPrefetchesContinuationWaves()
+        {
+            string localDir = Path.Combine(Path.GetTempPath(), $"bulk_search_warm_{Guid.NewGuid():N}");
+            var (stateManager, persistent, streamMem, tree, spy) = await CreateSpilledTestTree(localDir, cachePageCount: 32, usePreviousPointers: false, rowCount: 2_400);
+            try
+            {
+                Assert.True(spy.HasSpilledPages);
+                const long divisor = 60;
+                var groupComparer = new GroupComparer(divisor);
+                var searchKeys = Enumerable.Range(0, 20).Select(g => g * 2 * divisor).ToArray();
+                var sorted = Enumerable.Range(0, searchKeys.Length).ToArray();
+                var directMappings = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+                await tree.RouteBatchRootAsync(searchKeys, searchKeys.Length, sorted, groupComparer, directMappings, new int[searchKeys.Length], new int[searchKeys.Length], new int[searchKeys.Length]);
+
+                // Warm the first MaxHeldPages mapped start-leaves so HoldMappedLeaves caps holds and preserves wave budget.
+                int warmCount = Math.Min(spy.MaxHeldPages, directMappings.Count);
+                for (int i = 0; i < warmCount; i++)
+                {
+                    var leaf = await tree.m_stateClient.GetValue(directMappings[i].LeafId);
+                    leaf?.Return();
+                }
+
+                spy.ResetStats();
+                using (var searcher = tree.CreateBulkSearcher(groupComparer))
+                {
+                    await searcher.Start(searchKeys, searchKeys.Length);
+                    // Visit the first group's start leaf and continuation leaves.
+                    for (int step = 0; step < 5; step++)
+                    {
+                        Assert.True(await searcher.MoveNextLeaf());
+                    }
+                    Assert.True(spy.BatchFetchCalls > 0, "Expected continuation wave prefetch even when early mapped start-leaves were cached");
+                    Assert.True(spy.MaxObservedExternalRents <= spy.MaxHeldPages);
+                }
+
+                stateManager.Dispose();
+                persistent.Dispose();
+                Assert.Equal(0L, streamMem.GetAllocatedMemory());
+            }
+            finally
+            {
+                stateManager.Dispose();
+                persistent.Dispose();
+                streamMem.Dispose();
+                try { Directory.Delete(localDir, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task SpilledPrefetch_BatchFetchException_ReleasesPartialResultsAndWaveLeaves()
+        {
+            string localDir = Path.Combine(Path.GetTempPath(), $"bulk_search_err_{Guid.NewGuid():N}");
+            var (stateManager, persistent, streamMem, tree, spy) = await CreateSpilledTestTree(localDir, cachePageCount: 32, usePreviousPointers: false, rowCount: 2_400);
+            try
+            {
+                Assert.True(spy.HasSpilledPages);
+                var groupComparer = new GroupComparer(60);
+                var searchKeys = Enumerable.Range(0, 20).Select(g => g * 120L).ToArray();
+                var sorted = Enumerable.Range(0, searchKeys.Length).ToArray();
+                var directMappings = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+                var visitPlan = new List<long>();
+                await tree.RouteBatchWithVisitPlanRootAsync(searchKeys, searchKeys.Length, sorted, groupComparer, directMappings, new int[searchKeys.Length], new int[searchKeys.Length], new int[searchKeys.Length], visitPlan);
+                // Warm a continuation leaf inside wave 1 so TryPreparePlanWave populates a cached _waveLeaves slot before the throw.
+                Assert.True(visitPlan.Count >= 4);
+                var warmed = await tree.m_stateClient.GetValue(visitPlan[2]);
+                warmed?.Return();
+
+                using (var searcher = tree.CreateBulkSearcher(groupComparer))
+                {
+                    await searcher.Start(searchKeys, searchKeys.Length);
+                    spy.ThrowPartialOnNextBatchFetch = true;
+                    await Assert.ThrowsAsync<IOException>(async () =>
+                    {
+                        while (await searcher.MoveNextLeaf())
+                        {
+                        }
+                    });
+                    // Verify all tracked rents (partial results, cached wave leaves, held leaves) dropped to 0 before Dispose().
+                    Assert.Equal(0, spy.CurrentObservedExternalRents());
+                }
+
+                stateManager.Dispose();
+                persistent.Dispose();
+                Assert.Equal(0L, streamMem.GetAllocatedMemory());
+            }
+            finally
+            {
+                stateManager.Dispose();
+                persistent.Dispose();
+                streamMem.Dispose();
+                try { Directory.Delete(localDir, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task RouteBatchWithVisitPlanRootAsync_ProducesExactMappingsAndDeduplicatedContinuationPlan()
+        {
+            await InsertRange(0, 600);
+            Assert.True(_tree.m_stateClient.Metadata!.Depth >= 2);
+
+            const long divisor = 30;
+            var groupComparer = new GroupComparer(divisor);
+            var keys = new long[] { 0, 30, 90, 270, 540, 9_999 };
+            var sorted = Enumerable.Range(0, keys.Length).ToArray();
+            var baseline = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+            var planned = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+            var visitPlan = new List<long>();
+            var mappingPlanIndices = new List<int>();
+
+            await _tree.RouteBatchRootAsync(keys, keys.Length, sorted, groupComparer, baseline, new int[keys.Length], new int[keys.Length], new int[keys.Length]);
+            await _tree.RouteBatchWithVisitPlanRootAsync(keys, keys.Length, sorted, groupComparer, planned, new int[keys.Length], new int[keys.Length], new int[keys.Length], visitPlan, mappingPlanIndices);
+
+            Assert.Equal(baseline.Count, planned.Count);
+            Assert.Equal(baseline.Count, mappingPlanIndices.Count);
+            for (int i = 0; i < baseline.Count; i++)
+            {
+                Assert.Equal(baseline[i].LeafId, planned[i].LeafId);
+                Assert.Equal(baseline[i].Offset, planned[i].Offset);
+                Assert.Equal(baseline[i].Length, planned[i].Length);
+                Assert.Equal(baseline[i].ParentId, planned[i].ParentId);
+                Assert.Equal(baseline[i].LeafId, visitPlan[mappingPlanIndices[i]]);
+            }
+
+            // Plan must be deduplicated, include continuation siblings, and exclude unqueried gap leaves.
+            Assert.Equal(visitPlan.Count, visitPlan.Distinct().Count());
+            Assert.True(visitPlan.Count > baseline.Count);
+            var allLeafIds = new List<long>();
+            var cur = await _tree.LeftLeaf();
+            while (cur != null)
+            {
+                allLeafIds.Add(cur.Id);
+                long nextId = cur.next;
+                cur.Return();
+                cur = nextId == 0 ? null : (LeafNode<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>?)await _tree.m_stateClient.GetValue(nextId);
+            }
+            Assert.True(visitPlan.Count < allLeafIds.Count);
+        }
+
+        [Fact]
+        public async Task UnspilledBulkSearch_WithUncachedProbes_DoesNotInvokeBatchPrefetchOrAllocate()
+        {
+            await InsertRange(0, 600);
+            var spy = new SpyStateClient(_tree.m_stateClient) { ForceCacheMisses = true };
+            Assert.False(spy.HasSpilledPages);
+
+            var spiedTree = new BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>(spy, _tree.m_options);
+            var keys = Enumerable.Range(0, 20).Select(g => g * 30L).ToArray();
+            using (var searcher = spiedTree.CreateBulkSearcher(new GroupComparer(30)))
+            {
+                await searcher.Start(keys, keys.Length);
+                int matches = 0;
+                while (await searcher.MoveNextLeaf())
+                {
+                    foreach (var r in searcher.CurrentResults)
+                    {
+                        if (r.Found) matches += r.UpperBound - r.LowerBound + 1;
+                    }
+                }
+                Assert.Equal(600, matches);
+            }
+
+            var pointKeys = Enumerable.Range(0, 60).Select(i => i * 10L).ToArray();
+            using (var firstSearcher = spiedTree.CreateFirstMatchBulkSearcher(new PrimitiveListComparer<long>()))
+            {
+                await firstSearcher.Start(pointKeys, pointKeys.Length);
+                int found = 0;
+                while (await firstSearcher.MoveNextLeaf())
+                {
+                    foreach (var r in firstSearcher.CurrentResults)
+                    {
+                        if (r.Found) found++;
+                    }
+                }
+                Assert.Equal(60, found);
+            }
+
+            using (var backSearcher = spiedTree.CreateBulkSearcher(new BackwardPrimitiveComparer()))
+            {
+                await backSearcher.Start(pointKeys, pointKeys.Length);
+                int found = 0;
+                while (await backSearcher.MoveNextLeaf())
+                {
+                    foreach (var r in backSearcher.CurrentResults)
+                    {
+                        if (r.Found) found++;
+                    }
+                }
+                Assert.Equal(60, found);
+            }
+            Assert.Equal(0, spy.BatchFetchCalls);
+
+            // Verify unspilled passes never allocate prefetch/spilled buffers, and allocate zero bytes in Release.
+            using var warmSearcher = _tree.CreateBulkSearcher(new GroupComparer(30));
+            var sorted = Enumerable.Range(0, keys.Length).ToArray();
+            await warmSearcher.Start(keys, keys.Length, sorted);
+            while (await warmSearcher.MoveNextLeaf()) { }
+
+            var searcherType = warmSearcher.GetType();
+            const System.Reflection.BindingFlags privateInst = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            Assert.Null(searcherType.GetField("_leafVisitPlan", privateInst)!.GetValue(warmSearcher));
+            Assert.Null(searcherType.GetField("_mappingPlanIndices", privateInst)!.GetValue(warmSearcher));
+            Assert.Null(searcherType.GetField("_waveIds", privateInst)!.GetValue(warmSearcher));
+            Assert.Null(searcherType.GetField("_prefetchKeys", privateInst)!.GetValue(warmSearcher));
+            Assert.Null(searcherType.GetField("_spilledCarryOverRead", privateInst)!.GetValue(warmSearcher));
+            Assert.Null(searcherType.GetField("_spilledCarryOverWrite", privateInst)!.GetValue(warmSearcher));
+
+#if !DEBUG
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            await warmSearcher.Start(keys, keys.Length, sorted);
+            while (await warmSearcher.MoveNextLeaf()) { }
+            long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+            Assert.Equal(0L, allocAfter - allocBefore);
+#endif
+        }
+
+        [Fact]
+        public async Task SpilledContinuationPrefetch_AfterLongCachedPrefix_StillBatchesContinuationMisses()
+        {
+            await InsertRange(0, 6000);
+            var spy = new SpyStateClient(_tree.m_stateClient) { ForceSpilled = true };
+            var spiedTree = new BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>(spy, _tree.m_options);
+
+            const long divisor = 30;
+            var groupComparer = new GroupComparer(divisor);
+            var keys = Enumerable.Range(0, 200).Select(g => g * divisor).ToArray();
+            var sorted = Enumerable.Range(0, keys.Length).ToArray();
+            var mappings = new List<BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>.LeafBatchMapping>();
+            var plan = new List<long>();
+            await spiedTree.RouteBatchWithVisitPlanRootAsync(keys, keys.Length, sorted, groupComparer, mappings, new int[keys.Length], new int[keys.Length], new int[keys.Length], plan);
+            var mappingIds = mappings.Select(m => m.LeafId).ToHashSet();
+            Assert.True(plan.Count > 400, $"Plan too short for the scenario: {plan.Count}");
+
+            // First 300 plan entries and all mapped leaves stay cached; later continuation leaves miss.
+            var coldContinuations = plan.Skip(300).Where(id => !mappingIds.Contains(id)).ToHashSet();
+            Assert.True(coldContinuations.Count >= 2);
+            spy.ForcedMissIds = coldContinuations;
+            spy.ResetStats();
+
+            using (var searcher = spiedTree.CreateBulkSearcher(groupComparer))
+            {
+                await searcher.Start(keys, keys.Length);
+                int matches = 0;
+                while (await searcher.MoveNextLeaf())
+                {
+                    foreach (var r in searcher.CurrentResults)
+                    {
+                        if (r.Found) matches += r.UpperBound - r.LowerBound + 1;
+                    }
+                }
+                Assert.Equal(6000, matches);
+            }
+
+            Assert.True(spy.BatchFetchCalls > 0, "Continuation misses after a long cached plan prefix were each read alone");
+            Assert.Contains(spy.BatchFetchedKeys, id => coldContinuations.Contains(id));
+        }
+
+        [Fact]
+        public async Task SpilledPlanBuffers_AreReusedAcrossStarts_ForLargeBatches()
+        {
+            await InsertRange(0, 6000);
+            var spy = new SpyStateClient(_tree.m_stateClient) { ForceSpilled = true };
+            var spiedTree = new BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>(spy, _tree.m_options);
+            var groupComparer = new GroupComparer(30);
+            var keys = Enumerable.Range(0, 3000).Select(i => (long)i * 2).ToArray();
+
+            using var searcher = spiedTree.CreateBulkSearcher(groupComparer);
+            var planField = searcher.GetType().GetField("_leafVisitPlan", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+            await searcher.Start(keys, keys.Length);
+            var firstPlan = planField.GetValue(searcher);
+            while (await searcher.MoveNextLeaf()) { }
+
+            // Same batch again: the plan list sized for it should be reused, not reallocated.
+            await searcher.Start(keys, keys.Length);
+            var secondPlan = planField.GetValue(searcher);
+            while (await searcher.MoveNextLeaf()) { }
+
+            Assert.NotNull(firstPlan);
+            Assert.Same(firstPlan, secondPlan);
         }
     }
 }
