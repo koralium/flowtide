@@ -46,12 +46,9 @@ namespace FlowtideDotNet.Storage.Tests
             while (await searcher.MoveNextLeaf())
             {
                 visited++;
-                foreach (var result in searcher.CurrentResults)
+                foreach (var result in searcher.CurrentResults.Where(x => x.Found))
                 {
-                    if (result.Found)
-                    {
-                        matches += result.UpperBound - result.LowerBound + 1;
-                    }
+                    matches += result.UpperBound - result.LowerBound + 1;
                 }
             }
             Assert.Equal(4, visited);

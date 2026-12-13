@@ -789,12 +789,9 @@ namespace FlowtideDotNet.Storage.Tests
             public int CurrentObservedExternalRents()
             {
                 int total = 0;
-                foreach (var node in _observedNodes.Values)
+                foreach (var bn in _observedNodes.Values.OfType<BaseNode<long, PrimitiveListKeyContainer<long>>>().Where(n => n.RentCount > 1))
                 {
-                    if (node is BaseNode<long, PrimitiveListKeyContainer<long>> bn && bn.RentCount > 1)
-                    {
-                        total += bn.RentCount - 1;
-                    }
+                    total += bn.RentCount - 1;
                 }
                 return total;
             }
@@ -977,19 +974,16 @@ namespace FlowtideDotNet.Storage.Tests
                     while (await searcher.MoveNextLeaf())
                     {
                         visitedLeafIds.Add(searcher.CurrentLeaf.Id);
-                        foreach (var r in searcher.CurrentResults)
+                        foreach (var r in searcher.CurrentResults.Where(r => r.Found))
                         {
-                            if (r.Found)
+                            if (!foundByKey.TryGetValue(r.KeyIndex, out var list))
                             {
-                                if (!foundByKey.TryGetValue(r.KeyIndex, out var list))
-                                {
-                                    list = new List<long>();
-                                    foundByKey[r.KeyIndex] = list;
-                                }
-                                for (int idx = r.LowerBound; idx <= r.UpperBound; idx++)
-                                {
-                                    list.Add(searcher.CurrentLeaf.keys.Get(idx));
-                                }
+                                list = new List<long>();
+                                foundByKey[r.KeyIndex] = list;
+                            }
+                            for (int idx = r.LowerBound; idx <= r.UpperBound; idx++)
+                            {
+                                list.Add(searcher.CurrentLeaf.keys.Get(idx));
                             }
                         }
                     }
@@ -1073,12 +1067,9 @@ namespace FlowtideDotNet.Storage.Tests
                     var found = new Dictionary<int, long>();
                     while (await firstSearcher.MoveNextLeaf())
                     {
-                        foreach (var r in firstSearcher.CurrentResults)
+                        foreach (var r in firstSearcher.CurrentResults.Where(r => r.Found))
                         {
-                            if (r.Found)
-                            {
-                                found.Add(r.KeyIndex, firstSearcher.CurrentLeaf.values.Get(r.LowerBound));
-                            }
+                            found.Add(r.KeyIndex, firstSearcher.CurrentLeaf.values.Get(r.LowerBound));
                         }
                     }
                     Assert.Equal(0, spy.CurrentObservedExternalRents());
@@ -1139,12 +1130,9 @@ namespace FlowtideDotNet.Storage.Tests
                     var found = new Dictionary<int, long>();
                     while (await backSearcher.MoveNextLeaf())
                     {
-                        foreach (var r in backSearcher.CurrentResults)
+                        foreach (var r in backSearcher.CurrentResults.Where(r => r.Found))
                         {
-                            if (r.Found)
-                            {
-                                found.Add(r.KeyIndex, backSearcher.CurrentLeaf.values.Get(r.LowerBound));
-                            }
+                            found.Add(r.KeyIndex, backSearcher.CurrentLeaf.values.Get(r.LowerBound));
                         }
                     }
                     Assert.Equal(0, spy.CurrentObservedExternalRents());
@@ -1258,6 +1246,7 @@ namespace FlowtideDotNet.Storage.Tests
                     {
                         while (await searcher.MoveNextLeaf())
                         {
+                            // Intentionally advance until the injected partial batch-fetch IOException is thrown.
                         }
                     });
                     // Verify all tracked rents (partial results, cached wave leaves, held leaves) dropped to 0 before Dispose().
@@ -1336,9 +1325,9 @@ namespace FlowtideDotNet.Storage.Tests
                 int matches = 0;
                 while (await searcher.MoveNextLeaf())
                 {
-                    foreach (var r in searcher.CurrentResults)
+                    foreach (var r in searcher.CurrentResults.Where(r => r.Found))
                     {
-                        if (r.Found) matches += r.UpperBound - r.LowerBound + 1;
+                        matches += r.UpperBound - r.LowerBound + 1;
                     }
                 }
                 Assert.Equal(600, matches);
@@ -1351,9 +1340,9 @@ namespace FlowtideDotNet.Storage.Tests
                 int found = 0;
                 while (await firstSearcher.MoveNextLeaf())
                 {
-                    foreach (var r in firstSearcher.CurrentResults)
+                    foreach (var r in firstSearcher.CurrentResults.Where(r => r.Found))
                     {
-                        if (r.Found) found++;
+                        found++;
                     }
                 }
                 Assert.Equal(60, found);
@@ -1365,9 +1354,9 @@ namespace FlowtideDotNet.Storage.Tests
                 int found = 0;
                 while (await backSearcher.MoveNextLeaf())
                 {
-                    foreach (var r in backSearcher.CurrentResults)
+                    foreach (var r in backSearcher.CurrentResults.Where(r => r.Found))
                     {
-                        if (r.Found) found++;
+                        found++;
                     }
                 }
                 Assert.Equal(60, found);
@@ -1378,7 +1367,10 @@ namespace FlowtideDotNet.Storage.Tests
             using var warmSearcher = _tree.CreateBulkSearcher(new GroupComparer(30));
             var sorted = Enumerable.Range(0, keys.Length).ToArray();
             await warmSearcher.Start(keys, keys.Length, sorted);
-            while (await warmSearcher.MoveNextLeaf()) { }
+            while (await warmSearcher.MoveNextLeaf())
+            {
+                // Intentionally drain all leaves to warm searcher buffers before measuring allocations.
+            }
 
             var searcherType = warmSearcher.GetType();
             const System.Reflection.BindingFlags privateInst = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
@@ -1392,7 +1384,10 @@ namespace FlowtideDotNet.Storage.Tests
 #if !DEBUG
             long allocBefore = GC.GetAllocatedBytesForCurrentThread();
             await warmSearcher.Start(keys, keys.Length, sorted);
-            while (await warmSearcher.MoveNextLeaf()) { }
+            while (await warmSearcher.MoveNextLeaf())
+            {
+                // Intentionally drain all leaves to verify zero per-pass managed allocation in Release.
+            }
             long allocAfter = GC.GetAllocatedBytesForCurrentThread();
             Assert.Equal(0L, allocAfter - allocBefore);
 #endif
@@ -1427,9 +1422,9 @@ namespace FlowtideDotNet.Storage.Tests
                 int matches = 0;
                 while (await searcher.MoveNextLeaf())
                 {
-                    foreach (var r in searcher.CurrentResults)
+                    foreach (var r in searcher.CurrentResults.Where(r => r.Found))
                     {
-                        if (r.Found) matches += r.UpperBound - r.LowerBound + 1;
+                        matches += r.UpperBound - r.LowerBound + 1;
                     }
                 }
                 Assert.Equal(6000, matches);
