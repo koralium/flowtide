@@ -796,6 +796,26 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             return true;
         }
 
+        public bool IsRoutingNodeCached(long pageId)
+        {
+            if (pageId < 0)
+            {
+                var metadata = m_stateClient.Metadata;
+                Interlocked.MemoryBarrier();
+                if (metadata == null || metadata.Depth == 0)
+                {
+                    return true;
+                }
+                pageId = metadata.Root;
+            }
+            if (m_stateClient.TryGetCachedValue(pageId, out var rawNode))
+            {
+                rawNode?.Return();
+                return true;
+            }
+            return false;
+        }
+
         public async ValueTask WarmRoutingNodeAsync(long pageId)
         {
             var metadata = m_stateClient.Metadata;

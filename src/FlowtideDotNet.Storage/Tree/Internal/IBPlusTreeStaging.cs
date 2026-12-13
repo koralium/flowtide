@@ -47,9 +47,26 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         }
 
         /// <summary>
+        /// Zero-I/O check for whether an internal routing node is currently resident in cache (defaults to true for test doubles).
+        /// </summary>
+        bool IsRoutingNodeCached(long pageId) => true;
+
+        /// <summary>
         /// Warms a cold internal routing node into the cache outside any tree lock.
         /// </summary>
         ValueTask WarmRoutingNodeAsync(long pageId) => ValueTask.CompletedTask;
+
+        /// <summary>
+        /// Warms a batch of cold internal routing nodes into the cache outside any tree lock.
+        /// </summary>
+        async ValueTask WarmRoutingNodesAsync(ReadOnlyMemory<long> pageIds, CancellationToken cancellationToken = default)
+        {
+            for (int i = 0; i < pageIds.Length; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await WarmRoutingNodeAsync(pageIds.Span[i]).ConfigureAwait(false);
+            }
+        }
     }
 
     /// <summary>
