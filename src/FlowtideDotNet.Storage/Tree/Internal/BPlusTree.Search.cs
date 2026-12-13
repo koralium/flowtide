@@ -259,6 +259,199 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             }
         }
 
+        internal async ValueTask RouteBatchWithVisitPlanRootAsync(
+            K[] keys,
+            int batchLength,
+            int[] sortedIndices,
+            IBplusTreeComparer<K, TKeyContainer> searchComparer,
+            List<LeafBatchMapping> mappings,
+            int[] lowerBoundsBuffer,
+            int[] upperBoundsBuffer,
+            int[] lookupBuffer,
+            List<long> leafVisitPlan,
+            List<int>? mappingPlanIndices = null)
+        {
+            Debug.Assert(m_stateClient.Metadata != null);
+
+            int depth = m_stateClient.Metadata.Depth;
+
+            int safeArenaSize = depth == 0 ? 0 : depth * batchLength;
+            var workspace = depth > 0 ? ArrayPool<(long, int, int)>.Shared.Rent(safeArenaSize) : null;
+
+            try
+            {
+                if (depth == 0)
+                {
+                    mappings.Add(new LeafBatchMapping(m_stateClient.Metadata.Root, 0, batchLength, -1));
+                }
+                else
+                {
+                    var rootTask = m_stateClient.GetValue(m_stateClient.Metadata.Root);
+                    var rawRoot = rootTask.IsCompletedSuccessfully ? rootTask.Result : await rootTask;
+                    if (rawRoot is not InternalNode<K, V, TKeyContainer> root)
+                    {
+                        rawRoot?.Return();
+                        throw new InvalidOperationException("Expected an internal root node when routing a multi-level tree.");
+                    }
+
+                    await RouteBatchWithVisitPlanInternalAsync(
+                        keys, sortedIndices, 0, batchLength,
+                        root, depth, searchComparer, mappings, workspace!, 0,
+                        lowerBoundsBuffer, upperBoundsBuffer, lookupBuffer, leafVisitPlan, mappingPlanIndices);
+                }
+            }
+            finally
+            {
+                if (workspace != null)
+                {
+                    ArrayPool<(long, int, int)>.Shared.Return(workspace);
+                }
+            }
+        }
+
+        private async ValueTask RouteBatchWithVisitPlanInternalAsync(
+            K[] keys,
+            int[] sortedIndices,
+            int offset,
+            int length,
+            InternalNode<K, V, TKeyContainer> node,
+            int currentDepth,
+            IBplusTreeComparer<K, TKeyContainer> searchComparer,
+            List<LeafBatchMapping> mappings,
+            (long pointer, int offset, int length)[] workspace,
+            int workspaceStartIndex,
+            int[] lowerBoundsBuffer,
+            int[] upperBoundsBuffer,
+            int[] lookupBuffer,
+            List<long> leafVisitPlan,
+            List<int>? mappingPlanIndices)
+        {
+            int sliceCount = 0;
+            int currentOffset = offset;
+            int end = offset + length;
+            int lastAddedChildIdx = -1;
+            long nodeId = node.Id;
+
+            try
+            {
+                FindBoundries(keys, sortedIndices, offset, length, node, searchComparer, lowerBoundsBuffer, upperBoundsBuffer, lookupBuffer);
+                while (currentOffset < end)
+                {
+                    int targetChildIndex = lowerBoundsBuffer[currentOffset];
+                    if (targetChildIndex < 0) targetChildIndex = ~targetChildIndex;
+
+                    int itemsForThisChild;
+
+                    if (targetChildIndex == node.keys.Count)
+                    {
+                        itemsForThisChild = end - currentOffset;
+                    }
+                    else
+                    {
+                        itemsForThisChild = 1;
+                        while (currentOffset + itemsForThisChild < end)
+                        {
+                            int nextChildIndex = lowerBoundsBuffer[currentOffset + itemsForThisChild];
+                            if (nextChildIndex < 0) nextChildIndex = ~nextChildIndex;
+
+                            if (nextChildIndex == targetChildIndex) itemsForThisChild++;
+                            else break;
+                        }
+                    }
+
+                    if (currentDepth == 1)
+                    {
+                        // Record each leaf in [targetChildIndex .. max(upperBounds + 1)] for continuation prefetch.
+                        int maxLastChild = targetChildIndex;
+                        int maxChildIdx = node.children.Count - 1;
+                        for (int k = 0; k < itemsForThisChild; k++)
+                        {
+                            int lowK = lowerBoundsBuffer[currentOffset + k];
+                            if (lowK >= 0)
+                            {
+                                int upK = upperBoundsBuffer[currentOffset + k];
+                                if (upK >= lowK)
+                                {
+                                    int last = upK + 1;
+                                    if (last > maxChildIdx) last = maxChildIdx;
+                                    if (last > maxLastChild) maxLastChild = last;
+                                }
+                            }
+                        }
+
+                        int mappingPlanIdx;
+                        if (targetChildIndex > lastAddedChildIdx)
+                        {
+                            long firstChildId = node.children[targetChildIndex];
+                            mappingPlanIdx = (leafVisitPlan.Count > 0 && leafVisitPlan[leafVisitPlan.Count - 1] == firstChildId)
+                                ? leafVisitPlan.Count - 1
+                                : leafVisitPlan.Count;
+                        }
+                        else
+                        {
+                            mappingPlanIdx = leafVisitPlan.Count - (lastAddedChildIdx - targetChildIndex) - 1;
+                        }
+
+                        int startChild = targetChildIndex > lastAddedChildIdx ? targetChildIndex : lastAddedChildIdx + 1;
+                        for (int c = startChild; c <= maxLastChild; c++)
+                        {
+                            long childId = node.children[c];
+                            if (leafVisitPlan.Count == 0 || leafVisitPlan[leafVisitPlan.Count - 1] != childId)
+                            {
+                                leafVisitPlan.Add(childId);
+                            }
+                        }
+                        if (maxLastChild > lastAddedChildIdx)
+                        {
+                            lastAddedChildIdx = maxLastChild;
+                        }
+
+                        Debug.Assert(mappingPlanIdx >= 0 && mappingPlanIdx < leafVisitPlan.Count && leafVisitPlan[mappingPlanIdx] == node.children[targetChildIndex]);
+                        mappingPlanIndices?.Add(mappingPlanIdx);
+                    }
+
+                    workspace[workspaceStartIndex + sliceCount] =
+                        (node.children[targetChildIndex], currentOffset, itemsForThisChild);
+
+                    sliceCount++;
+                    currentOffset += itemsForThisChild;
+                }
+            }
+            finally
+            {
+                node.Return();
+            }
+
+            for (int i = 0; i < sliceCount; i++)
+            {
+                var slice = workspace[workspaceStartIndex + i];
+
+                if (currentDepth == 1)
+                {
+                    mappings.Add(new LeafBatchMapping(slice.pointer, slice.offset, slice.length, nodeId));
+                }
+                else
+                {
+                    var childNodeTask = m_stateClient.GetValue(slice.pointer);
+                    var rawChildNode = childNodeTask.IsCompletedSuccessfully
+                        ? childNodeTask.Result
+                        : await childNodeTask;
+
+                    if (rawChildNode is not InternalNode<K, V, TKeyContainer> internalChild)
+                    {
+                        rawChildNode?.Return();
+                        throw new InvalidOperationException("Expected an internal child node while routing above leaf level.");
+                    }
+
+                    await RouteBatchWithVisitPlanInternalAsync(
+                        keys, sortedIndices, slice.offset, slice.length,
+                        internalChild, currentDepth - 1, searchComparer,
+                        mappings, workspace, workspaceStartIndex + sliceCount,
+                        lowerBoundsBuffer, upperBoundsBuffer, lookupBuffer, leafVisitPlan, mappingPlanIndices);
+                }
+            }
+        }
+
         internal async ValueTask RouteSortedBatchRootAsync(
             K[] keys,
             int batchLength,
