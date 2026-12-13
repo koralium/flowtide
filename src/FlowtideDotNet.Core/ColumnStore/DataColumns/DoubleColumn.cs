@@ -55,6 +55,16 @@ namespace FlowtideDotNet.Core.ColumnStore
             _data = new NativeList<double>(memory, count);
         }
 
+        internal void Reset(FlowtideMemory memory, int count)
+        {
+            _data = new NativeList<double>(memory, count);
+        }
+
+        internal void ResetEmpty()
+        {
+            _data = default;
+        }
+
 #pragma warning disable RS0042 // The list moves into the column and is not used again.
         internal DoubleColumn(NativeList<double> data)
         {

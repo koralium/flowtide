@@ -114,20 +114,30 @@ namespace FlowtideDotNet.Storage.Memory
         {
             Debug.Assert(BitOperations.IsPow2(alignment), "Alignment must be a power of 2");
 
+            if (newSize < 0 || newSize > (int.MaxValue & ~(alignment - 1)))
+            {
+                throw new ArgumentOutOfRangeException(nameof(newSize));
+            }
+
             var alignedsize = (newSize + alignment - 1) & ~(alignment - 1);
-            alignedsize = (int)MiMalloc.mi_good_size((nuint)alignedsize);
-            if (alignedsize == oldSize)
+            nuint goodSize = MiMalloc.mi_good_size((nuint)alignedsize);
+            if (goodSize > (nuint)int.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(nameof(newSize));
+            }
+            int goodSizeInt = (int)goodSize;
+            if (goodSizeInt == oldSize)
             {
                 return new FlowtideAllocatedMemory() { ptr = ptr, length = oldSize };
             }
 
-            void* newPtr = MiMalloc.mi_realloc_aligned(ptr, (nuint)alignedsize, (nuint)alignment);
+            void* newPtr = MiMalloc.mi_realloc_aligned(ptr, goodSize, (nuint)alignment);
 
             if (newPtr == GlobalMemoryManager.NullPtr)
             {
                 throw new InvalidOperationException("Could not reallocate memory");
             }
-            return new FlowtideAllocatedMemory() { ptr = newPtr, length = alignedsize };
+            return new FlowtideAllocatedMemory() { ptr = newPtr, length = goodSizeInt };
         }
 
         private static FlowtideAllocatedMemory AllocateNativeMemory(int size, int alignment)
@@ -142,16 +152,25 @@ namespace FlowtideDotNet.Storage.Memory
 
         private static FlowtideAllocatedMemory AllocateMimalloc(int size, int alignment)
         {
-            var alignedsize = (size + alignment - 1) & ~(alignment - 1);
-            var goodSize = (int)MiMalloc.mi_good_size((nuint)alignedsize);
+            if (size < 0 || size > (int.MaxValue & ~(alignment - 1)))
+            {
+                throw new ArgumentOutOfRangeException(nameof(size));
+            }
 
-            void* ptr = MiMalloc.mi_aligned_alloc((nuint)alignment, (nuint)goodSize);
+            var alignedsize = (size + alignment - 1) & ~(alignment - 1);
+            nuint goodSize = MiMalloc.mi_good_size((nuint)alignedsize);
+            if (goodSize > (nuint)int.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(nameof(size));
+            }
+
+            void* ptr = MiMalloc.mi_aligned_alloc((nuint)alignment, goodSize);
 
             if (ptr == GlobalMemoryManager.NullPtr)
             {
                 throw new InvalidOperationException("Could not allocate memory");
             }
-            return new FlowtideAllocatedMemory { ptr = ptr, length = goodSize };
+            return new FlowtideAllocatedMemory { ptr = ptr, length = (int)goodSize };
         }
 
         public static void Collect()

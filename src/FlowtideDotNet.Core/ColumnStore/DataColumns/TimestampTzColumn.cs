@@ -59,6 +59,16 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             _values = new NativeList<TimestampTzValue>(memory, length);
         }
 
+        internal void Reset(FlowtideMemory memory, int length)
+        {
+            _values = new NativeList<TimestampTzValue>(memory, length);
+        }
+
+        internal void ResetEmpty()
+        {
+            _values = default;
+        }
+
 #pragma warning disable RS0042 // The list moves into the column and is not used again.
         internal TimestampTzColumn(NativeList<TimestampTzValue> values)
         {

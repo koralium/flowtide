@@ -51,6 +51,8 @@ namespace FlowtideDotNet.Storage.Memory
                 return new Measurement<long>(_freeCount);
             });
         }
+        public bool SupportsSlab => true;
+
         public IMemoryOwner<byte> Allocate(int size, int alignment)
         {
             var allocated = FlowtideMemoryAllocation.AllocateAligned(size, alignment);

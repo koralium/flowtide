@@ -63,15 +63,35 @@ namespace FlowtideDotNet.Core.ColumnStore
         /// The type of data the column is storing, starts with null
         /// </summary>
         private ArrowTypeId _type = ArrowTypeId.Null;
-        private bool disposedValue;
+        private int _disposed;
         private int _rentCounter;
+        private int _everRented;
         private bool _handoffSealed;
+        private bool _containerPooled;
+
+        internal bool IsContainerPooled => _containerPooled;
 
         public int ByteSize => GetByteSize();
 
         public Column()
         {
 
+        }
+
+        internal static Column CreatePooled()
+        {
+            var col = new Column();
+            col._containerPooled = true;
+            col._disposed = 1;
+            GC.SuppressFinalize(col);
+            return col;
+        }
+
+        internal IDataColumn? DetachPooledDataColumn()
+        {
+            var dataColumn = _dataColumn;
+            _dataColumn = null;
+            return dataColumn;
         }
 
         internal void Assign(IMemoryAllocator memoryAllocator)
@@ -81,7 +101,8 @@ namespace FlowtideDotNet.Core.ColumnStore
             _nullCounter = 0;
             _type = ArrowTypeId.Null;
             _rentCounter = 0;
-            disposedValue = false;
+            _everRented = 0;
+            Volatile.Write(ref _disposed, 0);
             _handoffSealed = false;
         }
 
@@ -96,7 +117,8 @@ namespace FlowtideDotNet.Core.ColumnStore
             _type = type;
             _memoryAllocator = memoryAllocator;
             _rentCounter = 0;
-            disposedValue = false;
+            _everRented = 0;
+            Volatile.Write(ref _disposed, 0);
             _handoffSealed = false;
         }
 
@@ -948,7 +970,7 @@ namespace FlowtideDotNet.Core.ColumnStore
 
         protected virtual void Dispose(bool disposing)
         {
-            if (!disposedValue)
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
             {
                 // The data column and the structs have no finalizers so we free them here.
                 if (_memoryAllocator != null)
@@ -959,16 +981,51 @@ namespace FlowtideDotNet.Core.ColumnStore
                         _dataColumn.Dispose(_memoryAllocator);
                     }
                 }
-                if (disposing)
+                if (disposing && !_containerPooled)
                 {
                     ColumnFactory.Return(this);
                 }
-                disposedValue = true;
             }
+        }
+
+        internal bool DisposeForPool()
+        {
+            if (Volatile.Read(ref _everRented) != 0)
+            {
+                _containerPooled = false;
+                return false;
+            }
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                _containerPooled = false;
+                return false;
+            }
+            if (_memoryAllocator != null)
+            {
+                _validityList.Dispose(_memoryAllocator);
+                if (_dataColumn != null)
+                {
+                    _dataColumn.Dispose(_memoryAllocator);
+                }
+            }
+            if (_dataColumn is not (IntegerColumn or StringColumn or DoubleColumn or DecimalColumn or TimestampTzColumn or BinaryColumn or BoolColumn or RowRefColumn))
+            {
+                _dataColumn = null;
+            }
+            _memoryAllocator = null;
+            _nullCounter = 0;
+            _type = ArrowTypeId.Null;
+            _rentCounter = 0;
+            _handoffSealed = false;
+            return true;
         }
 
         public void Rent(int count)
         {
+            if (count > 0 && _containerPooled && Interlocked.Exchange(ref _everRented, 1) == 0)
+            {
+                GC.ReRegisterForFinalize(this);
+            }
             Interlocked.Add(ref _rentCounter, count);
         }
 

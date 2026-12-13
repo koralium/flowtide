@@ -86,6 +86,33 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             }
         }
 
+        internal void Reset(IMemoryAllocator memoryAllocator, FlowtideMemory memory, int length, int bitWidth)
+        {
+            switch (bitWidth)
+            {
+                case 8:
+                    _list = new IntegerList(memory, length, 1);
+                    break;
+                case 16:
+                    _list = new IntegerList(memory, length, 2);
+                    break;
+                case 32:
+                    _list = new IntegerList(memory, length, 4);
+                    break;
+                case 64:
+                    _list = new IntegerList(memory, length, 8);
+                    break;
+                default:
+                    memoryAllocator.Free(ref memory);
+                    throw new NotImplementedException();
+            }
+        }
+
+        internal void ResetEmpty()
+        {
+            _list = default;
+        }
+
         public int Count => _list.Count;
 
         public ArrowTypeId Type => ArrowTypeId.Int64;

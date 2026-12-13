@@ -74,6 +74,16 @@ namespace FlowtideDotNet.Core.ColumnStore
             _binaryList = new BinaryList(offsetMemory, offsetLength, dataMemory);
         }
 
+        internal void Reset(FlowtideMemory offsetMemory, int offsetLength, FlowtideMemory dataMemory)
+        {
+            _binaryList = new BinaryList(offsetMemory, offsetLength, dataMemory);
+        }
+
+        internal void ResetEmpty(IMemoryAllocator memoryAllocator)
+        {
+            _binaryList = new BinaryList(memoryAllocator);
+        }
+
         private StringColumn(BinaryList binaryList)
         {
             // The argument is a fresh copy that is never used again.

@@ -40,6 +40,44 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
         private bool isCompressed;
         private bool _schemaRead;
         private int _buffersLength;
+        private FlowtideMemorySlab _slab;
+        private ReadOnlySpan<byte> _slabSourceSpan;
+        private int _slabWriteOffset;
+        private bool _hasSlab;
+        private bool _padSlabSlots;
+
+        private static int SlabSlotCapacity(int bufferLength, int totalBodyLength, bool padForMutation)
+        {
+            if (!padForMutation)
+            {
+                return (int)(((long)bufferLength + 63L) & ~63L);
+            }
+            return PaddedSlotCapacity(bufferLength, totalBodyLength);
+        }
+
+        private static int PaddedSlotCapacity(int bufferLength, int totalBodyLength)
+        {
+            // Scale headroom inversely with leaf fullness to absorb in-place inserts without wasting RSS on near-full pages.
+            int extra;
+            if (totalBodyLength <= 20_480)
+            {
+                extra = bufferLength >> 1;
+            }
+            else if (totalBodyLength <= 26_624)
+            {
+                extra = bufferLength >> 2;
+            }
+            else
+            {
+                extra = bufferLength >> 3;
+            }
+            if (extra < 64)
+            {
+                extra = 64;
+            }
+            long target = (long)bufferLength + extra;
+            return (int)((target + 63L) & ~63L);
+        }
 
         private static void ValidateFieldCount(int fieldsLength, int nodesLength)
         {
@@ -266,6 +304,21 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
 
         public EventBatchDeserializeResult DeserializeBatch(ref SequenceReader<byte> data, System.Collections.Generic.IReadOnlyList<int>? includeColumns = null)
         {
+            return DeserializeBatchCore(ref data, includeColumns, reusableColumns: null, padForMutation: false);
+        }
+
+        internal EventBatchDeserializeResult DeserializeBatch(ref SequenceReader<byte> data, bool padForMutation)
+        {
+            return DeserializeBatchCore(ref data, includeColumns: null, reusableColumns: null, padForMutation);
+        }
+
+        internal EventBatchDeserializeResult DeserializeBatchInto(ref SequenceReader<byte> data, Column[] reusableColumns)
+        {
+            return DeserializeBatchCore(ref data, includeColumns: null, reusableColumns, padForMutation: true);
+        }
+
+        private EventBatchDeserializeResult DeserializeBatchCore(ref SequenceReader<byte> data, System.Collections.Generic.IReadOnlyList<int>? includeColumns, Column[]? reusableColumns, bool padForMutation)
+        {
             var initialPosition = data.Consumed;
             if (!_schemaRead)
             {
@@ -310,10 +363,64 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             _buffersLength = recordBatchHeader.BuffersLength;
             // We size an array from this before reading anything.
             ValidateFieldCount(fieldsLength, recordBatchHeader.NodesLength);
-            IColumn[] columns = new IColumn[fieldsLength];
+            bool reusing = reusableColumns != null && fieldsLength == reusableColumns.Length;
+            IColumn[]? columns = reusing ? null : new IColumn[fieldsLength];
             int builtColumns = 0;
+            long bodyLength = recordBatchMessage.BodyLength;
             try
             {
+                if (!isCompressed &&
+                    includeColumns == null &&
+                    memoryAllocator.SupportsSlab &&
+                    bodyLength > 0 &&
+                    bodyLength <= IMemoryAllocator.MaxSlabBodyLength &&
+                    _buffersLength > 0 &&
+                    bufferStart >= 0 &&
+                    (long)_buffersLength * 16 <= _recordBatchHeaderBytes.Length - bufferStart &&
+                    data.UnreadSpan.Length >= bodyLength)
+                {
+                    long totalSlabBytes = 0;
+                    bool canUseSlab = true;
+                    long expectedMinOff = 0;
+                    for (int b = 0; b < _buffersLength; b++)
+                    {
+                        var bSpan = _recordBatchHeaderBytes.Slice(bufferStart + (b * 16));
+                        long bOff = BinaryPrimitives.ReadInt64LittleEndian(bSpan);
+                        long bLen = BinaryPrimitives.ReadInt64LittleEndian(bSpan.Slice(8));
+                        if (bLen < 0 || bOff < 0 || bOff > bodyLength - bLen)
+                        {
+                            canUseSlab = false;
+                            break;
+                        }
+                        if (bLen > 0)
+                        {
+                            if (bOff < expectedMinOff || bLen > IMemoryAllocator.MaxSlabBodyLength / 2)
+                            {
+                                canUseSlab = false;
+                                break;
+                            }
+                            expectedMinOff = bOff + bLen;
+                            totalSlabBytes += SlabSlotCapacity((int)bLen, (int)bodyLength, padForMutation);
+                            if (totalSlabBytes > IMemoryAllocator.MaxSlabBodyLength)
+                            {
+                                canUseSlab = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (canUseSlab && totalSlabBytes > 0)
+                    {
+                        int bodyLen = (int)bodyLength;
+                        _slab = memoryAllocator.AllocateSlab((int)totalSlabBytes);
+                        _slabSourceSpan = data.UnreadSpan.Slice(0, bodyLen);
+                        _slabWriteOffset = 0;
+                        _padSlabSlots = padForMutation;
+                        _hasSlab = true;
+                        data.Advance(bodyLen);
+                    }
+                }
+
                 for (int i = 0; i < fieldsLength; i++)
                 {
                     var field = new FieldStruct(_schemaBytes, schema.FieldPosition(i));
@@ -335,19 +442,23 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
                         if (!found)
                         {
                             SkipColumn(in field);
-                            columns[i] = new Column(batchLength, default, default(BitmapList), ArrowTypeId.Null, memoryAllocator);
+                            columns![i] = new Column(batchLength, default, default(BitmapList), ArrowTypeId.Null, memoryAllocator);
                             builtColumns = i + 1;
                             continue;
                         }
                     }
-                    columns[i] = DeserializeColumn(ref data, in field, in recordBatchHeader);
+                    var column = DeserializeColumn(ref data, in field, in recordBatchHeader, reusing ? reusableColumns![i] : null);
+                    if (!reusing)
+                    {
+                        columns![i] = column;
+                    }
                     builtColumns = i + 1;
                 }
 
-                if (readDataIndex < recordBatchMessage.BodyLength)
+                if (!_hasSlab && readDataIndex < bodyLength)
                 {
                     // Padding at the end of the record batch, advance past the padding
-                    var padding = recordBatchMessage.BodyLength - readDataIndex;
+                    var padding = bodyLength - readDataIndex;
                     if (data.Remaining >= padding)
                     {
                         data.Advance(padding);
@@ -359,7 +470,7 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
                         data.Advance(data.Remaining);
                     }
                 }
-                if (readDataIndex > recordBatchMessage.BodyLength)
+                if (readDataIndex > bodyLength)
                 {
                     throw new Exception("Read past the end of the record batch");
                 }
@@ -367,12 +478,36 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
                 {
                     throw new Exception("Not all field nodes were read");
                 }
+                if (_hasSlab)
+                {
+                    _hasSlab = false;
+                    memoryAllocator.ReleaseSlab(ref _slab);
+                    _slabSourceSpan = default;
+                    _slabWriteOffset = 0;
+                }
             }
             catch
             {
-                for (int i = 0; i < builtColumns; i++)
+                if (reusing)
                 {
-                    columns[i]?.Dispose();
+                    for (int i = 0; i < builtColumns; i++)
+                    {
+                        reusableColumns![i].DisposeForPool();
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < builtColumns; i++)
+                    {
+                        columns![i]?.Dispose();
+                    }
+                }
+                if (_hasSlab)
+                {
+                    _hasSlab = false;
+                    memoryAllocator.ReleaseSlab(ref _slab);
+                    _slabSourceSpan = default;
+                    _slabWriteOffset = 0;
                 }
                 throw;
             }
@@ -389,7 +524,7 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             }
 
             int totalLength = (int)headerBytes + (int)recordBatchMessage.BodyLength;
-            return new EventBatchDeserializeResult(new EventBatchData(columns), batchLength, totalLength);
+            return new EventBatchDeserializeResult(reusing ? null! : new EventBatchData(columns!), batchLength, totalLength);
         }
 
         public DataColumnsDeserializeResult DeserializeDataColumns(ref SequenceReader<byte> data, System.Collections.Generic.IReadOnlyList<int>? includeColumns = null)
@@ -531,7 +666,8 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
         private Column DeserializeColumn(
             ref SequenceReader<byte> data,
             ref readonly FieldStruct fieldStruct,
-            ref readonly RecordBatchStruct recordBatchStruct)
+            ref readonly RecordBatchStruct recordBatchStruct,
+            Column? targetColumn = null)
         {
             var fieldNode = ReadNextFieldNode(in recordBatchStruct);
 
@@ -540,16 +676,26 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             var nodeNullCount = (int)fieldNode.NullCount;
 
             BitmapList validityList = default;
+            var typeType = fieldStruct.TypeType;
 
-            if (fieldStruct.TypeType == ArrowType.Null)
+            if (typeType == ArrowType.Null)
             {
+                if (targetColumn != null)
+                {
+                    targetColumn.Assign(nodeNullCount, null, default(BitmapList), ArrowTypeId.Null, memoryAllocator);
+                    return targetColumn;
+                }
                 return new Column(nodeNullCount, default, default(BitmapList), ArrowTypeId.Null, memoryAllocator);
             }
 
-            if (fieldStruct.TypeType != ArrowType.Union)
+            if (typeType != ArrowType.Union)
             {
-                if (TryReadNextBuffer(ref data, out var validityMemory))
+                if (TryReadNextBuffer(ref data, out var validityMemory, out var validityByteCount))
                 {
+                    if (validityMemory.Length > validityByteCount)
+                    {
+                        validityMemory.Span.Slice(validityByteCount).Clear();
+                    }
                     validityList = new BitmapList(validityMemory, nodeLength);
                 }
             }
@@ -559,11 +705,19 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
                 nodeNullCount = 0;
             }
 
+            var reusableDataColumn = targetColumn?.DetachPooledDataColumn();
             DataColumnResult dataColumnResult = default;
             try
             {
-                dataColumnResult = DeserializeDataColumn(ref data, in fieldStruct, in recordBatchStruct, nodeLength);
+                dataColumnResult = DeserializeDataColumn(ref data, in fieldStruct, in recordBatchStruct, nodeLength, reusableDataColumn);
                 // The local moves into the column and is not used again.
+                if (targetColumn != null)
+                {
+#pragma warning disable RS0042
+                    targetColumn.Assign(nodeNullCount, dataColumnResult.dataColumn, validityList, dataColumnResult.arrowTypeId, memoryAllocator);
+#pragma warning restore RS0042
+                    return targetColumn;
+                }
 #pragma warning disable RS0042
                 var finalColumn = new Column(nodeNullCount, dataColumnResult.dataColumn, validityList, dataColumnResult.arrowTypeId, memoryAllocator);
 #pragma warning restore RS0042
@@ -595,24 +749,25 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             ref SequenceReader<byte> data,
             ref readonly FieldStruct fieldStruct,
             ref readonly RecordBatchStruct recordBatchStruct,
-            int length)
+            int length,
+            IDataColumn? reusable = null)
         {
             switch (fieldStruct.TypeType)
             {
                 case ArrowType.Null:
                     return new DataColumnResult(DeserializeNullColumn(in fieldStruct, in recordBatchStruct, length), ArrowTypeId.Null);
                 case ArrowType.Int:
-                    return new DataColumnResult(DeserializeIntegerColumn(ref data, in fieldStruct, in recordBatchStruct, length), ArrowTypeId.Int64);
+                    return new DataColumnResult(DeserializeIntegerColumn(ref data, in fieldStruct, in recordBatchStruct, length, reusable), ArrowTypeId.Int64);
                 case ArrowType.Bool:
-                    return new DataColumnResult(DeserializeBoolColumn(ref data, in fieldStruct, in recordBatchStruct, length), ArrowTypeId.Boolean);
+                    return new DataColumnResult(DeserializeBoolColumn(ref data, in fieldStruct, in recordBatchStruct, length, reusable), ArrowTypeId.Boolean);
                 case ArrowType.Utf8:
-                    return new DataColumnResult(DeserializeStringColumn(ref data, in fieldStruct, in recordBatchStruct, length), ArrowTypeId.String);
+                    return new DataColumnResult(DeserializeStringColumn(ref data, in fieldStruct, in recordBatchStruct, length, reusable), ArrowTypeId.String);
                 case ArrowType.Binary:
-                    return new DataColumnResult(DeserializeBinaryColumn(ref data, in fieldStruct, in recordBatchStruct, length), ArrowTypeId.Binary);
+                    return new DataColumnResult(DeserializeBinaryColumn(ref data, in fieldStruct, in recordBatchStruct, length, reusable), ArrowTypeId.Binary);
                 case ArrowType.FixedSizeBinary:
-                    return DeserializeFixedSizeBinaryColumn(ref data, in fieldStruct, in recordBatchStruct, length);
+                    return DeserializeFixedSizeBinaryColumn(ref data, in fieldStruct, in recordBatchStruct, length, reusable);
                 case ArrowType.FloatingPoint:
-                    return new DataColumnResult(DeserializeDoubleColumn(ref data, in fieldStruct, in recordBatchStruct, length), ArrowTypeId.Double);
+                    return new DataColumnResult(DeserializeDoubleColumn(ref data, in fieldStruct, in recordBatchStruct, length, reusable), ArrowTypeId.Double);
                 case ArrowType.List:
                     return new DataColumnResult(DeserializeListColumn(ref data, in fieldStruct, in recordBatchStruct, length), ArrowTypeId.List);
                 case ArrowType.Map:
@@ -783,11 +938,22 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             ref SequenceReader<byte> data,
             ref readonly FieldStruct fieldStruct,
             ref readonly RecordBatchStruct recordBatchStruct,
-            int length)
+            int length,
+            IDataColumn? reusable = null)
         {
             if (TryReadNextBuffer(ref data, out var memory))
             {
+                if (reusable is DoubleColumn existing)
+                {
+                    existing.Reset(memory, length);
+                    return existing;
+                }
                 return new DoubleColumn(memory, length, memoryAllocator);
+            }
+            if (reusable is DoubleColumn existingEmpty)
+            {
+                existingEmpty.ResetEmpty();
+                return existingEmpty;
             }
             return new DoubleColumn(memoryAllocator);
         }
@@ -796,7 +962,8 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             ref SequenceReader<byte> data,
             ref readonly FieldStruct fieldStruct,
             ref readonly RecordBatchStruct recordBatchStruct,
-            int length)
+            int length,
+            IDataColumn? reusable = null)
         {
             if (fieldStruct.CustomMetadataLength < 1)
             {
@@ -823,11 +990,11 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
 
             if (valueBytes.SequenceEqual("flowtide.floatingdecimaltype"u8))
             {
-                return new DataColumnResult(DeserializeDecimalColumn(ref data, in fieldStruct, in recordBatchStruct, length), ArrowTypeId.Decimal128);
+                return new DataColumnResult(DeserializeDecimalColumn(ref data, in fieldStruct, in recordBatchStruct, length, reusable), ArrowTypeId.Decimal128);
             }
             if (valueBytes.SequenceEqual("flowtide.timestamptz"u8))
             {
-                return new DataColumnResult(DeserializeTimestampTzColumn(ref data, in fieldStruct, in recordBatchStruct, length), ArrowTypeId.Timestamp);
+                return new DataColumnResult(DeserializeTimestampTzColumn(ref data, in fieldStruct, in recordBatchStruct, length, reusable), ArrowTypeId.Timestamp);
             }
             if (valueBytes.SequenceEqual("flowtide.rowref"u8))
             {
@@ -836,7 +1003,7 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
                 {
                     throw new InvalidOperationException($"A flowtide.rowref column must be 8 bytes wide, this one is {byteWidth}.");
                 }
-                return new DataColumnResult(DeserializeRowRefColumn(ref data, length), ArrowTypeId.RowRef);
+                return new DataColumnResult(DeserializeRowRefColumn(ref data, length, reusable), ArrowTypeId.RowRef);
             }
 
             throw new NotImplementedException(Encoding.UTF8.GetString(valueBytes));
@@ -846,16 +1013,27 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             ref SequenceReader<byte> data,
             ref readonly FieldStruct fieldStruct,
             ref readonly RecordBatchStruct recordBatchStruct,
-            int length)
+            int length,
+            IDataColumn? reusable = null)
         {
             if (TryReadNextBuffer(ref data, out var memory))
             {
+                if (reusable is TimestampTzColumn existing)
+                {
+                    existing.Reset(memory, length);
+                    return existing;
+                }
                 return new TimestampTzColumn(memory, length, memoryAllocator);
+            }
+            if (reusable is TimestampTzColumn existingEmpty)
+            {
+                existingEmpty.ResetEmpty();
+                return existingEmpty;
             }
             return new TimestampTzColumn(memoryAllocator);
         }
 
-        private RowRefColumn DeserializeRowRefColumn(ref SequenceReader<byte> data, int length)
+        private RowRefColumn DeserializeRowRefColumn(ref SequenceReader<byte> data, int length, IDataColumn? reusable = null)
         {
             var hasValues = TryReadNextBuffer(ref data, out var memory, out var byteCount);
             if (byteCount < (long)length * sizeof(ulong))
@@ -868,7 +1046,17 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             }
             if (hasValues)
             {
+                if (reusable is RowRefColumn existing)
+                {
+                    existing.Reset(memory, length);
+                    return existing;
+                }
                 return new RowRefColumn(memory, length, memoryAllocator);
+            }
+            if (reusable is RowRefColumn existingEmpty)
+            {
+                existingEmpty.ResetEmpty();
+                return existingEmpty;
             }
             return new RowRefColumn(memoryAllocator);
         }
@@ -877,11 +1065,22 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             ref SequenceReader<byte> data,
             ref readonly FieldStruct fieldStruct,
             ref readonly RecordBatchStruct recordBatchStruct,
-            int length)
+            int length,
+            IDataColumn? reusable = null)
         {
             if (TryReadNextBuffer(ref data, out var memory))
             {
+                if (reusable is DecimalColumn existing)
+                {
+                    existing.Reset(memory, length);
+                    return existing;
+                }
                 return new DecimalColumn(memory, length, memoryAllocator);
+            }
+            if (reusable is DecimalColumn existingEmpty)
+            {
+                existingEmpty.ResetEmpty();
+                return existingEmpty;
             }
             return new DecimalColumn(memoryAllocator);
         }
@@ -890,7 +1089,8 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             ref SequenceReader<byte> data,
             ref readonly FieldStruct fieldStruct,
             ref readonly RecordBatchStruct recordBatchStruct,
-            int length)
+            int length,
+            IDataColumn? reusable = null)
         {
             bool haveOffsetBuffer = TryReadNextBuffer(ref data, out var offsetMemory);
             bool haveDataBuffer;
@@ -911,7 +1111,17 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             }
             if (!haveOffsetBuffer)
             {
+                if (reusable is BinaryColumn existingEmpty)
+                {
+                    existingEmpty.ResetEmpty(memoryAllocator);
+                    return existingEmpty;
+                }
                 return new BinaryColumn(memoryAllocator);
+            }
+            if (reusable is BinaryColumn existing)
+            {
+                existing.Reset(offsetMemory, length + 1, dataMemory);
+                return existing;
             }
             return new BinaryColumn(offsetMemory, length + 1, dataMemory, memoryAllocator);
         }
@@ -920,14 +1130,25 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             ref SequenceReader<byte> data,
             ref readonly FieldStruct fieldStruct,
             ref readonly RecordBatchStruct recordBatchStruct,
-            int length)
+            int length,
+            IDataColumn? reusable = null)
         {
             var intType = fieldStruct.TypeAsInt();
             // We read this before allocating, it can throw.
             var bitWidth = intType.BitWidth;
             if (TryReadNextBuffer(ref data, out var memory))
             {
+                if (reusable is IntegerColumn existing)
+                {
+                    existing.Reset(memoryAllocator, memory, length, bitWidth);
+                    return existing;
+                }
                 return new IntegerColumn(memoryAllocator, memory, length, bitWidth);
+            }
+            if (reusable is IntegerColumn existingEmpty)
+            {
+                existingEmpty.ResetEmpty();
+                return existingEmpty;
             }
             return new IntegerColumn(memoryAllocator);
         }
@@ -936,11 +1157,26 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             ref SequenceReader<byte> data,
             ref readonly FieldStruct fieldStruct,
             ref readonly RecordBatchStruct recordBatchStruct,
-            int length)
+            int length,
+            IDataColumn? reusable = null)
         {
-            if (TryReadNextBuffer(ref data, out var memory))
+            if (TryReadNextBuffer(ref data, out var memory, out var byteCount))
             {
+                if (memory.Length > byteCount)
+                {
+                    memory.Span.Slice(byteCount).Clear();
+                }
+                if (reusable is BoolColumn existing)
+                {
+                    existing.Reset(memory, length);
+                    return existing;
+                }
                 return new BoolColumn(memory, length, memoryAllocator);
+            }
+            if (reusable is BoolColumn existingEmpty)
+            {
+                existingEmpty.ResetEmpty();
+                return existingEmpty;
             }
             return new BoolColumn(memoryAllocator);
         }
@@ -949,7 +1185,8 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             ref SequenceReader<byte> data,
             ref readonly FieldStruct fieldStruct,
             ref readonly RecordBatchStruct recordBatchStruct,
-            int length)
+            int length,
+            IDataColumn? reusable = null)
         {
             bool haveOffsetBuffer = TryReadNextBuffer(ref data, out var offsetMemory);
             bool haveDataBuffer;
@@ -970,7 +1207,17 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             }
             if (!haveOffsetBuffer)
             {
+                if (reusable is StringColumn existingEmpty)
+                {
+                    existingEmpty.ResetEmpty(memoryAllocator);
+                    return existingEmpty;
+                }
                 return new StringColumn(memoryAllocator);
+            }
+            if (reusable is StringColumn existing)
+            {
+                existing.Reset(offsetMemory, length + 1, dataMemory);
+                return existing;
             }
             return new StringColumn(offsetMemory, length + 1, dataMemory, memoryAllocator);
         }
@@ -1015,6 +1262,10 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
 
         private void ExceptEmptyBuffer(ref SequenceReader<byte> data)
         {
+            if (bufferIndex >= _buffersLength)
+            {
+                throw new InvalidOperationException("Record batch does not contain the requested buffer");
+            }
             var bufferInfoSpan = _recordBatchHeaderBytes.Slice(bufferStart + (bufferIndex * 16));
             var bufferOffset = (int)BinaryPrimitives.ReadInt64LittleEndian(bufferInfoSpan);
             var bufferLength = (int)BinaryPrimitives.ReadInt64LittleEndian(bufferInfoSpan.Slice(8));
@@ -1024,7 +1275,10 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             if (difference != 0)
             {
                 readDataIndex += difference;
-                data.Advance(difference);
+                if (!_hasSlab)
+                {
+                    data.Advance(difference);
+                }
             }
 
             if (bufferLength != 0)
@@ -1050,6 +1304,39 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
                 throw new InvalidOperationException("Record batch does not contain the requested buffer");
             }
             var bufferInfoSpan = _recordBatchHeaderBytes.Slice(bufferStart + (bufferIndex * 16));
+            if (_hasSlab)
+            {
+                long rawOff = BinaryPrimitives.ReadInt64LittleEndian(bufferInfoSpan);
+                long rawLen = BinaryPrimitives.ReadInt64LittleEndian(bufferInfoSpan.Slice(8));
+                bufferIndex++;
+
+                if (rawLen < 0 || rawOff < 0 || rawOff > _slabSourceSpan.Length - rawLen)
+                {
+                    throw new InvalidOperationException("Invalid buffer bounds in record batch header");
+                }
+                int off = (int)rawOff;
+                int len = (int)rawLen;
+                if (len == 0)
+                {
+                    readDataIndex = off;
+                    memory = default;
+                    byteCount = 0;
+                    return false;
+                }
+
+                int slotCap = SlabSlotCapacity(len, _slabSourceSpan.Length, _padSlabSlots);
+                var src = _slabSourceSpan.Slice(off, len);
+                if (_slabWriteOffset > _slab.BodyLength - slotCap)
+                {
+                    throw new InvalidOperationException("Slab capacity exceeded while reading record batch buffer");
+                }
+                memory = _slab.CreateSlice(_slabWriteOffset, slotCap);
+                _slabWriteOffset += slotCap;
+                src.CopyTo(memory.Span);
+                readDataIndex = off + len;
+                byteCount = len;
+                return true;
+            }
             var bufferOffset = (int)BinaryPrimitives.ReadInt64LittleEndian(bufferInfoSpan);
             var bufferLength = (int)BinaryPrimitives.ReadInt64LittleEndian(bufferInfoSpan.Slice(8));
             bufferIndex++;

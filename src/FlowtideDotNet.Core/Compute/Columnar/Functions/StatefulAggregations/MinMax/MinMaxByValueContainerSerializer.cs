@@ -63,7 +63,7 @@ namespace FlowtideDotNet.Core.Compute.Columnar.Functions.StatefulAggregations.Mi
             try
             {
                 var deserializer = new EventBatchDeserializer(_memoryAllocator);
-                var batch = deserializer.DeserializeBatch(ref reader);
+                var batch = deserializer.DeserializeBatch(ref reader, padForMutation: true);
 
                 if (batch.EventBatch.Columns[0] is not Column column)
                 {

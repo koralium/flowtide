@@ -557,5 +557,88 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore.Serialization
                 AssertNoLeak(corrupt, corrupt.Length, compressed: true, expectSuccess: false);
             }
         }
+
+        private sealed class SlabFuzzAllocator : IMemoryAllocator
+        {
+            private sealed class InnerDelegate(SlabFuzzAllocator parent) : IMemoryAllocator
+            {
+                public bool SupportsSlab => true;
+                public IMemoryOwner<byte> Allocate(int size, int alignment) => GlobalMemoryManager.Instance.Allocate(size, alignment);
+                public IMemoryOwner<byte> Realloc(IMemoryOwner<byte> memory, int size, int alignment) => GlobalMemoryManager.Instance.Realloc(memory, size, alignment);
+                public void RegisterAllocationToMetrics(int size) => parent.RegisterAllocationToMetrics(size);
+                public void RegisterFreeToMetrics(int size) => parent.RegisterFreeToMetrics(size);
+            }
+
+            private readonly IMemoryAllocator _inner;
+            private long _allocatedBytes;
+            private long _freedBytes;
+            private int _slabAllocations;
+
+            public SlabFuzzAllocator()
+            {
+                _inner = new InnerDelegate(this);
+            }
+
+            public bool SupportsSlab => true;
+            public long OutstandingBytes => Interlocked.Read(ref _allocatedBytes) - Interlocked.Read(ref _freedBytes);
+            public int SlabAllocations => Volatile.Read(ref _slabAllocations);
+
+            public FlowtideMemorySlab AllocateSlab(int bodyLength)
+            {
+                if (bodyLength > 64 * 1024 * 1024)
+                {
+                    throw new InvalidOperationException("Refusing an implausible slab allocation");
+                }
+                Interlocked.Increment(ref _slabAllocations);
+                return _inner.AllocateSlab(bodyLength);
+            }
+
+            public FlowtideMemory AllocateMemory(int size)
+            {
+                if (size > 64 * 1024 * 1024)
+                {
+                    throw new InvalidOperationException("Refusing an implausible allocation");
+                }
+                return _inner.AllocateMemory(size);
+            }
+
+            public IMemoryOwner<byte> Allocate(int size, int alignment) => GlobalMemoryManager.Instance.Allocate(size, alignment);
+            public IMemoryOwner<byte> Realloc(IMemoryOwner<byte> memory, int size, int alignment) => GlobalMemoryManager.Instance.Realloc(memory, size, alignment);
+            public void RegisterAllocationToMetrics(int size) => Interlocked.Add(ref _allocatedBytes, size);
+            public void RegisterFreeToMetrics(int size) => Interlocked.Add(ref _freedBytes, size);
+        }
+
+        [Fact]
+        public void SingleByteCorruptionWithSlabEnabledDoesNotLeakNativeMemory()
+        {
+            var serialized = SerializeMixedTypeBatch(columnCount: 5);
+            ReadOnlySpan<byte> masks = stackalloc byte[] { 0xFF, 0x01, 0x80 };
+            int totalSlabAllocations = 0;
+
+            for (int offset = 0; offset < serialized.Length; offset++)
+            {
+                for (int m = 0; m < masks.Length; m++)
+                {
+                    var corrupt = (byte[])serialized.Clone();
+                    corrupt[offset] ^= masks[m];
+
+                    var allocator = new SlabFuzzAllocator();
+                    var deserializer = new EventBatchDeserializer(allocator);
+                    try
+                    {
+                        var reader = new SequenceReader<byte>(new ReadOnlySequence<byte>(corrupt));
+                        var result = deserializer.DeserializeBatch(ref reader);
+                        result.EventBatch.Dispose();
+                    }
+                    catch
+                    {
+                    }
+                    totalSlabAllocations += allocator.SlabAllocations;
+                    Assert.True(allocator.OutstandingBytes == 0, $"byte {offset} flipped with mask 0x{masks[m]:X2} leaked {allocator.OutstandingBytes} bytes");
+                }
+            }
+
+            Assert.True(totalSlabAllocations > 0, "Expected single-byte corruption sweep to exercise the slab path");
+        }
     }
 }

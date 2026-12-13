@@ -53,6 +53,16 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             _values = new NativeList<ulong>(memory, length);
         }
 
+        internal void Reset(FlowtideMemory memory, int length)
+        {
+            _values = new NativeList<ulong>(memory, length);
+        }
+
+        internal void ResetEmpty()
+        {
+            _values = default;
+        }
+
 #pragma warning disable RS0042 // The list moves into the column and is not used again.
         internal RowRefColumn(NativeList<ulong> values)
         {

@@ -31,8 +31,19 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
 
         public EventBatchDeserializeResult Deserialize(ref SequenceReader<byte> reader, IMemoryAllocator memoryAllocator)
         {
+            return Deserialize(ref reader, memoryAllocator, padForMutation: true);
+        }
+
+        internal EventBatchDeserializeResult Deserialize(ref SequenceReader<byte> reader, IMemoryAllocator memoryAllocator, bool padForMutation)
+        {
             var deserializer = new EventBatchDeserializer(memoryAllocator);
-            return deserializer.DeserializeBatch(ref reader);
+            return deserializer.DeserializeBatch(ref reader, padForMutation);
+        }
+
+        internal EventBatchDeserializeResult DeserializeInto(ref SequenceReader<byte> reader, IMemoryAllocator memoryAllocator, Column[] reusableColumns)
+        {
+            var deserializer = new EventBatchDeserializer(memoryAllocator);
+            return deserializer.DeserializeBatchInto(ref reader, reusableColumns);
         }
 
         public void Serialize(IBufferWriter<byte> bufferWriter, EventBatchData eventBatch, int count)

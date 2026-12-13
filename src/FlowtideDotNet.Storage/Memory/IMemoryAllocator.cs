@@ -21,9 +21,53 @@ namespace FlowtideDotNet.Storage.Memory
         /// </summary>
         public const int FlowtideMemoryAlignment = 64;
 
+        public const int MaxSlabBodyLength = (int.MaxValue & ~(65536 - 1)) - FlowtideSlabHeader.HeaderSize;
+
+        bool SupportsSlab => false;
+
         IMemoryOwner<byte> Allocate(int size, int alignment);
 
         IMemoryOwner<byte> Realloc(IMemoryOwner<byte> memory, int size, int alignment);
+
+        FlowtideMemorySlab AllocateSlab(int bodyLength)
+        {
+            if (!SupportsSlab)
+            {
+                throw new global::System.NotSupportedException("This allocator does not support slab allocations.");
+            }
+            if (bodyLength < 0 || bodyLength > MaxSlabBodyLength)
+            {
+                throw new global::System.ArgumentOutOfRangeException(nameof(bodyLength));
+            }
+
+            var allocated = FlowtideMemoryAllocation.AllocateAligned(FlowtideSlabHeader.HeaderSize + bodyLength, FlowtideMemoryAlignment);
+            var header = (FlowtideSlabHeader*)allocated.ptr;
+            header->RefCount = 1;
+            header->AllocatedBytes = allocated.length;
+            RegisterAllocationToMetrics(allocated.length);
+            return new FlowtideMemorySlab(header, bodyLength);
+        }
+
+        void ReleaseSlab(ref FlowtideMemorySlab slab)
+        {
+            if (slab.IsNull)
+            {
+                return;
+            }
+            var header = slab.Header;
+            slab = default;
+            int remaining = Interlocked.Decrement(ref header->RefCount);
+            if (remaining == 0)
+            {
+                int allocBytes = header->AllocatedBytes;
+                FlowtideMemoryAllocation.FreeAligned(header, FlowtideMemoryAlignment);
+                RegisterFreeToMetrics(allocBytes);
+            }
+            else if (remaining < 0)
+            {
+                throw new global::System.InvalidOperationException("Slab reference count underflow.");
+            }
+        }
 
         /// <summary>
         /// Allocates a 64 byte aligned block.
@@ -48,6 +92,25 @@ namespace FlowtideDotNet.Storage.Memory
             if (memory.IsNull)
             {
                 memory = AllocateMemory(size);
+                return;
+            }
+            if (memory.SlabOffset != 0)
+            {
+                if (size < 0)
+                {
+                    throw new global::System.ArgumentOutOfRangeException(nameof(size));
+                }
+                if (size <= memory.Length)
+                {
+                    return;
+                }
+                var newMemory = AllocateMemory(size);
+                if (memory.Length > 0)
+                {
+                    Buffer.MemoryCopy(memory.Pointer, newMemory.Pointer, newMemory.Length, memory.Length);
+                }
+                Free(ref memory);
+                memory = newMemory;
                 return;
             }
             var previousLength = memory.Length;
@@ -78,6 +141,23 @@ namespace FlowtideDotNet.Storage.Memory
         {
             if (memory.IsNull)
             {
+                return;
+            }
+            if (memory.SlabOffset != 0)
+            {
+                var header = (FlowtideSlabHeader*)((byte*)memory.Pointer - memory.SlabOffset);
+                memory = default;
+                int remaining = Interlocked.Decrement(ref header->RefCount);
+                if (remaining == 0)
+                {
+                    int allocBytes = header->AllocatedBytes;
+                    FlowtideMemoryAllocation.FreeAligned(header, FlowtideMemoryAlignment);
+                    RegisterFreeToMetrics(allocBytes);
+                }
+                else if (remaining < 0)
+                {
+                    throw new global::System.InvalidOperationException("Slab reference count underflow.");
+                }
                 return;
             }
             FlowtideMemoryAllocation.FreeAligned(memory.Pointer, FlowtideMemoryAlignment);

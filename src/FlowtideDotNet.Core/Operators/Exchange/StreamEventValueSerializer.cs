@@ -93,7 +93,7 @@ namespace FlowtideDotNet.Core.Operators.Exchange
                 }
                 reader.Advance(iterationsLength);
 
-                eventBatchData = batchSerializer.Deserialize(ref reader, memoryAllocator);
+                eventBatchData = batchSerializer.Deserialize(ref reader, memoryAllocator, padForMutation: false);
             }
             catch
             {
