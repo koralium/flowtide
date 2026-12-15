@@ -1689,6 +1689,49 @@ namespace FlowtideDotNet.Base.Tests
                 AssertAllReturnedCleanly(vertex.Created);
             }
         }
+
+        private sealed class TokenReadingUnaryVertex : UnaryVertex<int>
+        {
+            public CancellationToken CapturedToken { get; private set; }
+            public override string DisplayName => "TokenReadingUnary";
+
+            public TokenReadingUnaryVertex(ExecutionDataflowBlockOptions options) : base(options) { }
+
+            public override Task Compact() => Task.CompletedTask;
+            public override Task DeleteAsync() => Task.CompletedTask;
+            public override Task OnCheckpoint() => Task.CompletedTask;
+            public override IAsyncEnumerable<int> OnRecieve(int msg, long time) => EmptyAsyncEnumerable<int>.Instance;
+
+            protected override Task InitializeOrRestore(IStateManagerClient stateManagerClient)
+            {
+                CapturedToken = CancellationToken;
+                return Task.CompletedTask;
+            }
+        }
+
+        [Fact]
+        public async Task UnaryVertex_ReInitializeAfterDisposeAsyncWithoutCreateBlock_ProvidesLiveCancellationToken()
+        {
+            var vertex = new TokenReadingUnaryVertex(new ExecutionDataflowBlockOptions { BoundedCapacity = 1, MaxDegreeOfParallelism = 1 });
+            var handler = new StubVertexHandler();
+
+            await vertex.Initialize("u1", 0, 0, handler, null);
+            var firstToken = vertex.CapturedToken;
+            Assert.True(firstToken.CanBeCanceled);
+            Assert.False(firstToken.IsCancellationRequested);
+
+            await vertex.DisposeAsync();
+            Assert.True(firstToken.IsCancellationRequested);
+
+            // Re-initializing directly after DisposeAsync (without CreateBlock) must not throw ObjectDisposedException.
+            await vertex.Initialize("u1", 0, 0, handler, null);
+            var secondToken = vertex.CapturedToken;
+            Assert.True(secondToken.CanBeCanceled);
+            Assert.False(secondToken.IsCancellationRequested);
+
+            await vertex.DisposeAsync();
+            Assert.True(secondToken.IsCancellationRequested);
+        }
     }
 
     [CollectionDefinition("BoundedOutputSourceStress", DisableParallelization = true)]

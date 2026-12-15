@@ -82,9 +82,9 @@ namespace FlowtideDotNet.Base.Vertices
         /// Gets the version information of the currently running stream.
         /// </summary>
         public StreamVersionInformation? StreamVersion => _streamVersion;
-        private CancellationTokenSource _cancelToken = new CancellationTokenSource();
+        private CancellationTokenSource? _cancelToken = new CancellationTokenSource();
 
-        protected CancellationToken CancellationToken => _cancelToken.Token;
+        protected CancellationToken CancellationToken => _cancelToken?.Token ?? CancellationToken.None;
 
         protected IMemoryAllocator MemoryAllocator => _vertexHandler?.MemoryManager ?? throw new NotSupportedException("Initialize must be called before accessing memory allocator");
 
@@ -96,7 +96,7 @@ namespace FlowtideDotNet.Base.Vertices
         private bool ShouldWait()
         {
             // After a fault nothing takes the output
-            if (_cancelToken.IsCancellationRequested)
+            if (_cancelToken?.IsCancellationRequested == true)
             {
                 return false;
             }
@@ -383,6 +383,7 @@ namespace FlowtideDotNet.Base.Vertices
 
             _logger = vertexHandler.LoggerFactory.CreateLogger(DisplayName);
             _streamVersion = streamVersionInformation;
+            _cancelToken ??= new CancellationTokenSource();
 
             await InitializeOrRestore(vertexHandler.StateClient);
 
@@ -708,7 +709,9 @@ namespace FlowtideDotNet.Base.Vertices
         public virtual ValueTask DisposeAsync()
         {
             _outputBlock?.Abandon();
-            VertexOutput.CancelAndDisposeSafe(_cancelToken);
+            var cts = _cancelToken;
+            _cancelToken = null;
+            VertexOutput.CancelAndDisposeSafe(cts);
             return ValueTask.CompletedTask;
         }
 
