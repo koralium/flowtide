@@ -230,7 +230,7 @@ namespace FlowtideDotNet.Storage.Tests.Spill
             // BufferBytes = 1 MiB (exactly 1 chunk buffer). Hold the flusher on the first sealed chunk so the 2nd chunk declines.
             var opts = new SpillStoreOptions { BufferBytes = SpillLayout.ChunkSizeBytes };
             var flusherBlocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var releaseFlusher = new ManualResetEventSlim(false);
+            using var releaseFlusher = new ManualResetEventSlim(false);
             int blockedOnce = 0;
 
             using (var store = new SpillStore(alloc, opts, spillFilePath: null, transportOverride: transport))

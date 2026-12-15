@@ -195,7 +195,7 @@ namespace FlowtideDotNet.Storage.Tests.Spill
 
                 // Pause IdleDeepClean right before _transport.SetLength(0).
                 var truncateEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                var releaseTruncate = new ManualResetEventSlim(false);
+                using var releaseTruncate = new ManualResetEventSlim(false);
                 int gatedOnce = 0;
                 transport.BeforeSetLengthHook = len =>
                 {
@@ -303,7 +303,7 @@ namespace FlowtideDotNet.Storage.Tests.Spill
             using (var handle = store.CreateTreeHandle(SpillPlacementClass.Committing))
             {
                 var writerEntered = new TaskCompletionSource<SpillChunk>(TaskCreationOptions.RunContinuationsAsynchronously);
-                var releaseWriter = new ManualResetEventSlim(false);
+                using var releaseWriter = new ManualResetEventSlim(false);
                 int pausedOnce = 0;
 
                 store.OnAfterPackedReserveForTests = chunk =>
@@ -344,6 +344,7 @@ namespace FlowtideDotNet.Storage.Tests.Spill
                 finally
                 {
                     releaseWriter.Set();
+                    try { await writerTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
                 }
             }
 

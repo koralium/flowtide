@@ -37,7 +37,7 @@ namespace FlowtideDotNet.Storage.Tests.Spill
             var transport = new InMemoryFaultRawFileTransport(alignment: 4096, enforceAlignment: true);
 
             var flushPaused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var releaseFlush = new ManualResetEventSlim(false);
+            using var releaseFlush = new ManualResetEventSlim(false);
             int pauseOnce = 0;
 
             using (var store = new SpillStore(alloc, new SpillStoreOptions(), spillFilePath: null, transportOverride: transport))

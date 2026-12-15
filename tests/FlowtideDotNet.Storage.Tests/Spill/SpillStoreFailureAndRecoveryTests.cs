@@ -545,7 +545,7 @@ namespace FlowtideDotNet.Storage.Tests.Spill
             var transport = new InMemoryFaultRawFileTransport(alignment: 4096, enforceAlignment: true);
 
             var writeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var releaseWrite = new ManualResetEventSlim(false);
+            using var releaseWrite = new ManualResetEventSlim(false);
             int pauseOnce = 0;
 
             using (var store = new SpillStore(alloc, new SpillStoreOptions { BufferBytes = SpillLayout.ChunkSizeBytes * 2 }, spillFilePath: null, transportOverride: transport))
@@ -561,6 +561,8 @@ namespace FlowtideDotNet.Storage.Tests.Spill
                     }
                 };
 
+                using var recoveryDone = new ManualResetEventSlim(false);
+                Task? recoveryTask = null;
                 try
                 {
                     handle.Write(1, 1, new SerializableObject(new SpillTestPayload(new byte[16 * 1024]), serializer));
@@ -571,9 +573,8 @@ namespace FlowtideDotNet.Storage.Tests.Spill
                     handle.ResetTree();
 
                     var drainEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                    var recoveryDone = new ManualResetEventSlim(false);
                     store.OnBeforeRecoveryDrainForTests = () => drainEntered.TrySetResult();
-                    var recoveryTask = Task.Run(() =>
+                    recoveryTask = Task.Run(() =>
                     {
                         store.ResetAfterRecovery();
                         recoveryDone.Set();
@@ -595,6 +596,10 @@ namespace FlowtideDotNet.Storage.Tests.Spill
                 finally
                 {
                     releaseWrite.Set();
+                    if (recoveryTask != null)
+                    {
+                        try { await recoveryTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+                    }
                 }
             }
 
