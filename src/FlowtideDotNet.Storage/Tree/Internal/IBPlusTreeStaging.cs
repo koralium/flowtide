@@ -179,6 +179,11 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         /// Frees a direct temp FileCache buffer page without reading it.
         /// </summary>
         void FreeBufferPageDirect(long pageId);
+
+        /// <summary>
+        /// Releases temporary serialization/IO buffers retained by the ephemeral buffer store.
+        /// </summary>
+        void ClearBufferTempAllocations() { }
     }
 
     /// <summary>

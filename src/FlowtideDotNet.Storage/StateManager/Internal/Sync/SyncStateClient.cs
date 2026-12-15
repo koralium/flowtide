@@ -1066,6 +1066,11 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             m_spillTree.FreeDirect(key);
         }
 
+        public void ClearTempFileCacheAllocations()
+        {
+            m_spillTree.ClearTemporaryAllocations();
+        }
+
         public ValueTask FetchUncachedBatchAsync(ReadOnlyMemory<long> keys, V?[] results)
         {
             int count = keys.Length;

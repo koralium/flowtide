@@ -841,6 +841,10 @@ namespace FlowtideDotNet.Storage.FileCache
             {
                 lock (m_lock)
                 {
+                    if (disposedValue)
+                    {
+                        return;
+                    }
                     _bufferWriter.ClearTemporaryAllocations();
                     foreach (var writer in segmentWriters)
                     {

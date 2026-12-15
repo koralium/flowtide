@@ -40,12 +40,23 @@ namespace FlowtideDotNet.Core.Operators
     internal sealed class BEpsilonTreeStage : IAsyncDisposable
     {
         private const int DefaultEmitChunkRows = 4096;
+        private const int DefaultEmitChunkMaxBytes = 4 * 1024 * 1024;
+        private const int MaxCascadeChunkBytes = 32 * 1024 * 1024;
         private const int BufferStoreCount = 2;
-        private const int ContinuousChunkChannelCapacity = 4;
+        private const int ContinuousChunkChannelCapacity = 2;
         private const int MaxMergeRamPages = 32;
         private const int ProductionMaxMergeRamPages = 1024;
         private const long ProductionMaxDirectMergeBytes = 128L * 1024 * 1024;
+        private const long MinEstimatedDirectPageBytes = 16L * 1024;
         private static readonly SpillWorkerBudget s_globalSpillWorkerBudget = new(Math.Clamp(Environment.ProcessorCount, 2, 8));
+
+        internal int? EmitChunkMaxBytesOverrideForTests;
+        internal Action? BeforeLookaheadLockForTests
+        {
+            get => _buckets.BeforeLookaheadLockForTests;
+            set => _buckets.BeforeLookaheadLockForTests = value;
+        }
+        private int EffectiveEmitChunkMaxBytes => EmitChunkMaxBytesOverrideForTests ?? DefaultEmitChunkMaxBytes;
 
         internal sealed class SpillWorkerBudget
         {
@@ -1229,12 +1240,13 @@ namespace FlowtideDotNet.Core.Operators
                 return new PreparedBucket(loaded, null, 0, item.ByteSize, item, leasedMergeBytes: 0);
             }
 
-            // Single-pass direct merge above 32 pages is gated by byte size and the shared merge memory budget.
+            // Gate >32-page direct merge by byte size (with per-page overhead floor) and merge budget.
+            long estimatedDirectBytes = Math.Max(item.ByteSize, (long)item.Pages.Count * MinEstimatedDirectPageBytes);
             if (_bufferPageTargetBytes >= 128 * 1024 &&
                 item.Pages.Count <= ProductionMaxMergeRamPages &&
-                item.ByteSize <= ProductionMaxDirectMergeBytes)
+                estimatedDirectBytes <= ProductionMaxDirectMergeBytes)
             {
-                if (item.ByteSize <= baseDirectBytes)
+                if (estimatedDirectBytes <= baseDirectBytes)
                 {
                     // Partial pages within baseDirectBytes need 0 extra lease bytes and skip Pass-1 compaction.
                     var loaded = await ReadPagesAsync(stores, item.Pages, ct);
@@ -1243,7 +1255,7 @@ namespace FlowtideDotNet.Core.Operators
 
                 if (_client is IStreamMergeMemoryBudget mergeBudget)
                 {
-                    long extraBytes = item.ByteSize - baseDirectBytes;
+                    long extraBytes = estimatedDirectBytes - baseDirectBytes;
                     if (mergeBudget.TryAcquireMergeMemory(extraBytes))
                     {
                         try
@@ -1316,10 +1328,11 @@ namespace FlowtideDotNet.Core.Operators
                         _keepZeroWeightTombstones,
                         allocator);
                     preparedOwned = false;
+                    int emitMaxBytes = EffectiveEmitChunkMaxBytes;
                     while (true)
                     {
                         ct.ThrowIfCancellationRequested();
-                        var nextChunk = merger.ReadNextChunk(_emitChunkRows, _alignChunksToKeyOrder, _keyOrder);
+                        var nextChunk = merger.ReadNextChunk(_emitChunkRows, _alignChunksToKeyOrder, _keyOrder, emitMaxBytes);
                         if (nextChunk.Chunk == null && nextChunk.CanceledRows == 0)
                         {
                             break;
@@ -1358,12 +1371,14 @@ namespace FlowtideDotNet.Core.Operators
                         _keepZeroWeightTombstones,
                         allocator,
                         ct,
-                        _scheduler);
+                        _scheduler,
+                        _spillWorkerBudget);
                     preparedOwned = false;
+                    int emitMaxBytes = EffectiveEmitChunkMaxBytes;
                     while (true)
                     {
                         ct.ThrowIfCancellationRequested();
-                        var nextChunk = await merger.ReadNextChunkAsync(_emitChunkRows, _alignChunksToKeyOrder, _keyOrder, ct);
+                        var nextChunk = await merger.ReadNextChunkAsync(_emitChunkRows, _alignChunksToKeyOrder, _keyOrder, ct, emitMaxBytes);
                         if (nextChunk.Chunk == null && nextChunk.CanceledRows == 0)
                         {
                             break;
@@ -1476,19 +1491,37 @@ namespace FlowtideDotNet.Core.Operators
                 preparedOwned = true;
 
                 long avgRowBytes = Math.Max(16, item.ByteSize / Math.Max(1, item.RowCount));
-                // Model per-row cascade scratch (folded index/weight, gather indices, routing bounds/lookup buffers).
                 const long cascadeScratchBytesPerRow = 36;
+                long rowCost = avgRowBytes + cascadeScratchBytesPerRow;
                 int baseCascadeRows = Math.Max(1, _emitChunkRows);
                 int maxCascadeRows = Math.Max(baseCascadeRows, 262_144);
-                int largeCascadeRows = (int)Math.Clamp((32L * 1024 * 1024) / (avgRowBytes + cascadeScratchBytesPerRow), baseCascadeRows, maxCascadeRows);
-                int cascadeChunkRows = baseCascadeRows;
-                if (largeCascadeRows > baseCascadeRows && _client is IStreamMergeMemoryBudget cascadeBudget)
+                int emitMaxBytes = EffectiveEmitChunkMaxBytes;
+                int itemMaxRows = item.RowCount > 0
+                    ? (int)Math.Min(maxCascadeRows, item.RowCount)
+                    : maxCascadeRows;
+                int unleasedCascadeRows = _bufferPageTargetBytes >= 128 * 1024
+                    ? (int)Math.Clamp((long)emitMaxBytes / rowCost, baseCascadeRows, Math.Max(baseCascadeRows, itemMaxRows))
+                    : baseCascadeRows;
+                int cascadeChunkRows = unleasedCascadeRows;
+                int cascadeMaxBytes = unleasedCascadeRows > baseCascadeRows
+                    ? (int)Math.Max(16L * 1024, emitMaxBytes - Math.Min(unleasedCascadeRows, itemMaxRows) * cascadeScratchBytesPerRow)
+                    : emitMaxBytes;
+                int largeCascadeRows = (int)Math.Clamp((long)MaxCascadeChunkBytes / rowCost, baseCascadeRows, Math.Max(baseCascadeRows, itemMaxRows));
+                long itemTotalCost = item.RowCount > 0
+                    ? item.ByteSize + item.RowCount * cascadeScratchBytesPerRow
+                    : item.ByteSize;
+                long desiredChunkBytes = Math.Min(
+                    Math.Min(MaxCascadeChunkBytes, itemTotalCost),
+                    (long)largeCascadeRows * rowCost);
+                if (desiredChunkBytes > emitMaxBytes && _client is IStreamMergeMemoryBudget cascadeBudget)
                 {
-                    long extraChunkBytes = (long)(largeCascadeRows - baseCascadeRows) * (avgRowBytes + cascadeScratchBytesPerRow);
-                    if (extraChunkBytes > 0 && cascadeBudget.TryAcquireMergeMemory(extraChunkBytes))
+                    long extraChunkBytes = desiredChunkBytes - emitMaxBytes;
+                    if (cascadeBudget.TryAcquireMergeMemory(extraChunkBytes))
                     {
                         cascadeChunkLeaseBytes = extraChunkBytes;
                         cascadeChunkRows = largeCascadeRows;
+                        long scratchRows = item.RowCount > 0 ? Math.Min(largeCascadeRows, item.RowCount) : largeCascadeRows;
+                        cascadeMaxBytes = (int)Math.Max(emitMaxBytes, desiredChunkBytes - scratchRows * cascadeScratchBytesPerRow);
                     }
                 }
                 int targetHeight = Math.Max(1, item.HeightAboveLeaves - 1);
@@ -1508,7 +1541,7 @@ namespace FlowtideDotNet.Core.Operators
                     while (true)
                     {
                         ct.ThrowIfCancellationRequested();
-                        var nextChunk = merger.ReadNextChunk(cascadeChunkRows, alignChunksToKeyOrder: false, _keyOrder);
+                        var nextChunk = merger.ReadNextChunk(cascadeChunkRows, alignChunksToKeyOrder: false, _keyOrder, cascadeMaxBytes);
                         if (nextChunk.Chunk == null && nextChunk.CanceledRows == 0)
                         {
                             break;
@@ -1561,11 +1594,12 @@ namespace FlowtideDotNet.Core.Operators
                         _keepZeroWeightTombstones,
                         allocator,
                         ct,
-                        _scheduler);
+                        _scheduler,
+                        _spillWorkerBudget);
                     while (true)
                     {
                         ct.ThrowIfCancellationRequested();
-                        var nextChunk = await merger.ReadNextChunkAsync(cascadeChunkRows, alignChunksToKeyOrder: false, _keyOrder, ct);
+                        var nextChunk = await merger.ReadNextChunkAsync(cascadeChunkRows, alignChunksToKeyOrder: false, _keyOrder, ct, cascadeMaxBytes);
                         if (nextChunk.Chunk == null && nextChunk.CanceledRows == 0)
                         {
                             break;
@@ -2104,7 +2138,12 @@ namespace FlowtideDotNet.Core.Operators
                     long remainingReleaseBytes = current.ReleaseBytes;
                     try
                     {
-                        var nextImmediate = _buckets.TryTakeNextBucketImmediate();
+                        // Skip lookahead double-buffering during watermark drains or above 50% merge-budget utilization.
+                        bool allowLookahead = !_buckets.IsDrainingToWatermark &&
+                            (_client is not IStreamMergeMemoryBudget mb ||
+                             mb.MergeMemoryBudgetBytes <= 0 ||
+                             mb.MergeMemoryInUseBytes < mb.MergeMemoryBudgetBytes - mb.MergeMemoryInUseBytes);
+                        var nextImmediate = allowLookahead ? _buckets.TryTakeNextBucketForLookahead() : null;
                         if (nextImmediate != null)
                         {
                             if (nextImmediate.HeightAboveLeaves >= 2)
@@ -2136,6 +2175,7 @@ namespace FlowtideDotNet.Core.Operators
 
                         bool emittedAny = false;
                         BEpsilonStats.Increment(ref BEpsilonStats.L1NodeFlushes);
+                        int emitMaxBytes = EffectiveEmitChunkMaxBytes;
 
                         if (current.DirectPages != null)
                         {
@@ -2152,7 +2192,7 @@ namespace FlowtideDotNet.Core.Operators
                             while (true)
                             {
                                 ct.ThrowIfCancellationRequested();
-                                var nextChunk = merger.ReadNextChunk(_emitChunkRows, _alignChunksToKeyOrder, _keyOrder);
+                                var nextChunk = merger.ReadNextChunk(_emitChunkRows, _alignChunksToKeyOrder, _keyOrder, emitMaxBytes);
                                 if (nextChunk.Chunk == null && nextChunk.CanceledRows == 0)
                                 {
                                     break;
@@ -2206,11 +2246,12 @@ namespace FlowtideDotNet.Core.Operators
                                 _keepZeroWeightTombstones,
                                 allocator,
                                 ct,
-                                _scheduler);
+                                _scheduler,
+                                _spillWorkerBudget);
                             while (true)
                             {
                                 ct.ThrowIfCancellationRequested();
-                                var nextChunk = await merger.ReadNextChunkAsync(_emitChunkRows, _alignChunksToKeyOrder, _keyOrder, ct);
+                                var nextChunk = await merger.ReadNextChunkAsync(_emitChunkRows, _alignChunksToKeyOrder, _keyOrder, ct, emitMaxBytes);
                                 if (nextChunk.Chunk == null && nextChunk.CanceledRows == 0)
                                 {
                                     break;
@@ -2502,7 +2543,8 @@ namespace FlowtideDotNet.Core.Operators
                                     _keepZeroWeightTombstones,
                                     allocator,
                                     ct,
-                                    _scheduler))
+                                    _scheduler,
+                                    _spillWorkerBudget))
                                 {
                                     var (writtenCount, canceledCount) = await merger.WriteSortedDiskPagesStreamingAsync(
                                         stores[storeIdx],
@@ -2569,24 +2611,85 @@ namespace FlowtideDotNet.Core.Operators
             run.Clear();
         }
 
+        private static void ClearBufferStoreTempAllocations(MultiJoinTreeWriter[]? stores, bool throwOnError)
+        {
+            if (stores == null)
+            {
+                return;
+            }
+            Exception? firstError = null;
+            for (int i = 0; i < stores.Length; i++)
+            {
+                try
+                {
+                    stores[i].Staging.ClearBufferTempAllocations();
+                }
+                catch (Exception ex)
+                {
+                    firstError ??= ex;
+                }
+            }
+            if (throwOnError && firstError != null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(firstError);
+            }
+        }
+
+        public void ClearIdleBufferTempAllocations()
+        {
+            ClearBufferStoreTempAllocations(_bufferStores, throwOnError: false);
+        }
+
         public void ResetForNextWatermark()
         {
-            _buckets.FreeAllPages(_bufferStores);
+            var stores = _bufferStores;
+            _buckets.FreeAllPages(stores);
             _buckets.ResetForNextWatermark();
             Volatile.Write(ref _totalStagedRows, 0);
+            ClearBufferStoreTempAllocations(stores, throwOnError: true);
         }
 
         public async Task ClearOnAbortAsync()
         {
             var stores = _bufferStores;
-            _buckets.FreeAllPages(stores);
+            Exception? firstError = null;
+            try
+            {
+                _buckets.FreeAllPages(stores);
+            }
+            catch (Exception ex)
+            {
+                firstError ??= ex;
+            }
             Volatile.Write(ref _totalStagedRows, 0);
             if (stores != null)
             {
                 for (int i = 0; i < stores.Length; i++)
                 {
-                    await stores[i].Tree.Clear();
+                    try
+                    {
+                        await stores[i].Tree.Clear();
+                    }
+                    catch (Exception ex)
+                    {
+                        firstError ??= ex;
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            stores[i].Staging.ClearBufferTempAllocations();
+                        }
+                        catch (Exception ex)
+                        {
+                            firstError ??= ex;
+                        }
+                    }
                 }
+            }
+            if (firstError != null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(firstError);
             }
         }
 
@@ -2600,8 +2703,16 @@ namespace FlowtideDotNet.Core.Operators
             Volatile.Write(ref _liveRawBytes, 0);
             var stores = _bufferStores;
             _bufferStores = null;
-            _buckets.FreeAllPages(stores);
+            try
+            {
+                _buckets.FreeAllPages(stores);
+            }
+            catch
+            {
+                // Suppress page-free errors during disposal so temp buffers on all stores are still released.
+            }
             Volatile.Write(ref _totalStagedRows, 0);
+            ClearBufferStoreTempAllocations(stores, throwOnError: false);
             return ValueTask.CompletedTask;
         }
 

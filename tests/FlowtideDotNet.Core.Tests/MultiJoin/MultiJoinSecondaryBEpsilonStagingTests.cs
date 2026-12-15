@@ -20,13 +20,16 @@ using FlowtideDotNet.Core.Operators;
 using FlowtideDotNet.Core.Operators.Join.MultiJoin;
 using FlowtideDotNet.Storage;
 using FlowtideDotNet.Storage.DataStructures;
+using FlowtideDotNet.Storage.FileCache;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Persistence;
 using FlowtideDotNet.Storage.Persistence.CacheStorage;
 using FlowtideDotNet.Storage.Persistence.Reservoir;
 using FlowtideDotNet.Storage.Persistence.Reservoir.Internal;
 using FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk;
+using FlowtideDotNet.Storage.Serializers;
 using FlowtideDotNet.Storage.StateManager;
+using FlowtideDotNet.Storage.StateManager.Internal;
 using FlowtideDotNet.Storage.Tree;
 using FlowtideDotNet.Storage.Tree.Internal;
 using FlowtideDotNet.Substrait.Expressions;
@@ -49,6 +52,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         private bool _useReservoirStorage;
         private int? _cachePageCount;
         private int? _pageSizeBytes;
+        private Func<IFileCacheFactory, IFileCacheFactory>? _wrapFileCacheFactory;
 
         private sealed class CountingAllocator : IMemoryAllocator
         {
@@ -260,10 +264,14 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             _storage = _useReservoirStorage
                 ? new ReservoirPersistentStorage(new ReservoirStorageOptions() { FileProvider = new MemoryFileProvider() })
                 : new FileCachePersistentStorage(new FileCacheOptions() { DirectoryPath = $"{_directory}/persistent_{Guid.NewGuid():N}" });
+            var tempOpts = new FileCacheOptions() { DirectoryPath = $"{_directory}/tmp_{Guid.NewGuid():N}" };
             var opts = new StateManagerOptions()
             {
                 PersistentStorage = _storage,
-                TemporaryStorageOptions = new FileCacheOptions() { DirectoryPath = $"{_directory}/tmp_{Guid.NewGuid():N}" }
+                TemporaryStorageOptions = tempOpts,
+                FileCacheFactory = _wrapFileCacheFactory != null
+                    ? _wrapFileCacheFactory(new DefaultFileCacheFactory(tempOpts))
+                    : null
             };
             if (_cachePageCount.HasValue)
             {
@@ -4017,6 +4025,367 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 }
             }
             Assert.Equal(0L, allocator.OutstandingBytes);
+        }
+
+        [Fact]
+        public async Task FlushAllSecondaryStagesAsync_FlushesStagesSequentially()
+        {
+            var op = await Start(Star4(), new OperatorConfig
+            {
+                Buffering = true,
+                MaxPeerCoalesceMs = 0,
+                ForceStageSecondaries = true,
+                SecondaryRootFlushBytes = 1024 * 1024
+            });
+            var sec0 = op.GetSecondaryStageForTests(0, 0);
+            var sec1 = op.GetSecondaryStageForTests(0, 1);
+            var ensure = typeof(MultiJoinSecondaryStage).GetMethod("EnsureBEpsilon", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            var beps0 = (BEpsilonTreeStage)ensure.Invoke(sec0, null)!;
+            var beps1 = (BEpsilonTreeStage)ensure.Invoke(sec1, null)!;
+            var router0 = new ColdSecondaryRouter();
+            var router1 = new ColdSecondaryRouter();
+            beps0.SetKeyRouter(router0);
+            beps1.SetKeyRouter(router1);
+
+            await ReceiveDirect(op, 0, Enumerable.Range(1000, 100)
+                .Select(i => (new object?[] { (long)i, (long)i, $"k3_{i}", $"a_{i}" }, 1)).ToList(), 4);
+
+            var inputsField = typeof(MultiJoinOperator).GetField("_inputs", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            var input0 = ((MultiJoinInputState[])inputsField.GetValue(op)!)[0];
+
+            var flush = input0.FlushAllSecondaryStagesAsync(CancellationToken.None);
+            try
+            {
+                await router0.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                // FlushAllAsync increments FullBarrierFlushCountForTests synchronously before its first await when no spill is pending,
+                // so a parallel Task.WhenAll launch would already show >= 1 on sec1 the moment flush yields on router0.
+                Assert.Equal(0, Volatile.Read(ref sec1.FullBarrierFlushCountForTests));
+                Assert.False(router1.Entered.Task.IsCompleted, "Secondary stage 1 must not start flushing concurrently while secondary stage 0 is still flushing.");
+
+                router0.Release.TrySetResult();
+                await router1.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal(1, Volatile.Read(ref sec1.FullBarrierFlushCountForTests));
+            }
+            finally
+            {
+                router0.Release.TrySetResult();
+                router1.Release.TrySetResult();
+                await flush.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task FlushAllSecondaryStagesAsync_Stage0FaultOrCancel_DoesNotStartStage1AndAbortLeavesZeroMemory(bool useCancellation)
+        {
+            var op = await Start(Star4(), new OperatorConfig
+            {
+                Buffering = true,
+                MaxPeerCoalesceMs = 0,
+                ForceStageSecondaries = true,
+                SecondaryRootFlushBytes = 1024 * 1024
+            });
+            var opMemAlloc = typeof(MultiJoinOperator)
+                .GetProperty("MemoryAllocator", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)!
+                .GetValue(op)!;
+            var streamMem = (StreamMemoryManager)typeof(OperatorMemoryManager)
+                .GetField("_streamMemoryManager", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .GetValue(opMemAlloc)!;
+            var sec0 = op.GetSecondaryStageForTests(0, 0);
+            var sec1 = op.GetSecondaryStageForTests(0, 1);
+            var ensure = typeof(MultiJoinSecondaryStage).GetMethod("EnsureBEpsilon", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            var beps0 = (BEpsilonTreeStage)ensure.Invoke(sec0, null)!;
+            var beps1 = (BEpsilonTreeStage)ensure.Invoke(sec1, null)!;
+            var router0 = new ColdSecondaryRouter();
+            var router1 = new ColdSecondaryRouter();
+            beps0.SetKeyRouter(router0);
+            beps1.SetKeyRouter(router1);
+
+            await ReceiveDirect(op, 0, Enumerable.Range(2000, 100)
+                .Select(i => (new object?[] { (long)i, (long)i, $"k3_{i}", $"a_{i}" }, 1)).ToList(), 4);
+
+            var inputsField = typeof(MultiJoinOperator).GetField("_inputs", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            var input0 = ((MultiJoinInputState[])inputsField.GetValue(op)!)[0];
+
+            using var cts = new CancellationTokenSource();
+            var flush = input0.FlushAllSecondaryStagesAsync(cts.Token);
+            try
+            {
+                await router0.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                if (useCancellation)
+                {
+                    cts.Cancel();
+                    router0.Release.TrySetCanceled(cts.Token);
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => flush.WaitAsync(TimeSpan.FromSeconds(10)));
+                }
+                else
+                {
+                    router0.Release.TrySetException(new InvalidOperationException("stage0 router boom"));
+                    var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => flush.WaitAsync(TimeSpan.FromSeconds(10)));
+                    Assert.Equal("stage0 router boom", ex.Message);
+                }
+
+                Assert.False(router1.Entered.Task.IsCompleted, "Secondary stage 1 must not start after stage 0 faults or cancels.");
+            }
+            finally
+            {
+                router0.Release.TrySetResult();
+                router1.Release.TrySetResult();
+                await sec0.AbortAsync();
+                await sec1.AbortAsync();
+            }
+            Assert.False(sec0.HasStagedData);
+            Assert.False(sec1.HasStagedData);
+            await CleanupOperatorRunAsync(op);
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        private sealed class CountingClearFileCacheFactory : IFileCacheFactory
+        {
+            private readonly IFileCacheFactory _inner;
+            private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _clearCounts = new();
+
+            public CountingClearFileCacheFactory(IFileCacheFactory inner)
+            {
+                _inner = inner;
+            }
+
+            public int TotalClearCalls => _clearCounts.Values.Sum();
+
+            public int ClearCallsContaining(string substring) =>
+                _clearCounts.Where(kv => kv.Key.Contains(substring, StringComparison.Ordinal)).Sum(kv => kv.Value);
+
+            public IFileCache Create(string name, IMemoryAllocator allocator) =>
+                new TrackingFileCache(_inner.Create(name, allocator), name, _clearCounts);
+
+            private sealed class TrackingFileCache : IFileCache
+            {
+                private readonly IFileCache _inner;
+                private readonly string _name;
+                private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _clearCounts;
+
+                public TrackingFileCache(IFileCache inner, string name, System.Collections.Concurrent.ConcurrentDictionary<string, int> clearCounts)
+                {
+                    _inner = inner;
+                    _name = name;
+                    _clearCounts = clearCounts;
+                }
+
+                public void Write(long id, SerializableObject value) => _inner.Write(id, value);
+                public ValueTask<ReadOnlyMemory<byte>> Read(long pageKey) => _inner.Read(pageKey);
+                public ValueTask<T> Read<T>(long pageKey, IStateSerializer<T> serializer) where T : ICacheObject => _inner.Read(pageKey, serializer);
+                public void Free(in long pageKey) => _inner.Free(in pageKey);
+                public void FreeAll(IEnumerable<long> keys) => _inner.FreeAll(keys);
+                public void Flush() => _inner.Flush();
+
+                public void ClearTemporaryAllocations()
+                {
+                    _clearCounts.AddOrUpdate(_name, 1, (_, c) => c + 1);
+                    _inner.ClearTemporaryAllocations();
+                }
+
+                public void Dispose() => _inner.Dispose();
+            }
+        }
+
+        [Fact]
+        public async Task SelectiveDrainFollowedByIdleCheckpointFlush_ReleasesSecondaryBufferTempAllocations()
+        {
+            var allocator = new CountingAllocator();
+            using var persistent = new FileCachePersistentStorage(new FileCacheOptions() { DirectoryPath = $"{_directory}/sec_sel_p_{Guid.NewGuid():N}" });
+            var smOpts = new StateManagerOptions()
+            {
+                PersistentStorage = persistent,
+                TemporaryStorageOptions = new FileCacheOptions() { DirectoryPath = $"{_directory}/sec_sel_t_{Guid.NewGuid():N}" },
+                DefaultBPlusTreePageSizeBytes = 1024
+            };
+            using (var meter = new Meter("sec_sel_sm"))
+            using (var stateManager = new StateManagerSync<StreamState>(smOpts, NullLoggerFactory.Instance, meter, "stream", GlobalMemoryManager.Instance))
+            {
+                await stateManager.InitializeAsync();
+                var client = stateManager.GetOrCreateClient("sec_sel");
+                var allCols = new List<int> { 0, 1 };
+                var writer = await MultiJoinInputState.CreateWriter(client, "s0_sel", allCols, 2, GlobalMemoryManager.Instance, pageSizeBytes: 1024);
+                var writeCols = new IColumn[2];
+                var secIndex = new MultiJoinSecondaryIndex()
+                {
+                    Layout = new[] { 0, 1 },
+                    Writer = writer,
+                    AllColumns = allCols,
+                    WriteColumns = writeCols,
+                    WriteBatch = new EventBatchData(writeCols)
+                };
+
+                await using (var stage = new MultiJoinSecondaryStage(0, 0, secIndex, 1, client, allocator, TaskScheduler.Default))
+                {
+                    stage.MaxBytesOverrideForTests = 8 * 1024 * 1024;
+                    stage.RootFlushBytesOverrideForTests = 512 * 1024;
+                    stage.L1FlushBytesOverrideForTests = 8 * 1024 * 1024;
+                    stage.BufferPageBytesOverrideForTests = 64 * 1024;
+
+                    var ensureBeps = typeof(MultiJoinSecondaryStage).GetMethod("EnsureBEpsilon", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                    var flushAccum = typeof(MultiJoinSecondaryStage).GetMethod("FlushAccumulatedToBEpsilon", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+                    // Part 1a: Genuine selective drain via DrainWorkItemDirectAsync (DirectLeafFallback into _directQueue with
+                    // totalBucketsWithPages == 0 -> SelectiveFlushCountForTests == 1, FullBarrierFlushCountForTests == 0)
+                    // exercises ClearIdleBufferTempAllocations() at the end of FlushOverlappingKeysAsync().
+                    var rows = Enumerable.Range(0, 48).Select(i => (new object?[] { (long)i * 10, new string('S', 2048) + i }, 1)).ToList();
+                    var batchMsg = CreateMessage(rows, 2);
+                    using var changed = new PrimitiveList<int>(GlobalMemoryManager.Instance, rows.Count);
+                    var deltas = new int[rows.Count];
+                    for (int i = 0; i < rows.Count; i++) { changed.Add(i); deltas[i] = 1; }
+                    try
+                    {
+                        await stage.StageChangedBatchAsync(batchMsg.Data.Data.EventBatchData, changed, deltas, rows.Count, rows.Count, allocator, CancellationToken.None);
+                        flushAccum.Invoke(stage, null);
+                        var beps = (BEpsilonTreeStage)ensureBeps.Invoke(stage, null)!;
+                        var plan = beps.DetachLiveBatchesToPlan();
+                        plan.DirectLeafFallback = true;
+                        await beps.SpillAndCommitPlanAsync(plan, isFinalWatermarkFlush: false, allocator, CancellationToken.None);
+                        Assert.False(stage.IsDraining);
+                        Assert.True(allocator.OutstandingBytes >= 32 * 1024,
+                            $"Expected spilled secondary stage to retain >= 32 KiB temp buffers before selective drain, got {allocator.OutstandingBytes}.");
+
+                        var probeMsg = CreateMessage(new[] { (new object?[] { 0L }, 1) }, 1);
+                        try
+                        {
+                            var heldLock = await stage.FlushOverlappingKeysAsync(probeMsg.Data.Data.EventBatchData, new[] { 0 }, 1, CancellationToken.None);
+                            heldLock?.Release();
+                            Assert.False(stage.HasStagedData);
+                            Assert.Equal(1, stage.SelectiveFlushCountForTests);
+                            Assert.Equal(0, stage.FullBarrierFlushCountForTests);
+                            Assert.Equal(0L, allocator.OutstandingBytes);
+                        }
+                        finally
+                        {
+                            probeMsg.Data.Data.Return();
+                        }
+                    }
+                    finally
+                    {
+                        batchMsg.Data.Data.Return();
+                    }
+
+                    // Part 1b: Idle early return in FlushOverlappingKeysAsync() clears retained temp buffers immediately.
+                    var wave2Rows = Enumerable.Range(0, 48).Select(i => (new object?[] { (long)i * 10, new string('W', 2048) + i }, 1)).ToList();
+                    var wave2Msg = CreateMessage(wave2Rows, 2);
+                    try
+                    {
+                        await stage.StageChangedBatchAsync(wave2Msg.Data.Data.EventBatchData, changed, deltas, wave2Rows.Count, wave2Rows.Count, allocator, CancellationToken.None);
+                        flushAccum.Invoke(stage, null);
+                        var beps = (BEpsilonTreeStage)ensureBeps.Invoke(stage, null)!;
+                        var plan = beps.DetachLiveBatchesToPlan();
+                        plan.DirectLeafFallback = true;
+                        await beps.SpillAndCommitPlanAsync(plan, isFinalWatermarkFlush: true, allocator, CancellationToken.None);
+                        var ch = BEpsilonTreeStage.CreateContinuousChunkChannel();
+                        var prod = beps.RunContinuousElevatorProducerAsync(ch.Writer, allocator, CancellationToken.None);
+                        await foreach (var item in ch.Reader.ReadAllAsync())
+                        {
+                            item.Chunk?.Return();
+                            if (item.ReleaseBytes > 0) beps.ReleaseInFlightBytes(item.ReleaseBytes);
+                        }
+                        await prod;
+                        Assert.False(stage.HasStagedData);
+                        Assert.True(allocator.OutstandingBytes >= 32 * 1024,
+                            $"Expected drained idle secondary stage to retain >= 32 KiB temp buffers, got {allocator.OutstandingBytes}.");
+
+                        var idleProbe = CreateMessage(new[] { (new object?[] { 0L }, 1) }, 1);
+                        try
+                        {
+                            var held = await stage.FlushOverlappingKeysAsync(idleProbe.Data.Data.EventBatchData, new[] { 0 }, 1, CancellationToken.None);
+                            Assert.Null(held);
+                            Assert.Equal(0L, allocator.OutstandingBytes);
+                        }
+                        finally
+                        {
+                            idleProbe.Data.Data.Return();
+                        }
+                    }
+                    finally
+                    {
+                        wave2Msg.Data.Data.Return();
+                    }
+                }
+                Assert.Equal(0L, allocator.OutstandingBytes);
+            }
+
+            // Part 2: Real MultiJoinOperator + MultiJoinInputState wiring verification (mutation-sensitive for MultiJoinOperator
+            // onIdleFlushClearExtra and MultiJoinInputState.FlushAllSecondaryStagesAsync's idle else branch).
+            CountingClearFileCacheFactory? countingFactory = null;
+            _wrapFileCacheFactory = inner =>
+            {
+                countingFactory = new CountingClearFileCacheFactory(inner);
+                return countingFactory;
+            };
+            try
+            {
+                var op = await Start(Star3(), new OperatorConfig
+                {
+                    Buffering = true,
+                    MaxPeerCoalesceMs = 0,
+                    ForceStageSecondaries = true,
+                    SecondaryRootFlushBytes = 256,
+                    SecondaryL1FlushBytes = 8 * 1024 * 1024,
+                    SecondaryBufferPageBytes = 64 * 1024
+                });
+                await InitWatermarksAsync(op);
+                Assert.NotNull(countingFactory);
+
+                // Stage wide rows into secondary stage 0 so its FileCache buffer stores are created and written.
+                var wideRows = Enumerable.Range(0, 64)
+                    .Select(i => (new object?[] { (long)i, $"k2_{i:D5}_" + new string('p', 40), new string('X', 1024) + i }, 1))
+                    .ToList();
+                await ReceiveDirect(op, 0, wideRows, 3);
+                var secStage = op.GetSecondaryStageForTests(0, 0);
+                // Active-state negative guard: ClearIdleBufferTempAllocations must be a no-op while staged data exists.
+                Assert.True(secStage.HasStagedData);
+                int clearsWhileActive = countingFactory!.ClearCallsContaining("stg0_s0");
+                secStage.ClearIdleBufferTempAllocations();
+                Assert.Equal(clearsWhileActive, countingFactory.ClearCallsContaining("stg0_s0"));
+
+                await secStage.FlushAllAsync(CancellationToken.None);
+                Assert.False(secStage.HasStagedData);
+
+                // 2a: Real MultiJoinOperator.CoordinatorForTests.FlushAll() idle checkpoint fast path invokes onIdleFlushClearExtra.
+                int clearsBeforeCheckpoint = countingFactory.ClearCallsContaining("stg0_s0");
+                await foreach (var _ in op.CoordinatorForTests.FlushAll())
+                {
+                }
+                Assert.True(countingFactory.ClearCallsContaining("stg0_s0") > clearsBeforeCheckpoint,
+                    "Expected MultiJoinOperator's idle checkpoint FlushAll() to invoke ClearTemporaryAllocations on idle secondary buffer store stg0_s0.");
+
+                // 2b: MultiJoinInputState.FlushAllSecondaryStagesAsync() else branch clears idle secondary stages too.
+                var inputsField = typeof(MultiJoinOperator).GetField("_inputs", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                var input0 = ((MultiJoinInputState[])inputsField.GetValue(op)!)[0];
+                int clearsBeforeInputFlush = countingFactory.ClearCallsContaining("stg0_s0");
+                await input0.FlushAllSecondaryStagesAsync(CancellationToken.None);
+                Assert.True(countingFactory.ClearCallsContaining("stg0_s0") > clearsBeforeInputFlush,
+                    "Expected MultiJoinInputState.FlushAllSecondaryStagesAsync() to clear temp allocations on idle secondary stage stg0_s0.");
+
+                // 2c: FlushAllSlow() clears idle primary _bEpsilon[0] buffers even when only secondary stages have pending work (F7).
+                var getOrCreatePrimary = typeof(StagedTreeCoordinator).GetMethod("GetOrCreateBEpsilon", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                var primary0 = (BEpsilonTreeStage)getOrCreatePrimary.Invoke(op.CoordinatorForTests, new object[] { 0 })!;
+                var ensureStores = typeof(BEpsilonTreeStage).GetMethod("EnsureBufferStoresAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                await (ValueTask<MultiJoinTreeWriter[]>)ensureStores.Invoke(primary0, new object[] { GlobalMemoryManager.Instance })!;
+                string primaryPrefix = (string)typeof(BEpsilonTreeStage).GetField("_namePrefix", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(primary0)!;
+                Assert.False(primary0.HasData);
+                var newRows = Enumerable.Range(1000, 8)
+                    .Select(i => (new object?[] { (long)i, $"k2_{i:D5}_" + new string('p', 40), new string('X', 1024) + i }, 1))
+                    .ToList();
+                await ReceiveDirect(op, 0, newRows, 3);
+                Assert.True(secStage.HasStagedData);
+                int primaryClearsBefore = countingFactory.ClearCallsContaining($"{primaryPrefix}_pages_");
+                await foreach (var _ in op.CoordinatorForTests.FlushAll())
+                {
+                }
+                Assert.True(countingFactory.ClearCallsContaining($"{primaryPrefix}_pages_") > primaryClearsBefore,
+                    "Expected FlushAllSlow() to clear idle primary B-epsilon temp allocations when only secondary stages are pending.");
+            }
+            finally
+            {
+                _wrapFileCacheFactory = null;
+            }
         }
     }
 }

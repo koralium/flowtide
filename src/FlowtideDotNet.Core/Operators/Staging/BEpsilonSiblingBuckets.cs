@@ -63,7 +63,7 @@ namespace FlowtideDotNet.Core.Operators
         private int _liveInternalBucketCount;
         private int _elevatorCursor;
         private long _pinnedInternalCascadeBucketId;
-        private bool _drainingToWatermark;
+        private volatile bool _drainingToWatermark;
         private TaskCompletionSource<bool>? _drainWakeTcs;
         private TaskCompletionSource<bool>? _spaceWakeTcs;
         private TaskCompletionSource<bool>? _inFlightDoneTcs;
@@ -84,6 +84,8 @@ namespace FlowtideDotNet.Core.Operators
         public long EffectiveMaxBufferedBytes => _globalMaxBufferedBytes > 0 ? _globalMaxBufferedBytes : Volatile.Read(ref _dynamicMaxBufferedBytes);
 
         public long InternalFlushBytes => _internalFlushBytes;
+
+        public bool IsDrainingToWatermark => _drainingToWatermark;
 
         public void RecordDrainedLeafBytes(long bytes)
         {
@@ -1138,6 +1140,21 @@ namespace FlowtideDotNet.Core.Operators
             }
         }
 
+        internal Action? BeforeLookaheadLockForTests;
+
+        public BEpsilonWorkItem? TryTakeNextBucketForLookahead()
+        {
+            BeforeLookaheadLockForTests?.Invoke();
+            lock (_bufLock)
+            {
+                if (_drainingToWatermark)
+                {
+                    return null;
+                }
+                return TryStealNextBucketLocked(isWatermark: false);
+            }
+        }
+
         public async ValueTask<BEpsilonWorkItem?> TakeNextBucketAsync(CancellationToken ct)
         {
             while (true)
@@ -1235,6 +1252,7 @@ namespace FlowtideDotNet.Core.Operators
 
         public void FreeAllPages(MultiJoinTreeWriter[]? stores)
         {
+            Exception? firstError = null;
             lock (_bufLock)
             {
                 if (stores != null)
@@ -1244,7 +1262,14 @@ namespace FlowtideDotNet.Core.Operators
                         var pages = _directQueue.Dequeue().Pages;
                         for (int i = 0; i < pages.Count; i++)
                         {
-                            stores[pages[i].StoreIdx].Staging.FreeBufferPageDirect(pages[i].PageId);
+                            try
+                            {
+                                stores[pages[i].StoreIdx].Staging.FreeBufferPageDirect(pages[i].PageId);
+                            }
+                            catch (Exception ex)
+                            {
+                                firstError ??= ex;
+                            }
                         }
                     }
                     foreach (var kv in _buckets)
@@ -1252,7 +1277,14 @@ namespace FlowtideDotNet.Core.Operators
                         var pages = kv.Value.Pages;
                         for (int i = 0; i < pages.Count; i++)
                         {
-                            stores[pages[i].StoreIdx].Staging.FreeBufferPageDirect(pages[i].PageId);
+                            try
+                            {
+                                stores[pages[i].StoreIdx].Staging.FreeBufferPageDirect(pages[i].PageId);
+                            }
+                            catch (Exception ex)
+                            {
+                                firstError ??= ex;
+                            }
                         }
                         kv.Value.Pages.Clear();
                         kv.Value.MemSlices.Clear();
@@ -1275,6 +1307,10 @@ namespace FlowtideDotNet.Core.Operators
                 SignalInFlightDoneLocked();
                 SignalDrainWakeLocked();
                 SignalSpaceWakeLocked();
+            }
+            if (firstError != null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(firstError);
             }
         }
 
@@ -1644,11 +1680,14 @@ namespace FlowtideDotNet.Core.Operators
                 return null;
             }
 
+            long maxInternalCascadeBytes = _l1FlushBytes >= 1L * 1024 * 1024
+                ? Math.Max(_internalFlushBytes * 2, 64L * 1024 * 1024)
+                : _internalFlushBytes * 2;
+
             // 0. Multi-level internal cascades (HeightAboveLeaves >= 2) during watermark flush:
             //    ALWAYS cascade highest-height internal buckets first (top-down H-1 -> ... -> 1)
             //    so every buffered row reaches L1 before L1 buckets drain to leaves.
-            //    During normal mode, ready L1 buckets drain first (Steps 1-3) so L1 drains are never
-            //    starved and backpressure immediately frees staging space; normal-mode cascades run in Step 3b.
+            //    Cap each steal to maxInternalCascadeBytes so large internal buckets cascade in bounded RAM slices.
             if (isWatermark)
             {
                 BEpsilonBucket? cascadeCandidate = null;
@@ -1669,13 +1708,9 @@ namespace FlowtideDotNet.Core.Operators
                 }
                 if (cascadeCandidate != null)
                 {
-                    return StealBucketPagesLocked(cascadeCandidate);
+                    return StealBucketPagesLocked(cascadeCandidate, maxInternalCascadeBytes);
                 }
             }
-
-            long maxInternalCascadeBytes = _l1FlushBytes >= 1L * 1024 * 1024
-                ? Math.Max(_internalFlushBytes * 2, 64L * 1024 * 1024)
-                : _internalFlushBytes * 2;
 
             // 1. Hot-bucket preempt (normal mode): if any skewed L1 bucket exceeds 2x threshold, drain immediately.
             if (!isWatermark)
@@ -2084,7 +2119,7 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     if (kv.Value.Pages.Count > 0)
                     {
-                        return StealBucketPagesLocked(kv.Value);
+                        return StealBucketPagesLocked(kv.Value, maxInternalCascadeBytes);
                     }
                 }
             }

@@ -164,7 +164,7 @@ namespace FlowtideDotNet.Core.Operators
     /// </summary>
     internal sealed class StagedTreeCoordinator : IAsyncDisposable
     {
-        private const int DrainChannelCapacity = 16;
+        private const int DrainChannelCapacity = 4;
 
         private sealed class L1LockToken
         {
@@ -200,6 +200,7 @@ namespace FlowtideDotNet.Core.Operators
         private readonly Func<bool>? _hasExtraStagedData;
         private readonly Func<CancellationToken, Task>? _flushExtraStagedDataAsync;
         private readonly Action? _onWatermarkClearExtra;
+        private readonly Action? _onIdleFlushClearExtra;
         private readonly Func<Task>? _onAbortExtraAsync;
         private readonly Func<long>? _getExtraBufferedBytes;
         private readonly Func<int>? _getExtraBucketCount;
@@ -556,6 +557,7 @@ namespace FlowtideDotNet.Core.Operators
             Func<bool>? hasExtraStagedData = null,
             Func<CancellationToken, Task>? flushExtraStagedDataAsync = null,
             Action? onWatermarkClearExtra = null,
+            Action? onIdleFlushClearExtra = null,
             Func<Task>? onAbortExtraAsync = null,
             Func<long>? getExtraBufferedBytes = null,
             Func<int>? getExtraBucketCount = null,
@@ -581,6 +583,7 @@ namespace FlowtideDotNet.Core.Operators
             _hasExtraStagedData = hasExtraStagedData;
             _flushExtraStagedDataAsync = flushExtraStagedDataAsync;
             _onWatermarkClearExtra = onWatermarkClearExtra;
+            _onIdleFlushClearExtra = onIdleFlushClearExtra;
             _onAbortExtraAsync = onAbortExtraAsync;
             _getExtraBufferedBytes = getExtraBufferedBytes;
             _getExtraBucketCount = getExtraBucketCount;
@@ -934,6 +937,7 @@ namespace FlowtideDotNet.Core.Operators
                     _defers[i].ExitBuffering();
                     _staged[i].ClearEscalation();
                 }
+                ClearIdlePrimaryBufferTempAllocations();
                 _stagedActiveCount = 0;
                 _onWatermarkClearExtra?.Invoke();
                 return EmptyAsyncEnumerable<StreamEventBatch>.Instance;
@@ -968,10 +972,28 @@ namespace FlowtideDotNet.Core.Operators
             }
         }
 
+        private void ClearIdlePrimaryBufferTempAllocations()
+        {
+            if (_aborted || (_pendingSpillTasks != null && _pendingSpillTasks.Count > 0))
+            {
+                return;
+            }
+            for (int i = 0; i < _bEpsilon.Length; i++)
+            {
+                var beps = _bEpsilon[i];
+                if (beps != null && !beps.HasData)
+                {
+                    beps.ClearIdleBufferTempAllocations();
+                }
+            }
+        }
+
         public IAsyncEnumerable<StreamEventBatch> FlushAll()
         {
             if (!_hasStagedData && _drainingCount == 0 && !HasAnyPendingTier2() && !HasExtraStagedData())
             {
+                ClearIdlePrimaryBufferTempAllocations();
+                _onIdleFlushClearExtra?.Invoke();
                 return EmptyAsyncEnumerable<StreamEventBatch>.Instance;
             }
             return FlushAllSlow();
@@ -992,6 +1014,10 @@ namespace FlowtideDotNet.Core.Operators
                         }
                     }
                     _hasStagedData = false;
+                }
+                else
+                {
+                    ClearIdlePrimaryBufferTempAllocations();
                 }
                 for (int i = 0; i < _defers.Length; i++)
                 {
@@ -2834,6 +2860,10 @@ namespace FlowtideDotNet.Core.Operators
                         $"Staged data remained after the final watermark drain of input {targetId} ({rem} rows, earlier abort: {wasAborted}).");
                 }
                 beps.ResetForNextWatermark();
+            }
+            else if (beps != null && !_aborted && (_pendingSpillTasks == null || _pendingSpillTasks.Count == 0))
+            {
+                beps.ClearIdleBufferTempAllocations();
             }
 
             if (staged.IsDraining)
