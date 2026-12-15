@@ -137,14 +137,16 @@ namespace FlowtideDotNet.Storage.Spill
         {
             public readonly long Id;
             public readonly string? StreamName;
+            public readonly string? PoolName;
             public readonly WeakReference<SpillBufferPool> Owner;
             public long OutOfBudgetAllocations;
             public long OutOfBudgetInUseBytes;
 
-            public PoolMetricsNode(long id, string? streamName, SpillBufferPool owner)
+            public PoolMetricsNode(long id, string? streamName, string? poolName, SpillBufferPool owner)
             {
                 Id = id;
                 StreamName = streamName;
+                PoolName = poolName;
                 Owner = new WeakReference<SpillBufferPool>(owner);
             }
         }
@@ -160,10 +162,14 @@ namespace FlowtideDotNet.Storage.Spill
                 meter.CreateObservableGauge("flowtide_spill_buffer_pool_out_of_budget_in_use_bytes", ObserveInUseBytes, "bytes");
             }
 
-            public PoolMetricsNode Register(SpillBufferPool owner, string? streamName)
+            public PoolMetricsNode Register(SpillBufferPool owner, string? streamName, string? poolName)
             {
                 long id = Interlocked.Increment(ref _nextId);
-                var node = new PoolMetricsNode(id, string.IsNullOrEmpty(streamName) ? null : streamName, owner);
+                var node = new PoolMetricsNode(
+                    id,
+                    string.IsNullOrEmpty(streamName) ? null : streamName,
+                    string.IsNullOrEmpty(poolName) ? null : poolName,
+                    owner);
                 _activePools[id] = node;
                 return node;
             }
@@ -201,10 +207,23 @@ namespace FlowtideDotNet.Storage.Spill
                         ? Volatile.Read(ref node.OutOfBudgetAllocations)
                         : Volatile.Read(ref node.OutOfBudgetInUseBytes);
 
-                    if (node.StreamName != null)
+                    if (node.StreamName != null && node.PoolName != null)
+                    {
+                        (tagged ??= new List<Measurement<long>>()).Add(
+                            new Measurement<long>(
+                                val,
+                                new KeyValuePair<string, object?>("stream", node.StreamName),
+                                new KeyValuePair<string, object?>("pool", node.PoolName)));
+                    }
+                    else if (node.StreamName != null)
                     {
                         (tagged ??= new List<Measurement<long>>()).Add(
                             new Measurement<long>(val, new KeyValuePair<string, object?>("stream", node.StreamName)));
+                    }
+                    else if (node.PoolName != null)
+                    {
+                        (tagged ??= new List<Measurement<long>>()).Add(
+                            new Measurement<long>(val, new KeyValuePair<string, object?>("pool", node.PoolName)));
                     }
                     else
                     {
@@ -231,25 +250,27 @@ namespace FlowtideDotNet.Storage.Spill
         private readonly IMemoryAllocator _allocator;
         private readonly int _minBucketSize;
         private readonly int _bucketCount;
-        private readonly Stack<BufferSlot>[] _buckets;
+        private readonly BufferSlot?[][] _buckets;
         private readonly int[] _bucketSizes;
         private readonly SharedMeterRegistration? _metricsRegistration;
         private readonly PoolMetricsNode? _metricsNode;
         private readonly object _lock = new object();
 
+        private long _committedBytes;
         private long _inUseBytes;
         private long _retainedIdleBytes;
         private long _outOfBudgetInUseBytes;
         private long _outOfBudgetAllocationsCount;
         private long _outOfBudgetPeakBytes;
-        private bool _disposed;
+        private int _disposed;
 
         public SpillBufferPool(
             IMemoryAllocator allocator,
             long budgetBytes,
             int alignment = 4096,
             Meter? meter = null,
-            string? streamName = null)
+            string? streamName = null,
+            string? poolName = null)
         {
             RawTransferHelper.ValidateAlignment(alignment);
             if (budgetBytes < 0)
@@ -276,32 +297,25 @@ namespace FlowtideDotNet.Storage.Spill
             }
             _bucketSizes = sizes.ToArray();
             _bucketCount = _bucketSizes.Length;
-            _buckets = new Stack<BufferSlot>[_bucketCount];
+            _buckets = new BufferSlot?[_bucketCount][];
             for (int i = 0; i < _bucketCount; i++)
             {
-                // Pre-size to MaxRetainedPerBucket so Return Push never resizes/allocates under _lock (F53/F44).
-                _buckets[i] = new Stack<BufferSlot>(MaxRetainedPerBucket);
+                _buckets[i] = new BufferSlot?[MaxRetainedPerBucket];
             }
 
             if (meter != null)
             {
                 _metricsRegistration = s_meterRegistrations.GetValue(meter, static m => new SharedMeterRegistration(m));
-                _metricsNode = _metricsRegistration.Register(this, streamName);
+                _metricsNode = _metricsRegistration.Register(this, streamName, poolName);
             }
         }
 
         public long BudgetBytes { get; }
         public int Alignment { get; }
 
-        public long InUseBytes
-        {
-            get { lock (_lock) return _inUseBytes; }
-        }
+        public long InUseBytes => Volatile.Read(ref _inUseBytes);
 
-        public long RetainedIdleBytes
-        {
-            get { lock (_lock) return _retainedIdleBytes; }
-        }
+        public long RetainedIdleBytes => Volatile.Read(ref _retainedIdleBytes);
 
         public long OutOfBudgetInUseBytes
         {
@@ -331,6 +345,26 @@ namespace FlowtideDotNet.Storage.Spill
             }
 
             int bucketIdx = FindBucketIndex(minSize, out int logicalCapacity);
+
+            // 1. Lock-free, zero-allocation fast path: pop from matching idle bucket array.
+            // _committedBytes is invariant across pop/push transitions so budget checks never tear or double-count.
+            if (Volatile.Read(ref _disposed) == 0 && bucketIdx >= 0 && TryPopFromBucketLockFree(bucketIdx, out var fastReused))
+            {
+                Interlocked.Add(ref _inUseBytes, fastReused.ActualBytes);
+                Interlocked.Add(ref _retainedIdleBytes, -fastReused.ActualBytes);
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    Interlocked.Add(ref _inUseBytes, -fastReused.ActualBytes);
+                    Interlocked.Add(ref _committedBytes, -fastReused.ActualBytes);
+                    fastReused.Owner.Dispose();
+                    buffer = default;
+                    return false;
+                }
+                int fastGen = fastReused.AcquireNextGeneration(isOutOfBudget: false);
+                buffer = new SpillPooledBuffer(fastReused, fastGen);
+                return true;
+            }
+
             int allocAlignment = bucketIdx >= 0 ? Math.Max(Alignment, MinBucketSizeBytes) : Alignment;
             int predictedBytes = 0;
 
@@ -343,42 +377,45 @@ namespace FlowtideDotNet.Storage.Spill
 
             lock (_lock)
             {
-                if (_disposed)
+                if (Volatile.Read(ref _disposed) != 0)
                 {
                     buffer = default;
                     return false;
                 }
 
-                // 1. Fast path: pop from matching idle bucket (0 managed allocations).
-                if (bucketIdx >= 0 && _buckets[bucketIdx].Count > 0)
+                // Re-check bucket under _lock in case a buffer was just returned.
+                if (bucketIdx >= 0 && TryPopFromBucketLockFree(bucketIdx, out reused))
                 {
-                    reused = _buckets[bucketIdx].Pop();
-                    _retainedIdleBytes -= reused.ActualBytes;
-                    _inUseBytes += reused.ActualBytes;
+                    Interlocked.Add(ref _inUseBytes, reused.ActualBytes);
+                    Interlocked.Add(ref _retainedIdleBytes, -reused.ActualBytes);
                     reusedGeneration = reused.AcquireNextGeneration(isOutOfBudget: false);
                 }
                 else
                 {
                     predictedBytes = SpillMetadataBudget.PredictAllocatedBytes(logicalCapacity, allocAlignment);
-                    // 2. Avoid futile trimming on declinable requests that cannot fit even if all idle buffers were freed.
-                    long maxAvailableAfterTrim = BudgetBytes - _inUseBytes;
-                    if (!allowOutOfBudget && maxAvailableAfterTrim < predictedBytes)
+                    // 2. Drive all budget decisions from single atomic _committedBytes (no torn inUse+idle sum).
+                    long curCommitted = Volatile.Read(ref _committedBytes);
+                    long curIdle = Volatile.Read(ref _retainedIdleBytes);
+                    long minInUse = Math.Max(0, curCommitted - curIdle);
+                    if (!allowOutOfBudget && BudgetBytes - minInUse < predictedBytes)
                     {
                         declined = true;
                     }
                     else
                     {
-                        long available = BudgetBytes - (_inUseBytes + _retainedIdleBytes);
-                        if (available < predictedBytes && _retainedIdleBytes > 0)
+                        long available = BudgetBytes - curCommitted;
+                        if (available < predictedBytes && curIdle > 0)
                         {
                             long needed = predictedBytes - available;
                             toDispose = TrimIdle_Locked(needed);
-                            available = BudgetBytes - (_inUseBytes + _retainedIdleBytes);
+                            curCommitted = Volatile.Read(ref _committedBytes);
+                            available = BudgetBytes - curCommitted;
                         }
 
                         if (available >= predictedBytes)
                         {
-                            _inUseBytes += predictedBytes;
+                            Interlocked.Add(ref _committedBytes, predictedBytes);
+                            Interlocked.Add(ref _inUseBytes, predictedBytes);
                             reservedInUse = true;
                         }
                         else if (allowOutOfBudget)
@@ -428,16 +465,18 @@ namespace FlowtideDotNet.Storage.Spill
                     bool overBudget = false;
                     lock (_lock)
                     {
-                        if (!allowOutOfBudget && _inUseBytes + _retainedIdleBytes + extra > BudgetBytes)
+                        if (!allowOutOfBudget && Volatile.Read(ref _committedBytes) + extra > BudgetBytes)
                         {
-                            _inUseBytes -= chargedInUse;
+                            Interlocked.Add(ref _committedBytes, -chargedInUse);
+                            Interlocked.Add(ref _inUseBytes, -chargedInUse);
                             chargedInUse = 0;
                             reservedInUse = false;
                             overBudget = true;
                         }
                         else
                         {
-                            _inUseBytes += extra;
+                            Interlocked.Add(ref _committedBytes, extra);
+                            Interlocked.Add(ref _inUseBytes, extra);
                             chargedInUse = actualBytes;
                         }
                     }
@@ -451,11 +490,10 @@ namespace FlowtideDotNet.Storage.Spill
                 }
                 else if (reservedInUse && actualBytes < predictedBytes)
                 {
-                    lock (_lock)
-                    {
-                        _inUseBytes -= (predictedBytes - actualBytes);
-                        chargedInUse = actualBytes;
-                    }
+                    long refund = predictedBytes - actualBytes;
+                    Interlocked.Add(ref _committedBytes, -refund);
+                    Interlocked.Add(ref _inUseBytes, -refund);
+                    chargedInUse = actualBytes;
                 }
 
                 var slot = new BufferSlot(this, owner, logicalCapacity, actualBytes, allocAlignment, bucketIdx, allocatedOutOfBudget);
@@ -485,10 +523,8 @@ namespace FlowtideDotNet.Storage.Spill
                 owner?.Dispose();
                 if (chargedInUse > 0)
                 {
-                    lock (_lock)
-                    {
-                        _inUseBytes -= chargedInUse;
-                    }
+                    Interlocked.Add(ref _committedBytes, -chargedInUse);
+                    Interlocked.Add(ref _inUseBytes, -chargedInUse);
                 }
                 throw;
             }
@@ -509,52 +545,116 @@ namespace FlowtideDotNet.Storage.Spill
 
         internal void Return(BufferSlot slot)
         {
-            bool disposeNow = false;
-            lock (_lock)
+            // Lock-free, zero-allocation fast path for in-budget poolable buffers.
+            if (!slot.IsOutOfBudget &&
+                slot.BucketIndex >= 0 &&
+                Volatile.Read(ref _disposed) == 0 &&
+                Volatile.Read(ref _committedBytes) <= BudgetBytes)
             {
-                if (slot.IsOutOfBudget)
+                int bucketIdx = slot.BucketIndex;
+                Interlocked.Add(ref _retainedIdleBytes, slot.ActualBytes);
+                Interlocked.Add(ref _inUseBytes, -slot.ActualBytes);
+                if (TryPushToBucketLockFree(bucketIdx, slot))
+                {
+                    // Re-check disposal after storing so concurrent Dispose() can never miss a just-returned buffer.
+                    if (Volatile.Read(ref _disposed) != 0)
+                    {
+                        DrainBucketOnDispose(bucketIdx);
+                    }
+                    return;
+                }
+                // Bucket full (MaxRetainedPerBucket reached): undo idle/committed credit and dispose native buffer.
+                Interlocked.Add(ref _retainedIdleBytes, -slot.ActualBytes);
+                Interlocked.Add(ref _committedBytes, -slot.ActualBytes);
+                slot.Owner.Dispose();
+                return;
+            }
+
+            if (slot.IsOutOfBudget)
+            {
+                lock (_lock)
                 {
                     _outOfBudgetInUseBytes -= slot.ActualBytes;
                     if (_metricsNode != null)
                     {
                         Volatile.Write(ref _metricsNode.OutOfBudgetInUseBytes, _outOfBudgetInUseBytes);
                     }
-                    disposeNow = true;
                 }
-                else
+            }
+            else
+            {
+                Interlocked.Add(ref _inUseBytes, -slot.ActualBytes);
+                Interlocked.Add(ref _committedBytes, -slot.ActualBytes);
+            }
+
+            slot.Owner.Dispose();
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool TryPopFromBucketLockFree(int bucketIdx, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out BufferSlot? slot)
+        {
+            var slots = _buckets[bucketIdx];
+            int mask = slots.Length - 1;
+            int start = Environment.CurrentManagedThreadId & mask;
+            for (int i = 0; i < slots.Length; i++)
+            {
+                int idx = (start + i) & mask;
+                if (Volatile.Read(ref slots[idx]) != null)
                 {
-                    _inUseBytes -= slot.ActualBytes;
-                    if (_disposed ||
-                        slot.BucketIndex < 0 ||
-                        _buckets[slot.BucketIndex].Count >= MaxRetainedPerBucket ||
-                        _inUseBytes + _retainedIdleBytes + slot.ActualBytes > BudgetBytes)
+                    var popped = Interlocked.Exchange(ref slots[idx], null);
+                    if (popped != null)
                     {
-                        disposeNow = true;
-                    }
-                    else
-                    {
-                        _buckets[slot.BucketIndex].Push(slot);
-                        _retainedIdleBytes += slot.ActualBytes;
+                        slot = popped;
+                        return true;
                     }
                 }
             }
+            slot = null;
+            return false;
+        }
 
-            if (disposeNow)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool TryPushToBucketLockFree(int bucketIdx, BufferSlot slot)
+        {
+            var slots = _buckets[bucketIdx];
+            int mask = slots.Length - 1;
+            int start = Environment.CurrentManagedThreadId & mask;
+            for (int i = 0; i < slots.Length; i++)
             {
-                slot.Owner.Dispose();
+                int idx = (start + i) & mask;
+                if (Volatile.Read(ref slots[idx]) == null &&
+                    Interlocked.CompareExchange(ref slots[idx], slot, null) == null)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void DrainBucketOnDispose(int bucketIdx)
+        {
+            var slots = _buckets[bucketIdx];
+            for (int i = 0; i < slots.Length; i++)
+            {
+                var popped = Interlocked.Exchange(ref slots[i], null);
+                if (popped != null)
+                {
+                    Interlocked.Add(ref _retainedIdleBytes, -popped.ActualBytes);
+                    Interlocked.Add(ref _committedBytes, -popped.ActualBytes);
+                    popped.Owner.Dispose();
+                }
             }
         }
 
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
             List<BufferSlot>? toDispose;
             lock (_lock)
             {
-                if (_disposed)
-                {
-                    return;
-                }
-                _disposed = true;
                 toDispose = TrimIdle_Locked(long.MaxValue);
             }
             if (_metricsRegistration != null && _metricsNode != null)
@@ -564,6 +664,11 @@ namespace FlowtideDotNet.Storage.Spill
             if (toDispose != null)
             {
                 DisposeList(toDispose);
+            }
+            // Final lock-free sweep to catch any buffer pushed right before _disposed became visible.
+            for (int i = 0; i < _bucketCount; i++)
+            {
+                DrainBucketOnDispose(i);
             }
         }
 
@@ -593,7 +698,7 @@ namespace FlowtideDotNet.Storage.Spill
 
         private List<BufferSlot>? TrimIdle_Locked(long targetBytesToFree)
         {
-            if (_retainedIdleBytes == 0 || targetBytesToFree <= 0)
+            if (Volatile.Read(ref _retainedIdleBytes) <= 0 || targetBytesToFree <= 0)
             {
                 return null;
             }
@@ -601,12 +706,20 @@ namespace FlowtideDotNet.Storage.Spill
             long freed = 0;
             for (int i = _bucketCount - 1; i >= 0 && freed < targetBytesToFree; i--)
             {
-                while (_buckets[i].Count > 0 && freed < targetBytesToFree)
+                var slots = _buckets[i];
+                for (int s = 0; s < slots.Length && freed < targetBytesToFree; s++)
                 {
-                    var slot = _buckets[i].Pop();
-                    (toDispose ??= new List<BufferSlot>()).Add(slot);
-                    _retainedIdleBytes -= slot.ActualBytes;
-                    freed += slot.ActualBytes;
+                    if (Volatile.Read(ref slots[s]) != null)
+                    {
+                        var slot = Interlocked.Exchange(ref slots[s], null);
+                        if (slot != null)
+                        {
+                            (toDispose ??= new List<BufferSlot>()).Add(slot);
+                            Interlocked.Add(ref _retainedIdleBytes, -slot.ActualBytes);
+                            Interlocked.Add(ref _committedBytes, -slot.ActualBytes);
+                            freed += slot.ActualBytes;
+                        }
+                    }
                 }
             }
             return toDispose;

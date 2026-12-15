@@ -30,6 +30,8 @@ namespace FlowtideDotNet.Storage.Spill
         private const uint PlacementClassShift = 4;
         private const uint PlacementClassMask = 0x3u;
         private const uint OccupiedBit = 1u << 6;
+        internal const int ChunkGenerationShift = 7;
+        internal const uint ChunkGenerationMask = 0x01FF_FFFFu;
 
         public long PageId;
         public long SpillVersion;
@@ -42,6 +44,7 @@ namespace FlowtideDotNet.Storage.Spill
         public readonly SpillLocationKind LocationKind => (SpillLocationKind)(Flags & LocationKindMask);
         public readonly SpillRecordClass RecordClass => (SpillRecordClass)((Flags >> (int)RecordClassShift) & RecordClassMask);
         public readonly SpillPlacementClass PlacementClass => (SpillPlacementClass)((Flags >> (int)PlacementClassShift) & PlacementClassMask);
+        public readonly uint ChunkGeneration => (Flags >> ChunkGenerationShift) & ChunkGenerationMask;
 
         public static SpillTableEntry Create(
             long pageId,
@@ -51,12 +54,14 @@ namespace FlowtideDotNet.Storage.Spill
             uint offset,
             uint length,
             SpillRecordClass recordClass,
-            SpillPlacementClass placementClass)
+            SpillPlacementClass placementClass,
+            uint chunkGeneration = 0)
         {
             uint flags = OccupiedBit
                 | ((uint)locationKind & LocationKindMask)
                 | (((uint)recordClass & RecordClassMask) << (int)RecordClassShift)
-                | (((uint)placementClass & PlacementClassMask) << (int)PlacementClassShift);
+                | (((uint)placementClass & PlacementClassMask) << (int)PlacementClassShift)
+                | ((chunkGeneration & ChunkGenerationMask) << ChunkGenerationShift);
             return new SpillTableEntry
             {
                 PageId = pageId,
@@ -327,11 +332,12 @@ namespace FlowtideDotNet.Storage.Spill
             SpillLocationKind expectedKind,
             uint expectedLocation,
             uint expectedOffset,
-            in SpillTableEntry newEntry)
+            in SpillTableEntry newEntry,
+            uint expectedChunkGeneration = 0)
         {
             lock (_lock)
             {
-                return TryConditionalMove_Locked(pageId, expectedVersion, expectedKind, expectedLocation, expectedOffset, in newEntry);
+                return TryConditionalMove_Locked(pageId, expectedVersion, expectedKind, expectedLocation, expectedOffset, in newEntry, expectedChunkGeneration);
             }
         }
 
@@ -341,7 +347,8 @@ namespace FlowtideDotNet.Storage.Spill
             SpillLocationKind expectedKind,
             uint expectedLocation,
             uint expectedOffset,
-            in SpillTableEntry newEntry)
+            in SpillTableEntry newEntry,
+            uint expectedChunkGeneration = 0)
         {
             Debug.Assert(Monitor.IsEntered(_lock));
             ThrowIfReentering_Locked();
@@ -373,7 +380,8 @@ namespace FlowtideDotNet.Storage.Spill
                     if (cur.SpillVersion == expectedVersion &&
                         cur.LocationKind == expectedKind &&
                         cur.Location == expectedLocation &&
-                        cur.Offset == expectedOffset)
+                        cur.Offset == expectedOffset &&
+                        (expectedChunkGeneration == 0 || cur.ChunkGeneration == expectedChunkGeneration))
                     {
                         cur = newEntry;
                         return true;
