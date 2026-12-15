@@ -11,6 +11,7 @@
 // limitations under the License.
 
 using FlowtideDotNet.Storage.Memory;
+using FlowtideDotNet.Storage.Persistence.Reservoir.Internal;
 using FlowtideDotNet.Storage.Spill;
 using System.Buffers;
 using System.Buffers.Binary;
@@ -480,16 +481,37 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
             {
                 throw new SpillCapacityException("MaxRecordBytes", span.Length, _maxRecordBytes);
             }
-            var compressBound = Compressor.GetCompressBound(span.Length + 8);
-            var destinationSpan = bufferWriter.GetSpan(compressBound);
-            var writtenLength = compressor.Wrap(span, destinationSpan.Slice(8));
-            if ((long)writtenLength + 8 > _maxRecordBytes)
+            var compressBound = Methods.ZSTD_compressBound((nuint)span.Length);
+            var requiredLength = checked((int)(compressBound + 8));
+            var compressedBuffer = ArrayPool<byte>.Shared.Rent(requiredLength);
+            try
             {
-                throw new SpillCapacityException("MaxRecordBytes", (long)writtenLength + 8, _maxRecordBytes);
+                var writtenLength = compressor.Wrap(span, compressedBuffer.AsSpan(8));
+                var totalBytes = (long)writtenLength + 8;
+                if (totalBytes > _maxRecordBytes)
+                {
+                    throw new SpillCapacityException("MaxRecordBytes", totalBytes, _maxRecordBytes);
+                }
+                var totalLength = checked((int)totalBytes);
+                BinaryPrimitives.WriteInt32LittleEndian(compressedBuffer, writtenLength);
+                BinaryPrimitives.WriteInt32LittleEndian(compressedBuffer.AsSpan(4), span.Length);
+
+                var frame = compressedBuffer.AsSpan(0, totalLength);
+                if (bufferWriter is BlobFileWriter)
+                {
+                    bufferWriter.Write(frame);
+                }
+                else
+                {
+                    var destinationSpan = bufferWriter.GetSpan(totalLength);
+                    frame.CopyTo(destinationSpan);
+                    bufferWriter.Advance(totalLength);
+                }
             }
-            BinaryPrimitives.WriteInt32LittleEndian(destinationSpan, writtenLength);
-            BinaryPrimitives.WriteInt32LittleEndian(destinationSpan.Slice(4), span.Length);
-            bufferWriter.Advance(writtenLength + 8);
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(compressedBuffer);
+            }
         }
 
         public void Serialize(in IBufferWriter<byte> bufferWriter, in ICacheObject value)

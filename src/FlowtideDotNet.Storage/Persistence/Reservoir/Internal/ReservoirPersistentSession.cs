@@ -26,17 +26,20 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
         private readonly object _lock = new object();
         private readonly object _writeLock = new object();
         private readonly ReservoirPersistentStorage _persistentStorage;
+        private readonly MemoryPool<byte> _memoryPool;
         private readonly IMemoryAllocator _memoryAllocator;
         private readonly HashSet<long> _deletedPages;
         private bool _disposed;
 
         public ReservoirPersistentSession(
-            ReservoirPersistentStorage persistentStorage, 
+            ReservoirPersistentStorage persistentStorage,
+            MemoryPool<byte> memoryPool,
             IMemoryAllocator memoryAllocator,
             int maxFileSize)
         {
             _maxFileSize = maxFileSize;
             this._persistentStorage = persistentStorage;
+            this._memoryPool = memoryPool;
             this._memoryAllocator = memoryAllocator;
             _deletedPages = new HashSet<long>();
             SetupFileWriter();
@@ -57,10 +60,15 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
         /// </summary>
         internal Action? FileChecksumHookForTests { get; set; }
 
+        private BlobFileWriter CreateFileWriter()
+        {
+            return new BlobFileWriter(OnFileWritten, _memoryPool, _memoryAllocator);
+        }
+
         [MemberNotNull(nameof(_fileWriter))]
         private void SetupFileWriter()
         {
-            _fileWriter = new BlobFileWriter(OnFileWritten, MemoryPool<byte>.Shared, _memoryAllocator);
+            _fileWriter = CreateFileWriter();
         }
 
         private void OnFileWritten(PagesFile pagesFile)
@@ -75,17 +83,8 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             }
         }
 
-        public async Task Commit()
+        private void FlushDeletedPages()
         {
-            if (_fileWriter.PageIds.Count > 0)
-            {
-                // Send non full file to persistent storage, this allows for writing multiple files in a checkpoint
-                // and then merging them together before writing to disk
-                // Given away first: the storage owns it however the call ends
-                var handed = _fileWriter;
-                SetupFileWriter();
-                await _persistentStorage.AddNonCompletedBlobFile(handed);
-            }
             lock (_lock)
             {
                 // Send the deleted pages
@@ -96,6 +95,38 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
                     _deletedPages.Clear();
                 }
             }
+        }
+
+        public async Task Commit()
+        {
+            BlobFileWriter? handed = null;
+            lock (_writeLock)
+            {
+                if (_fileWriter.PageIds.Count > 0)
+                {
+                    // Allocate replacement before handing away the current writer so an OOM leaves state intact.
+                    var replacement = CreateFileWriter();
+                    lock (_lock)
+                    {
+                        handed = _fileWriter;
+                        _fileWriter = replacement;
+                    }
+                }
+            }
+            if (handed != null)
+            {
+                await _persistentStorage.AddNonCompletedBlobFile(handed);
+            }
+            FlushDeletedPages();
+        }
+
+        /// <summary>
+        /// Writes a single page and commits the session atomically with respect to replacement writer allocation.
+        /// Pre-allocating the replacement writer avoids stranding the key in temporary locations if allocation fails.
+        /// </summary>
+        internal Task WriteAndCommitAsync(long key, SerializableObject value)
+        {
+            return WriteCoreAsync(key, value, commit: true);
         }
 
         public Task Delete(long key)
@@ -135,23 +166,52 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
 
         public ValueTask<T> Read<T>(long key, IStateSerializer<T> stateSerializer) where T : ICacheObject
         {
+            PageWriteLocation location = default;
+            bool readOtherFile = false;
             lock (_lock)
             {
                 if (_deletedPages.Contains(key))
                 {
                     throw new FlowtidePersistentStorageException($"Key {key} not found in persistent storage.");
                 }
-                if (_persistentStorage.TryGetTemporaryLocation(key, out var location) && location.file.TryRent())
+                if (_persistentStorage.TryGetTemporaryLocation(key, out location) && location.file.TryRent())
                 {
-                    try
+                    if (ReferenceEquals(location.file, _fileWriter))
                     {
-                        var result = stateSerializer.Deserialize(location.data, (int)location.data.Length);
-                        return ValueTask.FromResult(result);
+                        try
+                        {
+                            var result = stateSerializer.Deserialize(location.data, (int)location.data.Length);
+                            return ValueTask.FromResult(result);
+                        }
+                        finally
+                        {
+                            location.file.Return();
+                        }
                     }
-                    finally
-                    {
-                        location.file.Return();
-                    }
+                    readOtherFile = true;
+                }
+            }
+
+            if (readOtherFile)
+            {
+                byte[] copy;
+                int length;
+                try
+                {
+                    copy = location.file.CopyPage(location.data, out length);
+                }
+                finally
+                {
+                    location.file.Return();
+                }
+                try
+                {
+                    var result = stateSerializer.Deserialize(new ReadOnlySequence<byte>(copy, 0, length), length);
+                    return ValueTask.FromResult(result);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(copy);
                 }
             }
 
@@ -160,25 +220,55 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
 
         public ValueTask<ReadOnlyMemory<byte>> Read(long key)
         {
+            PageWriteLocation location = default;
+            bool readOtherFile = false;
             lock (_lock)
             {
                 if (_deletedPages.Contains(key))
                 {
                     throw new FlowtidePersistentStorageException($"Key {key} not found in persistent storage.");
                 }
-                if (_persistentStorage.TryGetTemporaryLocation(key, out var location) && location.file.TryRent())
+                if (_persistentStorage.TryGetTemporaryLocation(key, out location) && location.file.TryRent())
                 {
-                    try
+                    if (ReferenceEquals(location.file, _fileWriter))
                     {
-                        // Copy temporary bytes to caller owned independent buffer.
-                        var buffer = new byte[location.data.Length];
-                        location.data.CopyTo(buffer);
-                        return ValueTask.FromResult((ReadOnlyMemory<byte>)buffer);
+                        try
+                        {
+                            // Copy temporary bytes to caller owned independent buffer.
+                            var buffer = new byte[location.data.Length];
+                            location.data.CopyTo(buffer);
+                            return ValueTask.FromResult((ReadOnlyMemory<byte>)buffer);
+                        }
+                        finally
+                        {
+                            location.file.Return();
+                        }
                     }
-                    finally
-                    {
-                        location.file.Return();
-                    }
+                    readOtherFile = true;
+                }
+            }
+
+            if (readOtherFile)
+            {
+                byte[] copy;
+                int length;
+                try
+                {
+                    copy = location.file.CopyPage(location.data, out length);
+                }
+                finally
+                {
+                    location.file.Return();
+                }
+                try
+                {
+                    var buffer = new byte[length];
+                    copy.AsSpan(0, length).CopyTo(buffer);
+                    return ValueTask.FromResult((ReadOnlyMemory<byte>)buffer);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(copy);
                 }
             }
 
@@ -204,54 +294,94 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             return buffer;
         }
 
-        public async Task Write(long key, SerializableObject value)
+        public Task Write(long key, SerializableObject value)
         {
+            return WriteCoreAsync(key, value, commit: false);
+        }
+
+        private async Task WriteCoreAsync(long key, SerializableObject value, bool commit)
+        {
+            BlobFileWriter? replacement = commit ? CreateFileWriter() : null;
             BlobFileWriter? finished = null;
-            lock (_writeLock)
+            BlobFileWriter? handed = null;
+            try
             {
-                var fileWriter = _fileWriter;
-                var sequence = fileWriter.Write(key, value, out var crc32);
-                var roll = false;
-                lock (_lock)
+                lock (_writeLock)
                 {
-                    // If the page is in deleted pages, remove it from the set
-                    // Since it has been written again
-                    if (_deletedPages.Contains(key))
-                    {
-                        _deletedPages.Remove(key);
-                    }
                     if (_persistentStorage.TemporaryLocationExists(key))
                     {
                         throw new FlowtidePersistentStorageException($"Key '{key}' has already been written.");
                     }
-                    // Add info to lookup so reads can find the written data before its flushed to storage
-                    _persistentStorage.AddTemporaryLocation(key, new PageWriteLocation() { data = sequence, file = fileWriter, crc32 = crc32 });
 
-                    if (fileWriter.WrittenLength >= _maxFileSize)
-                    {
-                        FileRollHookForTests?.Invoke();
-                        fileWriter.ChecksumHookForTests = FileChecksumHookForTests;
-                        // The layout shifts the segment indices a concurrent read measures its bytes with, so it stays under the lock.
-                        fileWriter.FinishLayout();
-                        roll = true;
-                    }
-                }
-                if (roll)
-                {
-                    // The bytes are final, reads go on while the file is summed.
-                    fileWriter.ComputeChecksum();
+                    var fileWriter = _fileWriter;
+                    var sequence = fileWriter.Write(key, value, out var crc32);
+                    var roll = false;
                     lock (_lock)
                     {
-                        // Swapped once summed, a failure before this leaves the writer to Reset.
-                        finished = fileWriter;
-                        SetupFileWriter();
+                        if (_persistentStorage.TemporaryLocationExists(key))
+                        {
+                            throw new FlowtidePersistentStorageException($"Key '{key}' has already been written.");
+                        }
+                        // If the page is in deleted pages, remove it from the set
+                        // Since it has been written again
+                        if (_deletedPages.Contains(key))
+                        {
+                            _deletedPages.Remove(key);
+                        }
+                        // Add info to lookup so reads can find the written data before its flushed to storage
+                        _persistentStorage.AddTemporaryLocation(key, new PageWriteLocation() { data = sequence, file = fileWriter, crc32 = crc32 });
+
+                        if (fileWriter.WrittenLength >= _maxFileSize)
+                        {
+                            // Allocate replacement before finishing layout so an OOM leaves fileWriter open and mergeable.
+                            replacement ??= CreateFileWriter();
+                            FileRollHookForTests?.Invoke();
+                            fileWriter.ChecksumHookForTests = FileChecksumHookForTests;
+                            // The layout shifts the segment indices a concurrent read measures its bytes with, so it stays under the lock.
+                            fileWriter.FinishLayout();
+                            roll = true;
+                        }
+                    }
+                    if (roll)
+                    {
+                        // The bytes are final, reads go on while the file is summed.
+                        fileWriter.ComputeChecksum();
+                        lock (_lock)
+                        {
+                            // Swapped once summed, a failure before this leaves the writer to Reset.
+                            finished = fileWriter;
+                            _fileWriter = replacement!;
+                            replacement = null;
+                        }
+                    }
+                    else if (commit)
+                    {
+                        lock (_lock)
+                        {
+                            handed = fileWriter;
+                            _fileWriter = replacement!;
+                            replacement = null;
+                        }
                     }
                 }
+            }
+            finally
+            {
+                replacement?.Return();
             }
 
             if (finished != null)
             {
                 await _persistentStorage.AddCompleteBlobFile(finished);
+            }
+            else if (handed != null)
+            {
+                await _persistentStorage.AddNonCompletedBlobFile(handed);
+            }
+
+            if (commit)
+            {
+                FlushDeletedPages();
             }
         }
 
@@ -279,18 +409,22 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             // The write lock first, a roll may be summing the writer outside the inner lock.
             lock (_writeLock)
             {
+                // Allocate replacement before disposing the active writer so an OOM never leaves a disposed writer installed.
+                var replacement = CreateFileWriter();
+                BlobFileWriter previous;
                 lock (_lock)
                 {
+                    previous = _fileWriter;
                     // Purge uncommitted temporary locations before returning file writer.
-                    var pageIds = _fileWriter.PageIds;
+                    var pageIds = previous.PageIds;
                     for (int i = 0; i < pageIds.Count; i++)
                     {
                         _persistentStorage.RemoveTemporaryLocation(pageIds[i]);
                     }
                     _deletedPages.Clear();
-                    _fileWriter.Return();
-                    SetupFileWriter();
+                    _fileWriter = replacement;
                 }
+                previous.Return();
             }
         }
     }

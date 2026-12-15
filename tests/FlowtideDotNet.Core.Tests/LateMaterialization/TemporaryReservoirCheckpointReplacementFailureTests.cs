@@ -44,11 +44,11 @@ public class TemporaryReservoirCheckpointReplacementFailureTests
             await session.Commit();
             var before = (MergedBlobFileWriter)mergedField.GetValue(storage)!;
 
-            // The replacement file of the checkpoint cannot be made
-            pool.Fail = true;
+            // The replacement file of the checkpoint cannot be made (skip the 2 rents of _adminSession's replacement BlobFileWriter).
+            pool.ArmFailAfter(skipRents: 2);
             var failure = await Assert.ThrowsAsync<OutOfMemoryException>(() => storage.CheckpointAsync(new byte[] { 1 }, false).AsTask());
             Assert.Equal(FailNextRent.Message, failure.Message);
-            Assert.False(pool.Fail);
+            Assert.False(pool.IsArmed);
 
             // The same file stays in place, unfinished, with its pages
             var after = (MergedBlobFileWriter)mergedField.GetValue(storage)!;
@@ -76,16 +76,31 @@ public class TemporaryReservoirCheckpointReplacementFailureTests
     private sealed class FailNextRent : MemoryPool<byte>
     {
         internal const string Message = "Injected replacement file allocation failure.";
-        public volatile bool Fail;
+        private int _armed;
+        private int _skipRents;
+
+        public bool IsArmed => Volatile.Read(ref _armed) != 0;
+
+        public void ArmFailAfter(int skipRents)
+        {
+            Volatile.Write(ref _skipRents, skipRents);
+            Volatile.Write(ref _armed, 1);
+        }
 
         public override int MaxBufferSize => Shared.MaxBufferSize;
 
         public override IMemoryOwner<byte> Rent(int minBufferSize = -1)
         {
-            if (Fail)
+            if (Volatile.Read(ref _armed) != 0)
             {
-                Fail = false;
-                throw new OutOfMemoryException(Message);
+                if (Interlocked.Decrement(ref _skipRents) >= 0)
+                {
+                    return Shared.Rent(minBufferSize);
+                }
+                if (Interlocked.Exchange(ref _armed, 0) != 0)
+                {
+                    throw new OutOfMemoryException(Message);
+                }
             }
             return Shared.Rent(minBufferSize);
         }

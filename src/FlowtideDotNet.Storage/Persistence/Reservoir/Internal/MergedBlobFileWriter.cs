@@ -83,7 +83,24 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             _memoryAllocator = memoryAllocator;
         }
 
+        private const int MaxDefaultSequenceInitialBytes = 16 * 1024 * 1024;
+
         public void StartAddingSequences(int estimatedCount)
+        {
+            long defaultBytes = (long)Math.Max(0, estimatedCount) * 16 * 1024;
+            StartAddingSequencesCore((int)Math.Min(defaultBytes, MaxDefaultSequenceInitialBytes));
+        }
+
+        internal void StartAddingSequencesWithBytes(long estimatedBytes)
+        {
+            if (estimatedBytes < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(estimatedBytes));
+            }
+            StartAddingSequencesCore(checked((int)estimatedBytes));
+        }
+
+        private void StartAddingSequencesCore(int initialBytes)
         {
             if (_addingSequences)
             {
@@ -93,7 +110,7 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             {
                 throw new InvalidOperationException("Cannot add sequences after the merged file has been finished");
             }
-            _sequencesMemory = _memoryAllocator.Allocate(16 * 1024 * estimatedCount, 64);
+            _sequencesMemory = _memoryAllocator.Allocate(initialBytes, 64);
             _addingSequences = true;
             _sequencesOffset = 0;
             _sequencesStartPages = _pageIds.Count;
@@ -140,13 +157,21 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             _finished = false;
             
 
-            if (data.Length > (_sequencesMemory.Memory.Length - _sequencesOffset))
+            var dataLength = checked((int)data.Length);
+            var requiredOffset = checked(_sequencesOffset + dataLength);
+            var nextGlobalOffset = checked(_globalOffset + dataLength);
+
+            if (dataLength > (_sequencesMemory.Memory.Length - _sequencesOffset))
             {
-                var newMemoryLength = Math.Max(_sequencesMemory.Memory.Length * 2, _sequencesOffset + (int)data.Length);
+                var doubled = (long)_sequencesMemory.Memory.Length * 2;
+                int maxAlignedLength = int.MaxValue & ~(Math.Max(65536, Environment.SystemPageSize) - 1);
+                var newMemoryLength = requiredOffset > maxAlignedLength
+                    ? requiredOffset
+                    : (int)Math.Min(maxAlignedLength, Math.Max(doubled, requiredOffset));
                 _sequencesMemory = _memoryAllocator.Realloc(_sequencesMemory, newMemoryLength, 64);
             }
 
-            var sequencesMemory =_sequencesMemory.Memory;
+            var sequencesMemory = _sequencesMemory.Memory;
             var pointer = data.Start;
             while (data.TryGet(ref pointer, out var mem))
             {
@@ -157,7 +182,7 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             _pageIds.Add(pageId);
             _pageOffset.Add(_globalOffset);
             _crc32s.Add(crc32);
-            _globalOffset += (int)data.Length;
+            _globalOffset = nextGlobalOffset;
         }
 
         public void FinishAddingSequences()
@@ -190,6 +215,10 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             if (_finished)
             {
                 throw new InvalidOperationException("Cannot add a blob file after the merged file has been finished");
+            }
+            if (blobFileWriter.IsLayoutFinished)
+            {
+                throw new InvalidOperationException("Cannot add a blob file whose layout has already been finished");
             }
             _finished = false;
             blobFileWriter.FinishDataOnly();
