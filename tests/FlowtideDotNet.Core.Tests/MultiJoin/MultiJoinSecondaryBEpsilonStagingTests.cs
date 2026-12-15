@@ -665,14 +665,28 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 Assert.False(stage.IsAllocatedForTests);
                 Assert.Equal(0L, countedTree.CacheMissReads);
 
-                // Also verify sparse 0.8% restore-warming misses and a single cold dense Tier-2 flush do not falsely escalate
+                // Also verify sparse 0.8% restore-warming misses on a dense batch and a single cold dense Tier-2 flush do not falsely escalate
                 for (int i = 0; i < 40; i++)
                 {
-                    stage.RecordDirectApply(4096, 1024, 8, fromStagedPrimaryDrain: true);
+                    stage.RecordDirectApply(4096, 256, 2, fromStagedPrimaryDrain: true);
                 }
                 Assert.False(stage.IsEscalated);
-                stage.RecordDirectApply(4096, 300, 300, fromStagedPrimaryDrain: false);
+                stage.RecordDirectApply(4096, 200, 200, fromStagedPrimaryDrain: false);
                 Assert.False(stage.IsEscalated);
+
+                // Tiny hot in-memory secondary tree (no multi-level depth, leafHits = 8 < 64, 0 misses) must NOT over-escalate.
+                for (int i = 0; i < 600; i++)
+                {
+                    stage.RecordDirectApply(64, 8, 0, fromStagedPrimaryDrain: false);
+                }
+                Assert.False(stage.IsEscalated);
+
+                // Verify sustained low rows/leaf density on a large leaf footprint (leafHits >= 64) escalates even with 0 cache misses.
+                for (int i = 0; i < 200 && !stage.IsEscalated; i++)
+                {
+                    stage.RecordDirectApply(200, 100, 0, fromStagedPrimaryDrain: false);
+                }
+                Assert.True(stage.IsEscalated);
             }
             finally
             {
@@ -4385,6 +4399,382 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             finally
             {
                 _wrapFileCacheFactory = null;
+            }
+        }
+
+        private sealed class DepthReportingSecondaryTree :
+            IBPlusTree<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>,
+            IBPlusTreeUpperLevelGuardHost
+        {
+            private readonly IBPlusTree<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer> _inner;
+            public int RoutingDepth { get; set; }
+            public IBPlusTreeUpperLevelGuard? UpperLevelGuard { get; set; }
+
+            public DepthReportingSecondaryTree(IBPlusTree<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer> inner, int routingDepth)
+            {
+                _inner = inner;
+                RoutingDepth = routingDepth;
+            }
+
+            public long CacheMisses => _inner.CacheMisses;
+            public ValueTask Upsert(in ColumnRowReference key, in MultiJoinWeight value) => _inner.Upsert(in key, in value);
+            public ValueTask Delete(in ColumnRowReference key) => _inner.Delete(in key);
+            public ValueTask<GenericWriteOperation> RMWNoResult(in ColumnRowReference key, in MultiJoinWeight value, in GenericWriteFunction<MultiJoinWeight> function) => _inner.RMWNoResult(in key, in value, in function);
+            public ValueTask<(GenericWriteOperation operation, MultiJoinWeight result)> RMW(in ColumnRowReference key, in MultiJoinWeight value, in GenericWriteFunction<MultiJoinWeight> function) => _inner.RMW(in key, in value, in function);
+            public ValueTask<(bool found, MultiJoinWeight value)> GetValue(in ColumnRowReference key) => _inner.GetValue(in key);
+            public ValueTask<(bool found, ColumnRowReference key)> GetKey(in ColumnRowReference key) => _inner.GetKey(in key);
+            public IBPlusTreeIterator<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer> CreateIterator() => _inner.CreateIterator();
+            public IBPlusTreeIterator<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer> CreateBackwardIterator() => _inner.CreateBackwardIterator();
+            Task<string> IBPlusTree<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>.Print() => _inner.Print();
+            public ValueTask Commit() => _inner.Commit();
+            public ValueTask Clear() => _inner.Clear();
+            public IBplusTreeBulkSearch<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer, TComparer> CreateBulkSearcher<TComparer>(TComparer comparer) where TComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer> => _inner.CreateBulkSearcher(comparer);
+            public IBplusTreeBulkSearch<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer, TComparer> CreateFirstMatchBulkSearcher<TComparer>(TComparer comparer) where TComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer> => _inner.CreateFirstMatchBulkSearcher(comparer);
+            public IBPlusTreeBulkInserter<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer> CreateBulkInserter() => _inner.CreateBulkInserter();
+        }
+
+        [Fact]
+        public async Task SecondaryScatterEscalation_RespectsDepthMissGates_ResetsOnDenseAndAbort_AndWiresCoalescingAndAdaptiveChunks()
+        {
+            var op = await Start(Star3(), new OperatorConfig { Buffering = true, MaxPeerCoalesceMs = 0 });
+            try
+            {
+                var inputs = (MultiJoinInputState[])typeof(MultiJoinOperator)
+                    .GetField("_inputs", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(op)!;
+                var secondaries = (MultiJoinSecondaryIndex[])typeof(MultiJoinInputState)
+                    .GetField("_secondaries", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(inputs[0])!;
+                var writer = secondaries[0].Writer;
+                var originalTree = writer.Tree;
+                var depthTree = new DepthReportingSecondaryTree(originalTree, routingDepth: 1);
+                typeof(MultiJoinTreeWriter).GetProperty(nameof(MultiJoinTreeWriter.Tree))!.SetValue(writer, depthTree);
+
+                try
+                {
+                    var stage = op.GetSecondaryStageForTests(0, 0);
+
+                    // 1. Shallow tree (RoutingDepth = 1) with small leafHits (< 64) and 0 misses must NOT escalate.
+                    for (int i = 0; i < 600; i++)
+                    {
+                        stage.RecordDirectApply(64, 16, 0, fromStagedPrimaryDrain: false);
+                    }
+                    Assert.False(stage.IsEscalated);
+
+                    // 2. Single cold miss followed by 0-miss batches resets scatter; sustained misses (delta = 1, leafHits = 16) escalate at 32,768 rows.
+                    stage.RecordDirectApply(64, 16, 1, fromStagedPrimaryDrain: false);
+                    for (int i = 0; i < 600; i++)
+                    {
+                        stage.RecordDirectApply(64, 16, 0, fromStagedPrimaryDrain: false);
+                    }
+                    Assert.False(stage.IsEscalated);
+                    for (int i = 0; i < 511; i++)
+                    {
+                        stage.RecordDirectApply(64, 16, 1, fromStagedPrimaryDrain: false);
+                    }
+                    Assert.False(stage.IsEscalated);
+                    stage.RecordDirectApply(64, 16, 1, fromStagedPrimaryDrain: false);
+                    Assert.True(stage.IsEscalated);
+
+                    // 3. Multi-level tree (RoutingDepth = 2) with small 64-row CDC batches (leafHits = 16) escalates at 32,768 rows even with 0 misses.
+                    stage.ClearEscalationForWatermark();
+                    depthTree.RoutingDepth = 2;
+                    for (int i = 0; i < 511; i++)
+                    {
+                        stage.RecordDirectApply(64, 16, 0, fromStagedPrimaryDrain: false);
+                    }
+                    Assert.False(stage.IsEscalated); // 511 * 64 = 32,704 < 32,768
+                    stage.RecordDirectApply(64, 16, 0, fromStagedPrimaryDrain: false);
+                    Assert.True(stage.IsEscalated);  // 512 * 64 = 32,768
+
+                    // 4. Dense batch resets _cumulativeScatteredRows so alternating patterns below threshold do not escalate.
+                    stage.ClearEscalationForWatermark();
+                    for (int cycle = 0; cycle < 4; cycle++)
+                    {
+                        for (int i = 0; i < 400; i++)
+                        {
+                            stage.RecordDirectApply(64, 16, 0, fromStagedPrimaryDrain: false); // 25,600 < 32,768
+                        }
+                        stage.RecordDirectApply(256, 16, 0, fromStagedPrimaryDrain: false); // density 16 >= 16 -> dense reset
+                    }
+                    Assert.False(stage.IsEscalated);
+
+                    // 5a. ClearEscalationForWatermark resets _sampleCounter parity (odd -> 0) independently of _sampleNextBatch.
+                    Assert.False(stage.ShouldSampleNextDirectApply(trackedPrimaryContext: true)); // _sampleCounter: 0 -> 1 (odd)
+                    stage.ClearEscalationForWatermark();
+                    Assert.False(stage.ShouldSampleNextDirectApply(trackedPrimaryContext: true)); // reset to 0 -> 1 (would be true if not reset)
+                    Assert.True(stage.ShouldSampleNextDirectApply(trackedPrimaryContext: true));  // 1 -> 2 (even)
+
+                    // 5b. AbortAsync resets _cumulativeScatteredRows, _sampleCounter parity, and _sampleNextBatch.
+                    Assert.False(stage.ShouldSampleNextDirectApply(trackedPrimaryContext: true)); // 2 -> 3 (odd)
+                    for (int i = 0; i < 500; i++)
+                    {
+                        stage.RecordDirectApply(64, 16, 0, fromStagedPrimaryDrain: false); // 32,000 accumulated
+                    }
+                    stage.MaybeArmNextSampleFromLeafHits(64, 8);
+                    Assert.False(stage.IsEscalated);
+                    await stage.AbortAsync();
+                    // _sampleNextBatch must be cleared (untracked returns false without touching _sampleCounter).
+                    Assert.False(stage.ShouldSampleNextDirectApply(trackedPrimaryContext: false));
+                    // _sampleCounter must be reset to 0: first tracked call returns false (0 -> 1), second returns true (1 -> 2).
+                    Assert.False(stage.ShouldSampleNextDirectApply(trackedPrimaryContext: true));
+                    Assert.True(stage.ShouldSampleNextDirectApply(trackedPrimaryContext: true));
+                    // 12 more batches (768 rows) must NOT cross 32,768 because AbortAsync cleared the prior 32,000 rows.
+                    for (int i = 0; i < 12; i++)
+                    {
+                        stage.RecordDirectApply(64, 16, 0, fromStagedPrimaryDrain: false);
+                    }
+                    Assert.False(stage.IsEscalated);
+
+                    // 6. Overflow safety when leafHits * ScatterDensityThreshold exceeds int.MaxValue.
+                    stage.MaybeArmNextSampleFromLeafHits(rows: 1_000_000_000, leafHits: 200_000_000);
+                    Assert.True(stage.ShouldSampleNextDirectApply(trackedPrimaryContext: false));
+
+                    // 7. Verify production 48/96 MiB + 512 KiB wiring, EmitChunkRowsOverrideForTests disable, and L1Flush override scaling.
+                    var ensureBeps = typeof(MultiJoinSecondaryStage).GetMethod("EnsureBEpsilon", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                    var beps = (BEpsilonTreeStage)ensureBeps.Invoke(stage, null)!;
+                    Assert.Equal(32768, beps.ComputeEffectiveEmitChunkRows(byteSize: 12L * 100_000, rowCount: 100_000));
+                    Assert.Equal(1024, beps.ComputeEffectiveEmitChunkRows(byteSize: 512L * 100_000, rowCount: 100_000));
+                    var buckets = (BEpsilonSiblingBuckets)typeof(BEpsilonTreeStage)
+                        .GetField("_buckets", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                        .GetValue(beps)!;
+                    var l1FlushField = typeof(BEpsilonSiblingBuckets).GetField("_l1FlushBytes", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                    var maxGroupField = typeof(BEpsilonSiblingBuckets).GetField("_maxGroupFlushBytes", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                    Assert.Equal(48L * 1024 * 1024, (long)l1FlushField.GetValue(buckets)!);
+                    Assert.Equal(96L * 1024 * 1024, (long)maxGroupField.GetValue(buckets)!);
+
+                    await stage.AbortAsync();
+                    stage.EmitChunkRowsOverrideForTests = 512;
+                    stage.L1FlushBytesOverrideForTests = 1L * 1024 * 1024;
+                    stage.MaxBytesOverrideForTests = 8L * 1024 * 1024;
+                    var bepsOverride = (BEpsilonTreeStage)ensureBeps.Invoke(stage, null)!;
+                    Assert.Equal(512, bepsOverride.ComputeEffectiveEmitChunkRows(byteSize: 12L * 100_000, rowCount: 100_000));
+                    var overrideBuckets = (BEpsilonSiblingBuckets)typeof(BEpsilonTreeStage)
+                        .GetField("_buckets", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                        .GetValue(bepsOverride)!;
+                    Assert.Equal(2L * 1024 * 1024, (long)maxGroupField.GetValue(overrideBuckets)!);
+                }
+                finally
+                {
+                    typeof(MultiJoinTreeWriter).GetProperty(nameof(MultiJoinTreeWriter.Tree))!.SetValue(writer, originalTree);
+                }
+            }
+            finally
+            {
+                await CleanupOperatorRunAsync(op);
+            }
+        }
+
+        [Fact]
+        public async Task SecondaryScatterEscalation_ScatteredMicroBatchBelowMinLeafHits_DoesNotResetAccumulation()
+        {
+            var op = await Start(Star3(), new OperatorConfig { Buffering = true, MaxPeerCoalesceMs = 0 });
+            try
+            {
+                var inputs = (MultiJoinInputState[])typeof(MultiJoinOperator)
+                    .GetField("_inputs", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(op)!;
+                var secondaries = (MultiJoinSecondaryIndex[])typeof(MultiJoinInputState)
+                    .GetField("_secondaries", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(inputs[0])!;
+                var writer = secondaries[0].Writer;
+                var originalTree = writer.Tree;
+                var depthTree = new DepthReportingSecondaryTree(originalTree, routingDepth: 2);
+                typeof(MultiJoinTreeWriter).GetProperty(nameof(MultiJoinTreeWriter.Tree))!.SetValue(writer, depthTree);
+                try
+                {
+                    var stage = op.GetSecondaryStageForTests(0, 0);
+                    for (int i = 0; i < 511; i++)
+                    {
+                        stage.RecordDirectApply(64, 16, 0, fromStagedPrimaryDrain: false);
+                    }
+                    Assert.False(stage.IsEscalated);
+
+                    // Scattered micro-batch (density 32 / 7 = 4.57 < 16) must not erase prior 32,704 scattered rows.
+                    stage.RecordDirectApply(32, 7, 0, fromStagedPrimaryDrain: false);
+                    stage.RecordDirectApply(64, 16, 0, fromStagedPrimaryDrain: false);
+                    Assert.True(stage.IsEscalated);
+
+                    // Shallow (RoutingDepth = 1) 0-miss micro-batch resets prior scattered accumulation so tiny trees cannot ratchet.
+                    stage.ClearEscalationForWatermark();
+                    depthTree.RoutingDepth = 1;
+                    for (int i = 0; i < 511; i++)
+                    {
+                        stage.RecordDirectApply(64, 64, 0, fromStagedPrimaryDrain: false);
+                    }
+                    Assert.False(stage.IsEscalated);
+                    stage.RecordDirectApply(32, 7, 0, fromStagedPrimaryDrain: false);
+                    stage.RecordDirectApply(64, 64, 0, fromStagedPrimaryDrain: false);
+                    Assert.False(stage.IsEscalated);
+
+                    // Depth-qualified (RoutingDepth = 2) 32-row batches touching 4 leaves arm sampling and escalate at 32,768 rows.
+                    stage.ClearEscalationForWatermark();
+                    depthTree.RoutingDepth = 1;
+                    stage.MaybeArmNextSampleFromLeafHits(32, 4);
+                    Assert.False(stage.ShouldSampleNextDirectApply(trackedPrimaryContext: false));
+                    depthTree.RoutingDepth = 2;
+                    stage.MaybeArmNextSampleFromLeafHits(32, 4);
+                    Assert.True(stage.ShouldSampleNextDirectApply(trackedPrimaryContext: false));
+                    for (int i = 0; i < 1023; i++)
+                    {
+                        stage.RecordDirectApply(32, 4, 0, fromStagedPrimaryDrain: false);
+                    }
+                    Assert.False(stage.IsEscalated);
+                    stage.RecordDirectApply(32, 4, 0, fromStagedPrimaryDrain: false);
+                    Assert.True(stage.IsEscalated);
+                }
+                finally
+                {
+                    typeof(MultiJoinTreeWriter).GetProperty(nameof(MultiJoinTreeWriter.Tree))!.SetValue(writer, originalTree);
+                }
+            }
+            finally
+            {
+                await CleanupOperatorRunAsync(op);
+            }
+        }
+
+        [Fact]
+        public async Task LiveApplySecondaryAtIndex_DepthQualifiedScatteredBatches_EscalateEndToEnd()
+        {
+            var op = await Start(Star3(), new OperatorConfig { Buffering = true, MaxPeerCoalesceMs = 0 });
+            try
+            {
+                // Seed enough distinct secondary keys so the secondary B+Tree spans multiple leaves.
+                var seedRows = Enumerable.Range(0, 8000)
+                    .Select(i => (new object?[] { (long)i, (long)(i * 7919 % 8000), new string('s', 48) + i }, 1))
+                    .ToList();
+                await ReceiveDirect(op, 0, seedRows, 3);
+
+                var inputs = (MultiJoinInputState[])typeof(MultiJoinOperator)
+                    .GetField("_inputs", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(op)!;
+                var input = inputs[0];
+                var secondaries = (MultiJoinSecondaryIndex[])typeof(MultiJoinInputState)
+                    .GetField("_secondaries", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(input)!;
+                var writer = secondaries[0].Writer;
+                var originalTree = writer.Tree;
+                var stage = op.GetSecondaryStageForTests(0, 0);
+                await stage.FlushAllAsync(CancellationToken.None);
+                stage.ClearEscalationForWatermark();
+                Assert.False(stage.IsEscalated);
+
+                var depthTree = new DepthReportingSecondaryTree(originalTree, routingDepth: 2);
+                typeof(MultiJoinTreeWriter).GetProperty(nameof(MultiJoinTreeWriter.Tree))!.SetValue(writer, depthTree);
+                try
+                {
+                    // Drive live MultiJoinInputState.Insert -> ApplySecondaryAtIndex -> MaybeArmNextSampleFromLeafHits -> ApplySecondarySampled -> RecordDirectApply.
+                    const int batchSize = 128;
+                    for (int b = 0; b < 700 && !stage.IsEscalated; b++)
+                    {
+                        var rows = new List<(object?[] Values, int Weight)>(batchSize);
+                        for (int j = 0; j < batchSize; j++)
+                        {
+                            long k0 = 100_000L + (long)b * batchSize + j;
+                            long k1 = (j * 61L + b) % 8000;
+                            rows.Add((new object?[] { k0, k1, "u" }, 1));
+                        }
+                        var msg = CreateMessage(rows, 3);
+                        try
+                        {
+                            await input.Insert(msg.Data.Data.EventBatchData, msg.Data.Data.Weights, batchSize,
+                                GlobalMemoryManager.Instance, preSorted: false, updateDeferSignal: false);
+                        }
+                        finally
+                        {
+                            msg.Data.Data.Return();
+                        }
+                    }
+
+                    Assert.True(stage.IsEscalated, "Expected live ApplySecondaryAtIndex scattered batches to escalate secondary stage.");
+                    Assert.Equal(0L, originalTree.CacheMisses);
+                    Assert.False(input.Defer.Buffering);
+                    int secondaryLeafPages = 0;
+                    using (var secIter = originalTree.CreateIterator())
+                    {
+                        await secIter.SeekFirst();
+                        await foreach (var _ in secIter)
+                        {
+                            secondaryLeafPages++;
+                        }
+                    }
+                    Assert.InRange(secondaryLeafPages, 9, 63);
+                    await stage.FlushAllAsync(CancellationToken.None);
+                }
+                finally
+                {
+                    typeof(MultiJoinTreeWriter).GetProperty(nameof(MultiJoinTreeWriter.Tree))!.SetValue(writer, originalTree);
+                }
+            }
+            finally
+            {
+                await CleanupOperatorRunAsync(op);
+            }
+        }
+
+        [Fact]
+        public async Task SecondaryScatterEscalation_ShallowTreeWithPositiveMissesBelowEightLeaves_EscalatesAtCumulativeThreshold()
+        {
+            var op = await Start(Star3(), new OperatorConfig { Buffering = true, MaxPeerCoalesceMs = 0 });
+            try
+            {
+                var inputs = (MultiJoinInputState[])typeof(MultiJoinOperator)
+                    .GetField("_inputs", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(op)!;
+                var secondaries = (MultiJoinSecondaryIndex[])typeof(MultiJoinInputState)
+                    .GetField("_secondaries", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(inputs[0])!;
+                var writer = secondaries[0].Writer;
+                var originalTree = writer.Tree;
+                var depthTree = new DepthReportingSecondaryTree(originalTree, routingDepth: 1);
+                typeof(MultiJoinTreeWriter).GetProperty(nameof(MultiJoinTreeWriter.Tree))!.SetValue(writer, depthTree);
+                try
+                {
+                    var stage = op.GetSecondaryStageForTests(0, 0);
+                    for (int i = 0; i < 1023; i++)
+                    {
+                        stage.RecordDirectApply(32, 4, 1, fromStagedPrimaryDrain: false);
+                    }
+                    Assert.False(stage.IsEscalated);
+                    stage.RecordDirectApply(32, 4, 1, fromStagedPrimaryDrain: false);
+                    Assert.True(stage.IsEscalated);
+                }
+                finally
+                {
+                    typeof(MultiJoinTreeWriter).GetProperty(nameof(MultiJoinTreeWriter.Tree))!.SetValue(writer, originalTree);
+                }
+            }
+            finally
+            {
+                await CleanupOperatorRunAsync(op);
+            }
+        }
+
+        [Fact]
+        public async Task SecondaryScatterEscalation_TinyFourLeafTree_SingleMissFollowedByZeroMissBatches_ResetsAccumulation()
+        {
+            var op = await Start(Star3(), new OperatorConfig { Buffering = true, MaxPeerCoalesceMs = 0 });
+            try
+            {
+                var inputs = (MultiJoinInputState[])typeof(MultiJoinOperator)
+                    .GetField("_inputs", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(op)!;
+                var secondaries = (MultiJoinSecondaryIndex[])typeof(MultiJoinInputState)
+                    .GetField("_secondaries", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(inputs[0])!;
+                var writer = secondaries[0].Writer;
+                var originalTree = writer.Tree;
+                var depthTree = new DepthReportingSecondaryTree(originalTree, routingDepth: 1);
+                typeof(MultiJoinTreeWriter).GetProperty(nameof(MultiJoinTreeWriter.Tree))!.SetValue(writer, depthTree);
+                try
+                {
+                    var stage = op.GetSecondaryStageForTests(0, 0);
+                    for (int i = 0; i < 1024; i++)
+                    {
+                        stage.RecordDirectApply(32, 4, 1, fromStagedPrimaryDrain: false);
+                        stage.RecordDirectApply(32, 4, 0, fromStagedPrimaryDrain: false);
+                    }
+                    Assert.False(stage.IsEscalated);
+                }
+                finally
+                {
+                    typeof(MultiJoinTreeWriter).GetProperty(nameof(MultiJoinTreeWriter.Tree))!.SetValue(writer, originalTree);
+                }
+            }
+            finally
+            {
+                await CleanupOperatorRunAsync(op);
             }
         }
     }

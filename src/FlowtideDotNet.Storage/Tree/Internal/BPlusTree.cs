@@ -60,7 +60,10 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             get
             {
                 var metadata = m_stateClient.Metadata;
-                Interlocked.MemoryBarrier();
+                if (Volatile.Read(ref _upperLevelGuard) != null)
+                {
+                    Interlocked.MemoryBarrier();
+                }
                 return metadata?.Depth ?? 0;
             }
         }

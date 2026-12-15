@@ -21,11 +21,11 @@ namespace FlowtideDotNet.Core.Operators
     /// </summary>
     internal sealed class DeferredInsertBuffer
     {
-        // Density (rows per touched leaf) below this starts buffering
-        internal const double EnterDensityThreshold = 4.0;
+        // Density (rows per touched leaf) below this (> 6.25% leaf fanout) starts buffering
+        internal const double EnterDensityThreshold = 16.0;
 
         // Flush cap targets this density, must exceed the enter threshold
-        private const double TargetDensity = 8.0;
+        private const double TargetDensity = 32.0;
 
         private const int InitialRowCap = 1_000;
 
