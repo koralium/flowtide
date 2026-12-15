@@ -1073,7 +1073,12 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
 
         public ValueTask FetchUncachedBatchAsync(ReadOnlyMemory<long> keys, V?[] results)
         {
+            ArgumentNullException.ThrowIfNull(results);
             int count = keys.Length;
+            if (results.Length < count)
+            {
+                throw new ArgumentException("Results array is smaller than keys length.", nameof(results));
+            }
             if (count == 0)
             {
                 return ValueTask.CompletedTask;
@@ -1112,6 +1117,443 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             return FetchUncachedBatchSpilledAsync(keys, results);
         }
 
+        private readonly struct BatchSpillKeyMeta
+        {
+            public readonly long Key;
+            public readonly int Slot;
+            public readonly bool HadModBefore;
+            public readonly long ModSeqBefore;
+            public readonly long SpillVersionBefore;
+
+            public BatchSpillKeyMeta(long key, int slot, bool hadModBefore, long modSeqBefore, long spillVersionBefore)
+            {
+                Key = key;
+                Slot = slot;
+                HadModBefore = hadModBefore;
+                ModSeqBefore = modSeqBefore;
+                SpillVersionBefore = spillVersionBefore;
+            }
+        }
+
+        private bool TryAdmitPrefetchedSpillValue(long key, V value, long epochBefore, in BatchSpillKeyMeta meta, bool throwOnModification)
+        {
+            if (!value.TryRent())
+            {
+                value.Return();
+                throw new InvalidOperationException("Could not rent value when fetched from storage.");
+            }
+            bool admitted = false;
+            try
+            {
+                lock (m_lock)
+                {
+                    if (m_lifecycleEpoch == epochBefore &&
+                        m_generation == null &&
+                        !IsDeleted_NoLock(key))
+                    {
+                        bool hadModNow = m_modified.TryGetValue(key, out var modNow);
+                        if (hadModNow != meta.HadModBefore || (hadModNow && modNow.Sequence != meta.ModSeqBefore))
+                        {
+                            if (throwOnModification)
+                            {
+                                throw new InvalidOperationException("Cannot add a new value to the cache with the same key.");
+                            }
+                            return false;
+                        }
+                        if (m_spillTree.HasVersion(key, meta.SpillVersionBefore))
+                        {
+                            admitted = stateManager.TryAddIfAbsentNoSpin(key, value, this, hasSpillCopy: true);
+                        }
+                    }
+                }
+                return admitted;
+            }
+            finally
+            {
+                if (!admitted)
+                {
+                    // Release both the caller rent taken above and the initial deserialization rent.
+                    value.Return();
+                    value.Return();
+                }
+            }
+        }
+
+        private sealed class StateBatchPrefetchHandle : IStateBatchPrefetchHandle<V>
+        {
+            private const int StateOpen = 0;
+            private const int StateCompleting = 1;
+            private const int StateCleaning = 2;
+            private const int StateDisposed = 3;
+
+            private readonly SyncStateClient<V, TMetadata> _client;
+            private readonly int _totalCount;
+            private readonly long _epochBefore;
+            private ISpillBatchReadHandle? _spillHandle;
+            private long[]? _fileMissKeys;
+            private BatchSpillKeyMeta[]? _fileMissMeta;
+            private int _fileMissCount;
+            private (int FirstMissIndex, int Slot)[]? _dupFileSlots;
+            private int _dupFileCount;
+            private (long Key, int Slot)[]? _otherSlots;
+            private int _otherCount;
+            private int _state;
+            private TaskCompletionSource? _cleanupTcs;
+
+            public StateBatchPrefetchHandle(
+                SyncStateClient<V, TMetadata> client,
+                int totalCount,
+                long epochBefore,
+                long[] fileMissKeys,
+                BatchSpillKeyMeta[] fileMissMeta,
+                int fileMissCount,
+                (int FirstMissIndex, int Slot)[]? dupFileSlots,
+                int dupFileCount,
+                (long Key, int Slot)[]? otherSlots,
+                int otherCount)
+            {
+                _client = client;
+                _totalCount = totalCount;
+                _epochBefore = epochBefore;
+                _fileMissKeys = fileMissKeys;
+                _fileMissMeta = fileMissMeta;
+                _fileMissCount = fileMissCount;
+                _dupFileSlots = dupFileSlots;
+                _dupFileCount = dupFileCount;
+                _otherSlots = otherSlots;
+                _otherCount = otherCount;
+            }
+
+            public void AttachSpillHandle(ISpillBatchReadHandle spillHandle)
+            {
+                _spillHandle = spillHandle;
+            }
+
+            public async ValueTask CompleteAsync(V?[] results)
+            {
+                if (Interlocked.CompareExchange(ref _state, StateCompleting, StateOpen) != StateOpen)
+                {
+                    throw new ObjectDisposedException(nameof(StateBatchPrefetchHandle));
+                }
+
+                bool resultsCleared = false;
+                V?[]? batchValues = null;
+                try
+                {
+                    ArgumentNullException.ThrowIfNull(results);
+                    if (results.Length < _totalCount)
+                    {
+                        throw new ArgumentException("Results array is smaller than prefetched keys length.", nameof(results));
+                    }
+
+                    Array.Clear(results, 0, _totalCount);
+                    resultsCleared = true;
+
+                    var fileMissMeta = _fileMissMeta!;
+                    if (Volatile.Read(ref _client.m_lifecycleEpoch) != _epochBefore ||
+                        Volatile.Read(ref _client.m_generation) != null)
+                    {
+                        var spill = _spillHandle;
+                        _spillHandle = null;
+                        if (spill != null)
+                        {
+                            await spill.DisposeAsync().ConfigureAwait(false);
+                        }
+                        for (int k = 0; k < _fileMissCount; k++)
+                        {
+                            results[fileMissMeta[k].Slot] = await _client.GetValue(fileMissMeta[k].Key).ConfigureAwait(false);
+                        }
+                    }
+                    else
+                    {
+                        Debug.Assert(_client.options.ValueSerializer != null);
+                        batchValues = System.Buffers.ArrayPool<V?>.Shared.Rent(_fileMissCount);
+                        Array.Clear(batchValues, 0, _fileMissCount);
+                        var sw = ValueStopwatch.StartNew();
+                        var spill = _spillHandle!;
+                        _spillHandle = null;
+                        await spill.CompleteAsync<V>(_client.options.ValueSerializer, batchValues, allowMissing: true).ConfigureAwait(false);
+                        float perOpMs = _client.m_temporaryReadMsHistogram != null
+                            ? (float)(sw.GetElapsedTime().TotalMilliseconds / _fileMissCount)
+                            : 0f;
+
+                        for (int k = 0; k < _fileMissCount; k++)
+                        {
+                            var meta = fileMissMeta[k];
+                            var value = batchValues[k];
+                            batchValues[k] = default;
+                            if (value != null && _client.TryAdmitPrefetchedSpillValue(meta.Key, value, _epochBefore, in meta, throwOnModification: false))
+                            {
+                                results[meta.Slot] = value;
+                                Interlocked.Increment(ref _client.cacheMisses);
+                                _client.stateManager.RecordReadCacheMiss();
+                                _client.RecordFetch(Tree.Diagnostics.PageFetchCounters.SpillRead, value);
+                                if (_client.m_temporaryReadMsHistogram != null)
+                                {
+                                    _client.m_temporaryReadMsHistogram.Record(perOpMs, _client.tagList);
+                                }
+                            }
+                            else
+                            {
+                                results[meta.Slot] = await _client.GetValue(meta.Key).ConfigureAwait(false);
+                            }
+                        }
+                    }
+
+                    if (_dupFileSlots != null)
+                    {
+                        for (int d = 0; d < _dupFileCount; d++)
+                        {
+                            var (firstMissIdx, dupSlot) = _dupFileSlots[d];
+                            var val = results[fileMissMeta[firstMissIdx].Slot];
+                            if (val != null)
+                            {
+                                if (!val.TryRent())
+                                {
+                                    throw new InvalidOperationException("Could not rent value for duplicate prefetch slot.");
+                                }
+                                results[dupSlot] = val;
+                                _client.RecordFetch(Tree.Diagnostics.PageFetchCounters.SharedCacheHit, val);
+                            }
+                        }
+                    }
+
+                    if (_otherSlots != null)
+                    {
+                        for (int o = 0; o < _otherCount; o++)
+                        {
+                            var (key, slot) = _otherSlots[o];
+                            results[slot] = await _client.GetValue(key).ConfigureAwait(false);
+                        }
+                    }
+                }
+                catch
+                {
+                    if (resultsCleared)
+                    {
+                        for (int i = 0; i < _totalCount; i++)
+                        {
+                            var val = results[i];
+                            if (val != null)
+                            {
+                                results[i] = default;
+                                val.Return();
+                            }
+                        }
+                    }
+                    throw;
+                }
+                finally
+                {
+                    if (batchValues != null)
+                    {
+                        for (int k = 0; k < _fileMissCount; k++)
+                        {
+                            if (batchValues[k] != null)
+                            {
+                                batchValues[k]!.Return();
+                                batchValues[k] = default;
+                            }
+                        }
+                        System.Buffers.ArrayPool<V?>.Shared.Return(batchValues);
+                    }
+                    Volatile.Write(ref _state, StateCleaning);
+                    try
+                    {
+                        await DisposeOwnedCoreAsync().ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        MarkDisposed();
+                    }
+                }
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                int prev = Interlocked.CompareExchange(ref _state, StateCleaning, StateOpen);
+                if (prev == StateOpen)
+                {
+                    return DisposeOwnedAsync();
+                }
+                if (prev == StateDisposed)
+                {
+                    return ValueTask.CompletedTask;
+                }
+                return WaitForCleanupAsync();
+            }
+
+            private async ValueTask DisposeOwnedAsync()
+            {
+                try
+                {
+                    await DisposeOwnedCoreAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    MarkDisposed();
+                }
+            }
+
+            private ValueTask WaitForCleanupAsync()
+            {
+                var tcs = Volatile.Read(ref _cleanupTcs);
+                if (tcs == null)
+                {
+                    var created = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    tcs = Interlocked.CompareExchange(ref _cleanupTcs, created, null) ?? created;
+                }
+                if (Volatile.Read(ref _state) == StateDisposed)
+                {
+                    tcs.TrySetResult();
+                    return ValueTask.CompletedTask;
+                }
+                return new ValueTask(tcs.Task);
+            }
+
+            private void MarkDisposed()
+            {
+                Interlocked.Exchange(ref _state, StateDisposed);
+                Volatile.Read(ref _cleanupTcs)?.TrySetResult();
+            }
+
+            private async ValueTask DisposeOwnedCoreAsync()
+            {
+                var h = _spillHandle;
+                _spillHandle = null;
+                if (h != null)
+                {
+                    await h.DisposeAsync().ConfigureAwait(false);
+                }
+                if (_fileMissKeys != null)
+                {
+                    System.Buffers.ArrayPool<long>.Shared.Return(_fileMissKeys);
+                    _fileMissKeys = null;
+                }
+                if (_fileMissMeta != null)
+                {
+                    System.Buffers.ArrayPool<BatchSpillKeyMeta>.Shared.Return(_fileMissMeta);
+                    _fileMissMeta = null;
+                }
+                if (_dupFileSlots != null)
+                {
+                    System.Buffers.ArrayPool<(int, int)>.Shared.Return(_dupFileSlots);
+                    _dupFileSlots = null;
+                }
+                if (_otherSlots != null)
+                {
+                    System.Buffers.ArrayPool<(long, int)>.Shared.Return(_otherSlots);
+                    _otherSlots = null;
+                }
+            }
+        }
+
+        public IStateBatchPrefetchHandle<V>? StartPrefetchUncachedBatch(ReadOnlyMemory<long> keys)
+        {
+            int count = keys.Length;
+            if (count < 2 || Volatile.Read(ref m_generation) != null || !m_spillTree.SupportsBatchRead || !m_spillTree.HasSpilledPages)
+            {
+                return null;
+            }
+
+            long[]? fileMissKeys = null;
+            BatchSpillKeyMeta[]? fileMissMeta = null;
+            int fileMissCount = 0;
+            (int FirstMissIndex, int Slot)[]? dupFileSlots = null;
+            int dupFileCount = 0;
+            (long Key, int Slot)[]? otherSlots = null;
+            int otherCount = 0;
+            long epochBefore = 0;
+            bool handedOff = false;
+
+            try
+            {
+                lock (m_lock)
+                {
+                    if (m_generation != null)
+                    {
+                        return null;
+                    }
+                    epochBefore = m_lifecycleEpoch;
+                    var span = keys.Span;
+                    for (int i = 0; i < count; i++)
+                    {
+                        long key = span[i];
+                        bool isCached = stateManager.TryPeekCacheEntry(key, out var cached) && !Volatile.Read(ref cached.Removed);
+                        if (!isCached && !IsDeleted_NoLock(key) && m_spillTree.TryGetVersion(key, out long spillVer))
+                        {
+                            fileMissKeys ??= System.Buffers.ArrayPool<long>.Shared.Rent(count);
+                            fileMissMeta ??= System.Buffers.ArrayPool<BatchSpillKeyMeta>.Shared.Rent(count);
+                            int existingIdx = -1;
+                            for (int j = 0; j < fileMissCount; j++)
+                            {
+                                if (fileMissKeys[j] == key)
+                                {
+                                    existingIdx = j;
+                                    break;
+                                }
+                            }
+                            if (existingIdx >= 0)
+                            {
+                                dupFileSlots ??= System.Buffers.ArrayPool<(int, int)>.Shared.Rent(count);
+                                dupFileSlots[dupFileCount++] = (existingIdx, i);
+                            }
+                            else
+                            {
+                                bool hadMod = m_modified.TryGetValue(key, out var mod);
+                                fileMissKeys[fileMissCount] = key;
+                                fileMissMeta[fileMissCount] = new BatchSpillKeyMeta(key, i, hadMod, hadMod ? mod.Sequence : 0, spillVer);
+                                fileMissCount++;
+                            }
+                        }
+                        else
+                        {
+                            otherSlots ??= System.Buffers.ArrayPool<(long, int)>.Shared.Rent(count);
+                            otherSlots[otherCount++] = (key, i);
+                        }
+                    }
+                }
+
+                if (fileMissCount == 0)
+                {
+                    return null;
+                }
+
+                // Allocate handle before StartBatchRead so an OOM cannot leak an already-started spill handle.
+                var handle = new StateBatchPrefetchHandle(
+                    this,
+                    count,
+                    epochBefore,
+                    fileMissKeys!,
+                    fileMissMeta!,
+                    fileMissCount,
+                    dupFileSlots,
+                    dupFileCount,
+                    otherSlots,
+                    otherCount);
+
+                var spillHandle = m_spillTree.StartBatchRead(fileMissKeys!.AsMemory(0, fileMissCount));
+                if (spillHandle == null)
+                {
+                    return null;
+                }
+
+                handle.AttachSpillHandle(spillHandle);
+                handedOff = true;
+                return handle;
+            }
+            finally
+            {
+                if (!handedOff)
+                {
+                    if (fileMissKeys != null) System.Buffers.ArrayPool<long>.Shared.Return(fileMissKeys);
+                    if (fileMissMeta != null) System.Buffers.ArrayPool<BatchSpillKeyMeta>.Shared.Return(fileMissMeta);
+                    if (dupFileSlots != null) System.Buffers.ArrayPool<(int, int)>.Shared.Return(dupFileSlots);
+                    if (otherSlots != null) System.Buffers.ArrayPool<(long, int)>.Shared.Return(otherSlots);
+                }
+            }
+        }
+
         private static async ValueTask FetchSingleSlowAsync(ValueTask<V?> pending, V?[] results)
         {
             results[0] = await pending;
@@ -1146,10 +1588,17 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         private async ValueTask FetchUncachedBatchSpilledAsync(ReadOnlyMemory<long> keys, V?[] results)
         {
             int count = keys.Length;
-            List<(long Key, int Slot)>? fileMisses = null;
-            List<(int FirstMissIndex, int Slot)>? dupFileSlots = null;
-            List<(long Key, int Slot)>? persistMisses = null;
-            List<(int FirstMissIndex, int Slot)>? dupPersistSlots = null;
+            BatchSpillKeyMeta[]? fileMisses = null;
+            int fileMissCount = 0;
+            (int FirstMissIndex, int Slot)[]? dupFileSlots = null;
+            int dupFileCount = 0;
+            (long Key, int Slot)[]? persistMisses = null;
+            int persistMissCount = 0;
+            (int FirstMissIndex, int Slot)[]? dupPersistSlots = null;
+            int dupPersistCount = 0;
+            (long Key, int Slot)[]? deletedSlots = null;
+            int deletedCount = 0;
+            long epochBefore = 0;
             bool needCommitFallback = false;
 
             try
@@ -1162,10 +1611,17 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                     }
                     else
                     {
+                        epochBefore = m_lifecycleEpoch;
                         for (int i = 0; i < count; i++)
                         {
                             long key = keys.Span[i];
-                            if (stateManager.TryGetCacheValueFromCache(key, out var cacheVal))
+                            if (IsDeleted_NoLock(key))
+                            {
+                                deletedSlots ??= System.Buffers.ArrayPool<(long, int)>.Shared.Rent(count);
+                                deletedSlots[deletedCount++] = (key, i);
+                                continue;
+                            }
+                            if (stateManager.TryRentCachedValue(key, out var cacheVal))
                             {
                                 Volatile.Write(ref _lookupTable[key % LookupTableSize], cacheVal);
                                 var shared = (V)cacheVal.Value;
@@ -1173,12 +1629,11 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                                 RecordFetch(Tree.Diagnostics.PageFetchCounters.SharedCacheHit, shared);
                                 continue;
                             }
-                            Interlocked.Increment(ref cacheMisses);
-                            if (m_spillTree.ContainsKey(key))
+                            if (m_spillTree.TryGetVersion(key, out long spillVer))
                             {
-                                fileMisses ??= new List<(long Key, int Slot)>(count);
+                                fileMisses ??= System.Buffers.ArrayPool<BatchSpillKeyMeta>.Shared.Rent(count);
                                 int existingIdx = -1;
-                                for (int j = 0; j < fileMisses.Count; j++)
+                                for (int j = 0; j < fileMissCount; j++)
                                 {
                                     if (fileMisses[j].Key == key)
                                     {
@@ -1188,19 +1643,20 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                                 }
                                 if (existingIdx >= 0)
                                 {
-                                    dupFileSlots ??= new List<(int FirstMissIndex, int Slot)>(4);
-                                    dupFileSlots.Add((existingIdx, i));
+                                    dupFileSlots ??= System.Buffers.ArrayPool<(int, int)>.Shared.Rent(count);
+                                    dupFileSlots[dupFileCount++] = (existingIdx, i);
                                 }
                                 else
                                 {
-                                    fileMisses.Add((key, i));
+                                    bool hadMod = m_modified.TryGetValue(key, out var mod);
+                                    fileMisses[fileMissCount++] = new BatchSpillKeyMeta(key, i, hadMod, hadMod ? mod.Sequence : 0, spillVer);
                                 }
                             }
                             else
                             {
-                                persistMisses ??= new List<(long Key, int Slot)>(count);
+                                persistMisses ??= System.Buffers.ArrayPool<(long, int)>.Shared.Rent(count);
                                 int existingIdx = -1;
-                                for (int j = 0; j < persistMisses.Count; j++)
+                                for (int j = 0; j < persistMissCount; j++)
                                 {
                                     if (persistMisses[j].Key == key)
                                     {
@@ -1210,12 +1666,12 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                                 }
                                 if (existingIdx >= 0)
                                 {
-                                    dupPersistSlots ??= new List<(int FirstMissIndex, int Slot)>(4);
-                                    dupPersistSlots.Add((existingIdx, i));
+                                    dupPersistSlots ??= System.Buffers.ArrayPool<(int, int)>.Shared.Rent(count);
+                                    dupPersistSlots[dupPersistCount++] = (existingIdx, i);
                                 }
                                 else
                                 {
-                                    persistMisses.Add((key, i));
+                                    persistMisses[persistMissCount++] = (key, i);
                                 }
                             }
                         }
@@ -1226,70 +1682,108 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 {
                     for (int i = 0; i < count; i++)
                     {
-                        results[i] = await GetValue(keys.Span[i]);
+                        results[i] = await GetValue(keys.Span[i]).ConfigureAwait(false);
                     }
                     return;
                 }
 
-                if (fileMisses != null && fileMisses.Count > 0)
+                if (fileMissCount > 0)
                 {
                     Debug.Assert(options.ValueSerializer != null);
-                    int n = fileMisses.Count;
-                    if (n == 1)
+                    if (fileMissCount == 1)
                     {
-                        var (key, slot) = fileMisses[0];
-                        results[slot] = await GetValue_FromCache(key);
+                        var meta = fileMisses![0];
+                        results[meta.Slot] = await GetValue(meta.Key).ConfigureAwait(false);
                     }
                     else
                     {
-                        int workerCount = Math.Min(8, n);
-                        var tasks = new Task[workerCount];
-                        for (int w = 0; w < workerCount; w++)
+                        var batchValues = System.Buffers.ArrayPool<V?>.Shared.Rent(fileMissCount);
+                        Array.Clear(batchValues, 0, fileMissCount);
+                        long[]? batchKeys = null;
+                        try
                         {
-                            int workerIdx = w;
-                            tasks[w] = Task.Run(async () =>
+                            var sw = ValueStopwatch.StartNew();
+                            if (m_spillTree.SupportsBatchRead)
                             {
-                                for (int k = workerIdx; k < n; k += workerCount)
+                                batchKeys = System.Buffers.ArrayPool<long>.Shared.Rent(fileMissCount);
+                                for (int k = 0; k < fileMissCount; k++)
                                 {
-                                    var (key, slot) = fileMisses[k];
-                                    var sw = ValueStopwatch.StartNew();
-                                    var value = await m_spillTree.ReadAsync<V>(key, options.ValueSerializer).ConfigureAwait(false);
-                                    if (!value.TryRent())
+                                    batchKeys[k] = fileMisses![k].Key;
+                                }
+                                await m_spillTree.ReadBatchAsync<V>(batchKeys.AsMemory(0, fileMissCount), options.ValueSerializer, batchValues, allowMissing: true).ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                int workerCount = Math.Min(8, fileMissCount);
+                                var tasks = new Task[workerCount];
+                                for (int w = 0; w < workerCount; w++)
+                                {
+                                    int workerIdx = w;
+                                    tasks[w] = Task.Run(async () =>
                                     {
-                                        throw new InvalidOperationException("Could not rent value when fetched from storage.");
-                                    }
-                                    try
-                                    {
-                                        stateManager.AddOrUpdate(key, value, this, out var reloadedEntry);
-                                        lock (reloadedEntry)
+                                        for (int k = workerIdx; k < fileMissCount; k += workerCount)
                                         {
-                                            reloadedEntry.HasSpillCopy = true;
+                                            long key = fileMisses![k].Key;
+                                            if (m_spillTree.TryReadAsync(key, options.ValueSerializer, out var readTask))
+                                            {
+                                                batchValues[k] = await readTask.ConfigureAwait(false);
+                                            }
                                         }
-                                    }
-                                    catch
-                                    {
-                                        value.Return();
-                                        value.Return();
-                                        throw;
-                                    }
-                                    results[slot] = value;
+                                    });
+                                }
+                                await Task.WhenAll(tasks).ConfigureAwait(false);
+                            }
+
+                            float perOpMs = m_temporaryReadMsHistogram != null
+                                ? (float)(sw.GetElapsedTime().TotalMilliseconds / fileMissCount)
+                                : 0f;
+
+                            for (int k = 0; k < fileMissCount; k++)
+                            {
+                                var meta = fileMisses![k];
+                                var value = batchValues[k];
+                                batchValues[k] = default;
+                                if (value != null && TryAdmitPrefetchedSpillValue(meta.Key, value, epochBefore, in meta, throwOnModification: true))
+                                {
+                                    results[meta.Slot] = value;
+                                    Interlocked.Increment(ref cacheMisses);
+                                    stateManager.RecordReadCacheMiss();
                                     RecordFetch(Tree.Diagnostics.PageFetchCounters.SpillRead, value);
                                     if (m_temporaryReadMsHistogram != null)
                                     {
-                                        m_temporaryReadMsHistogram.Record((float)sw.GetElapsedTime().TotalMilliseconds, tagList);
+                                        m_temporaryReadMsHistogram.Record(perOpMs, tagList);
                                     }
                                 }
-                            });
+                                else
+                                {
+                                    results[meta.Slot] = await GetValue(meta.Key).ConfigureAwait(false);
+                                }
+                            }
                         }
-                        await Task.WhenAll(tasks);
+                        finally
+                        {
+                            for (int k = 0; k < fileMissCount; k++)
+                            {
+                                if (batchValues[k] != null)
+                                {
+                                    batchValues[k]!.Return();
+                                    batchValues[k] = default;
+                                }
+                            }
+                            System.Buffers.ArrayPool<V?>.Shared.Return(batchValues);
+                            if (batchKeys != null)
+                            {
+                                System.Buffers.ArrayPool<long>.Shared.Return(batchKeys);
+                            }
+                        }
                     }
 
                     if (dupFileSlots != null)
                     {
-                        for (int d = 0; d < dupFileSlots.Count; d++)
+                        for (int d = 0; d < dupFileCount; d++)
                         {
                             var (firstMissIdx, dupSlot) = dupFileSlots[d];
-                            var val = results[fileMisses[firstMissIdx].Slot];
+                            var val = results[fileMisses![firstMissIdx].Slot];
                             if (val != null)
                             {
                                 if (!val.TryRent())
@@ -1297,25 +1791,29 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                                     throw new InvalidOperationException("Could not rent value for duplicate prefetch slot.");
                                 }
                                 results[dupSlot] = val;
+                                // Duplicate uncached slots in FetchUncachedBatchAsync still count as cache misses
+                                // (matching the up-front cache probe contract), while sharing the deduplicated read.
+                                Interlocked.Increment(ref cacheMisses);
+                                stateManager.RecordReadCacheMiss();
                                 RecordFetch(Tree.Diagnostics.PageFetchCounters.SharedCacheHit, val);
                             }
                         }
                     }
                 }
 
-                if (persistMisses != null)
+                if (persistMissCount > 0)
                 {
-                    for (int i = 0; i < persistMisses.Count; i++)
+                    for (int i = 0; i < persistMissCount; i++)
                     {
-                        var (key, slot) = persistMisses[i];
-                        results[slot] = await GetValue_Persistent(key);
+                        var (key, slot) = persistMisses![i];
+                        results[slot] = await GetValue(key).ConfigureAwait(false);
                     }
                     if (dupPersistSlots != null)
                     {
-                        for (int d = 0; d < dupPersistSlots.Count; d++)
+                        for (int d = 0; d < dupPersistCount; d++)
                         {
                             var (firstMissIdx, dupSlot) = dupPersistSlots[d];
-                            var val = results[persistMisses[firstMissIdx].Slot];
+                            var val = results[persistMisses![firstMissIdx].Slot];
                             if (val != null)
                             {
                                 if (!val.TryRent())
@@ -1323,9 +1821,20 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                                     throw new InvalidOperationException("Could not rent value for duplicate persistent prefetch slot.");
                                 }
                                 results[dupSlot] = val;
+                                Interlocked.Increment(ref cacheMisses);
+                                stateManager.RecordReadCacheMiss();
                                 RecordFetch(Tree.Diagnostics.PageFetchCounters.SharedCacheHit, val);
                             }
                         }
+                    }
+                }
+
+                if (deletedCount > 0)
+                {
+                    for (int i = 0; i < deletedCount; i++)
+                    {
+                        var (key, slot) = deletedSlots![i];
+                        results[slot] = await GetValue(key).ConfigureAwait(false);
                     }
                 }
             }
@@ -1341,6 +1850,14 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                     }
                 }
                 throw;
+            }
+            finally
+            {
+                if (fileMisses != null) System.Buffers.ArrayPool<BatchSpillKeyMeta>.Shared.Return(fileMisses);
+                if (dupFileSlots != null) System.Buffers.ArrayPool<(int, int)>.Shared.Return(dupFileSlots);
+                if (persistMisses != null) System.Buffers.ArrayPool<(long, int)>.Shared.Return(persistMisses);
+                if (dupPersistSlots != null) System.Buffers.ArrayPool<(int, int)>.Shared.Return(dupPersistSlots);
+                if (deletedSlots != null) System.Buffers.ArrayPool<(long, int)>.Shared.Return(deletedSlots);
             }
         }
 
@@ -1365,6 +1882,33 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 m_temporaryReadMsHistogram.Record((float)sw.GetElapsedTime().TotalMilliseconds, tagList);
             }
             return value;
+        }
+
+        public bool SupportsBatchDirectRead => m_spillTree.SupportsBatchRead;
+
+        public async ValueTask ReadAndFreeBatchFromTempFileCacheAsync(ReadOnlyMemory<long> keys, V?[] results, CancellationToken cancellationToken = default)
+        {
+            Debug.Assert(options.ValueSerializer != null);
+            ArgumentNullException.ThrowIfNull(results);
+            int n = keys.Length;
+            if (results.Length < n)
+            {
+                throw new ArgumentException("Results array is smaller than keys length.", nameof(results));
+            }
+            if (n == 0)
+            {
+                return;
+            }
+            var sw = ValueStopwatch.StartNew();
+            await m_spillTree.ReadAndFreeDirectBatchAsync<V>(keys, options.ValueSerializer, results, cancellationToken).ConfigureAwait(false);
+            if (m_temporaryReadMsHistogram != null)
+            {
+                float perOpMs = (float)(sw.GetElapsedTime().TotalMilliseconds / n);
+                for (int i = 0; i < n; i++)
+                {
+                    m_temporaryReadMsHistogram.Record(perOpMs, tagList);
+                }
+            }
         }
 
         public long GetNewPageId()

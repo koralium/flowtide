@@ -176,6 +176,48 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         ValueTask<BPlusTreeBufferPage<K, V, TKeyContainer, TValueContainer>> ReadAndFreeBufferPageDirectAsync(long pageId);
 
         /// <summary>
+        /// Whether <see cref="ReadAndFreeBufferPagesDirectBatchAsync"/> uses native batch I/O.
+        /// </summary>
+        bool SupportsBatchBufferPageRead => false;
+
+        /// <summary>
+        /// Reads and immediately frees a batch of buffer pages directly from temporary spill storage.
+        /// </summary>
+        async ValueTask ReadAndFreeBufferPagesDirectBatchAsync(
+            ReadOnlyMemory<long> pageIds,
+            BPlusTreeBufferPage<K, V, TKeyContainer, TValueContainer>?[] results,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(results);
+            int count = pageIds.Length;
+            if (results.Length < count)
+            {
+                throw new ArgumentException("Results array is smaller than pageIds length.", nameof(results));
+            }
+            Array.Clear(results, 0, count);
+            try
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    results[i] = await ReadAndFreeBufferPageDirectAsync(pageIds.Span[i]).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    if (results[i].HasValue)
+                    {
+                        results[i]!.Value.Dispose();
+                        results[i] = null;
+                    }
+                }
+                throw;
+            }
+        }
+
+        /// <summary>
         /// Frees a direct temp FileCache buffer page without reading it.
         /// </summary>
         void FreeBufferPageDirect(long pageId);

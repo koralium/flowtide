@@ -437,6 +437,11 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             return false;
         }
 
+        internal void RecordReadCacheMiss()
+        {
+            Interlocked.Increment(ref m_readCacheMisses);
+        }
+
         /// <summary>
         /// Commit path rent, counted separately and not recorded as an access.
         /// </summary>

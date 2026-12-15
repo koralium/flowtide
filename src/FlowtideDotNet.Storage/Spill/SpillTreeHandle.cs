@@ -107,7 +107,7 @@ namespace FlowtideDotNet.Storage.Spill
 
         public IFileCache? FileCacheForTests => null;
 
-        public bool UsesOverlappedReadsForTests => false;
+        public bool UsesOverlappedReadsForTests => _store.Transport.SupportsOverlappedAsyncReads;
 
         public bool ContainsKey(long key) => Table.TryGet(key, out _);
 
@@ -143,6 +143,20 @@ namespace FlowtideDotNet.Storage.Spill
         {
             ThrowIfDisposed();
             return _store.TryRead(this, key, serializer, removeAfterRead: false, out readTask);
+        }
+
+        public bool SupportsBatchRead => true;
+
+        public ISpillBatchReadHandle? StartBatchRead(ReadOnlyMemory<long> keys, CancellationToken cancellationToken = default)
+        {
+            ThrowIfDisposed();
+            return _store.StartBatchRead(this, keys, cancellationToken);
+        }
+
+        public ValueTask ReadBatchAsync<T>(ReadOnlyMemory<long> keys, IStateSerializer<T> serializer, T?[] results, CancellationToken cancellationToken = default, bool allowMissing = false) where T : ICacheObject
+        {
+            ThrowIfDisposed();
+            return _store.ReadBatchAsync(this, keys, serializer, results, cancellationToken, removeAfterRead: false, allowMissing: allowMissing);
         }
 
         public ValueTask<OwnedSpillBytes> ReadOwnedAsync(long key, long expectedVersion)
@@ -196,6 +210,12 @@ namespace FlowtideDotNet.Storage.Spill
         {
             ThrowIfDisposed();
             return _store.Read(this, key, serializer, removeAfterRead: true);
+        }
+
+        public ValueTask ReadAndFreeDirectBatchAsync<T>(ReadOnlyMemory<long> keys, IStateSerializer<T> serializer, T?[] results, CancellationToken cancellationToken = default) where T : ICacheObject
+        {
+            ThrowIfDisposed();
+            return _store.ReadBatchAsync(this, keys, serializer, results, cancellationToken, removeAfterRead: true, allowMissing: false);
         }
 
         public void FreeDirect(long key)

@@ -893,6 +893,8 @@ namespace FlowtideDotNet.Storage.Tests
         {
             private readonly IStateClient<IBPlusTreeNode, BPlusTreeMetadata> _inner;
             public int FetchUncachedBatchCalls;
+            public int StartPrefetchUncachedBatchCalls;
+            public int ReadAndFreeBatchDirectCalls;
             public int GetValueCalls;
 
             public CountingStateClient(IStateClient<IBPlusTreeNode, BPlusTreeMetadata> inner) => _inner = inner;
@@ -902,6 +904,7 @@ namespace FlowtideDotNet.Storage.Tests
             public int BPlusTreePageSizeBytes => _inner.BPlusTreePageSizeBytes;
             public int MaxHeldPages => _inner.MaxHeldPages;
             public bool HasSpilledPages => _inner.HasSpilledPages;
+            public bool SupportsBatchDirectRead => _inner.SupportsBatchDirectRead;
             public long CacheMisses => _inner.CacheMisses;
             public Task InitializeSerializerAsync() => _inner.InitializeSerializerAsync();
             public bool AddOrUpdate(in long key, IBPlusTreeNode value) => _inner.AddOrUpdate(in key, value);
@@ -919,11 +922,21 @@ namespace FlowtideDotNet.Storage.Tests
             public long AllocateTempPageId() => _inner.AllocateTempPageId();
             public void WriteDirectToTempFileCache(in long key, IBPlusTreeNode value) => _inner.WriteDirectToTempFileCache(in key, value);
             public ValueTask<IBPlusTreeNode> ReadAndFreeFromTempFileCacheAsync(long key) => _inner.ReadAndFreeFromTempFileCacheAsync(key);
+            public ValueTask ReadAndFreeBatchFromTempFileCacheAsync(ReadOnlyMemory<long> keys, IBPlusTreeNode?[] results, CancellationToken cancellationToken = default)
+            {
+                Interlocked.Increment(ref ReadAndFreeBatchDirectCalls);
+                return _inner.ReadAndFreeBatchFromTempFileCacheAsync(keys, results, cancellationToken);
+            }
             public void FreeFromTempFileCache(in long key) => _inner.FreeFromTempFileCache(in key);
             public ValueTask FetchUncachedBatchAsync(ReadOnlyMemory<long> keys, IBPlusTreeNode?[] results)
             {
                 Interlocked.Increment(ref FetchUncachedBatchCalls);
                 return _inner.FetchUncachedBatchAsync(keys, results);
+            }
+            public IStateBatchPrefetchHandle<IBPlusTreeNode>? StartPrefetchUncachedBatch(ReadOnlyMemory<long> keys)
+            {
+                Interlocked.Increment(ref StartPrefetchUncachedBatchCalls);
+                return _inner.StartPrefetchUncachedBatch(keys);
             }
         }
 
