@@ -33,9 +33,15 @@ namespace FlowtideDotNet.Core.Operators
         internal Func<long>? TimestampProviderForTests;
 
         private long NowTicks() => TimestampProviderForTests?.Invoke() ?? Stopwatch.GetTimestamp();
-        private long MinIdleL1Bytes => _l1FlushBytes >= 1L * 1024 * 1024
-            ? Math.Max(_bufferPageTargetBytes * 2L, Math.Min(1L * 1024 * 1024, _l1FlushBytes / 4))
-            : Math.Max(1, _l1FlushBytes / 4);
+        private long GetMinIdleL1Bytes(BEpsilonBucket nb)
+        {
+            if (_l1FlushBytes >= 1L * 1024 * 1024)
+            {
+                long thresh = nb.FlushThresholdBytes > 0 ? nb.FlushThresholdBytes : _l1FlushBytes;
+                return Math.Max(_bufferPageTargetBytes * 2L, thresh / 2);
+            }
+            return Math.Max(1, _l1FlushBytes / 4);
+        }
         private long MinIdleInternalBytes => _internalFlushBytes >= 1L * 1024 * 1024
             ? Math.Max(_bufferPageTargetBytes * 4L, _internalFlushBytes / 4)
             : Math.Max(1, Math.Min(_internalFlushBytes / 4, _l1FlushBytes));
@@ -1869,7 +1875,7 @@ namespace FlowtideDotNet.Core.Operators
 
             // 4a. Continuous idle LRU sweep (non-backpressure): when Steps 1-3b found no full bucket and no
             //     foreground MultiJoin probe is waiting on in-flight drains, keep Stage 2 draining instead of
-            //     idling. Prefers oldest LastTouchedTicks on L1 (>= MinIdleL1Bytes, elevator cursor order on
+            //     idling. Prefers oldest LastTouchedTicks on L1 (>= GetMinIdleL1Bytes, elevator cursor order on
             //     ties), then closest-to-leaves L2+ (>= MinIdleInternalBytes, oldest LastTouchedTicks then
             //     heaviest DiskBytes).
             long effectiveCap = EffectiveMaxBufferedBytes;
@@ -1879,7 +1885,6 @@ namespace FlowtideDotNet.Core.Operators
             bool hardBackpressure = _spaceWakeTcs != null || _totalBufferedBytes >= (effectiveCap * 85) / 100;
             if (!isWatermark && !hardBackpressure && _inFlightDoneTcs == null)
             {
-                long minIdleL1 = MinIdleL1Bytes;
                 BEpsilonBucket? bestIdleL1 = null;
                 int bestIdleL1Idx = -1;
                 if (count > 0)
@@ -1891,7 +1896,7 @@ namespace FlowtideDotNet.Core.Operators
                         if (_buckets.TryGetValue(gid, out var nb) &&
                             nb.HeightAboveLeaves == 1 &&
                             nb.Pages.Count > 0 &&
-                            nb.DiskBytes >= minIdleL1)
+                            nb.DiskBytes >= GetMinIdleL1Bytes(nb))
                         {
                             if (bestIdleL1 == null || nb.LastTouchedTicks < bestIdleL1.LastTouchedTicks)
                             {
@@ -1931,7 +1936,7 @@ namespace FlowtideDotNet.Core.Operators
                             maxL1Disk = nb.DiskBytes;
                             heaviestL1 = nb;
                         }
-                        if (nb.DiskBytes >= minIdleL1 &&
+                        if (nb.DiskBytes >= GetMinIdleL1Bytes(nb) &&
                             (bestIdleL1 == null ||
                              nb.LastTouchedTicks < bestIdleL1.LastTouchedTicks))
                         {
@@ -1960,7 +1965,10 @@ namespace FlowtideDotNet.Core.Operators
                     }
                     return StealBucketPagesLocked(bestIdleL1);
                 }
-                if (idleInternal != null && maxL1Disk > 0 && totalL1Disk >= l1BackpressureBatch)
+                long subL1DrainFloor = _l1FlushBytes >= 1L * 1024 * 1024
+                    ? Math.Max(l1BackpressureBatch, effectiveCap / 2)
+                    : l1BackpressureBatch;
+                if (idleInternal != null && maxL1Disk > 0 && totalL1Disk >= subL1DrainFloor)
                 {
                     // High-fanout L2+ cascades can create many sub-MinIdleL1 L1 buckets.
                     // Drain those L1 buckets in LRU/elevator order before cascading another L2+.

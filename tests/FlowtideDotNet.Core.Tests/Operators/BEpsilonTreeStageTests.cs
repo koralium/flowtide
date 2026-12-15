@@ -5197,5 +5197,521 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 await writer.Tree.Clear();
             }
         }
+
+        [Fact]
+        public void IdleL1Sweep_ScalesMinIdleBytesToHalfBucketThresholdInProduction_AndPreservesQuarterInSmallTests()
+        {
+            // 1. Production-scale (>= 1 MiB): a 32 MiB bucket must NOT idle-drain at 15 MiB and MUST drain at 16 MiB (thresh / 2).
+            const long l1Flush = 16L * 1024 * 1024;
+            const long maxGroupFlush = 48L * 1024 * 1024;
+            var prodBuckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: l1Flush,
+                globalMaxBufferedBytes: 512L * 1024 * 1024,
+                bufferPageTargetBytes: 240 * 1024,
+                trackKeyBounds: false,
+                maxGroupFlushBytes: maxGroupFlush);
+
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1) }, _allocator!);
+            try
+            {
+                // Attach 2 children into one L1 group (groupSize = 2 -> FlushThresholdBytes = 2 * 16 MiB = 32 MiB).
+                using (var inc = WrapIncoming(batch, 15L * 1024 * 1024))
+                {
+                    var order = new List<long>();
+                    prodBuckets.AttachRoutedToL1Buckets(
+                        new List<BEpsilonMemSlice> { new(inc, 0, 2) },
+                        new List<(int, long, long, int, int)> { (0, 100, -1, 0, 1), (0, 200, 100, 1, 1) },
+                        new List<long> { 100, 200 },
+                        parentId: 1,
+                        groupSize: 2,
+                        order);
+                    var spill = new List<BEpsilonSpillWorkItem>();
+                    prodBuckets.RefreshOrderAndDetachSpillWork(order, spill, out _);
+                    Assert.Single(spill);
+                    prodBuckets.CommitSpilledPages(
+                        spill,
+                        new[] { new List<BEpsilonBufferPageRef> { new(1001, 0, byteSize: 15L * 1024 * 1024, rowCount: 10_000) } },
+                        new long[1],
+                        actualBytesPerWork: new[] { 15L * 1024 * 1024 },
+                        isFinalWatermarkFlush: false);
+                }
+
+                // 15 MiB < 32 MiB / 2 (16 MiB) -> idle sweep must wait for more coalescing (would have drained under old 1 MiB cap or thresh/4 = 8 MiB).
+                Assert.Null(prodBuckets.TryTakeNextBucketImmediate());
+
+                // Add 1 MiB more (total 16 MiB == thresh / 2) -> idle sweep now takes the bucket.
+                using (var inc2 = WrapIncoming(batch, 1L * 1024 * 1024))
+                {
+                    var order2 = new List<long>();
+                    prodBuckets.AttachRoutedToL1Buckets(
+                        new List<BEpsilonMemSlice> { new(inc2, 0, 1) },
+                        new List<(int, long, long, int, int)> { (0, 100, -1, 0, 1) },
+                        new List<long> { 100, 200 },
+                        parentId: 1,
+                        groupSize: 2,
+                        order2);
+                    var spill2 = new List<BEpsilonSpillWorkItem>();
+                    prodBuckets.RefreshOrderAndDetachSpillWork(order2, spill2, out _);
+                    prodBuckets.CommitSpilledPages(
+                        spill2,
+                        new[] { new List<BEpsilonBufferPageRef> { new(1002, 0, byteSize: 1L * 1024 * 1024, rowCount: 1_000) } },
+                        new long[1],
+                        actualBytesPerWork: new[] { 1L * 1024 * 1024 },
+                        isFinalWatermarkFlush: false);
+                }
+
+                var stolen = prodBuckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(stolen);
+                Assert.Equal(2, stolen!.Pages.Count);
+                prodBuckets.ReleaseInFlightBytes(stolen.ByteSize);
+
+                // 2. Small test-scale (< 1 MiB): keeps l1FlushBytes / 4 floor (256 B for 1024 B).
+                var smallBuckets = new BEpsilonSiblingBuckets(
+                    l1FlushBytes: 1024,
+                    globalMaxBufferedBytes: 64 * 1024,
+                    bufferPageTargetBytes: 1024);
+                using (var incSmall = WrapIncoming(batch, 256))
+                {
+                    var orderSmall = new List<long>();
+                    smallBuckets.AttachRoutedToL1Buckets(
+                        new List<BEpsilonMemSlice> { new(incSmall, 0, 1) },
+                        new List<(int, long, long, int, int)> { (0, 10, -1, 0, 1) },
+                        new List<long> { 10 },
+                        parentId: 1,
+                        groupSize: 1,
+                        orderSmall);
+                    var spillSmall = new List<BEpsilonSpillWorkItem>();
+                    smallBuckets.RefreshOrderAndDetachSpillWork(orderSmall, spillSmall, out _);
+                    smallBuckets.CommitSpilledPages(
+                        spillSmall,
+                        new[] { new List<BEpsilonBufferPageRef> { new(2001, 0, byteSize: 256, rowCount: 2) } },
+                        new long[1],
+                        actualBytesPerWork: new[] { 256L },
+                        isFinalWatermarkFlush: false);
+                }
+                var smallStolen = smallBuckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(smallStolen);
+                smallBuckets.ReleaseInFlightBytes(smallStolen!.ByteSize);
+            }
+            finally
+            {
+                batch.Return();
+            }
+        }
+
+        [Fact]
+        public async Task AdaptiveEmitChunkRows_ScalesUpForNarrowRowsAndDownForWideRows()
+        {
+            var client = _stateManager!.GetOrCreateClient($"adaptive_emit_test_{Guid.NewGuid():N}");
+            await using var adaptive = new BEpsilonTreeStage(
+                client,
+                _allocator!,
+                new List<int> { 0 },
+                columnCount: 2,
+                namePrefix: "adapt",
+                keepZeroWeightTombstones: false,
+                alignChunksToKeyOrder: false,
+                rootFlushBytes: 16 * 1024,
+                l1FlushBytes: 64 * 1024,
+                globalMaxBufferedBytes: 16 * 1024 * 1024,
+                bufferPageTargetBytes: 64 * 1024,
+                scheduler: TaskScheduler.Default,
+                emitChunkRows: 4096,
+                emitChunkTargetBytes: 512 * 1024);
+
+            // Narrow 12-byte secondary rows scale up to the 32,768-row cap (~384-512 KiB).
+            Assert.Equal(32768, adaptive.ComputeEffectiveEmitChunkRows(byteSize: 12L * 100_000, rowCount: 100_000));
+            // 20-24 B/row round down to 16,384 (power of two, avoiding stepped LOH reallocations in BPlusTreeBulkInserter).
+            Assert.Equal(16384, adaptive.ComputeEffectiveEmitChunkRows(byteSize: 20L * 100_000, rowCount: 100_000));
+            Assert.Equal(16384, adaptive.ComputeEffectiveEmitChunkRows(byteSize: 24L * 100_000, rowCount: 100_000));
+            // Medium 64-byte rows target ~8,192 rows (~512 KiB).
+            Assert.Equal(8192, adaptive.ComputeEffectiveEmitChunkRows(byteSize: 64L * 100_000, rowCount: 100_000));
+            // Wide 512-byte rows scale down to 1,024 rows (~512 KiB) so RAM stays bounded.
+            Assert.Equal(1024, adaptive.ComputeEffectiveEmitChunkRows(byteSize: 512L * 100_000, rowCount: 100_000));
+            // Ultra-wide 8 KiB rows clamp at the 256-row floor.
+            Assert.Equal(256, adaptive.ComputeEffectiveEmitChunkRows(byteSize: 8192L * 10_000, rowCount: 10_000));
+            // Zero/invalid inputs fall back to _emitChunkRows.
+            Assert.Equal(4096, adaptive.ComputeEffectiveEmitChunkRows(byteSize: 0, rowCount: 100));
+            Assert.Equal(4096, adaptive.ComputeEffectiveEmitChunkRows(byteSize: 100, rowCount: 0));
+
+            // Disabled (default = 0) preserves exact emitChunkRows regardless of row width.
+            await using var fixedStage = new BEpsilonTreeStage(
+                client,
+                _allocator!,
+                new List<int> { 0 },
+                columnCount: 2,
+                namePrefix: "fixed",
+                keepZeroWeightTombstones: false,
+                alignChunksToKeyOrder: false,
+                rootFlushBytes: 16 * 1024,
+                l1FlushBytes: 64 * 1024,
+                globalMaxBufferedBytes: 16 * 1024 * 1024,
+                bufferPageTargetBytes: 64 * 1024,
+                scheduler: TaskScheduler.Default,
+                emitChunkRows: 4096);
+            Assert.Equal(4096, fixedStage.ComputeEffectiveEmitChunkRows(byteSize: 12L * 100_000, rowCount: 100_000));
+            Assert.Equal(4096, fixedStage.ComputeEffectiveEmitChunkRows(byteSize: 8192L * 10_000, rowCount: 10_000));
+
+            // Small explicit emitChunkRows (< 256) respects minRows = Math.Min(_emitChunkRows, 256).
+            await using var smallMinStage = new BEpsilonTreeStage(
+                client,
+                _allocator!,
+                new List<int> { 0 },
+                columnCount: 2,
+                namePrefix: "smallmin",
+                keepZeroWeightTombstones: false,
+                alignChunksToKeyOrder: false,
+                rootFlushBytes: 16 * 1024,
+                l1FlushBytes: 64 * 1024,
+                globalMaxBufferedBytes: 16 * 1024 * 1024,
+                bufferPageTargetBytes: 64 * 1024,
+                scheduler: TaskScheduler.Default,
+                emitChunkRows: 64,
+                emitChunkTargetBytes: 512 * 1024);
+            Assert.Equal(64, smallMinStage.ComputeEffectiveEmitChunkRows(byteSize: 16_384L * 1000, rowCount: 1000));
+        }
+
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task AdaptiveEmitChunkRows_AllFourEmissionPaths_ScaleNarrowRowsAndRespectByteCap(bool useContinuousProducer, bool forceStreamingRuns)
+        {
+            var client = _stateManager!.GetOrCreateClient($"adaptive_emit_paths_{useContinuousProducer}_{forceStreamingRuns}_{Guid.NewGuid():N}");
+            int pageTargetBytes = forceStreamingRuns ? 16 * 1024 : 64 * 1024;
+            await using var stage = new BEpsilonTreeStage(
+                client,
+                _allocator!,
+                new List<int> { 0 },
+                columnCount: 2,
+                namePrefix: $"ep_{useContinuousProducer}_{forceStreamingRuns}",
+                keepZeroWeightTombstones: false,
+                alignChunksToKeyOrder: false,
+                rootFlushBytes: 16 * 1024,
+                l1FlushBytes: 64 * 1024,
+                globalMaxBufferedBytes: 16 * 1024 * 1024,
+                bufferPageTargetBytes: pageTargetBytes,
+                scheduler: TaskScheduler.Default,
+                emitChunkRows: 4096,
+                emitChunkTargetBytes: 512 * 1024);
+
+            // 16 KiB pages with 45k narrow rows spill > 32 pages (Pass-1 + streaming Runs); 64 KiB pages with 10k rows stay DirectPages.
+            int narrowRowCount = forceStreamingRuns ? 45_000 : 10_000;
+            var narrowRows = Enumerable.Range(0, narrowRowCount).Select(i => ((long)i, "x", 1)).ToList();
+            var narrowBatch = CreateIntStringBatch(narrowRows, _allocator!);
+            try
+            {
+                stage.AddBatch(narrowBatch, narrowBatch.EventBatchData.GetByteSize() + narrowRowCount * sizeof(int));
+            }
+            finally
+            {
+                narrowBatch.Return();
+            }
+            var plan = stage.DetachLiveBatchesToPlan();
+            plan.DirectLeafFallback = true;
+            await stage.SpillAndCommitPlanAsync(plan, isFinalWatermarkFlush: true, _allocator!, CancellationToken.None);
+
+            var emittedChunkSizes = new List<int>();
+            long emittedWeightSum = 0;
+            if (useContinuousProducer)
+            {
+                var ch = BEpsilonTreeStage.CreateContinuousChunkChannel();
+                var prod = stage.RunContinuousElevatorProducerAsync(ch.Writer, _allocator!, CancellationToken.None);
+                await foreach (var item in ch.Reader.ReadAllAsync())
+                {
+                    if (item.Chunk != null)
+                    {
+                        emittedChunkSizes.Add(item.Chunk.Count);
+                        for (int r = 0; r < item.Chunk.Count; r++) emittedWeightSum += item.Chunk.Weights[r];
+                        item.Chunk.Return();
+                    }
+                    if (item.ReleaseBytes > 0)
+                    {
+                        stage.ReleaseInFlightBytes(item.ReleaseBytes);
+                    }
+                }
+                await prod;
+            }
+            else
+            {
+                var buckets = (BEpsilonSiblingBuckets)typeof(BEpsilonTreeStage)
+                    .GetField("_buckets", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                    .GetValue(stage)!;
+                while (buckets.TryTakeNextBucketImmediate() is { } workItem)
+                {
+                    await stage.DrainWorkItemDirectAsync(workItem, (chunk, _) =>
+                    {
+                        emittedChunkSizes.Add(chunk.Count);
+                        for (int r = 0; r < chunk.Count; r++) emittedWeightSum += chunk.Weights[r];
+                        return Task.CompletedTask;
+                    }, _allocator!, CancellationToken.None);
+                }
+            }
+
+            Assert.Equal(narrowRowCount, emittedChunkSizes.Sum());
+            Assert.Equal(narrowRowCount, emittedWeightSum);
+            Assert.Equal(0L, stage.InFlightBytes);
+            if (forceStreamingRuns)
+            {
+                Assert.True(stage.Pass1CompactionCountForTests > 0, "Expected > 32 buffer pages to exercise Pass-1 and streaming ReadNextChunkAsync.");
+            }
+            else
+            {
+                Assert.Equal(0, stage.Pass1CompactionCountForTests);
+            }
+            Assert.True(emittedChunkSizes.Max() > 4096, $"Expected narrow-row adaptive emit chunk > 4096 rows, observed [{string.Join(", ", emittedChunkSizes)}].");
+            if (!forceStreamingRuns)
+            {
+                Assert.Single(emittedChunkSizes);
+            }
+
+            // Wide-row hard byte-cap check: 32 KiB cap sits below MaxRetiredStreamingPages (~120 KiB) so all 4 paths enforce emitMaxBytes.
+            stage.ResetForNextWatermark();
+            stage.EmitChunkMaxBytesOverrideForTests = 32 * 1024;
+            int compactionsBeforeWide = stage.Pass1CompactionCountForTests;
+            const int wideRowCount = 512;
+            var wideVal = new string('W', 1024);
+            var wideRows = Enumerable.Range(0, wideRowCount).Select(i => ((long)i, wideVal, 1)).ToList();
+            var wideBatch = CreateIntStringBatch(wideRows, _allocator!);
+            try
+            {
+                stage.AddBatch(wideBatch, wideBatch.EventBatchData.GetByteSize() + wideRowCount * sizeof(int));
+            }
+            finally
+            {
+                wideBatch.Return();
+            }
+            var widePlan = stage.DetachLiveBatchesToPlan();
+            widePlan.DirectLeafFallback = true;
+            await stage.SpillAndCommitPlanAsync(widePlan, isFinalWatermarkFlush: true, _allocator!, CancellationToken.None);
+
+            var wideChunkSizes = new List<int>();
+            long maxWideChunkBytes = 0;
+            if (useContinuousProducer)
+            {
+                var ch = BEpsilonTreeStage.CreateContinuousChunkChannel();
+                var prod = stage.RunContinuousElevatorProducerAsync(ch.Writer, _allocator!, CancellationToken.None);
+                await foreach (var item in ch.Reader.ReadAllAsync())
+                {
+                    if (item.Chunk != null)
+                    {
+                        wideChunkSizes.Add(item.Chunk.Count);
+                        maxWideChunkBytes = Math.Max(maxWideChunkBytes, item.Chunk.EventBatchData.GetByteSize());
+                        item.Chunk.Return();
+                    }
+                    if (item.ReleaseBytes > 0)
+                    {
+                        stage.ReleaseInFlightBytes(item.ReleaseBytes);
+                    }
+                }
+                await prod;
+            }
+            else
+            {
+                var buckets = (BEpsilonSiblingBuckets)typeof(BEpsilonTreeStage)
+                    .GetField("_buckets", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                    .GetValue(stage)!;
+                while (buckets.TryTakeNextBucketImmediate() is { } workItem)
+                {
+                    await stage.DrainWorkItemDirectAsync(workItem, (chunk, _) =>
+                    {
+                        wideChunkSizes.Add(chunk.Count);
+                        maxWideChunkBytes = Math.Max(maxWideChunkBytes, chunk.EventBatchData.GetByteSize());
+                        return Task.CompletedTask;
+                    }, _allocator!, CancellationToken.None);
+                }
+            }
+
+            Assert.Equal(wideRowCount, wideChunkSizes.Sum());
+            Assert.Equal(0L, stage.InFlightBytes);
+            Assert.Equal(forceStreamingRuns, stage.Pass1CompactionCountForTests > compactionsBeforeWide);
+            Assert.True(wideChunkSizes.Count >= 8, $"Expected 32 KiB hard byte cap to split ~512 KiB of wide rows into >= 8 chunks, got {wideChunkSizes.Count}.");
+            Assert.True(maxWideChunkBytes <= 64 * 1024, $"Expected emitted chunk bytes bounded near 32 KiB cap, got {maxWideChunkBytes} B.");
+        }
+
+        [Fact]
+        public async Task IdleL1Sweep_MultiLevelSecondaryScale_DoesNotBypassHalfThresholdOnSmallL2AndSubThresholdL1()
+        {
+            const long rootFlush = 16L * 1024 * 1024;
+            const long l1Flush = 48L * 1024 * 1024;
+            const long maxGroupFlush = 96L * 1024 * 1024;
+            const long maxBuffered = 1024L * 1024 * 1024;
+            const int pageTarget = 240 * 1024;
+
+            var client = _stateManager!.GetOrCreateClient($"ml_sec_idle_test_{Guid.NewGuid():N}");
+            await using var stage = new BEpsilonTreeStage(
+                client,
+                _allocator!,
+                new List<int> { 0 },
+                columnCount: 2,
+                namePrefix: "mlsec",
+                keepZeroWeightTombstones: false,
+                alignChunksToKeyOrder: false,
+                rootFlushBytes: rootFlush,
+                l1FlushBytes: l1Flush,
+                globalMaxBufferedBytes: maxBuffered,
+                bufferPageTargetBytes: pageTarget,
+                scheduler: TaskScheduler.Default,
+                emitChunkRows: 4096,
+                maxGroupFlushBytes: maxGroupFlush,
+                emitChunkTargetBytes: 512 * 1024);
+
+            var buckets = (BEpsilonSiblingBuckets)typeof(BEpsilonTreeStage)
+                .GetField("_buckets", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .GetValue(stage)!;
+
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1) }, _allocator!);
+            try
+            {
+                // Stage 16 grouped L1 buckets (96 MiB flush, 48 MiB min idle) at 6 MiB each (totalL1Disk = 96 MiB = 9.4% cap).
+                for (int g = 0; g < 16; g++)
+                {
+                    long c0 = 1000L + g * 2;
+                    long c1 = c0 + 1;
+                    using var inc = WrapIncoming(batch, 6L * 1024 * 1024);
+                    var order = new List<long>();
+                    buckets.AttachRoutedToL1Buckets(
+                        new List<BEpsilonMemSlice> { new(inc, 0, 2) },
+                        new List<(int, long, long, int, int)> { (0, c0, -1, 0, 1), (0, c1, c0, 1, 1) },
+                        new List<long> { c0, c1 },
+                        parentId: 100 + g,
+                        groupSize: 2,
+                        order);
+                    var spill = new List<BEpsilonSpillWorkItem>();
+                    buckets.RefreshOrderAndDetachSpillWork(order, spill, out _);
+                    buckets.CommitSpilledPages(
+                        spill,
+                        new[] { new List<BEpsilonBufferPageRef> { new(2000 + g, 0, byteSize: 6L * 1024 * 1024, rowCount: 1000) } },
+                        new long[1],
+                        actualBytesPerWork: new[] { 6L * 1024 * 1024 },
+                        isFinalWatermarkFlush: false);
+                }
+
+                // Stage 1 L2 internal bucket holding 12 MiB (total buffered = 108 MiB = 10.5% of 1 GiB cap).
+                using (var incL2 = WrapIncoming(batch, 12L * 1024 * 1024))
+                {
+                    var touched = new List<BEpsilonBucket>();
+                    var touchedSet = new HashSet<long>();
+                    buckets.AttachRoutedInternalSlices(
+                        new List<BEpsilonMemSlice> { new(incL2, 0, 2) },
+                        new List<(int, long, long, int, int)> { (0, 500, -1, 0, 2) },
+                        parentId: 1,
+                        childHeight: 2,
+                        touched,
+                        touchedSet);
+                    var spillL2 = new List<BEpsilonSpillWorkItem>();
+                    buckets.RefreshOrderAndDetachSpillWork(new List<long>(), spillL2, out _);
+                    buckets.CommitSpilledPages(
+                        spillL2,
+                        new[] { new List<BEpsilonBufferPageRef> { new(5000, 0, byteSize: 12L * 1024 * 1024, rowCount: 2000) } },
+                        new long[1],
+                        actualBytesPerWork: new[] { 12L * 1024 * 1024 },
+                        isFinalWatermarkFlush: false);
+                }
+
+                // Neither 12 MiB L2 (< 24 MiB MinIdleInternalBytes) nor 6 MiB L1 (< 48 MiB GetMinIdleL1Bytes) may be stolen at 10.5% cap.
+                var stolen = buckets.TryTakeNextBucketImmediate();
+                if (stolen != null)
+                {
+                    buckets.ReleaseInFlightBytes(stolen.ByteSize, stolen);
+                }
+                Assert.Null(stolen);
+                Assert.True(
+                    buckets.InternalFlushBytes >= maxGroupFlush,
+                    $"Expected InternalFlushBytes >= maxGroupFlushBytes ({maxGroupFlush / (1024 * 1024)} MiB), got {buckets.InternalFlushBytes / (1024 * 1024)} MiB.");
+
+                // Growing L2 to 24 MiB (== MinIdleInternalBytes) must cascade L2 rather than draining a 6 MiB L1 bucket (< 512 MiB floor).
+                using (var incL2b = WrapIncoming(batch, 12L * 1024 * 1024))
+                {
+                    var touched = new List<BEpsilonBucket>();
+                    var touchedSet = new HashSet<long>();
+                    buckets.AttachRoutedInternalSlices(
+                        new List<BEpsilonMemSlice> { new(incL2b, 0, 2) },
+                        new List<(int, long, long, int, int)> { (0, 500, -1, 0, 2) },
+                        parentId: 1,
+                        childHeight: 2,
+                        touched,
+                        touchedSet);
+                    var spillL2b = new List<BEpsilonSpillWorkItem>();
+                    buckets.RefreshOrderAndDetachSpillWork(new List<long>(), spillL2b, out _);
+                    buckets.CommitSpilledPages(
+                        spillL2b,
+                        new[] { new List<BEpsilonBufferPageRef> { new(5001, 0, byteSize: 12L * 1024 * 1024, rowCount: 2000) } },
+                        new long[1],
+                        actualBytesPerWork: new[] { 12L * 1024 * 1024 },
+                        isFinalWatermarkFlush: false);
+                }
+                var stolenL2 = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(stolenL2);
+                Assert.Equal(2, stolenL2!.HeightAboveLeaves);
+                buckets.ReleaseInFlightBytes(stolenL2.ByteSize, stolenL2);
+            }
+            finally
+            {
+                batch.Return();
+            }
+        }
+
+        [Fact]
+        public async Task SmallThresholdRootFlush_DoesNotInflateInternalFlushBytesToProductionMaxGroupFlush()
+        {
+            var client = _stateManager!.GetOrCreateClient($"small_root_internal_{Guid.NewGuid():N}");
+            await using var stage = new BEpsilonTreeStage(
+                client,
+                _allocator!,
+                new List<int> { 0 },
+                columnCount: 2,
+                namePrefix: "small_root",
+                keepZeroWeightTombstones: false,
+                alignChunksToKeyOrder: false,
+                rootFlushBytes: 64 * 1024,
+                l1FlushBytes: 16L * 1024 * 1024,
+                globalMaxBufferedBytes: 1024 * 1024,
+                bufferPageTargetBytes: 16 * 1024,
+                scheduler: TaskScheduler.Default,
+                emitChunkRows: 4096,
+                maxGroupFlushBytes: 48L * 1024 * 1024);
+
+            var buckets = (BEpsilonSiblingBuckets)typeof(BEpsilonTreeStage)
+                .GetField("_buckets", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .GetValue(stage)!;
+
+            Assert.True(
+                buckets.InternalFlushBytes <= 8L * 64 * 1024,
+                $"Expected small-threshold InternalFlushBytes <= 512 KiB, got {buckets.InternalFlushBytes} B.");
+        }
+
+        [Fact]
+        public async Task IntermediateRootFlush_DoesNotInvertInternalFlushBelowMaxGroupFlush()
+        {
+            var client = _stateManager!.GetOrCreateClient($"mid_root_internal_{Guid.NewGuid():N}");
+            await using var stage = new BEpsilonTreeStage(
+                client,
+                _allocator!,
+                new List<int> { 0 },
+                columnCount: 2,
+                namePrefix: "mid_root",
+                keepZeroWeightTombstones: false,
+                alignChunksToKeyOrder: false,
+                rootFlushBytes: 2L * 1024 * 1024,
+                l1FlushBytes: 48L * 1024 * 1024,
+                globalMaxBufferedBytes: 512L * 1024 * 1024,
+                bufferPageTargetBytes: 240 * 1024,
+                scheduler: TaskScheduler.Default,
+                emitChunkRows: 4096,
+                maxGroupFlushBytes: 96L * 1024 * 1024);
+
+            var buckets = (BEpsilonSiblingBuckets)typeof(BEpsilonTreeStage)
+                .GetField("_buckets", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .GetValue(stage)!;
+            long actualMaxGroupFlush = (long)typeof(BEpsilonSiblingBuckets)
+                .GetField("_maxGroupFlushBytes", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .GetValue(buckets)!;
+
+            Assert.True(
+                buckets.InternalFlushBytes >= actualMaxGroupFlush,
+                $"Expected InternalFlushBytes ({buckets.InternalFlushBytes} B) >= _maxGroupFlushBytes ({actualMaxGroupFlush} B).");
+        }
     }
 }

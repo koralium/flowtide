@@ -24,6 +24,7 @@ using FlowtideDotNet.Storage.Tree;
 using FlowtideDotNet.Storage.Tree.Internal;
 using System.Buffers;
 using System.Diagnostics;
+using System.Numerics;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
@@ -40,6 +41,8 @@ namespace FlowtideDotNet.Core.Operators
     internal sealed class BEpsilonTreeStage : IAsyncDisposable
     {
         private const int DefaultEmitChunkRows = 4096;
+        private const int MinAdaptiveEmitChunkRows = 256;
+        private const int MaxAdaptiveEmitChunkRows = 32768;
         private const int DefaultEmitChunkMaxBytes = 4 * 1024 * 1024;
         private const int MaxCascadeChunkBytes = 32 * 1024 * 1024;
         private const int BufferStoreCount = 2;
@@ -105,6 +108,7 @@ namespace FlowtideDotNet.Core.Operators
         private readonly long _rootFlushBytes;
         private readonly int _bufferPageTargetBytes;
         private readonly int _emitChunkRows;
+        private readonly int _emitChunkTargetBytes;
         private readonly int _keyBoundPrefixLength;
         private readonly TaskScheduler _scheduler;
         private readonly MergeJoinInsertComparer _comparer;
@@ -164,7 +168,8 @@ namespace FlowtideDotNet.Core.Operators
             TaskScheduler scheduler,
             int emitChunkRows = DefaultEmitChunkRows,
             int keyBoundPrefixLength = 0,
-            long maxGroupFlushBytes = 0)
+            long maxGroupFlushBytes = 0,
+            int emitChunkTargetBytes = 0)
         {
             _client = client;
             _allocator = allocator;
@@ -176,6 +181,7 @@ namespace FlowtideDotNet.Core.Operators
             _rootFlushBytes = Math.Max(1, rootFlushBytes);
             _bufferPageTargetBytes = Math.Max(1024, bufferPageTargetBytes);
             _emitChunkRows = Math.Max(1, emitChunkRows);
+            _emitChunkTargetBytes = Math.Max(0, emitChunkTargetBytes);
             _keyBoundPrefixLength = Math.Max(0, keyBoundPrefixLength);
             _scheduler = scheduler;
             _comparer = new MergeJoinInsertComparer(keyOrder, columnCount);
@@ -193,8 +199,11 @@ namespace FlowtideDotNet.Core.Operators
             {
                 effectiveL1 = Math.Max(1L * 1024 * 1024, l1FlushBytes);
             }
-            long internalFlushBytes = Math.Max(_rootFlushBytes, Math.Min(32L * 1024 * 1024, effectiveL1 * 8));
-            _buckets = new BEpsilonSiblingBuckets(effectiveL1, globalMaxBufferedBytes, _bufferPageTargetBytes, trackKeyBounds: _keyBoundPrefixLength > 0, maxGroupFlushBytes: maxGroupFlushBytes, internalFlushBytes: internalFlushBytes);
+            long effectiveMaxGroupFlush = _rootFlushBytes >= 4L * 1024 * 1024
+                ? (maxGroupFlushBytes > 0 ? Math.Max(effectiveL1, maxGroupFlushBytes) : Math.Max(effectiveL1, 12L * 1024 * 1024))
+                : Math.Min(effectiveL1 * 3, maxGroupFlushBytes > 0 ? Math.Max(effectiveL1, maxGroupFlushBytes) : effectiveL1 * 3);
+            long internalFlushBytes = Math.Max(Math.Max(_rootFlushBytes, effectiveMaxGroupFlush), effectiveL1 >= 4L * 1024 * 1024 ? 32L * 1024 * 1024 : effectiveL1 * 8);
+            _buckets = new BEpsilonSiblingBuckets(effectiveL1, globalMaxBufferedBytes, _bufferPageTargetBytes, trackKeyBounds: _keyBoundPrefixLength > 0, maxGroupFlushBytes: effectiveMaxGroupFlush, internalFlushBytes: internalFlushBytes);
         }
 
         public long TotalStagedRows => Volatile.Read(ref _totalStagedRows);
@@ -1173,6 +1182,23 @@ namespace FlowtideDotNet.Core.Operators
             }
         }
 
+        internal int ComputeEffectiveEmitChunkRows(long byteSize, long rowCount)
+        {
+            if (_emitChunkTargetBytes <= 0 || rowCount <= 0 || byteSize <= 0)
+            {
+                return _emitChunkRows;
+            }
+            long avgRowBytes = Math.Max(8, byteSize / rowCount);
+            int minRows = Math.Min(_emitChunkRows, MinAdaptiveEmitChunkRows);
+            long raw = Math.Clamp(_emitChunkTargetBytes / avgRowBytes, minRows, MaxAdaptiveEmitChunkRows);
+            // Round down to a power of two so BPlusTreeBulkInserter scratch arrays avoid stepped LOH reallocations.
+            int pow2 = 1 << BitOperations.Log2((uint)raw);
+            return Math.Max(minRows, pow2);
+        }
+
+        private int ComputeEffectiveEmitChunkRows(BEpsilonWorkItem? item)
+            => item == null ? _emitChunkRows : ComputeEffectiveEmitChunkRows(item.ByteSize, item.RowCount);
+
         private int ComputeMaxRowsPerPage(long totalBytes, long totalRows)
         {
             long avgRowBytes = Math.Max(16, totalRows > 0 ? totalBytes / totalRows : 64);
@@ -1316,6 +1342,7 @@ namespace FlowtideDotNet.Core.Operators
                 preparedReady = true;
                 preparedOwned = true;
                 BEpsilonStats.Increment(ref BEpsilonStats.L1NodeFlushes);
+                int emitRows = ComputeEffectiveEmitChunkRows(item);
 
                 if (prepared.DirectPages != null)
                 {
@@ -1332,7 +1359,7 @@ namespace FlowtideDotNet.Core.Operators
                     while (true)
                     {
                         ct.ThrowIfCancellationRequested();
-                        var nextChunk = merger.ReadNextChunk(_emitChunkRows, _alignChunksToKeyOrder, _keyOrder, emitMaxBytes);
+                        var nextChunk = merger.ReadNextChunk(emitRows, _alignChunksToKeyOrder, _keyOrder, emitMaxBytes);
                         if (nextChunk.Chunk == null && nextChunk.CanceledRows == 0)
                         {
                             break;
@@ -1378,7 +1405,7 @@ namespace FlowtideDotNet.Core.Operators
                     while (true)
                     {
                         ct.ThrowIfCancellationRequested();
-                        var nextChunk = await merger.ReadNextChunkAsync(_emitChunkRows, _alignChunksToKeyOrder, _keyOrder, ct, emitMaxBytes);
+                        var nextChunk = await merger.ReadNextChunkAsync(emitRows, _alignChunksToKeyOrder, _keyOrder, ct, emitMaxBytes);
                         if (nextChunk.Chunk == null && nextChunk.CanceledRows == 0)
                         {
                             break;
@@ -2175,6 +2202,7 @@ namespace FlowtideDotNet.Core.Operators
 
                         bool emittedAny = false;
                         BEpsilonStats.Increment(ref BEpsilonStats.L1NodeFlushes);
+                        int emitRows = ComputeEffectiveEmitChunkRows(current.WorkItem);
                         int emitMaxBytes = EffectiveEmitChunkMaxBytes;
 
                         if (current.DirectPages != null)
@@ -2192,7 +2220,7 @@ namespace FlowtideDotNet.Core.Operators
                             while (true)
                             {
                                 ct.ThrowIfCancellationRequested();
-                                var nextChunk = merger.ReadNextChunk(_emitChunkRows, _alignChunksToKeyOrder, _keyOrder, emitMaxBytes);
+                                var nextChunk = merger.ReadNextChunk(emitRows, _alignChunksToKeyOrder, _keyOrder, emitMaxBytes);
                                 if (nextChunk.Chunk == null && nextChunk.CanceledRows == 0)
                                 {
                                     break;
@@ -2251,7 +2279,7 @@ namespace FlowtideDotNet.Core.Operators
                             while (true)
                             {
                                 ct.ThrowIfCancellationRequested();
-                                var nextChunk = await merger.ReadNextChunkAsync(_emitChunkRows, _alignChunksToKeyOrder, _keyOrder, ct, emitMaxBytes);
+                                var nextChunk = await merger.ReadNextChunkAsync(emitRows, _alignChunksToKeyOrder, _keyOrder, ct, emitMaxBytes);
                                 if (nextChunk.Chunk == null && nextChunk.CanceledRows == 0)
                                 {
                                     break;

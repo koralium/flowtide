@@ -34,14 +34,19 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
     internal sealed class MultiJoinSecondaryStage : IAsyncDisposable
     {
         private const long DefaultRootFlushBytes = 16L * 1024 * 1024;
-        private const long DefaultL1FlushBytes = 16L * 1024 * 1024;
-        private const long DefaultMaxGroupFlushBytes = 48L * 1024 * 1024;
+        private const long DefaultL1FlushBytes = 48L * 1024 * 1024;
+        private const long DefaultMaxGroupFlushBytes = 96L * 1024 * 1024;
         private const long DefaultMaxBufferedBytes = 1024L * 1024 * 1024;
         private const int DefaultBufferPageTargetBytes = 240 * 1024;
         private const int DefaultEmitChunkRows = 4096;
+        private const int DefaultEmitChunkTargetBytes = 512 * 1024;
         private const int ConsecutiveMissBatchesToEscalate = 3;
         private const int ConsecutiveStagedMissBatchesToEscalate = 2;
         private const long CumulativeStagedMissesToEscalate = 256;
+        private const int ScatterDensityThreshold = (int)DeferredInsertBuffer.EnterDensityThreshold;
+        private const int ScatterMinLeafHits = 8;
+        private const int ZeroMissScatterMinLeafHits = 64;
+        private const long ScatterCumulativeRowsToEscalate = 32_768;
         private const int MaxSelectiveProbeRows = 4096;
 
         // Feature kill switch (enabled by default in production)
@@ -103,6 +108,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         private volatile bool _escalated;
         private int _missStreak;
         private long _cumulativeMisses;
+        private long _cumulativeScatteredRows;
         private int _sampleCounter;
         private bool _sampleNextBatch;
         private volatile bool _aborting;
@@ -245,16 +251,22 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool IsMultiLevelSecondaryTree()
+            => _secondary.Writer.Tree is IBPlusTreeUpperLevelGuardHost guardHost && guardHost.RoutingDepth >= 2;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void MaybeArmNextSampleFromLeafHits(int rows, int leafHits)
         {
-            if (leafHits >= 16 && rows < leafHits * DeferredInsertBuffer.EnterDensityThreshold)
+            if (leafHits > 0
+                && (long)rows < (long)leafHits * ScatterDensityThreshold
+                && (leafHits >= ScatterMinLeafHits || IsMultiLevelSecondaryTree()))
             {
                 _sampleNextBatch = true;
             }
         }
 
         /// <summary>
-        /// Evaluates direct-apply cache misses to decide whether to escalate this secondary index.
+        /// Evaluates direct-apply density and cache misses to decide whether to escalate this secondary index.
         /// </summary>
         public void RecordDirectApply(int rows, int leafHits, long cacheMissesDelta, bool fromStagedPrimaryDrain)
         {
@@ -266,6 +278,32 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             {
                 return;
             }
+
+            // Gate 0-miss scatter escalation on leaf footprint (>= 64) or multi-level depth (>= 2) to keep tiny hot trees on direct apply.
+            bool scattered = (long)rows < (long)leafHits * ScatterDensityThreshold;
+            if (scattered)
+            {
+                if (leafHits >= ZeroMissScatterMinLeafHits
+                    || cacheMissesDelta > 0
+                    || IsMultiLevelSecondaryTree())
+                {
+                    _cumulativeScatteredRows += rows;
+                    if (_cumulativeScatteredRows >= ScatterCumulativeRowsToEscalate)
+                    {
+                        MarkEscalated();
+                        return;
+                    }
+                }
+                else
+                {
+                    _cumulativeScatteredRows = 0;
+                }
+            }
+            else
+            {
+                _cumulativeScatteredRows = 0;
+            }
+
             if (cacheMissesDelta <= 0)
             {
                 if (_missStreak > 0)
@@ -301,7 +339,6 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 return;
             }
 
-            bool scattered = rows < leafHits * DeferredInsertBuffer.EnterDensityThreshold;
             bool significantMisses = cacheMissesDelta >= 32 && cacheMissesDelta * 4 >= leafHits;
             if (scattered && significantMisses)
             {
@@ -349,7 +386,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
             EnsureLock();
             long rootFlush = RootFlushBytesOverrideForTests ?? DefaultRootFlushBytes;
-            long l1Flush = L1FlushBytesOverrideForTests ?? DefaultL1FlushBytes;
+            long l1Flush = Math.Max(1, L1FlushBytesOverrideForTests ?? DefaultL1FlushBytes);
+            long maxGroupFlush = L1FlushBytesOverrideForTests.HasValue
+                ? (l1Flush <= DefaultMaxGroupFlushBytes / 2 ? l1Flush * 2 : DefaultMaxGroupFlushBytes)
+                : DefaultMaxGroupFlushBytes;
             long maxBuffered = MaxBytesOverrideForTests ?? DefaultMaxBufferedBytes;
             int bufferPageTarget = BufferPageBytesOverrideForTests ?? DefaultBufferPageTargetBytes;
             int emitChunkRows = EmitChunkRowsOverrideForTests ?? DefaultEmitChunkRows;
@@ -369,7 +409,8 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 scheduler: _scheduler,
                 emitChunkRows: emitChunkRows,
                 keyBoundPrefixLength: _keyLength,
-                maxGroupFlushBytes: DefaultMaxGroupFlushBytes);
+                maxGroupFlushBytes: maxGroupFlush,
+                emitChunkTargetBytes: EmitChunkRowsOverrideForTests.HasValue ? 0 : DefaultEmitChunkTargetBytes);
 
             if (_secondary.Writer.Tree is IBPlusTreeKeyRouter<ColumnRowReference> router)
             {
@@ -1491,16 +1532,22 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
         }
 
+        private void ResetEscalationState()
+        {
+            _escalated = false;
+            _missStreak = 0;
+            _cumulativeMisses = 0;
+            _cumulativeScatteredRows = 0;
+            _sampleCounter = 0;
+            _sampleNextBatch = false;
+        }
+
         /// <summary>
         /// Resets escalation at watermark boundaries after all staged secondary data has been flushed.
         /// </summary>
         public void ClearEscalationForWatermark()
         {
-            _escalated = false;
-            _missStreak = 0;
-            _cumulativeMisses = 0;
-            _sampleCounter = 0;
-            _sampleNextBatch = false;
+            ResetEscalationState();
             ClearIdleBufferTempAllocations();
         }
 
@@ -1573,18 +1620,22 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 }
                 drainCts?.Dispose();
 
-                DisposeAccumulated();
-                var beps = Interlocked.Exchange(ref _beps, null);
-                if (beps != null)
+                try
                 {
-                    await beps.DisposeAsync();
+                    DisposeAccumulated();
                 }
-                _escalated = false;
-                _missStreak = 0;
-                _cumulativeMisses = 0;
+                finally
+                {
+                    var beps = Interlocked.Exchange(ref _beps, null);
+                    if (beps != null)
+                    {
+                        await beps.DisposeAsync();
+                    }
+                }
             }
             finally
             {
+                ResetEscalationState();
                 lock (_lifecycleLock)
                 {
                     if (!_disposed)

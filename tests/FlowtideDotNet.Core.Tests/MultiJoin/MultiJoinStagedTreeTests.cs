@@ -708,7 +708,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             var plan = MultiJoinPlanBuilder.Discover(Chain(), 9)!;
             var staged = new StagedTree(plan.Inputs[0].PrimaryOrder, plan.Inputs[0].ColumnCount, "stg0");
 
-            // 1. High-density in-RAM flush (0 misses, density 10 >= 4) never escalates
+            // 1. High-density in-RAM flush (0 misses, density 10, Tier 1) never escalates
             staged.RecordPrimaryFlush(rowCount: 10_000, primaryLeafHits: 1_000, primaryCacheMisses: 0, wasBuffering: false, hitByteCeiling: false);
             Assert.False(staged.ShouldEscalate);
 
@@ -723,13 +723,13 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             staged.RecordPrimaryFlush(rowCount: 20_000, primaryLeafHits: 4_000, primaryCacheMisses: 2_500, wasBuffering: false, hitByteCeiling: false);
             Assert.False(staged.ShouldEscalate);
 
-            // 4. Full 16 MB byte-ceiling flush with low primary density (< 4 rows/leaf), even at 0 misses, escalates
-            staged.RecordPrimaryFlush(rowCount: 100_000, primaryLeafHits: 30_000, primaryCacheMisses: 0, wasBuffering: true, hitByteCeiling: true);
+            // 4. Full 16 MB byte-ceiling flush with low primary density (< 16 rows/leaf, > 6.25% fanout), even at 0 misses, escalates
+            staged.RecordPrimaryFlush(rowCount: 100_000, primaryLeafHits: 10_000, primaryCacheMisses: 0, wasBuffering: true, hitByteCeiling: true);
             Assert.True(staged.ShouldEscalate);
 
-            // 5. Full 16 MB byte-ceiling flush with dense primary (>= 4 rows/leaf) and 0 misses does not escalate
+            // 5. Full 16 MB byte-ceiling flush with dense primary (>= 16 rows/leaf, <= 6.25% fanout) and 0 misses does not escalate
             staged.ClearEscalation();
-            staged.RecordPrimaryFlush(rowCount: 100_000, primaryLeafHits: 10_000, primaryCacheMisses: 0, wasBuffering: true, hitByteCeiling: true);
+            staged.RecordPrimaryFlush(rowCount: 100_000, primaryLeafHits: 5_000, primaryCacheMisses: 0, wasBuffering: true, hitByteCeiling: true);
             Assert.False(staged.ShouldEscalate);
         }
 
