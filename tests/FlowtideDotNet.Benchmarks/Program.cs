@@ -41,6 +41,12 @@ using FlowtideDotNet.Benchmarks.Stream;
 //bPlusTreeBulkInsertBenchmark.IterationSetup();
 //await bPlusTreeBulkInsertBenchmark.BulkInsert_Batched();
 
+if (string.Equals(Environment.GetEnvironmentVariable("FLOWTIDE_USE_SPILL_STORE"), "1", StringComparison.Ordinal))
+{
+    AppContext.SetSwitch("Flowtide.UseSpillStore", true);
+    Console.WriteLine("[Bench] SpillStore enabled via FLOWTIDE_USE_SPILL_STORE=1");
+}
+
 //Console.WriteLine("hello");
 if (args.FirstOrDefault() == "--separator-proxy")
 {

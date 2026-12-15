@@ -115,6 +115,7 @@ namespace FlowtideDotNet.Storage.Spill
             public uint Generation;
             public bool Active;
             public bool Retired;
+            public bool PendingTileReturn;
             public Action<uint>? OnFreeTile;
         }
 
@@ -126,6 +127,7 @@ namespace FlowtideDotNet.Storage.Spill
         private readonly Stack<uint> _freeSlots = new Stack<uint>();
         private long _activeCount;
         private long _retiredPendingUnpinCount;
+        private long _retiredPendingUnpinTiles;
         private bool _disposed;
 
         public SpillScatterRegistry(IMemoryAllocator allocator, SpillMetadataBudget budget)
@@ -136,6 +138,7 @@ namespace FlowtideDotNet.Storage.Spill
 
         public long ActiveCount { get { lock (_lock) return _activeCount; } }
         public long RetiredPendingUnpinCount { get { lock (_lock) return _retiredPendingUnpinCount; } }
+        public long RetiredPendingUnpinTiles => Volatile.Read(ref _retiredPendingUnpinTiles);
 
         /// <summary>
         /// Allocates and populates a native tile-index list for a scatter record, reserving allocator-rounded metadata budget first.
@@ -248,6 +251,7 @@ namespace FlowtideDotNet.Storage.Spill
             int bytesToRelease = 0;
             Action<uint>? onFreeTile = null;
             int tileCount = 0;
+            bool hadPendingTileReturn = false;
 
             lock (_lock)
             {
@@ -272,12 +276,14 @@ namespace FlowtideDotNet.Storage.Spill
                     bytesToRelease = slot.AllocatedBytes;
                     onFreeTile = slot.OnFreeTile;
                     tileCount = slot.TileCount;
+                    hadPendingTileReturn = slot.PendingTileReturn;
 
                     slot.Memory = default;
                     slot.TileCount = 0;
                     slot.AllocatedBytes = 0;
                     slot.Active = false;
                     slot.Retired = false;
+                    slot.PendingTileReturn = false;
                     slot.OnFreeTile = null;
                     _retiredPendingUnpinCount = Math.Max(0, _retiredPendingUnpinCount - 1);
                     if (!_disposed)
@@ -289,7 +295,18 @@ namespace FlowtideDotNet.Storage.Spill
 
             if (!memToFree.IsNull)
             {
-                FreeScatterMemory(ref memToFree, tileCount, bytesToRelease, isTransient: true, onFreeTile);
+                try
+                {
+                    FreeScatterMemory(ref memToFree, tileCount, bytesToRelease, isTransient: true, onFreeTile);
+                }
+                finally
+                {
+                    // Decrement AFTER onFreeTile frees tiles into _tileAllocator so TryReserveTiles never sees a gap.
+                    if (hadPendingTileReturn && tileCount > 0)
+                    {
+                        Interlocked.Add(ref _retiredPendingUnpinTiles, -tileCount);
+                    }
+                }
             }
         }
 
@@ -303,6 +320,7 @@ namespace FlowtideDotNet.Storage.Spill
             FlowtideMemory memToFree = default;
             int bytesToRelease = 0;
             int tileCount = 0;
+            bool hasPendingTileReturn = false;
 
             lock (_lock)
             {
@@ -334,18 +352,41 @@ namespace FlowtideDotNet.Storage.Spill
                     {
                         _freeSlots.Push(scatterId);
                     }
+                    // Keep both tile return count and transient metadata visible until callbacks finish (F43).
+                    if (onFreeTile != null && tileCount > 0)
+                    {
+                        Interlocked.Add(ref _retiredPendingUnpinTiles, tileCount);
+                        hasPendingTileReturn = true;
+                    }
+                    _budget.MoveLiveToTransient(bytesToRelease);
                 }
                 else
                 {
                     slot.OnFreeTile = onFreeTile;
                     _retiredPendingUnpinCount++;
+                    if (onFreeTile != null && slot.TileCount > 0)
+                    {
+                        slot.PendingTileReturn = true;
+                        Interlocked.Add(ref _retiredPendingUnpinTiles, slot.TileCount);
+                    }
                     _budget.MoveLiveToTransient(slot.AllocatedBytes);
                 }
             }
 
             if (!memToFree.IsNull)
             {
-                FreeScatterMemory(ref memToFree, tileCount, bytesToRelease, isTransient: false, onFreeTile);
+                try
+                {
+                    FreeScatterMemory(ref memToFree, tileCount, bytesToRelease, isTransient: true, onFreeTile);
+                }
+                finally
+                {
+                    // Decrement AFTER onFreeTile returns all tiles to _tileAllocator so concurrent admission sees zero gap.
+                    if (hasPendingTileReturn && tileCount > 0)
+                    {
+                        Interlocked.Add(ref _retiredPendingUnpinTiles, -tileCount);
+                    }
+                }
             }
         }
 
@@ -365,6 +406,11 @@ namespace FlowtideDotNet.Storage.Spill
                     if (slot.Active && !slot.Memory.IsNull)
                     {
                         slot.OnFreeTile = null;
+                        if (slot.PendingTileReturn && slot.TileCount > 0)
+                        {
+                            slot.PendingTileReturn = false;
+                            Interlocked.Add(ref _retiredPendingUnpinTiles, -slot.TileCount);
+                        }
                         if (!slot.Retired && slot.PinCount > 0)
                         {
                             slot.Retired = true;

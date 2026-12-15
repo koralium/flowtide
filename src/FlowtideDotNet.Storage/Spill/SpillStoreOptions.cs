@@ -24,32 +24,32 @@ namespace FlowtideDotNet.Storage.Spill
         public const long DefaultMaxRecordBytes = 256L * 1024 * 1024;
 
         /// <summary>
-        /// Directory for local spill files (reserved for the upcoming tiered spill store).
+        /// Directory for local spill files.
         /// </summary>
         public string? LocalDirectory { get; set; }
 
         /// <summary>
-        /// Soft local disk target used only when a remote spill store is configured (reserved for the upcoming tiered spill store).
+        /// Soft local disk target used only when a remote spill store is configured (reserved for Tier-2 cloud offload).
         /// </summary>
         public long LocalOffloadTargetBytes { get; set; } = DefaultLocalOffloadTargetBytes;
 
         /// <summary>
-        /// Optional hard cap on local spill bytes; -1 is unbounded (reserved for the upcoming tiered spill store).
+        /// Optional hard cap on local spill bytes; -1 is unbounded.
         /// </summary>
         public long MaxLocalDiskBytes { get; set; } = -1;
 
         /// <summary>
-        /// Optional hard cap on remote spill bytes; -1 is unbounded (reserved for the upcoming tiered spill store).
+        /// Optional hard cap on remote spill bytes; -1 is unbounded (reserved for Tier-2 cloud offload).
         /// </summary>
         public long MaxRemoteBytes { get; set; } = -1;
 
         /// <summary>
-        /// Memory budget for in-flight spill write chunks (reserved for the upcoming tiered spill store).
+        /// Memory budget for in-flight spill write chunks (default 8 MiB; values &gt; 8 MiB enable write-back ring hysteresis).
         /// </summary>
         public long BufferBytes { get; set; } = DefaultBufferBytes;
 
         /// <summary>
-        /// Memory budget for eviction serialization scratch buffers (reserved for the upcoming tiered spill store).
+        /// Memory budget for eviction serialization and read scratch buffers (default 32 MiB).
         /// </summary>
         public long ScratchBytes { get; set; } = DefaultScratchBytes;
 
@@ -59,7 +59,7 @@ namespace FlowtideDotNet.Storage.Spill
         public long CodecPoolBytes { get; set; } = DefaultCodecPoolBytes;
 
         /// <summary>
-        /// Optional ceiling for native spill metadata bytes; -1 is unbounded (reserved for the upcoming tiered spill store).
+        /// Optional ceiling for native spill metadata bytes; -1 is unbounded.
         /// </summary>
         public long MetadataBytes { get; set; } = -1;
 
@@ -74,9 +74,30 @@ namespace FlowtideDotNet.Storage.Spill
         public int MaxOneOffWorkspaces { get; set; } = Math.Max(4, Environment.ProcessorCount);
 
         /// <summary>
-        /// Forces local-disk-only spill mode even when remote storage is configured (reserved for the upcoming tiered spill store).
+        /// Forces local-disk-only spill mode even when remote storage is configured (reserved for Tier-2 cloud offload).
         /// </summary>
         public bool DisableRemoteSpill { get; set; }
+
+        /// <summary>
+        /// Opt-in flag to use the unified native <see cref="SpillStore"/> instead of legacy <see cref="FileCache.FileCache"/>
+        /// when no custom <see cref="FileCache.IFileCacheFactory"/> is configured.
+        /// Can also be enabled globally via the <c>Flowtide.UseSpillStore</c> AppContext switch.
+        /// </summary>
+        public bool? UseSpillStore { get; set; }
+
+        /// <summary>
+        /// Optional raw transport factory for deterministic unit/fault tests.
+        /// </summary>
+        internal Func<string, IRawFileTransport>? TransportFactoryForTests { get; set; }
+
+        internal bool ResolveUseSpillStore()
+        {
+            if (UseSpillStore.HasValue)
+            {
+                return UseSpillStore.Value;
+            }
+            return AppContext.TryGetSwitch("Flowtide.UseSpillStore", out bool enabled) && enabled;
+        }
 
         internal long ResolveEffectiveCodecPoolBytes(long maxProcessMemory)
         {
@@ -87,6 +108,36 @@ namespace FlowtideDotNet.Storage.Spill
             {
                 long twoPercent = maxProcessMemory / 50;
                 long capped = Math.Max(twoPercent, floor);
+                if (capped < budget)
+                {
+                    budget = capped;
+                }
+            }
+            return budget;
+        }
+
+        internal long ResolveEffectiveBufferBytes(long maxProcessMemory)
+        {
+            long floor = SpillLayout.ChunkSizeBytes;
+            long budget = BufferBytes > 0 ? Math.Max(BufferBytes, floor) : 4L * SpillLayout.ChunkSizeBytes;
+            if (maxProcessMemory > 0)
+            {
+                long capped = Math.Max(maxProcessMemory / 16, 4L * SpillLayout.ChunkSizeBytes);
+                if (capped < budget)
+                {
+                    budget = Math.Max(capped, floor);
+                }
+            }
+            return budget;
+        }
+
+        internal long ResolveEffectiveScratchBytes(long maxProcessMemory)
+        {
+            long floor = SpillLayout.TileSizeBytes * 2L;
+            long budget = ScratchBytes > 0 ? Math.Max(ScratchBytes, floor) : DefaultScratchBytes;
+            if (maxProcessMemory > 0)
+            {
+                long capped = Math.Max(maxProcessMemory / 16, floor);
                 if (capped < budget)
                 {
                     budget = capped;
