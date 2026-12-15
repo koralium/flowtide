@@ -12,6 +12,14 @@
 
 namespace FlowtideDotNet.Storage.StateManager.Internal
 {
+    /// <summary>
+    /// Handle for an overlapped batch prefetch of uncached state pages.
+    /// </summary>
+    internal interface IStateBatchPrefetchHandle<V> : IAsyncDisposable
+    {
+        ValueTask CompleteAsync(V?[] results);
+    }
+
     internal interface IStateClient<V, TMetadata>
     {
         TMetadata? Metadata { get; set; }
@@ -57,6 +65,37 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
         long AllocateTempPageId() => GetNewPageId();
         void WriteDirectToTempFileCache(in long key, V value) => throw new NotSupportedException();
         ValueTask<V> ReadAndFreeFromTempFileCacheAsync(long key) => throw new NotSupportedException();
+        bool SupportsBatchDirectRead => false;
+        async ValueTask ReadAndFreeBatchFromTempFileCacheAsync(ReadOnlyMemory<long> keys, V?[] results, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(results);
+            int count = keys.Length;
+            if (results.Length < count)
+            {
+                throw new ArgumentException("Results array is smaller than keys length.", nameof(results));
+            }
+            Array.Clear(results, 0, count);
+            try
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    results[i] = await ReadAndFreeFromTempFileCacheAsync(keys.Span[i]).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    if (results[i] is ICacheObject obj)
+                    {
+                        obj.Return();
+                    }
+                    results[i] = default;
+                }
+                throw;
+            }
+        }
         void FreeFromTempFileCache(in long key) => throw new NotSupportedException();
         void ClearTempFileCacheAllocations() { }
         bool HasSpilledPages => false;
@@ -75,9 +114,16 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
         ValueTask FetchUncachedBatchAsync(ReadOnlyMemory<long> keys, V?[] results)
             => FetchUncachedBatchDefaultAsync(keys, results);
 
+        IStateBatchPrefetchHandle<V>? StartPrefetchUncachedBatch(ReadOnlyMemory<long> keys) => null;
+
         private async ValueTask FetchUncachedBatchDefaultAsync(ReadOnlyMemory<long> keys, V?[] results)
         {
+            ArgumentNullException.ThrowIfNull(results);
             int count = keys.Length;
+            if (results.Length < count)
+            {
+                throw new ArgumentException("Results array is smaller than keys length.", nameof(results));
+            }
             if (count == 0)
             {
                 return;

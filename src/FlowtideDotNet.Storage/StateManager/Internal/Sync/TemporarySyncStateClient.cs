@@ -91,10 +91,14 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         public long AllocateTempPageId() => baseClient.AllocateTempPageId();
         public void WriteDirectToTempFileCache(in long key, V value) => baseClient.WriteDirectToTempFileCache(key, value);
         public ValueTask<V> ReadAndFreeFromTempFileCacheAsync(long key) => baseClient.ReadAndFreeFromTempFileCacheAsync(key);
+        public bool SupportsBatchDirectRead => baseClient.SupportsBatchDirectRead;
+        public ValueTask ReadAndFreeBatchFromTempFileCacheAsync(ReadOnlyMemory<long> keys, V?[] results, CancellationToken cancellationToken = default)
+            => baseClient.ReadAndFreeBatchFromTempFileCacheAsync(keys, results, cancellationToken);
         public void FreeFromTempFileCache(in long key) => baseClient.FreeFromTempFileCache(key);
         public void ClearTempFileCacheAllocations() => baseClient.ClearTempFileCacheAllocations();
         public bool HasSpilledPages => baseClient.HasSpilledPages;
         public ValueTask FetchUncachedBatchAsync(ReadOnlyMemory<long> keys, V?[] results) => baseClient.FetchUncachedBatchAsync(keys, results);
+        public IStateBatchPrefetchHandle<V>? StartPrefetchUncachedBatch(ReadOnlyMemory<long> keys) => baseClient.StartPrefetchUncachedBatch(keys);
 
         public int MaxHeldPages => baseClient.MaxHeldPages;
 

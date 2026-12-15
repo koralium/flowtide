@@ -169,6 +169,8 @@ namespace FlowtideDotNet.Storage.Spill
         private readonly object _fileLengthLock = new object();
         private readonly object _collectorLock = new object();
         private readonly object _recoveryLock = new object();
+        private readonly object _detachedDrainLock = new object();
+        private int _activeDetachedBatchDrains;
         private readonly SpillScratchWriter?[] _scratchWriterSlots = new SpillScratchWriter?[MaxPooledScratchWriters];
         private long _knownFileLength;
 
@@ -1517,6 +1519,63 @@ namespace FlowtideDotNet.Storage.Spill
             return ValueTask.FromResult(ReadSync(handle, key, serializer, removeAfterRead));
         }
 
+        private interface ISpillReadEpochGuard
+        {
+            long ResolveReadEpoch(SpillStore store);
+            void ValidateUnderTableLock(SpillStore store, SpillTreeHandle handle);
+            bool CanRemoveUnderTableLock(SpillStore store, SpillTreeHandle handle);
+        }
+
+        private readonly struct NoReadEpochGuard : ISpillReadEpochGuard
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public long ResolveReadEpoch(SpillStore store) => Volatile.Read(ref store._recoveryEpoch);
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public void ValidateUnderTableLock(SpillStore store, SpillTreeHandle handle) { }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public bool CanRemoveUnderTableLock(SpillStore store, SpillTreeHandle handle) => true;
+        }
+
+        private readonly struct BatchReadEpochGuard : ISpillReadEpochGuard
+        {
+            private readonly long _expectedRecoveryEpoch;
+            private readonly int _expectedHandleIncarnation;
+
+            public BatchReadEpochGuard(long expectedRecoveryEpoch, int expectedHandleIncarnation)
+            {
+                _expectedRecoveryEpoch = expectedRecoveryEpoch;
+                _expectedHandleIncarnation = expectedHandleIncarnation;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public long ResolveReadEpoch(SpillStore store) => _expectedRecoveryEpoch;
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public void ValidateUnderTableLock(SpillStore store, SpillTreeHandle handle)
+            {
+                store.ThrowIfDisposedOrFaulted();
+                if (handle.IsDisposed)
+                {
+                    throw new ObjectDisposedException(nameof(SpillTreeHandle));
+                }
+                if (Volatile.Read(ref store._recoveryEpoch) != _expectedRecoveryEpoch ||
+                    handle.CurrentIncarnation != _expectedHandleIncarnation ||
+                    Volatile.Read(ref store._recovering) != 0 ||
+                    handle.IsResetting)
+                {
+                    throw new InvalidOperationException("Spill store recovered or tree was reset during batch read.");
+                }
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public bool CanRemoveUnderTableLock(SpillStore store, SpillTreeHandle handle)
+                => !handle.IsDisposed &&
+                   Volatile.Read(ref store._recoveryEpoch) == _expectedRecoveryEpoch &&
+                   handle.CurrentIncarnation == _expectedHandleIncarnation;
+        }
+
         internal T ReadSync<T>(
             SpillTreeHandle handle,
             long key,
@@ -1524,7 +1583,22 @@ namespace FlowtideDotNet.Storage.Spill
             bool removeAfterRead) where T : ICacheObject
         {
             ThrowIfDisposedOrFaulted();
-            if (!TryReadAndDeserialize(handle, key, serializer, removeAfterRead, out var value))
+            if (!TryReadAndDeserialize<T, NoReadEpochGuard>(handle, key, serializer, removeAfterRead, out var value, default))
+            {
+                throw new InvalidOperationException($"Spill entry not found for key '{key}' (handle={handle.HandleId}).");
+            }
+            return value;
+        }
+
+        private T ReadSyncWithEpochGuard<T>(
+            SpillTreeHandle handle,
+            long key,
+            IStateSerializer<T> serializer,
+            bool removeAfterRead,
+            BatchReadEpochGuard epochGuard) where T : ICacheObject
+        {
+            ThrowIfDisposedOrFaulted();
+            if (!TryReadAndDeserialize<T, BatchReadEpochGuard>(handle, key, serializer, removeAfterRead, out var value, epochGuard))
             {
                 throw new InvalidOperationException($"Spill entry not found for key '{key}' (handle={handle.HandleId}).");
             }
@@ -1537,6 +1611,17 @@ namespace FlowtideDotNet.Storage.Spill
             IStateSerializer<T> serializer,
             bool removeAfterRead,
             [MaybeNullWhen(false)] out T value) where T : ICacheObject
+            => TryReadAndDeserialize<T, NoReadEpochGuard>(handle, key, serializer, removeAfterRead, out value, default);
+
+        private bool TryReadAndDeserialize<T, TEpochGuard>(
+            SpillTreeHandle handle,
+            long key,
+            IStateSerializer<T> serializer,
+            bool removeAfterRead,
+            [MaybeNullWhen(false)] out T value,
+            TEpochGuard epochGuard)
+            where T : ICacheObject
+            where TEpochGuard : struct, ISpillReadEpochGuard
         {
             for (int retry = 0; retry < MaxReadRetryLoops; retry++)
             {
@@ -1545,7 +1630,7 @@ namespace FlowtideDotNet.Storage.Spill
                     Thread.Yield();
                 }
                 ThrowIfDisposedOrFaulted();
-                long readEpoch = Volatile.Read(ref _recoveryEpoch);
+                long readEpoch = epochGuard.ResolveReadEpoch(this);
 
                 SpillTableEntry entry;
                 SpillChunk? pinnedChunk = null;
@@ -1558,6 +1643,8 @@ namespace FlowtideDotNet.Storage.Spill
 
                 lock (handle.Table.SyncRoot)
                 {
+                    epochGuard.ValidateUnderTableLock(this, handle);
+
                     if (!handle.Table.TryGet_Locked(key, out entry))
                     {
                         value = default;
@@ -1762,14 +1849,14 @@ namespace FlowtideDotNet.Storage.Spill
                     }
                     if (removeAfterRead && storageReadSucceeded)
                     {
-                        RemoveEntryIfVersionMatches(handle, key, entry.SpillVersion);
+                        RemoveEntryIfVersionMatches(handle, key, entry.SpillVersion, epochGuard);
                     }
                     throw;
                 }
 
                 if (removeAfterRead)
                 {
-                    RemoveEntryIfVersionMatches(handle, key, entry.SpillVersion);
+                    RemoveEntryIfVersionMatches(handle, key, entry.SpillVersion, epochGuard);
                 }
 
                 value = deserialized;
@@ -2339,11 +2426,23 @@ namespace FlowtideDotNet.Storage.Spill
         }
 
         private void RemoveEntryIfVersionMatches(SpillTreeHandle handle, long key, long expectedVersion)
+            => RemoveEntryIfVersionMatches<NoReadEpochGuard>(handle, key, expectedVersion, default);
+
+        private void RemoveEntryIfVersionMatches<TEpochGuard>(
+            SpillTreeHandle handle,
+            long key,
+            long expectedVersion,
+            TEpochGuard epochGuard)
+            where TEpochGuard : struct, ISpillReadEpochGuard
         {
             SpillTableEntry removed = default;
             bool hadEntry = false;
             lock (handle.Table.SyncRoot)
             {
+                if (!epochGuard.CanRemoveUnderTableLock(this, handle))
+                {
+                    return;
+                }
                 hadEntry = handle.Table.TryRemove_Locked(key, checkVersion: true, expectedVersion: expectedVersion, out removed);
                 if (hadEntry)
                 {
@@ -2544,7 +2643,7 @@ namespace FlowtideDotNet.Storage.Spill
                         }
                     }
 
-                    // Wait for any in-flight old-epoch flushes to complete before reopening the new epoch.
+                    // Wait for any in-flight old-epoch flushes and detached batch-read drains before reopening.
                     OnBeforeRecoveryDrainForTests?.Invoke();
                     lock (_storeLock)
                     {
@@ -2553,6 +2652,7 @@ namespace FlowtideDotNet.Storage.Spill
                             Monitor.Wait(_storeLock, 50);
                         }
                     }
+                    WaitForDetachedBatchDrains();
 
                     // Serialize with collector and file truncation; reopen a fresh local file for owned transports when empty.
                     lock (_collectorLock)
@@ -2796,6 +2896,10 @@ namespace FlowtideDotNet.Storage.Spill
             {
                 _storeMetricsRegistration.Unregister(_storeMetricsNode);
             }
+
+            // Wait for any detached batch-read start-failure drains to complete before disposing pools,
+            // transport, or deleting the spill file so no in-flight DMA/worker leaks native buffers or OS handles.
+            WaitForDetachedBatchDrains();
 
             _treeRegistry.Dispose();
             _scatterRegistry.Dispose();

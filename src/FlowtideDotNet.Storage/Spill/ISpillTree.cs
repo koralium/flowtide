@@ -59,6 +59,14 @@ namespace FlowtideDotNet.Storage.Spill
     }
 
     /// <summary>
+    /// Handle for an in-flight kernel-async batch read from the spill store.
+    /// </summary>
+    internal interface ISpillBatchReadHandle : IAsyncDisposable
+    {
+        ValueTask CompleteAsync<T>(IStateSerializer<T> serializer, T?[] results, bool allowMissing = false) where T : ICacheObject;
+    }
+
+    /// <summary>
     /// Per-tree temporary spill interface separating state clients from the underlying spill backend.
     /// </summary>
     internal interface ISpillTree : ISpillTreeDiagnostics, IDisposable
@@ -69,6 +77,49 @@ namespace FlowtideDotNet.Storage.Spill
         void Write(long key, long version, SerializableObject value);
         ValueTask<T> ReadAsync<T>(long key, IStateSerializer<T> serializer) where T : ICacheObject;
         bool TryReadAsync<T>(long key, IStateSerializer<T> serializer, out ValueTask<T> readTask) where T : ICacheObject;
+        bool SupportsBatchRead => false;
+        ISpillBatchReadHandle? StartBatchRead(ReadOnlyMemory<long> keys, CancellationToken cancellationToken = default) => null;
+        async ValueTask ReadBatchAsync<T>(ReadOnlyMemory<long> keys, IStateSerializer<T> serializer, T?[] results, CancellationToken cancellationToken = default, bool allowMissing = false) where T : ICacheObject
+        {
+            ArgumentNullException.ThrowIfNull(serializer);
+            ArgumentNullException.ThrowIfNull(results);
+            int count = keys.Length;
+            if (results.Length < count)
+            {
+                throw new ArgumentException("Results array is smaller than keys length.", nameof(results));
+            }
+            Array.Clear(results, 0, count);
+            try
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (allowMissing)
+                    {
+                        if (TryReadAsync(keys.Span[i], serializer, out var readTask))
+                        {
+                            results[i] = await readTask.ConfigureAwait(false);
+                        }
+                    }
+                    else
+                    {
+                        results[i] = await ReadAsync(keys.Span[i], serializer).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    if (results[i] != null)
+                    {
+                        results[i]!.Return();
+                        results[i] = default;
+                    }
+                }
+                throw;
+            }
+        }
         ValueTask<OwnedSpillBytes> ReadOwnedAsync(long key, long expectedVersion);
         void ReleaseCurrent(long key);
         void Free(long key);
@@ -78,6 +129,40 @@ namespace FlowtideDotNet.Storage.Spill
         // Direct B-epsilon staging buffer page path (bypasses S3-FIFO / m_modified)
         void WriteDirect(long key, SerializableObject value);
         ValueTask<T> ReadAndFreeDirectAsync<T>(long key, IStateSerializer<T> serializer) where T : ICacheObject;
+        /// <summary>
+        /// Reads and removes a batch of direct staging buffer pages. All keys in <paramref name="keys"/> must be unique.
+        /// </summary>
+        async ValueTask ReadAndFreeDirectBatchAsync<T>(ReadOnlyMemory<long> keys, IStateSerializer<T> serializer, T?[] results, CancellationToken cancellationToken = default) where T : ICacheObject
+        {
+            ArgumentNullException.ThrowIfNull(serializer);
+            ArgumentNullException.ThrowIfNull(results);
+            int count = keys.Length;
+            if (results.Length < count)
+            {
+                throw new ArgumentException("Results array is smaller than keys length.", nameof(results));
+            }
+            Array.Clear(results, 0, count);
+            try
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    results[i] = await ReadAndFreeDirectAsync(keys.Span[i], serializer).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    if (results[i] != null)
+                    {
+                        results[i]!.Return();
+                        results[i] = default;
+                    }
+                }
+                throw;
+            }
+        }
         void FreeDirect(long key);
 
         // Lifecycle

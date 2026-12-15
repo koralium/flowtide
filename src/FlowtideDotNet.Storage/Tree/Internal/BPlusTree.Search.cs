@@ -1000,6 +1000,63 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 leaf.values);
         }
 
+        public bool SupportsBatchBufferPageRead => m_stateClient.SupportsBatchDirectRead;
+
+        public async ValueTask ReadAndFreeBufferPagesDirectBatchAsync(
+            ReadOnlyMemory<long> pageIds,
+            BPlusTreeBufferPage<K, V, TKeyContainer, TValueContainer>?[] results,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(results);
+            int n = pageIds.Length;
+            if (results.Length < n)
+            {
+                throw new ArgumentException("Results array is smaller than pageIds length.", nameof(results));
+            }
+            if (n == 0)
+            {
+                return;
+            }
+            Array.Clear(results, 0, n);
+            var rawNodes = ArrayPool<IBPlusTreeNode?>.Shared.Rent(n);
+            Array.Clear(rawNodes, 0, n);
+            try
+            {
+                await m_stateClient.ReadAndFreeBatchFromTempFileCacheAsync(pageIds, rawNodes, cancellationToken).ConfigureAwait(false);
+                for (int i = 0; i < n; i++)
+                {
+                    var leaf = (LeafNode<K, V, TKeyContainer, TValueContainer>)rawNodes[i]!;
+                    rawNodes[i] = null;
+                    results[i] = new BPlusTreeBufferPage<K, V, TKeyContainer, TValueContainer>(
+                        leaf,
+                        leaf.keys,
+                        leaf.values);
+                }
+            }
+            catch
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    if (rawNodes[i] != null)
+                    {
+                        rawNodes[i]!.Return();
+                        rawNodes[i] = null;
+                    }
+                    if (results[i].HasValue)
+                    {
+                        results[i]!.Value.Dispose();
+                        results[i] = null;
+                    }
+                }
+                throw;
+            }
+            finally
+            {
+                Array.Clear(rawNodes, 0, n);
+                ArrayPool<IBPlusTreeNode?>.Shared.Return(rawNodes);
+            }
+        }
+
         public void FreeBufferPageDirect(long pageId)
         {
             m_stateClient.FreeFromTempFileCache(pageId);

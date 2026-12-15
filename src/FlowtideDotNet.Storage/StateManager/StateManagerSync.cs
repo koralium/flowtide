@@ -562,6 +562,11 @@ namespace FlowtideDotNet.Storage.StateManager
             return TableForClients.TryRentCached(key, out entry);
         }
 
+        internal void RecordReadCacheMiss()
+        {
+            TableForClients.RecordReadCacheMiss();
+        }
+
         internal void RegisterExternalHitCounter(Func<long> hitCounter)
         {
             TableForClients.RegisterExternalHitCounter(hitCounter);
