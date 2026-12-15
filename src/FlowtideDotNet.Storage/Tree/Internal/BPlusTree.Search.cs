@@ -1004,5 +1004,10 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         {
             m_stateClient.FreeFromTempFileCache(pageId);
         }
+
+        public void ClearBufferTempAllocations()
+        {
+            m_stateClient.ClearTempFileCacheAllocations();
+        }
     }
 }

@@ -326,6 +326,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 hasExtraStagedData: hasSecondaries ? HasAnyStagedSecondaryData : null,
                 flushExtraStagedDataAsync: hasSecondaries ? FlushAllSecondaryStagesAsync : null,
                 onWatermarkClearExtra: hasSecondaries ? ClearSecondaryEscalations : null,
+                onIdleFlushClearExtra: hasSecondaries ? ClearIdleSecondaryBufferTempAllocations : null,
                 onAbortExtraAsync: hasSecondaries ? AbortAllSecondaryStagesAsync : null,
                 getExtraBufferedBytes: hasSecondaries ? GetTotalSecondaryBufferedBytes : null,
                 getExtraBucketCount: hasSecondaries ? GetTotalSecondaryBucketCount : null,
@@ -424,6 +425,18 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             for (int i = 0; i < _inputs.Length; i++)
             {
                 await _inputs[i].FlushAllSecondaryStagesAsync(ct);
+            }
+        }
+
+        private void ClearIdleSecondaryBufferTempAllocations()
+        {
+            if (!_hasSecondaries)
+            {
+                return;
+            }
+            for (int i = 0; i < _inputs.Length; i++)
+            {
+                _inputs[i].ClearIdleSecondaryBufferTempAllocations();
             }
         }
 

@@ -1066,22 +1066,25 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             {
                 return;
             }
-            if (stages.Length == 1)
-            {
-                await stages[0].FlushAllAsync(ct);
-                return;
-            }
-            List<Task>? active = null;
             for (int i = 0; i < stages.Length; i++)
             {
                 if (stages[i].HasStagedData || stages[i].HasFault)
                 {
-                    (active ??= new List<Task>(stages.Length)).Add(stages[i].FlushAllAsync(ct));
+                    await stages[i].FlushAllAsync(ct);
+                }
+                else
+                {
+                    stages[i].ClearIdleBufferTempAllocations();
                 }
             }
-            if (active != null)
+        }
+
+        internal void ClearIdleSecondaryBufferTempAllocations()
+        {
+            var stages = _secondaryStages;
+            for (int i = 0; i < stages.Length; i++)
             {
-                await Task.WhenAll(active);
+                stages[i].ClearIdleBufferTempAllocations();
             }
         }
 

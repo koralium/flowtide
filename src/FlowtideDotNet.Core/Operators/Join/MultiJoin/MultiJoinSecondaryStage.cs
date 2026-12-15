@@ -1128,6 +1128,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             var beps = Volatile.Read(ref _beps);
             if (beps == null || (!beps.HasData && !IsDraining))
             {
+                ClearIdleBufferTempAllocations();
                 return;
             }
 
@@ -1218,7 +1219,15 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 RecordFault(ex);
                 ThrowIfFaulted();
             }
-            beps.ResetForNextWatermark();
+            try
+            {
+                beps.ResetForNextWatermark();
+            }
+            catch (Exception ex)
+            {
+                RecordFault(ex);
+                throw;
+            }
         }
 
         /// <summary>
@@ -1245,6 +1254,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             var beps = Volatile.Read(ref _beps);
             if (beps == null || (!beps.HasData && !IsDraining))
             {
+                ClearIdleBufferTempAllocations();
                 return null;
             }
 
@@ -1378,6 +1388,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 }
                 return secLock;
             }
+            ClearIdleBufferTempAllocations();
             return null;
         }
 
@@ -1465,6 +1476,22 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         }
 
         /// <summary>
+        /// Releases cached temporary FileCache serialization buffers when this secondary stage is completely idle.
+        /// </summary>
+        internal void ClearIdleBufferTempAllocations()
+        {
+            var beps = Volatile.Read(ref _beps);
+            if (beps != null
+                && !beps.HasData
+                && !IsDraining
+                && Volatile.Read(ref _spillInFlight) == 0
+                && Volatile.Read(ref _pendingSpillTask) == null)
+            {
+                beps.ClearIdleBufferTempAllocations();
+            }
+        }
+
+        /// <summary>
         /// Resets escalation at watermark boundaries after all staged secondary data has been flushed.
         /// </summary>
         public void ClearEscalationForWatermark()
@@ -1474,6 +1501,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             _cumulativeMisses = 0;
             _sampleCounter = 0;
             _sampleNextBatch = false;
+            ClearIdleBufferTempAllocations();
         }
 
         public async Task AbortAsync()

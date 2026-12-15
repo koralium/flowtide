@@ -2484,14 +2484,24 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 Assert.Equal(20_500 - second.ByteSize, buckets.TotalBufferedBytes);
                 Assert.Equal(0, buckets.InFlightBytes);
 
-                // Watermark mode must steal the remaining L3 bucket in full (no partial cap) BEFORE the tiny L2 bucket.
+                // Watermark mode must drain the remaining L3 bucket in bounded top-down slices (capped at
+                // maxInternalCascadeBytes) and finish all L3 pages BEFORE taking the tiny L2 bucket.
                 buckets.MarkDrainingToWatermark();
-                var wmItem = buckets.TryTakeNextBucketImmediate();
-                Assert.NotNull(wmItem);
-                Assert.Equal(3, wmItem!.HeightAboveLeaves);
-                Assert.Equal(10 - second.Pages.Count, wmItem.Pages.Count);
+                int expectedRemainingL3 = 10 - second.Pages.Count;
+                int stolenWatermarkL3Pages = 0;
+                int watermarkL3Slices = 0;
+                while (stolenWatermarkL3Pages < expectedRemainingL3)
+                {
+                    var wmItem = buckets.TryTakeNextBucketImmediate();
+                    Assert.NotNull(wmItem);
+                    Assert.Equal(3, wmItem!.HeightAboveLeaves);
+                    Assert.InRange(wmItem.Pages.Count, 1, expectedRemainingL3 - stolenWatermarkL3Pages);
+                    stolenWatermarkL3Pages += wmItem.Pages.Count;
+                    watermarkL3Slices++;
+                    buckets.ReleaseInFlightBytes(wmItem.ByteSize, wmItem);
+                }
+                Assert.True(watermarkL3Slices >= 2, $"Expected capped watermark L3 cascade slices, got {watermarkL3Slices}.");
                 Assert.Equal(500, buckets.TotalBufferedBytes);
-                buckets.ReleaseInFlightBytes(wmItem.ByteSize, wmItem);
                 var wmL2 = buckets.TryTakeNextBucketImmediate();
                 Assert.NotNull(wmL2);
                 Assert.Equal(2, wmL2!.HeightAboveLeaves);

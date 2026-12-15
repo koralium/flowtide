@@ -58,6 +58,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
         void WriteDirectToTempFileCache(in long key, V value) => throw new NotSupportedException();
         ValueTask<V> ReadAndFreeFromTempFileCacheAsync(long key) => throw new NotSupportedException();
         void FreeFromTempFileCache(in long key) => throw new NotSupportedException();
+        void ClearTempFileCacheAllocations() { }
         bool HasSpilledPages => false;
 
         ValueTask TryWarmPageAsync(long key) => TryWarmPageDefaultAsync(key);

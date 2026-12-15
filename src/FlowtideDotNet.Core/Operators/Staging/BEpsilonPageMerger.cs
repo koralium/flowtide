@@ -581,12 +581,14 @@ namespace FlowtideDotNet.Core.Operators
             private long _varBytesSum;
             private ulong _seenBatchesMask0;
             private ulong _seenBatchesMask1;
+            private ulong[]? _seenBatchesExtra;
 
             public PageByteTracker(
                 int[] maxFixedWidths,
                 ArrowTypeId[] colTypes,
                 StructMergeState[]? structStates,
-                CollectionMergeState[]? collectionStates)
+                CollectionMergeState[]? collectionStates,
+                ulong[]? seenBatchesExtra = null)
             {
                 Array.Clear(maxFixedWidths, 0, maxFixedWidths.Length);
                 Array.Clear(colTypes, 0, colTypes.Length);
@@ -604,6 +606,10 @@ namespace FlowtideDotNet.Core.Operators
                         collectionStates[i].Reset();
                     }
                 }
+                if (seenBatchesExtra != null)
+                {
+                    Array.Clear(seenBatchesExtra, 0, seenBatchesExtra.Length);
+                }
                 _maxFixedWidths = maxFixedWidths;
                 _colTypes = colTypes;
                 _structStates = structStates;
@@ -614,11 +620,14 @@ namespace FlowtideDotNet.Core.Operators
                 _varBytesSum = 0;
                 _seenBatchesMask0 = 0;
                 _seenBatchesMask1 = 0;
+                _seenBatchesExtra = seenBatchesExtra;
             }
 
             public StructMergeState[]? StructStates => _structStates;
 
             public CollectionMergeState[]? CollectionStates => _collectionStates;
+
+            public ulong[]? SeenBatchesExtra => _seenBatchesExtra;
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public readonly long ProjectedBytes(int count)
@@ -865,9 +874,22 @@ namespace FlowtideDotNet.Core.Operators
             {
                 nextBaseRow = sizer.BaseRowBytes;
                 nextVar = sizer.GetVarColBytes(row);
-                bool batchSeen = (uint)batchSlot < 64
-                    ? (_seenBatchesMask0 & (1UL << batchSlot)) != 0
-                    : (uint)batchSlot < 128 && (_seenBatchesMask1 & (1UL << (batchSlot - 64))) != 0;
+                bool batchSeen;
+                if ((uint)batchSlot < 64)
+                {
+                    batchSeen = (_seenBatchesMask0 & (1UL << batchSlot)) != 0;
+                }
+                else if ((uint)batchSlot < 128)
+                {
+                    batchSeen = (_seenBatchesMask1 & (1UL << (batchSlot - 64))) != 0;
+                }
+                else
+                {
+                    int word = (batchSlot - 128) >> 6;
+                    batchSeen = _seenBatchesExtra != null &&
+                        (uint)word < (uint)_seenBatchesExtra.Length &&
+                        (_seenBatchesExtra[word] & (1UL << (batchSlot & 63))) != 0;
+                }
                 var widths = sizer.FixedColWidths;
                 var types = sizer.ColTypes;
                 if (widths == null || types == null || batchSeen)
@@ -1059,6 +1081,15 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     _seenBatchesMask1 |= 1UL << (batchSlot - 64);
                 }
+                else
+                {
+                    int word = (batchSlot - 128) >> 6;
+                    if (_seenBatchesExtra == null || word >= _seenBatchesExtra.Length)
+                    {
+                        Array.Resize(ref _seenBatchesExtra, Math.Max(word + 1, _seenBatchesExtra != null ? _seenBatchesExtra.Length * 2 : 16));
+                    }
+                    _seenBatchesExtra[word] |= 1UL << (batchSlot & 63);
+                }
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1092,11 +1123,12 @@ namespace FlowtideDotNet.Core.Operators
         private readonly List<BEpsilonMemSlice>? _memSlices;
         private readonly EventBatchData[] _pageBatches;
         private BatchRowSizer[]? _pageBatchSizers;
-        private List<(EventBatchData? Batch, BatchRowSizer Sizer)>? _chunkBatchSizers;
+        private (EventBatchData? Batch, BatchRowSizer Sizer)[]? _chunkBatchSizers;
         private int[]? _pageMaxFixedWidths;
         private ArrowTypeId[]? _pageColTypes;
         private StructMergeState[]? _pageStructStates;
         private CollectionMergeState[]? _pageCollectionStates;
+        private ulong[]? _pageSeenBatchesExtra;
         private readonly List<List<BEpsilonBufferPageRef>>? _runs;
         private readonly MultiJoinTreeWriter[]? _stores;
         private readonly int[]? _runNextPageIdx;
@@ -1490,7 +1522,8 @@ namespace FlowtideDotNet.Core.Operators
             bool keepZeroWeightTombstones,
             IMemoryAllocator allocator,
             CancellationToken ct,
-            TaskScheduler? scheduler = null)
+            TaskScheduler? scheduler = null,
+            BEpsilonTreeStage.SpillWorkerBudget? workerBudget = null)
         {
             int n = runs.Count;
             var effectiveScheduler = scheduler ?? TaskScheduler.Default;
@@ -1509,14 +1542,19 @@ namespace FlowtideDotNet.Core.Operators
             long skippedEmptyRunBytes = 0;
             long tRead = Stopwatch.GetTimestamp();
             int pagesRead = 0;
+            int extraAcquired = 0;
             try
             {
-                int workerCount = n >= 4 ? Math.Min(n, Math.Clamp(Environment.ProcessorCount, 1, 8)) : 1;
+                int maxDesired = n >= 4 ? Math.Min(n, Math.Clamp(Environment.ProcessorCount, 1, workerBudget != null ? 4 : 8)) : 1;
                 int schedMax = effectiveScheduler.MaximumConcurrencyLevel;
-                if (schedMax > 0 && schedMax < workerCount)
+                if (schedMax > 0 && schedMax < maxDesired)
                 {
-                    workerCount = schedMax;
+                    maxDesired = schedMax;
                 }
+                extraAcquired = workerBudget != null && maxDesired > 1
+                    ? workerBudget.TryAcquire(maxDesired - 1)
+                    : (maxDesired > 1 ? maxDesired - 1 : 0);
+                int workerCount = 1 + extraAcquired;
 
                 if (workerCount <= 1)
                 {
@@ -1641,6 +1679,13 @@ namespace FlowtideDotNet.Core.Operators
                     run.Clear();
                 }
                 throw;
+            }
+            finally
+            {
+                if (workerBudget != null && extraAcquired > 0)
+                {
+                    workerBudget.Release(extraAcquired);
+                }
             }
         }
 
@@ -2016,44 +2061,70 @@ namespace FlowtideDotNet.Core.Operators
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private ref readonly BatchRowSizer GetPageBatchSizer(int batchSlot)
         {
-            var sizers = _pageBatchSizers;
-            if (sizers == null)
+            var sizers = _pageBatchSizers ??= new BatchRowSizer[_pageBatches.Length];
+            ref var sizer = ref sizers[batchSlot];
+            if (sizer.BaseRowBytes == 0)
             {
-                sizers = new BatchRowSizer[_pageBatches.Length];
                 int pageCount = _pages?.Count ?? 0;
-                for (int i = 0; i < pageCount; i++)
+                if (batchSlot >= pageCount && _memSlices != null)
                 {
-                    sizers[i] = BatchRowSizer.Create(_pageBatches[i], _columnCount);
+                    var cached = _memSlices[batchSlot - pageCount].Entry.CachedRowSizer;
+                    sizer = cached ?? BatchRowSizer.Create(_pageBatches[batchSlot], _columnCount);
                 }
-                if (_memSlices != null)
+                else
                 {
-                    for (int i = 0; i < _memSlices.Count; i++)
-                    {
-                        var cached = _memSlices[i].Entry.CachedRowSizer;
-                        sizers[pageCount + i] = cached ?? BatchRowSizer.Create(_pageBatches[pageCount + i], _columnCount);
-                    }
+                    sizer = BatchRowSizer.Create(_pageBatches[batchSlot], _columnCount);
                 }
-                _pageBatchSizers = sizers;
             }
-            return ref sizers[batchSlot];
+            return ref sizer;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private BatchRowSizer GetStreamingBatchSizer(int batchSlot)
+        private ref readonly BatchRowSizer GetStreamingBatchSizer(int batchSlot)
         {
             var batch = _chunkBatches![batchSlot];
-            var sizers = _chunkBatchSizers ??= new List<(EventBatchData? Batch, BatchRowSizer Sizer)>(_chunkBatches.Count);
-            while (sizers.Count <= batchSlot)
+            var sizers = _chunkBatchSizers;
+            if (sizers == null || batchSlot >= sizers.Length)
             {
-                sizers.Add((null, default));
+                int newLen = Math.Max(batchSlot + 1, sizers != null ? sizers.Length * 2 : Math.Max(8, _chunkBatches.Count));
+                Array.Resize(ref sizers, newLen);
+                _chunkBatchSizers = sizers;
             }
-            var entry = sizers[batchSlot];
+            ref var entry = ref sizers[batchSlot];
             if (!ReferenceEquals(entry.Batch, batch))
             {
                 entry = (batch, BatchRowSizer.Create(batch, _columnCount));
-                sizers[batchSlot] = entry;
             }
-            return entry.Sizer;
+            return ref entry.Sizer;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private long PreviewStreamingAdd(
+            ref PageByteTracker pageBytes, int nextCount, int batchSlot, int row,
+            out long nextBaseRow, out long nextVar, out long nextMaxFixedSum, out long nextCollectionBytesSum,
+            out bool needsMerge, out bool collectionNeedsMerge)
+        {
+            ref readonly var sizer = ref GetStreamingBatchSizer(batchSlot);
+            return pageBytes.PreviewAdd(nextCount, batchSlot, in sizer, row,
+                out nextBaseRow, out nextVar, out nextMaxFixedSum, out nextCollectionBytesSum, out needsMerge, out collectionNeedsMerge);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void CommitStreamingAdd(
+            ref PageByteTracker pageBytes, int batchSlot, int row,
+            long nextBaseRow, long nextVar, long nextMaxFixedSum, long nextCollectionBytesSum,
+            bool needsMerge, bool collectionNeedsMerge)
+        {
+            ref readonly var sizer = ref GetStreamingBatchSizer(batchSlot);
+            pageBytes.CommitAdd(batchSlot, in sizer, row,
+                nextBaseRow, nextVar, nextMaxFixedSum, nextCollectionBytesSum, needsMerge, collectionNeedsMerge);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void AddStreamingRow(ref PageByteTracker pageBytes, int nextCount, int batchSlot, int row)
+        {
+            ref readonly var sizer = ref GetStreamingBatchSizer(batchSlot);
+            pageBytes.AddRow(nextCount, batchSlot, in sizer, row);
         }
 
         private unsafe void PullPickedRows(
@@ -2079,7 +2150,8 @@ namespace FlowtideDotNet.Core.Operators
                     _pageMaxFixedWidths ??= new int[_columnCount],
                     _pageColTypes ??= new ArrowTypeId[_columnCount],
                     _pageStructStates,
-                    _pageCollectionStates)
+                    _pageCollectionStates,
+                    _pageSeenBatchesExtra)
                 : default;
 
             if (_hasCarriedRow)
@@ -2137,10 +2209,9 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     if (preChecked)
                     {
-                        ref readonly var commitSizer = ref GetPageBatchSizer(preBatchSlot);
                         pageBytes.CommitAdd(
                             preBatchSlot,
-                            in commitSizer,
+                            in _pageBatchSizers![preBatchSlot],
                             preRowIndex,
                             preNonInt,
                             preVar,
@@ -2158,6 +2229,70 @@ namespace FlowtideDotNet.Core.Operators
                     }
                 }
             }
+            if (doAlign &&
+                pickCount > 0 &&
+                tree[0] >= 0)
+            {
+                var lastBatch = _pageBatches[((int*)_pickBatchIdsPtr)[pickCount - 1]];
+                int lastRow = ((int*)_pickRowIndicesPtr)[pickCount - 1];
+                long maxAlignBytes = maxPageBytes > 0 ? Math.Min((long)int.MaxValue, (long)maxPageBytes * 2L) : 0;
+
+                while (tree[0] >= 0)
+                {
+                    int nextCursor = tree[0];
+                    ref var next = ref _cursors[nextCursor];
+                    if (!KeysEqualForAlignment(lastBatch, lastRow, next.Batch, next.RowIndex, alignKeyOrder!))
+                    {
+                        break;
+                    }
+                    bool exceedsLimit = pickCount >= maxRows;
+                    int preBatchSlot = -1;
+                    int preRowIndex = 0;
+                    long preNonInt = 0, preVar = 0, preMaxIntSum = 0, preCollectionBytesSum = 0;
+                    bool preWidensInt = false, preCollectionMerge = false;
+                    if (!exceedsLimit && maxAlignBytes > 0)
+                    {
+                        if (pageBytes.ProjectedBytes(pickCount) >= maxAlignBytes)
+                        {
+                            exceedsLimit = true;
+                        }
+                        else
+                        {
+                            preBatchSlot = nextCursor;
+                            preRowIndex = next.RowIndex;
+                            ref readonly var preSizer = ref GetPageBatchSizer(preBatchSlot);
+                            long projected = pageBytes.PreviewAdd(
+                                pickCount + 1, preBatchSlot, in preSizer, preRowIndex,
+                                out preNonInt, out preVar, out preMaxIntSum, out preCollectionBytesSum,
+                                out preWidensInt, out preCollectionMerge);
+                            if (projected > maxAlignBytes) exceedsLimit = true;
+                        }
+                    }
+                    if (exceedsLimit)
+                    {
+                        int beforePick = pickCount;
+                        PullSingleFoldedRow(ref pickCount, ref canceled);
+                        if (pickCount > beforePick)
+                        {
+                            _carriedBatchSlot = ((int*)_pickBatchIdsPtr)[beforePick];
+                            _carriedRowIndex = ((int*)_pickRowIndicesPtr)[beforePick];
+                            _carriedWeight = ((int*)_pickWeightsPtr)[beforePick];
+                            _hasCarriedRow = true;
+                            pickCount = beforePick;
+                            lastGroupContinues = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    int prevPick = pickCount;
+                    PullSingleFoldedRow(ref pickCount, ref canceled);
+                    if (maxAlignBytes > 0 && pickCount > prevPick)
+                    {
+                        pageBytes.CommitAdd(preBatchSlot, in _pageBatchSizers![preBatchSlot], preRowIndex,
+                            preNonInt, preVar, preMaxIntSum, preCollectionBytesSum, preWidensInt, preCollectionMerge);
+                    }
+                }
+            }
             if (maxPageBytes > 0)
             {
                 if (pageBytes.StructStates != null)
@@ -2168,38 +2303,9 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     _pageCollectionStates = pageBytes.CollectionStates;
                 }
-            }
-
-            if (doAlign &&
-                pickCount > 0 &&
-                tree[0] >= 0)
-            {
-                var lastBatch = _pageBatches[((int*)_pickBatchIdsPtr)[pickCount - 1]];
-                int lastRow = ((int*)_pickRowIndicesPtr)[pickCount - 1];
-
-                while (tree[0] >= 0)
+                if (pageBytes.SeenBatchesExtra != null)
                 {
-                    ref var next = ref _cursors[tree[0]];
-                    if (!KeysEqualForAlignment(lastBatch, lastRow, next.Batch, next.RowIndex, alignKeyOrder!))
-                    {
-                        break;
-                    }
-                    if (pickCount >= maxRows)
-                    {
-                        PullSingleFoldedRow(ref pickCount, ref canceled);
-                        if (pickCount > maxRows)
-                        {
-                            _carriedBatchSlot = ((int*)_pickBatchIdsPtr)[maxRows];
-                            _carriedRowIndex = ((int*)_pickRowIndicesPtr)[maxRows];
-                            _carriedWeight = ((int*)_pickWeightsPtr)[maxRows];
-                            _hasCarriedRow = true;
-                            pickCount = maxRows;
-                            lastGroupContinues = true;
-                            break;
-                        }
-                        continue;
-                    }
-                    PullSingleFoldedRow(ref pickCount, ref canceled);
+                    _pageSeenBatchesExtra = pageBytes.SeenBatchesExtra;
                 }
             }
         }
@@ -2207,7 +2313,8 @@ namespace FlowtideDotNet.Core.Operators
         public unsafe BEpsilonChunkResult ReadNextChunk(
             int targetRows,
             bool alignChunksToKeyOrder = false,
-            IReadOnlyList<int>? alignKeyOrder = null)
+            IReadOnlyList<int>? alignKeyOrder = null,
+            int maxPageBytes = 0)
         {
             int* tree = (int*)_treePtr;
             if (!_hasCarriedRow && (_activeCount == 0 || tree[0] < 0))
@@ -2227,78 +2334,84 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     return new BEpsilonChunkResult(null, 0, false);
                 }
+                long weightBytes = (long)remaining * sizeof(int);
+                bool fitsFastPath = maxPageBytes <= 0 ||
+                    win.Batch.GetByteSize() + weightBytes <= maxPageBytes ||
+                    (win.Pos > 0 && win.Batch.GetByteSize(win.Pos, win.EndPos - 1) + weightBytes <= maxPageBytes);
+                if (fitsFastPath)
+                {
+                    int avail = Math.Min(targetRows, remaining);
+                    bool lastGroupContinues = false;
+                    if (alignChunksToKeyOrder &&
+                        alignKeyOrder != null &&
+                        alignKeyOrder.Count > 0 &&
+                        avail < remaining)
+                    {
+                        int maxAvail = Math.Min(remaining, Math.Min(int.MaxValue / 2, targetRows) * 2);
+                        int lastIdx = win.Pos + avail - 1;
+                        while (avail < maxAvail &&
+                               KeysEqualForAlignment(win.Batch, lastIdx, win.Batch, win.Pos + avail, alignKeyOrder))
+                        {
+                            avail++;
+                        }
+                        if (avail < remaining &&
+                            KeysEqualForAlignment(win.Batch, lastIdx, win.Batch, win.Pos + avail, alignKeyOrder))
+                        {
+                            lastGroupContinues = true;
+                        }
+                    }
 
-                int avail = Math.Min(targetRows, remaining);
-                bool lastGroupContinues = false;
-                if (alignChunksToKeyOrder &&
-                    alignKeyOrder != null &&
-                    alignKeyOrder.Count > 0 &&
-                    avail < remaining)
-                {
-                    int maxAvail = Math.Min(remaining, Math.Min(int.MaxValue / 2, targetRows) * 2);
-                    int lastIdx = win.Pos + avail - 1;
-                    while (avail < maxAvail &&
-                           KeysEqualForAlignment(win.Batch, lastIdx, win.Batch, win.Pos + avail, alignKeyOrder))
+                    int startRow = win.Pos;
+                    win.Pos += avail;
+                    win.RowIndex = win.Pos;
+                    if (win.Pos >= win.EndPos)
                     {
-                        avail++;
+                        win.Exhausted = true;
+                        if (_cursorSourceBytes != null && winIdx < _cursorSourceBytes.Length)
+                        {
+                            _exhaustedSourceBytes += _cursorSourceBytes[winIdx];
+                        }
+                        _activeCount--;
+                        tree[0] = -1;
                     }
-                    if (avail < remaining &&
-                        KeysEqualForAlignment(win.Batch, lastIdx, win.Batch, win.Pos + avail, alignKeyOrder))
-                    {
-                        lastGroupContinues = true;
-                    }
-                }
 
-                int startRow = win.Pos;
-                win.Pos += avail;
-                win.RowIndex = win.Pos;
-                if (win.Pos >= win.EndPos)
-                {
-                    win.Exhausted = true;
-                    if (_cursorSourceBytes != null && winIdx < _cursorSourceBytes.Length)
+                    var outCols = new IColumn[_columnCount];
+                    PrimitiveList<int>? outWeights = null;
+                    PrimitiveList<uint>? outIters = null;
+                    try
                     {
-                        _exhaustedSourceBytes += _cursorSourceBytes[winIdx];
+                        var srcCols = win.Batch.Columns;
+                        for (int c = 0; c < _columnCount; c++)
+                        {
+                            var col = Column.Create(_allocator);
+                            outCols[c] = col;
+                            col.InsertRangeFrom(0, srcCols[c], startRow, avail);
+                        }
+                        outWeights = new PrimitiveList<int>(_allocator, avail);
+                        outWeights.MoveAtIndex(0, avail);
+                        var dstW = outWeights.Span.Slice(0, avail);
+                        for (int k = 0; k < avail; k++)
+                        {
+                            dstW[k] = win.DiskWeights!.Get(startRow + k).Value;
+                        }
+                        outIters = new PrimitiveList<uint>(_allocator, avail);
+                        outIters.InsertStaticRange(0, 0u, avail);
                     }
-                    _activeCount--;
-                    tree[0] = -1;
-                }
-
-                var outCols = new IColumn[_columnCount];
-                PrimitiveList<int>? outWeights = null;
-                PrimitiveList<uint>? outIters = null;
-                try
-                {
-                    var srcCols = win.Batch.Columns;
-                    for (int c = 0; c < _columnCount; c++)
+                    catch
                     {
-                        var col = Column.Create(_allocator);
-                        outCols[c] = col;
-                        col.InsertRangeFrom(0, srcCols[c], startRow, avail);
+                        for (int c = 0; c < _columnCount; c++) outCols[c]?.Dispose();
+                        outWeights?.Dispose();
+                        outIters?.Dispose();
+                        throw;
                     }
-                    outWeights = new PrimitiveList<int>(_allocator, avail);
-                    outWeights.MoveAtIndex(0, avail);
-                    var dstW = outWeights.Span.Slice(0, avail);
-                    for (int k = 0; k < avail; k++)
-                    {
-                        dstW[k] = win.DiskWeights!.Get(startRow + k).Value;
-                    }
-                    outIters = new PrimitiveList<uint>(_allocator, avail);
-                    outIters.InsertStaticRange(0, 0u, avail);
+                    BEpsilonStats.Add(ref BEpsilonStats.EmitTicks, Stopwatch.GetTimestamp() - tEmit);
+                    var fastChunk = new EventBatchWeighted(outWeights, outIters, new EventBatchData(outCols));
+                    fastChunk.Rent(1);
+                    return new BEpsilonChunkResult(fastChunk, 0, lastGroupContinues);
                 }
-                catch
-                {
-                    for (int c = 0; c < _columnCount; c++) outCols[c]?.Dispose();
-                    outWeights?.Dispose();
-                    outIters?.Dispose();
-                    throw;
-                }
-                BEpsilonStats.Add(ref BEpsilonStats.EmitTicks, Stopwatch.GetTimestamp() - tEmit);
-                var fastChunk = new EventBatchWeighted(outWeights, outIters, new EventBatchData(outCols));
-                fastChunk.Rent(1);
-                return new BEpsilonChunkResult(fastChunk, 0, lastGroupContinues);
             }
 
-            PullPickedRows(targetRows, alignChunksToKeyOrder, alignKeyOrder, out int pickCount, out long canceled, out bool continues);
+            PullPickedRows(targetRows, alignChunksToKeyOrder, alignKeyOrder, out int pickCount, out long canceled, out bool continues, maxPageBytes);
 
             if (pickCount == 0)
             {
@@ -2619,7 +2732,8 @@ namespace FlowtideDotNet.Core.Operators
                     _pageMaxFixedWidths ??= new int[_columnCount],
                     _pageColTypes ??= new ArrowTypeId[_columnCount],
                     _pageStructStates,
-                    _pageCollectionStates)
+                    _pageCollectionStates,
+                    _pageSeenBatchesExtra)
                 : default;
 
             if (_hasCarriedRow)
@@ -2647,8 +2761,7 @@ namespace FlowtideDotNet.Core.Operators
                 _hasCarriedRow = false;
                 if (maxPageBytes > 0)
                 {
-                    var carriedSizer = GetStreamingBatchSizer(batchSlot);
-                    pageBytes.AddRow(1, batchSlot, in carriedSizer, _carriedRowIndex);
+                    AddStreamingRow(ref pageBytes, 1, batchSlot, _carriedRowIndex);
                 }
             }
 
@@ -2657,7 +2770,6 @@ namespace FlowtideDotNet.Core.Operators
                 bool preChecked = false;
                 int preBatchSlot = -1;
                 int preRowIndex = 0;
-                BatchRowSizer preSizer = default;
                 long preNonInt = 0;
                 long preVar = 0;
                 long preMaxIntSum = 0;
@@ -2673,11 +2785,10 @@ namespace FlowtideDotNet.Core.Operators
                     int nextCursor = GetTreeRoot();
                     preBatchSlot = _cursors[nextCursor].BatchSlot;
                     preRowIndex = _cursors[nextCursor].RowIndex;
-                    preSizer = GetStreamingBatchSizer(preBatchSlot);
-                    long projected = pageBytes.PreviewAdd(
+                    long projected = PreviewStreamingAdd(
+                        ref pageBytes,
                         pickCount + 1,
                         preBatchSlot,
-                        in preSizer,
                         preRowIndex,
                         out preNonInt,
                         out preVar,
@@ -2697,9 +2808,9 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     if (preChecked)
                     {
-                        pageBytes.CommitAdd(
+                        CommitStreamingAdd(
+                            ref pageBytes,
                             preBatchSlot,
-                            in preSizer,
                             preRowIndex,
                             preNonInt,
                             preVar,
@@ -2711,8 +2822,7 @@ namespace FlowtideDotNet.Core.Operators
                     else
                     {
                         var (lastSlot, lastRow) = GetPick(pickCount - 1);
-                        var lastSizer = GetStreamingBatchSizer(lastSlot);
-                        pageBytes.AddRow(pickCount, lastSlot, in lastSizer, lastRow);
+                        AddStreamingRow(ref pageBytes, pickCount, lastSlot, lastRow);
                     }
                 }
                 if (pickCount == 0 && (_retiredPages!.Count > 0 || _chunkBatches!.Count > _cursorCount))
@@ -2724,24 +2834,13 @@ namespace FlowtideDotNet.Core.Operators
                     break;
                 }
             }
-            if (maxPageBytes > 0)
-            {
-                if (pageBytes.StructStates != null)
-                {
-                    _pageStructStates = pageBytes.StructStates;
-                }
-                if (pageBytes.CollectionStates != null)
-                {
-                    _pageCollectionStates = pageBytes.CollectionStates;
-                }
-            }
-
             if (doAlign &&
                 pickCount > 0 &&
                 GetTreeRoot() >= 0)
             {
                 var (lastBatchSlot, lastRow) = GetPick(pickCount - 1);
                 var lastBatch = _chunkBatches![lastBatchSlot];
+                long maxAlignBytes = maxPageBytes > 0 ? Math.Min((long)int.MaxValue, (long)maxPageBytes * 2L) : 0;
 
                 while (GetTreeRoot() >= 0)
                 {
@@ -2750,9 +2849,31 @@ namespace FlowtideDotNet.Core.Operators
                     {
                         break;
                     }
-                    if (pickCount >= maxRows ||
+                    bool exceedsLimit = pickCount >= maxRows ||
                         _retiredPages!.Count >= MaxRetiredStreamingPages * 2 ||
-                        _chunkBatches!.Count >= _cursorCount + MaxRetiredStreamingPages * 2)
+                        _chunkBatches!.Count >= _cursorCount + MaxRetiredStreamingPages * 2;
+                    int preBatchSlot = -1;
+                    int preRowIndex = 0;
+                    long preNonInt = 0, preVar = 0, preMaxIntSum = 0, preCollectionBytesSum = 0;
+                    bool preWidensInt = false, preCollectionMerge = false;
+                    if (!exceedsLimit && maxAlignBytes > 0)
+                    {
+                        if (pageBytes.ProjectedBytes(pickCount) >= maxAlignBytes)
+                        {
+                            exceedsLimit = true;
+                        }
+                        else
+                        {
+                            preBatchSlot = _cursors[nextIdx].BatchSlot;
+                            preRowIndex = _cursors[nextIdx].RowIndex;
+                            long projected = PreviewStreamingAdd(
+                                ref pageBytes, pickCount + 1, preBatchSlot, preRowIndex,
+                                out preNonInt, out preVar, out preMaxIntSum, out preCollectionBytesSum,
+                                out preWidensInt, out preCollectionMerge);
+                            if (projected > maxAlignBytes) exceedsLimit = true;
+                        }
+                    }
+                    if (exceedsLimit)
                     {
                         int beforePick = pickCount;
                         (pickCount, canceled) = await PullSingleFoldedRowStreamingAsync(pickCount, canceled, ct);
@@ -2765,7 +2886,28 @@ namespace FlowtideDotNet.Core.Operators
                         }
                         continue;
                     }
+                    int prevPick = pickCount;
                     (pickCount, canceled) = await PullSingleFoldedRowStreamingAsync(pickCount, canceled, ct);
+                    if (maxAlignBytes > 0 && pickCount > prevPick)
+                    {
+                        CommitStreamingAdd(ref pageBytes, preBatchSlot, preRowIndex,
+                            preNonInt, preVar, preMaxIntSum, preCollectionBytesSum, preWidensInt, preCollectionMerge);
+                    }
+                }
+            }
+            if (maxPageBytes > 0)
+            {
+                if (pageBytes.StructStates != null)
+                {
+                    _pageStructStates = pageBytes.StructStates;
+                }
+                if (pageBytes.CollectionStates != null)
+                {
+                    _pageCollectionStates = pageBytes.CollectionStates;
+                }
+                if (pageBytes.SeenBatchesExtra != null)
+                {
+                    _pageSeenBatchesExtra = pageBytes.SeenBatchesExtra;
                 }
             }
 
@@ -2917,11 +3059,39 @@ namespace FlowtideDotNet.Core.Operators
                     _cursors[i].PageHasPicks = false;
                 }
             }
-            if (_chunkBatchSizers != null)
+            var sizers = _chunkBatchSizers;
+            if (sizers != null)
             {
-                for (int i = _chunkBatches.Count; i < _chunkBatchSizers.Count; i++)
+                int liveCount = _chunkBatches.Count;
+                for (int k = 0; k < sizers.Length; k++)
                 {
-                    _chunkBatchSizers[i] = default;
+                    while (sizers[k].Batch != null)
+                    {
+                        int target = -1;
+                        for (int t = 0; t < liveCount; t++)
+                        {
+                            if (ReferenceEquals(_chunkBatches[t], sizers[k].Batch))
+                            {
+                                target = t;
+                                break;
+                            }
+                        }
+                        if (target < 0 || target >= sizers.Length)
+                        {
+                            sizers[k] = default;
+                            break;
+                        }
+                        if (target == k)
+                        {
+                            break;
+                        }
+                        if (ReferenceEquals(sizers[target].Batch, sizers[k].Batch))
+                        {
+                            sizers[k] = default;
+                            break;
+                        }
+                        (sizers[k], sizers[target]) = (sizers[target], sizers[k]);
+                    }
                 }
             }
         }
@@ -2935,7 +3105,7 @@ namespace FlowtideDotNet.Core.Operators
         {
             if (_runs == null)
             {
-                return ReadNextChunk(targetRows, alignChunksToKeyOrder, alignKeyOrder);
+                return ReadNextChunk(targetRows, alignChunksToKeyOrder, alignKeyOrder, maxPageBytes);
             }
             if (!_hasCarriedRow && (_activeCount == 0 || GetTreeRoot() < 0))
             {
@@ -3319,7 +3489,11 @@ namespace FlowtideDotNet.Core.Operators
                 }
                 _retiredPages.Clear();
                 _freeChunkBatchSlots?.Clear();
-                _chunkBatchSizers?.Clear();
+                if (_chunkBatchSizers != null)
+                {
+                    Array.Clear(_chunkBatchSizers, 0, _chunkBatchSizers.Length);
+                    _chunkBatchSizers = null;
+                }
             }
             if (_runPrefetchTasks != null)
             {

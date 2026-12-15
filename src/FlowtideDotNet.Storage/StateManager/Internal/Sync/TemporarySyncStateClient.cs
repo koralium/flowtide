@@ -92,6 +92,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         public void WriteDirectToTempFileCache(in long key, V value) => baseClient.WriteDirectToTempFileCache(key, value);
         public ValueTask<V> ReadAndFreeFromTempFileCacheAsync(long key) => baseClient.ReadAndFreeFromTempFileCacheAsync(key);
         public void FreeFromTempFileCache(in long key) => baseClient.FreeFromTempFileCache(key);
+        public void ClearTempFileCacheAllocations() => baseClient.ClearTempFileCacheAllocations();
         public bool HasSpilledPages => baseClient.HasSpilledPages;
         public ValueTask FetchUncachedBatchAsync(ReadOnlyMemory<long> keys, V?[] results) => baseClient.FetchUncachedBatchAsync(keys, results);
 
