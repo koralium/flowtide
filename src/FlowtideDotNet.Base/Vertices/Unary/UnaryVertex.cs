@@ -39,6 +39,8 @@ namespace FlowtideDotNet.Base.Vertices
     public abstract class UnaryVertex<T> : IPropagatorBlock<IStreamEvent, IStreamEvent>, IStreamVertex, IStreamVertexCancellation
     {
         private TransformManyBlock<IStreamEvent, IStreamEvent>? _transformBlock;
+        private ActionBlock<IStreamEvent>? _actionBlock;
+        private BoundedOutputSource? _outputBlock;
         private ParallelSource<IStreamEvent>? _parallelSource;
         private ParallelUnaryTarget<IStreamEvent>? _parallelTarget;
         private ITargetBlock<IStreamEvent>? _targetBlock;
@@ -101,86 +103,13 @@ namespace FlowtideDotNet.Base.Vertices
             return _transformBlock?.OutputCount >= executionDataflowBlockOptions.BoundedCapacity;
         }
 
-        [MemberNotNull(nameof(_transformBlock), nameof(_targetBlock), nameof(_sourceBlock))]
+        [MemberNotNull(nameof(_targetBlock), nameof(_sourceBlock))]
         private void InitializeBlocks()
         {
-            _cancelToken = new CancellationTokenSource();
-            _transformBlock = new TransformManyBlock<IStreamEvent, IStreamEvent>(CancellationFault.Wrap<IStreamEvent, IStreamEvent>(this, _cancelToken.Token, (streamEvent) =>
-            {
-                // Check if it is a checkpoint event
-                if (streamEvent is ILockingEvent ev)
-                {
-                    Logger.LockingEventInOperator(StreamName, Name);
-                    // TODO: Check if it has a parallel source
-                    if (_parallelSource == null)
-                    {
-                        return HandleCheckpointEnumerable(ev);
-                    }
-                    else
-                    {
-                        return Passthrough(streamEvent);
-                    }
-                }
-                if (streamEvent is LockingEventPrepare lockingEventPrepare)
-                {
-                    return HandleLockEventPrepare(lockingEventPrepare);
-                }
-                if (streamEvent is TriggerEvent triggerEvent)
-                {
-                    var enumerator = OnTrigger(triggerEvent.Name, triggerEvent.State);
-                    // Inject data into the stream from the trigger
-                    return new AsyncEnumerableDowncast<T, IStreamEvent>(enumerator, (source) =>
-                    {
-                        if (source is IRentable rentable)
-                        {
-                            rentable.Rent(_links.Count);
-                        }
-                        return new StreamMessage<T>(source, _currentTime);
-                    });
-                }
-                if (streamEvent is StreamMessage<T> streamMessage)
-                {
-                    var enumerator = OnRecieve(streamMessage.Data, streamMessage.Time);
-
-                    if (_pauseGate.IsPaused)
-                    {
-                        enumerator = WaitForPause(enumerator);
-                    }
-
-                    if (streamMessage.Data is IRentable inputRentable)
-                    {
-                        return new AsyncEnumerableReturnRentable<T, IStreamEvent>(inputRentable, enumerator, (source) =>
-                        {
-                            if (source is IRentable rentable)
-                            {
-                                rentable.Rent(_links.Count);
-                            }
-                            return new StreamMessage<T>(source, streamMessage.Time);
-                        });
-                    }
-                    else
-                    {
-                        return new AsyncEnumerableDowncast<T, IStreamEvent>(enumerator, (source) =>
-                        {
-                            if (source is IRentable rentable)
-                            {
-                                rentable.Rent(_links.Count);
-                            }
-                            return new StreamMessage<T>(source, streamMessage.Time);
-                        });
-                    }
-                }
-                if (streamEvent is Watermark watermark)
-                {
-                    return new AsyncEnumerableWithWait<IStreamEvent, IStreamEvent>(HandleWatermark(watermark), (s) => s, ShouldWait);
-                }
-                if (streamEvent is InitialDataDoneEvent initialDataDoneEvent)
-                {
-                    return Passthrough(initialDataDoneEvent);
-                }
-
-                throw new NotSupportedException();
-            }), executionDataflowBlockOptions);
+            var previousOutput = _outputBlock;
+            var previousCancel = _cancelToken;
+            var cancelToken = new CancellationTokenSource();
+            _cancelToken = cancelToken;
 
             if (executionDataflowBlockOptions.GetSupportsParallelExecution())
             {
@@ -188,20 +117,100 @@ namespace FlowtideDotNet.Base.Vertices
                 {
                     throw new NotSupportedException("Events must be ordered to ensure that checkpointing still works");
                 }
+                var transformBlock = new TransformManyBlock<IStreamEvent, IStreamEvent>(CancellationFault.Wrap<IStreamEvent, IStreamEvent>(this, cancelToken.Token, (streamEvent) =>
+                {
+                    if (streamEvent is ILockingEvent ev)
+                    {
+                        Logger.LockingEventInOperator(StreamName, Name);
+                        return Passthrough(streamEvent);
+                    }
+                    if (streamEvent is LockingEventPrepare lockingEventPrepare)
+                    {
+                        return HandleLockEventPrepare(lockingEventPrepare);
+                    }
+                    if (streamEvent is TriggerEvent triggerEvent)
+                    {
+                        var enumerator = OnTrigger(triggerEvent.Name, triggerEvent.State);
+                        return new AsyncEnumerableDowncast<T, IStreamEvent>(enumerator, (source) =>
+                        {
+                            if (source is IRentable rentable)
+                            {
+                                rentable.Rent(_links.Count);
+                            }
+                            return new StreamMessage<T>(source, _currentTime);
+                        });
+                    }
+                    if (streamEvent is StreamMessage<T> streamMessage)
+                    {
+                        var enumerator = OnRecieve(streamMessage.Data, streamMessage.Time);
+                        if (_pauseGate.IsPaused)
+                        {
+                            enumerator = WaitForPause(enumerator);
+                        }
+                        if (streamMessage.Data is IRentable inputRentable)
+                        {
+                            return new AsyncEnumerableReturnRentable<T, IStreamEvent>(inputRentable, enumerator, (source) =>
+                            {
+                                if (source is IRentable rentable)
+                                {
+                                    rentable.Rent(_links.Count);
+                                }
+                                return new StreamMessage<T>(source, streamMessage.Time);
+                            });
+                        }
+                        else
+                        {
+                            return new AsyncEnumerableDowncast<T, IStreamEvent>(enumerator, (source) =>
+                            {
+                                if (source is IRentable rentable)
+                                {
+                                    rentable.Rent(_links.Count);
+                                }
+                                return new StreamMessage<T>(source, streamMessage.Time);
+                            });
+                        }
+                    }
+                    if (streamEvent is Watermark watermark)
+                    {
+                        return new AsyncEnumerableWithWait<IStreamEvent, IStreamEvent>(HandleWatermark(watermark), (s) => s, ShouldWait);
+                    }
+                    if (streamEvent is InitialDataDoneEvent initialDataDoneEvent)
+                    {
+                        return Passthrough(initialDataDoneEvent);
+                    }
+
+                    throw new NotSupportedException();
+                }), executionDataflowBlockOptions);
+
                 // Create the source for parallel execution to check for checkpoint events and link it.
-                _parallelSource = new ParallelSource<IStreamEvent>(HandleCheckpointParallel, CheckpointSentParallel, executionDataflowBlockOptions);
-                _transformBlock.LinkTo(_parallelSource, new DataflowLinkOptions() { PropagateCompletion = true });
+                var parallelSource = new ParallelSource<IStreamEvent>(HandleCheckpointParallel, CheckpointSentParallel, executionDataflowBlockOptions);
+                transformBlock.LinkTo(parallelSource, new DataflowLinkOptions() { PropagateCompletion = true });
 
-                _parallelTarget = new ParallelUnaryTarget<IStreamEvent>(executionDataflowBlockOptions);
-                _parallelTarget.LinkTo(_transformBlock, new DataflowLinkOptions() { PropagateCompletion = true });
+                var parallelTarget = new ParallelUnaryTarget<IStreamEvent>(executionDataflowBlockOptions);
+                parallelTarget.LinkTo(transformBlock, new DataflowLinkOptions() { PropagateCompletion = true });
 
-                _targetBlock = _parallelTarget;
-                _sourceBlock = _parallelSource;
+                _transformBlock = transformBlock;
+                _parallelSource = parallelSource;
+                _parallelTarget = parallelTarget;
+                _actionBlock = null;
+                _outputBlock = null;
+                _targetBlock = parallelTarget;
+                _sourceBlock = parallelSource;
             }
             else
             {
-                _targetBlock = _transformBlock;
-                _sourceBlock = _transformBlock;
+                var ct = cancelToken.Token;
+                var outputBlock = VertexOutput.CreateOutput<T>(executionDataflowBlockOptions, ct, () => _links.Count);
+                var actionBlock = new ActionBlock<IStreamEvent>(CancellationFault.Wrap<IStreamEvent>(this, ct, (streamEvent) => ProcessEventSingleAsync(streamEvent, outputBlock, ct)), executionDataflowBlockOptions);
+                VertexOutput.LinkCompletion(actionBlock, outputBlock, () => VertexOutput.CancelSafe(cancelToken));
+
+                _outputBlock = outputBlock;
+                _actionBlock = actionBlock;
+                _transformBlock = null;
+                _parallelSource = null;
+                _parallelTarget = null;
+                _targetBlock = actionBlock;
+                _sourceBlock = outputBlock;
             }
 
             if (_links.Count > 1)
@@ -210,6 +219,133 @@ namespace FlowtideDotNet.Base.Vertices
                 var existingSource = _sourceBlock;
                 _sourceBlock = broadcastBlock;
                 existingSource.LinkTo(broadcastBlock, new DataflowLinkOptions() { PropagateCompletion = true });
+            }
+
+            previousOutput?.Abandon();
+            VertexOutput.CancelAndDisposeSafe(previousCancel);
+        }
+
+        private Task ProcessEventSingleAsync(IStreamEvent streamEvent, BoundedOutputSource outputBlock, CancellationToken ct)
+        {
+            if (outputBlock.IsStopped)
+            {
+                if (streamEvent is StreamMessage<T> dropped && dropped.Data is IRentable droppedRentable)
+                {
+                    droppedRentable.Return();
+                }
+                return Task.CompletedTask;
+            }
+            if (streamEvent is StreamMessage<T> streamMessage)
+            {
+                var inputRentable = streamMessage.Data as IRentable;
+                if (_pauseGate.IsPaused)
+                {
+                    return ProcessPausedReceiveSingleAsync(streamMessage, inputRentable, outputBlock, ct);
+                }
+                IAsyncEnumerable<T> enumerator;
+                try
+                {
+                    enumerator = OnRecieve(streamMessage.Data, streamMessage.Time);
+                }
+                catch
+                {
+                    inputRentable?.Return();
+                    throw;
+                }
+                return VertexOutput.EmitDataAsync(enumerator, outputBlock, inputRentable, _links.Count, streamMessage.Time, _pauseGate, ct);
+            }
+            if (streamEvent is Watermark watermark)
+            {
+                return ProcessWatermarkSingleAsync(watermark, outputBlock);
+            }
+            if (streamEvent is ILockingEvent ev)
+            {
+                Logger.LockingEventInOperator(StreamName, Name);
+                return ProcessCheckpointSingleAsync(ev, outputBlock);
+            }
+            if (streamEvent is LockingEventPrepare lockingEventPrepare)
+            {
+                return ProcessLockEventPrepareSingleAsync(lockingEventPrepare, outputBlock);
+            }
+            if (streamEvent is TriggerEvent triggerEvent)
+            {
+                var enumerator = OnTrigger(triggerEvent.Name, triggerEvent.State);
+                return VertexOutput.EmitDataAsync(enumerator, outputBlock, null, _links.Count, _currentTime, null, ct);
+            }
+            if (streamEvent is InitialDataDoneEvent initialDataDoneEvent)
+            {
+                return VertexOutput.SendEventAsync(outputBlock, initialDataDoneEvent);
+            }
+            throw new NotSupportedException();
+        }
+
+        private async Task ProcessPausedReceiveSingleAsync(
+            StreamMessage<T> streamMessage,
+            IRentable? inputRentable,
+            BoundedOutputSource outputBlock,
+            CancellationToken ct)
+        {
+            try
+            {
+                var pauseTask = _pauseGate.PauseTask;
+                if (pauseTask != null)
+                {
+                    await pauseTask.WaitAsync(ct).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                inputRentable?.Return();
+                throw;
+            }
+            if (outputBlock.IsStopped)
+            {
+                inputRentable?.Return();
+                return;
+            }
+            IAsyncEnumerable<T> enumerator;
+            try
+            {
+                enumerator = OnRecieve(streamMessage.Data, streamMessage.Time);
+            }
+            catch
+            {
+                inputRentable?.Return();
+                throw;
+            }
+            await VertexOutput.EmitDataAsync(enumerator, outputBlock, inputRentable, _links.Count, streamMessage.Time, _pauseGate, ct).ConfigureAwait(false);
+        }
+
+        private async Task ProcessWatermarkSingleAsync(Watermark watermark, BoundedOutputSource outputBlock)
+        {
+            if (await VertexOutput.EmitManyCheckedAsync(OnWatermark(watermark), outputBlock, _links.Count, _currentTime).ConfigureAwait(false))
+            {
+                await VertexOutput.SendEventAsync(outputBlock, watermark).ConfigureAwait(false);
+            }
+        }
+
+        private async Task ProcessCheckpointSingleAsync(ILockingEvent checkpointEvent, BoundedOutputSource outputBlock)
+        {
+            if (checkpointEvent is ICheckpointEvent)
+            {
+                if (!await VertexOutput.EmitManyCheckedAsync(OnCheckpointFlush(), outputBlock, _links.Count, _currentTime).ConfigureAwait(false))
+                {
+                    return;
+                }
+            }
+            if (outputBlock.IsStopped)
+            {
+                return;
+            }
+            var transformedCheckpoint = await HandleCheckpoint(checkpointEvent).ConfigureAwait(false);
+            await VertexOutput.SendEventAsync(outputBlock, transformedCheckpoint).ConfigureAwait(false);
+        }
+
+        private async Task ProcessLockEventPrepareSingleAsync(LockingEventPrepare prepare, BoundedOutputSource outputBlock)
+        {
+            if (await VertexOutput.EmitManyCheckedAsync(OnLockingEventPrepare(), outputBlock, _links.Count, _currentTime).ConfigureAwait(false))
+            {
+                await VertexOutput.SendEventAsync(outputBlock, prepare).ConfigureAwait(false);
             }
         }
 
@@ -252,13 +388,17 @@ namespace FlowtideDotNet.Base.Vertices
 
             Metrics.CreateObservableGauge("busy", () =>
             {
-                Debug.Assert(_transformBlock != null, nameof(_transformBlock));
-                return ((float)_transformBlock.InputCount) / executionDataflowBlockOptions.BoundedCapacity;
+                var action = _actionBlock;
+                var transform = _transformBlock;
+                int inputCount = action?.InputCount ?? transform?.InputCount ?? 0;
+                return ((float)inputCount) / executionDataflowBlockOptions.BoundedCapacity;
             });
             Metrics.CreateObservableGauge("backpressure", () =>
             {
-                Debug.Assert(_transformBlock != null, nameof(_transformBlock));
-                return ((float)_transformBlock.OutputCount) / executionDataflowBlockOptions.BoundedCapacity;
+                var output = _outputBlock;
+                var transform = _transformBlock;
+                int outputCount = output?.Count ?? transform?.OutputCount ?? 0;
+                return ((float)outputCount) / executionDataflowBlockOptions.BoundedCapacity;
             });
             Metrics.CreateObservableGauge("health", () =>
             {
@@ -341,23 +481,6 @@ namespace FlowtideDotNet.Base.Vertices
         public abstract Task Compact();
 
         protected abstract Task InitializeOrRestore(IStateManagerClient stateManagerClient);
-
-        private async IAsyncEnumerable<IStreamEvent> HandleCheckpointEnumerable(ILockingEvent checkpointEvent)
-        {
-            if (checkpointEvent is ICheckpointEvent)
-            {
-                await foreach (var e in OnCheckpointFlush())
-                {
-                    if (e is IRentable rentable)
-                    {
-                        rentable.Rent(_links.Count);
-                    }
-                    yield return new StreamMessage<T>(e, _currentTime);
-                }
-            }
-            var transformedCheckpoint = await HandleCheckpoint(checkpointEvent);
-            yield return transformedCheckpoint;
-        }
 
         /// <summary>
         /// Flush data before the checkpoint event is forwarded, not called in parallel mode
@@ -458,13 +581,18 @@ namespace FlowtideDotNet.Base.Vertices
         /// <summary>
         /// Gets a task that represents the completion of the vertex processing block.
         /// </summary>
-        public Task Completion => _transformBlock?.Completion ?? throw new InvalidOperationException("Completion can only be fetched after CreateBlocks.");
+        public Task Completion => _outputBlock?.Completion ?? _transformBlock?.Completion ?? throw new InvalidOperationException("Completion can only be fetched after CreateBlocks.");
 
         /// <summary>
         /// Signals to the dataflow block that it should not process any new elements and complete its execution gracefully.
         /// </summary>
         public void Complete()
         {
+            if (_actionBlock != null)
+            {
+                _actionBlock.Complete();
+                return;
+            }
             Debug.Assert(_transformBlock != null, nameof(_transformBlock));
             _transformBlock.Complete();
         }
@@ -478,11 +606,11 @@ namespace FlowtideDotNet.Base.Vertices
             {
                 return (_parallelSource as ISourceBlock<IStreamEvent>).ConsumeMessage(messageHeader, target, out messageConsumed);
             }
-            Debug.Assert(_transformBlock != null, nameof(_transformBlock));
-            return (_transformBlock as ISourceBlock<IStreamEvent>).ConsumeMessage(messageHeader, target, out messageConsumed);
+            Debug.Assert(_outputBlock != null, nameof(_outputBlock));
+            return _outputBlock.ConsumeMessage(messageHeader, target, out messageConsumed);
         }
 
-        Task IStreamVertexCancellation.CancelPendingOperations() => _cancelToken.CancelAsync();
+        Task IStreamVertexCancellation.CancelPendingOperations() => VertexOutput.CancelPendingOperationsSafe(_cancelToken);
 
         /// <summary>
         /// Puts the underlying block immediately into a faulted state due to a severe exception.
@@ -490,18 +618,21 @@ namespace FlowtideDotNet.Base.Vertices
         /// <param name="exception">The triggering exception.</param>
         public void Fault(Exception exception)
         {
-            if (_transformBlock == null)
+            if (_actionBlock == null && _transformBlock == null)
             {
                 // The block is created first at start, a failure before that (for example
                 // storage initialization) has nothing to fault.
                 return;
             }
-            if (!_cancelToken.IsCancellationRequested)
+            if (_actionBlock != null)
             {
-                _cancelToken.Cancel();
+                VertexOutput.FaultVertex(_actionBlock, _outputBlock!, exception);
+                VertexOutput.CancelSafe(_cancelToken);
+                return;
             }
-            (_transformBlock as IDataflowBlock).Fault(exception);
-if (_transformBlock.TryReceiveAll(out var pendingMessages))
+            VertexOutput.CancelSafe(_cancelToken);
+            (_transformBlock as IDataflowBlock)!.Fault(exception);
+            if (_transformBlock!.TryReceiveAll(out var pendingMessages))
             {
                 foreach (var pendingMessage in pendingMessages)
                 {
@@ -576,6 +707,8 @@ if (_transformBlock.TryReceiveAll(out var pendingMessages))
         /// </summary>
         public virtual ValueTask DisposeAsync()
         {
+            _outputBlock?.Abandon();
+            VertexOutput.CancelAndDisposeSafe(_cancelToken);
             return ValueTask.CompletedTask;
         }
 

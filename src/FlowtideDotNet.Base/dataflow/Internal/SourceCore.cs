@@ -73,6 +73,8 @@ namespace DataflowStream.dataflow.Internal
         private readonly Action<ISourceBlock<TOutput>, int>? _itemsRemovedAction;
         /// <summary>Item counting function</summary>
         private readonly Func<ISourceBlock<TOutput>, TOutput, IList<TOutput>?, int>? _itemCountingFunc;
+        /// <summary>Optional callback invoked with buffered messages cleared on terminal completion.</summary>
+        private readonly Action<ISourceBlock<TOutput>, List<TOutput>>? _messagesDroppedAction;
 
         // *** These fields are mutated during execution.
 
@@ -104,7 +106,8 @@ namespace DataflowStream.dataflow.Internal
             ISourceBlock<TOutput> owningSource, DataflowBlockOptions dataflowBlockOptions,
             Action<ISourceBlock<TOutput>> completeAction,
             Action<ISourceBlock<TOutput>, int>? itemsRemovedAction = null,
-            Func<ISourceBlock<TOutput>, TOutput, IList<TOutput>?, int>? itemCountingFunc = null)
+            Func<ISourceBlock<TOutput>, TOutput, IList<TOutput>?, int>? itemCountingFunc = null,
+            Action<ISourceBlock<TOutput>, List<TOutput>>? messagesDroppedAction = null)
         {
             Debug.Assert(owningSource != null, "Core must be associated with a source.");
             Debug.Assert(dataflowBlockOptions != null, "Options must be provided to configure the core.");
@@ -116,6 +119,7 @@ namespace DataflowStream.dataflow.Internal
             _itemsRemovedAction = itemsRemovedAction;
             _itemCountingFunc = itemCountingFunc;
             _completeAction = completeAction;
+            _messagesDroppedAction = messagesDroppedAction;
 
             // Construct members that depend on the args
             _targetRegistry = new TargetRegistry<TOutput>(_owningSource);
@@ -402,6 +406,20 @@ namespace DataflowStream.dataflow.Internal
             }
         }
 
+        internal bool TryAddMessage(TOutput item)
+        {
+            if (_decliningPermanently || HasExceptions) return false;
+            _messages.Enqueue(item);
+
+            Interlocked.MemoryBarrier();
+
+            if (_taskForOutputProcessing == null)
+            {
+                OfferAsyncIfNecessaryWithValueLock();
+            }
+            return true;
+        }
+
         /// <summary>
         /// Adds messages to the source block for propagation.
         /// This method must only be used by one thread at a time, and must not be used concurrently
@@ -502,6 +520,55 @@ namespace DataflowStream.dataflow.Internal
             {
                 // We may check whether _exceptions is null without taking a lock because it is volatile
                 return Volatile.Read(ref _exceptions) != null;
+            }
+        }
+
+        internal bool TryAddException(Exception exception)
+        {
+            lock (ValueLock)
+            {
+                if (_completionReserved || _completionTask.Task.IsCompleted)
+                {
+                    return false;
+                }
+                Common.AddException(ref _exceptions, exception);
+                return true;
+            }
+        }
+
+        internal bool TryFault(Exception exception)
+        {
+            lock (OutgoingLock)
+            {
+                lock (ValueLock)
+                {
+                    if (_completionReserved || _completionTask.Task.IsCompleted)
+                    {
+                        return false;
+                    }
+                    Common.AddException(ref _exceptions, exception);
+                    _decliningPermanently = true;
+                    CompleteBlockIfPossible();
+                    return true;
+                }
+            }
+        }
+
+        internal bool TryCancel(Action cancelToken)
+        {
+            lock (OutgoingLock)
+            {
+                lock (ValueLock)
+                {
+                    if (_completionReserved || _completionTask.Task.IsCompleted)
+                    {
+                        return false;
+                    }
+                    cancelToken();
+                    _decliningPermanently = true;
+                    CompleteBlockIfPossible();
+                    return true;
+                }
             }
         }
 
@@ -753,7 +820,7 @@ namespace DataflowStream.dataflow.Internal
             }
 
             // If there's any work to be done...
-            if (targetsAvailable && !CanceledOrFaulted)
+            if (targetsAvailable && !_dataflowBlockOptions.CancellationToken.IsCancellationRequested && !HasExceptions)
             {
                 // Create task and store into _taskForOutputProcessing prior to scheduling the task
                 // so that _taskForOutputProcessing will be visibly set in the task loop.
@@ -773,16 +840,24 @@ namespace DataflowStream.dataflow.Internal
                 {
                     // First, log the exception while the processing state is dirty which is preventing the block from completing.
                     // Then revert the proactive processing state changes.
-                    // And last, try to complete the block.
+                    // And last, notify the owner / try to complete the block.
                     AddException(exception);
                     _taskForOutputProcessing = null;
-                    _decliningPermanently = true;
+                    if (_messagesDroppedAction == null)
+                    {
+                        _decliningPermanently = true;
+                    }
 
                     // Get out from under currently held locks - ValueLock is taken, but OutgoingLock may not be.
-                    // Re-take the locks on a separate thread.
+                    // Notify the owner and re-take the locks on a separate thread.
                     Task.Factory.StartNew(state =>
                     {
                         var thisSourceCore = (SourceCore<TOutput>)state!;
+                        if (thisSourceCore._messagesDroppedAction != null)
+                        {
+                            thisSourceCore._completeAction(thisSourceCore._owningSource);
+                            return;
+                        }
                         lock (thisSourceCore.OutgoingLock)
                         {
                             lock (thisSourceCore.ValueLock)
@@ -824,7 +899,7 @@ namespace DataflowStream.dataflow.Internal
                         DEFAULT_RELEASE_LOCK_ITERATIONS : maxMessagesPerTask;
 
                 for (int messageCounter = 0;
-                    messageCounter < maxMessagesPerTask && !CanceledOrFaulted;)
+                    messageCounter < maxMessagesPerTask && !_dataflowBlockOptions.CancellationToken.IsCancellationRequested && !HasExceptions;)
                 {
                     lock (OutgoingLock)
                     {
@@ -833,7 +908,7 @@ namespace DataflowStream.dataflow.Internal
                         // stop trying until something changes in the future.
                         for (
                             int lockReleaseCounter = 0;
-                            messageCounter < maxMessagesPerTask && lockReleaseCounter < releaseLockIterations && !CanceledOrFaulted;
+                            messageCounter < maxMessagesPerTask && lockReleaseCounter < releaseLockIterations && !_dataflowBlockOptions.CancellationToken.IsCancellationRequested && !HasExceptions;
                             ++messageCounter, ++lockReleaseCounter)
                         {
                             if (!OfferToTargets()) return;
@@ -936,6 +1011,7 @@ namespace DataflowStream.dataflow.Internal
         {
             TargetRegistry<TOutput>.LinkedTargetInfo? linkedTargets;
             List<Exception>? exceptions;
+            List<TOutput>? droppedMessages = null;
 
             // Avoid completing while the code that caused this completion to occur is still holding a lock.
             // Clear out the target registry and buffers to help avoid memory leaks.
@@ -945,13 +1021,36 @@ namespace DataflowStream.dataflow.Internal
                 linkedTargets = _targetRegistry.ClearEntryPoints();
                 lock (ValueLock)
                 {
-                    _messages.Clear();
+                    if (_messagesDroppedAction != null && !_messages.IsEmpty)
+                    {
+                        droppedMessages = new List<TOutput>();
+                        while (_messages.TryDequeue(out var dropped))
+                        {
+                            droppedMessages.Add(dropped);
+                        }
+                    }
+                    else
+                    {
+                        _messages.Clear();
+                    }
 
                     // Save a local reference to the exceptions list and null out the field,
                     // so that if the target side tries to add an exception this late,
                     // it will go to a separate list (that will be ignored.)
                     exceptions = _exceptions;
                     _exceptions = null;
+                }
+            }
+
+            if (droppedMessages != null)
+            {
+                try
+                {
+                    _messagesDroppedAction!(_owningSource, droppedMessages);
+                }
+                catch (Exception exc)
+                {
+                    (exceptions ??= new List<Exception>()).Add(exc);
                 }
             }
 
