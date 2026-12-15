@@ -96,8 +96,7 @@ public class BulkAggregateReferenceHintTests
 
         table.SuppressDeltaWatermarks = true;
         table.Upsert(new object?[] { 1L, 20L, "a" });
-        await stream.TriggerAsync();
-        await WaitUntil(() => Volatile.Read(ref table.Sent) == Volatile.Read(ref table.Enqueued));
+        await TriggerAndWaitSent(stream, table);
         int saved = stream.Saved;
         await stream.Stream.TriggerCheckpoint();
         await WaitUntil(() => stream.Saved > saved && stream.Covered);
@@ -122,8 +121,7 @@ public class BulkAggregateReferenceHintTests
 
         table.SuppressDeltaWatermarks = true;
         table.Upsert(new object?[] { 1L, 20L, "a" });
-        await stream.TriggerAsync();
-        await WaitUntil(() => Volatile.Read(ref table.Sent) == Volatile.Read(ref table.Enqueued));
+        await TriggerAndWaitSent(stream, table);
         int saved = stream.Saved;
         await stream.Stream.TriggerCheckpoint();
         await WaitUntil(() => stream.Saved > saved && stream.Covered);
@@ -147,8 +145,7 @@ public class BulkAggregateReferenceHintTests
 
         async Task Checkpoint(params string[] expected)
         {
-            await stream.TriggerAsync();
-            await WaitUntil(() => Volatile.Read(ref table.Sent) == Volatile.Read(ref table.Enqueued));
+            await TriggerAndWaitSent(stream, table);
             int saved = stream.Saved;
             await stream.Stream.TriggerCheckpoint();
             await WaitUntil(() => stream.Saved > saved && stream.Covered);
@@ -169,6 +166,20 @@ public class BulkAggregateReferenceHintTests
         Assert.Empty(stream.Result());
         table.Upsert(new object?[] { 3L, 30L, "c" });
         await Checkpoint("c|30");
+    }
+
+    private static async Task TriggerAndWaitSent(DifferentialStream stream, DifferentialTable table)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        while (Volatile.Read(ref table.Sent) != Volatile.Read(ref table.Enqueued))
+        {
+            await stream.TriggerAsync();
+            if (Volatile.Read(ref table.Sent) == Volatile.Read(ref table.Enqueued))
+            {
+                break;
+            }
+            await Task.Delay(10, timeout.Token);
+        }
     }
 
     private static async Task WaitUntil(Func<bool> done)

@@ -46,6 +46,7 @@ namespace FlowtideDotNet.Core.Tests.Operators.Read
             private long _watermark;
 
             private readonly bool _appendOnly;
+            private volatile bool _triggersReady;
 
             public Source(ReadRelation relation, List<Row> table, bool appendOnly = false, FunctionsRegister? functions = null)
                 : base(relation, functions ?? Functions(), new DataflowBlockOptions())
@@ -66,6 +67,8 @@ namespace FlowtideDotNet.Core.Tests.Operators.Read
             public List<Row> Table { get; }
 
             public ConcurrentQueue<Row[]> Deltas { get; } = new ConcurrentQueue<Row[]>();
+
+            public bool TriggersReady => _triggersReady;
 
             public override string DisplayName => "hosted source";
 
@@ -92,6 +95,12 @@ namespace FlowtideDotNet.Core.Tests.Operators.Read
                     iterations.Add(0);
                 }
                 return new EventBatchWeighted(weights, iterations, new EventBatchData(columns));
+            }
+
+            protected override async Task SendInitial(IngressOutput<StreamEventBatch> output)
+            {
+                await base.SendInitial(output);
+                _triggersReady = true;
             }
 
             protected override async IAsyncEnumerable<ColumnReadEvent> FullLoad(CancellationToken cancellationToken, [EnumeratorCancellation] CancellationToken enumeratorCancellationToken = default)
@@ -326,6 +335,7 @@ namespace FlowtideDotNet.Core.Tests.Operators.Read
                 Assert.Null(await source.Lookup(9));
 
                 source.Deltas.Enqueue([new Row(2, 20, "changed"), new Row(3, 0, "", -1)]);
+                await WaitUntil(() => source.TriggersReady);
                 checkpoints = sink.Checkpoints;
                 await stream.CallTrigger("delta_load", null);
                 var delta = await Take(sink, 3, checkpoints);
@@ -403,6 +413,7 @@ namespace FlowtideDotNet.Core.Tests.Operators.Read
                 Assert.Equal("10|a", await source.Lookup(1));
 
                 source.Deltas.Enqueue([new Row(2, 20, "changed"), new Row(3, 0, "", -1)]);
+                await WaitUntil(() => source.TriggersReady);
                 checkpoints = sink.Checkpoints;
                 await stream.CallTrigger("delta_load", null);
                 var delta = await Take(sink, 3, checkpoints);
@@ -469,6 +480,7 @@ namespace FlowtideDotNet.Core.Tests.Operators.Read
                 Assert.Equal(["1: 1|10|a", "1: 2|20|b", "1: 3|30|c"], loaded.Select(x => x.row));
 
                 source.Deltas.Enqueue([new Row(2, 20, "changed"), new Row(3, 0, "", -1)]);
+                await WaitUntil(() => source.TriggersReady);
                 checkpoints = sink.Checkpoints;
                 await stream.CallTrigger("delta_load", null);
                 var delta = await Take(sink, 3, checkpoints);
@@ -586,6 +598,7 @@ namespace FlowtideDotNet.Core.Tests.Operators.Read
                 Assert.Equal(["1: 1|10|ref", "1: 2|20|ref"], loaded.Select(x => x.row));
 
                 source.Deltas.Enqueue([new Row(3, 30, "c"), new Row(1, 10, "a")]);
+                await WaitUntil(() => source.TriggersReady);
                 checkpoints = sink.Checkpoints;
                 await stream.CallTrigger("delta_load", null);
                 var delta = await Take(sink, 2, checkpoints);
@@ -624,6 +637,7 @@ namespace FlowtideDotNet.Core.Tests.Operators.Read
                 table.RemoveAll(x => x.Key == 1);
                 table.Add(new Row(3, 30, "c"));
             }
+            await WaitUntil(() => source.TriggersReady);
             checkpoints = sink.Checkpoints;
             await stream.CallTrigger("full_load", null);
             var reloaded = await Take(sink, 2, checkpoints);
@@ -650,6 +664,7 @@ namespace FlowtideDotNet.Core.Tests.Operators.Read
                 table[0] = new Row(1, 11, "a");
                 table.Add(new Row(3, 10, "c"));
             }
+            await WaitUntil(() => source.TriggersReady);
             int checkpoints = sink.Checkpoints;
             await stream.CallTrigger("full_load", null);
             var reloaded = await Take(sink, 1, checkpoints);
@@ -671,6 +686,7 @@ namespace FlowtideDotNet.Core.Tests.Operators.Read
             Assert.Equal(2, loaded.Count);
 
             source.Deltas.Enqueue([new Row(2, 11, "b"), new Row(3, 10, "c")]);
+            await WaitUntil(() => source.TriggersReady);
             int checkpoints = sink.Checkpoints;
             await stream.CallTrigger("delta_load", null);
             var changed = await Take(sink, 1, checkpoints);
@@ -721,6 +737,7 @@ namespace FlowtideDotNet.Core.Tests.Operators.Read
                 source.Deltas.Enqueue([new Row(1, 11, "a")]);
             }
 
+            await WaitUntil(() => source.TriggersReady);
             int checkpoints = sink.Checkpoints;
             await stream.CallTrigger(fullReload ? "full_load" : "delta_load", null);
             var retracted = await Take(sink, 1, checkpoints);
@@ -810,6 +827,7 @@ namespace FlowtideDotNet.Core.Tests.Operators.Read
             {
                 table[0] = new Row(1, 11, "a");
             }
+            await WaitUntil(() => source.TriggersReady);
             int checkpoints = sink.Checkpoints;
             await stream.CallTrigger("full_load", null);
             var reloaded = await Take(sink, 1, checkpoints);

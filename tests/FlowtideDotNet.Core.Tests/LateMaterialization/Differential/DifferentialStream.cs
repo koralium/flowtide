@@ -128,12 +128,15 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
     internal sealed class DifferentialSource : ColumnBatchReadBaseOperator
     {
         private readonly DifferentialTable _table;
+        private readonly Action? _onTriggersRegistered;
+        private int _triggersRegisteredNotified;
         private long _watermark;
 
-        public DifferentialSource(ReadRelation relation, DifferentialTable table, IFunctionsRegister functions)
+        public DifferentialSource(ReadRelation relation, DifferentialTable table, IFunctionsRegister functions, Action? onTriggersRegistered = null)
             : base(relation, functions, new DataflowBlockOptions())
         {
             _table = table;
+            _onTriggersRegistered = onTriggersRegistered;
             // One row a page, so every release frees its page
             RowHeapOptions = new Core.Operators.LateMaterialization.RowHeapOptions() { PageTargetBytes = 1 };
         }
@@ -189,6 +192,15 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
                 iterations.Add(0);
             }
             return new EventBatchWeighted(weights, iterations, new EventBatchData(columns));
+        }
+
+        protected override async Task SendInitial(IngressOutput<StreamEventBatch> output)
+        {
+            await base.SendInitial(output);
+            if (Interlocked.Exchange(ref _triggersRegisteredNotified, 1) == 0)
+            {
+                _onTriggersRegistered?.Invoke();
+            }
         }
 
         protected override async IAsyncEnumerable<ColumnReadEvent> FullLoad(CancellationToken cancellationToken, [EnumeratorCancellation] CancellationToken enumeratorCancellationToken = default)
@@ -524,7 +536,12 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
         {
             public override IStreamIngressVertex CreateSource(ReadRelation readRelation, IFunctionsRegister functionsRegister, DataflowBlockOptions dataflowBlockOptions)
             {
-                return new DifferentialSource(readRelation, owner.Tables[readRelation.NamedTable.DotSeperated], functionsRegister);
+                Interlocked.Increment(ref owner._sourcesCreated);
+                return new DifferentialSource(
+                    readRelation,
+                    owner.Tables[readRelation.NamedTable.DotSeperated],
+                    functionsRegister,
+                    () => Interlocked.Increment(ref owner._sourcesReady));
             }
 
             public override IReadOnlyList<string>? GetRowStoreKeyColumns(ReadRelation readRelation)
@@ -599,12 +616,17 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
 
         private int _completed;
         private int _runCompleted;
+        private int _sourcesCreated;
+        private int _sourcesReady;
 
         // Checkpoints that were saved, counted over restarts
         public int Completed => Volatile.Read(ref _completed);
 
         // Checkpoints saved in this run
         public int Saved => Volatile.Read(ref _runCompleted);
+
+        // Every source in this run has completed SendInitial and registered its triggers
+        public bool TriggersReady => Volatile.Read(ref _sourcesReady) >= Volatile.Read(ref _sourcesCreated);
 
         // A checkpoint saved after every source took its last change
         public bool Covered
@@ -626,6 +648,8 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
         public async Task StartAsync()
         {
             Volatile.Write(ref _runCompleted, 0);
+            Volatile.Write(ref _sourcesCreated, 0);
+            Volatile.Write(ref _sourcesReady, 0);
             foreach (var table in Tables.Values)
             {
                 Volatile.Write(ref table.Barriers, 0);
@@ -658,7 +682,7 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
                 return;
             }
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            while (_stream!.State != StreamStateValue.Running)
+            while (_stream!.State != StreamStateValue.Running || !TriggersReady)
             {
                 await Task.Delay(10, timeout.Token);
             }
@@ -822,7 +846,7 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
             foreach (var stream in new[] { Hosted, Plain })
             {
                 var until = DateTime.UtcNow.Add(SettleTimeout);
-                while (!(stream.Tables.Values.All(x => Volatile.Read(ref x.Sent) == Volatile.Read(ref x.Enqueued)) && stream.Covered && stream.Stream.State == StreamStateValue.Running))
+                while (!(stream.Tables.Values.All(x => Volatile.Read(ref x.Sent) == Volatile.Read(ref x.Enqueued)) && stream.Covered && stream.TriggersReady && stream.Stream.State == StreamStateValue.Running))
                 {
                     if (stream.Tables.Values.Any(x => Volatile.Read(ref x.Sent) != Volatile.Read(ref x.Enqueued)))
                     {
@@ -870,7 +894,7 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
                 {
                     await stream.TriggerAsync();
                 }
-                else if (stream.Stream.State == StreamStateValue.Running && stream.Negative().Count == 0 && stream.Result().SequenceEqual(expected))
+                else if (stream.Stream.State == StreamStateValue.Running && stream.TriggersReady && stream.Negative().Count == 0 && stream.Result().SequenceEqual(expected))
                 {
                     if (stream.Covered)
                     {
