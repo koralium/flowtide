@@ -44,9 +44,19 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
 
         public BufferSegment(IMemoryOwner<byte> memory, int length)
         {
+            Memory<byte> slice;
+            try
+            {
+                slice = memory.Memory.Slice(0, length);
+            }
+            catch
+            {
+                GC.SuppressFinalize(this);
+                throw;
+            }
             _owner = memory;
-            this.Memory = _owner.Memory.Slice(0, length);
-            AvailableMemory = _owner.Memory.Slice(0, length);
+            this.Memory = slice;
+            AvailableMemory = slice;
             _end = length;
         }
 

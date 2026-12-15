@@ -55,26 +55,34 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
         {
             this.doneFunc = doneFunc;
             this._memoryPool = memoryPool;
-            _headerData = new BufferSegment(memoryPool.Rent(HeaderSize), HeaderSize);
-            _headerData.End = HeaderSize;
-            _head = _headerData;
-            _end = _head;
-            var firstDataSegment = new BufferSegment(memoryPool.Rent(InitialSegmentSize), InitialSegmentSize);
-            _dataStart = firstDataSegment;
-            _pageIds = new PrimitiveList<long>(memoryAllocator);
-            _pageOffset = new PrimitiveList<int>(memoryAllocator);
-            _crc32s = new PrimitiveList<uint>(memoryAllocator);
-            _pageIdsSegment = new BufferSegment(_pageIds.SlicedMemory);
-            _pageOffsetsSegment = new BufferSegment(_pageOffset.SlicedMemory);
-            _end.SetNext(_pageIdsSegment);
-            _end = _pageIdsSegment;
-            _end.SetNext(_pageOffsetsSegment);
-            _end = _pageOffsetsSegment;
-            _end.SetNext(firstDataSegment);
-            _end = firstDataSegment;
+            try
+            {
+                _headerData = RentSegment(HeaderSize, HeaderSize);
+                _headerData.End = HeaderSize;
+                _head = _headerData;
+                _end = _head;
+                var firstDataSegment = RentSegment(InitialSegmentSize);
+                _dataStart = firstDataSegment;
+                _pageIds = new PrimitiveList<long>(memoryAllocator);
+                _pageOffset = new PrimitiveList<int>(memoryAllocator);
+                _crc32s = new PrimitiveList<uint>(memoryAllocator);
+                _pageIdsSegment = new BufferSegment(_pageIds.SlicedMemory);
+                _pageOffsetsSegment = new BufferSegment(_pageOffset.SlicedMemory);
+                _end.SetNext(_pageIdsSegment);
+                _end = _pageIdsSegment;
+                _end.SetNext(_pageOffsetsSegment);
+                _end = _pageOffsetsSegment;
+                _end.SetNext(firstDataSegment);
+                _end = firstDataSegment;
 
-            _advancedPosition = WrittenData.Start;
-            _rentCounter = 1;
+                _advancedPosition = WrittenData.Start;
+                _rentCounter = 1;
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
         }
 
         public ReadOnlySequence<byte> WrittenData => new ReadOnlySequence<byte>(_head, 0, _end, endIndex);
@@ -95,6 +103,8 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
         public override int FileSize => _writtenBytes + HeaderSize;
 
         public override ulong Crc64 => _crc64;
+
+        internal bool IsLayoutFinished => _layoutFinished;
 
         /// <summary>
         /// Runs right before the file is summed, so a test can hold the checksum open.
@@ -128,23 +138,49 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
                 var position = WrittenLength;
                 var startSegment = CurrentSegment;
                 var segmentPosition = CurrentIndex;
+                var startPageCount = _pageIds.Count;
                 crc.Reset();
-                if (value.PreSerializedData is { } data)
+                try
                 {
-                    WriteSerialized(data.Span);
+                    if (value.PreSerializedData is { } data)
+                    {
+                        WriteSerialized(data.Span);
+                    }
+                    else
+                    {
+                        value.Serialize(this);
+                    }
+                    var endSegment = CurrentSegment;
+                    var endSegmentPosition = CurrentIndex;
+                    var crcNumber = crc.GetCurrentHashAsUInt32();
+                    _pageIds.EnsureCapacity(startPageCount + 1);
+                    _pageOffset.EnsureCapacity(startPageCount + 1);
+                    _crc32s.EnsureCapacity(startPageCount + 1);
+                    _pageIds.Add(key);
+                    _pageOffset.Add(position);
+                    _crc32s.Add(crcNumber);
+                    crc32 = crcNumber;
+                    return new ReadOnlySequence<byte>(startSegment, segmentPosition, endSegment, endSegmentPosition);
                 }
-                else
+                catch
                 {
-                    value.Serialize(this);
+                    var orphan = startSegment._next;
+                    startSegment.ClearNext();
+                    while (orphan != null)
+                    {
+                        var next = orphan._next;
+                        orphan.Dispose();
+                        orphan = next;
+                    }
+                    if (!_finished)
+                    {
+                        startSegment.UpdateMemory_Unsafe(startSegment.AvailableMemory);
+                    }
+                    _end = startSegment;
+                    endIndex = segmentPosition;
+                    _writtenBytes = position;
+                    throw;
                 }
-                var endSegment = CurrentSegment;
-                var endSegmentPosition = CurrentIndex;
-                var crcNumber = crc.GetCurrentHashAsUInt32();
-                _pageIds.Add(key);
-                _pageOffset.Add(position);
-                _crc32s.Add(crcNumber);
-                crc32 = crcNumber;
-                return new ReadOnlySequence<byte>(startSegment, segmentPosition, endSegment, endSegmentPosition);
             }
         }
 
@@ -231,6 +267,20 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             _writtenBytes += count;
         }
 
+        private BufferSegment RentSegment(int minSize, int? exactLength = null)
+        {
+            var owner = _memoryPool.Rent(minSize);
+            try
+            {
+                return new BufferSegment(owner, exactLength ?? owner.Memory.Length);
+            }
+            catch
+            {
+                owner.Dispose();
+                throw;
+            }
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void EnsureCapacity(ref readonly int sizeHint)
         {
@@ -242,7 +292,7 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             if (available == 0 || sizeHint > available)
             {
                 var segmentSize = Math.Max(sizeHint, InitialSegmentSize);
-                var newSegment = new BufferSegment(_memoryPool.Rent(segmentSize), segmentSize);
+                var newSegment = RentSegment(segmentSize);
                 // Truncate before linking so running index calculates correctly.
                 _end.End = endIndex;
                 _end.SetNext(newSegment);
@@ -423,17 +473,24 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
         {
             if (!disposedValue)
             {
-                var segment = _head;
-                while (segment != null)
+                if (disposing)
                 {
-                    var next = segment._next;
-                    segment.Dispose();
-                    segment = next;
+                    var segment = _head;
+                    while (segment != null)
+                    {
+                        var next = segment._next;
+                        segment.Dispose();
+                        segment = next;
+                    }
+
+                    _dataStart?.Dispose();
                 }
 
-                _pageIds.Dispose();
-                _pageOffset.Dispose();
-                _crc32s.Dispose();
+                // Native memory lists must be freed on both deterministic disposal and finalization;
+                // they may be unassigned if the constructor threw.
+                _pageIds?.Dispose();
+                _pageOffset?.Dispose();
+                _crc32s?.Dispose();
 
                 disposedValue = true;
             }

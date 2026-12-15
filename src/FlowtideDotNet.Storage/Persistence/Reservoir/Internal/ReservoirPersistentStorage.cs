@@ -374,24 +374,34 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
                 // Skip the offsets since they where taken from the lookup table
                 await dataFileReader.SkipPageOffsets();
 
-                _mergedBlobFileWriter.StartAddingSequences(pageLocations.Count);
-                try
+                if (pageLocations.Count > 0)
                 {
+                    long totalPageBytes = 0;
                     for (int i = 0; i < pageLocations.Count; i++)
                     {
-                        var location = pageLocations[i];
-                        var pageData = await dataFileReader.ReadDataPage(location.Offset, location.Size);
-                        // Check the checksum so there is no corruption before we add the data
-                        CrcUtils.CheckPageCrc32(crc32, location.PageId, pageData, location.Crc32);
-                        _mergedBlobFileWriter.AddSequence(location.PageId, location.Crc32, pageData);
+                        totalPageBytes += pageLocations[i].Size;
                     }
-                    _mergedBlobFileWriter.FinishAddingSequences();
-                }
-                catch
-                {
-                    // If we leave the batch open later compactions fail.
-                    _mergedBlobFileWriter.CancelAddingSequences();
-                    throw;
+                    long boundedInitialBytes = Math.Min(totalPageBytes, Math.Max(0, fileSize));
+
+                    _mergedBlobFileWriter.StartAddingSequencesWithBytes(boundedInitialBytes);
+                    try
+                    {
+                        for (int i = 0; i < pageLocations.Count; i++)
+                        {
+                            var location = pageLocations[i];
+                            var pageData = await dataFileReader.ReadDataPage(location.Offset, location.Size);
+                            // Check the checksum so there is no corruption before we add the data
+                            CrcUtils.CheckPageCrc32(crc32, location.PageId, pageData, location.Crc32);
+                            _mergedBlobFileWriter.AddSequence(location.PageId, location.Crc32, pageData);
+                        }
+                        _mergedBlobFileWriter.FinishAddingSequences();
+                    }
+                    catch
+                    {
+                        // If we leave the batch open later compactions fail.
+                        _mergedBlobFileWriter.CancelAddingSequences();
+                        throw;
+                    }
                 }
                 // Read to the end of the file, this must be done to get correct crc64
                 await dataFileReader.ReadToEnd();
@@ -444,8 +454,7 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             Debug.Assert(_memoryAllocator != null, "Memory allocator must be initialized before checkpointing");
             Debug.Assert(_mergedBlobFileWriter != null, "Merged blob file writer must be initialized before checkpointing");
 
-            await _adminSession.Write(1, new SerializableObject(metadata));
-            await _adminSession.Commit();
+            await _adminSession.WriteAndCommitAsync(1, new SerializableObject(metadata));
 
             var handover = _fileHandoverLock;
             await handover.WaitAsync();
@@ -726,7 +735,7 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             {
                 throw new InvalidOperationException("Memory allocator must be initialized before creating sessions");
             }
-            var session = new ReservoirPersistentSession(this, _memoryAllocator, _maxFileSize);
+            var session = new ReservoirPersistentSession(this, _memoryPool, _memoryAllocator, _maxFileSize);
             lock (_sessionsLock)
             {
                 _sessions.Add(session);
@@ -898,7 +907,7 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             ReturnRejectedFiles(closing: false);
             // The one before holds pooled buffers
             _adminSession?.Dispose();
-            _adminSession = new ReservoirPersistentSession(this, _memoryAllocator, _maxFileSize);
+            _adminSession = new ReservoirPersistentSession(this, _memoryPool, _memoryAllocator, _maxFileSize);
             _temporaryPageLocations.Clear();
 
             string streamVersion = "default";
