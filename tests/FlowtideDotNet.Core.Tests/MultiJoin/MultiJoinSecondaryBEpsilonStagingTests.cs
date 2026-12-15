@@ -4338,6 +4338,14 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                     .ToList();
                 await ReceiveDirect(op, 0, wideRows, 3);
                 var secStage = op.GetSecondaryStageForTests(0, 0);
+                // Wait for the background root spill to finish opening/clearing buffer stores so
+                // EnsureBufferStoresAsync's Tree.Clear() calls cannot race with the snapshot below.
+                // Reading _pendingSpillTask directly without reaping keeps the stage active (HasStagedData == true).
+                var pendingSpillField = typeof(MultiJoinSecondaryStage).GetField("_pendingSpillTask", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                if (pendingSpillField.GetValue(secStage) is Task pendingSpill)
+                {
+                    await pendingSpill;
+                }
                 // Active-state negative guard: ClearIdleBufferTempAllocations must be a no-op while staged data exists.
                 Assert.True(secStage.HasStagedData);
                 int clearsWhileActive = countingFactory!.ClearCallsContaining("stg0_s0");
