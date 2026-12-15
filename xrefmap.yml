@@ -49491,6 +49491,19 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.ScratchBytes
   nameWithType: SpillStoreOptions.ScratchBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.UseSpillStore
+  name: UseSpillStore
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_UseSpillStore
+  commentId: P:FlowtideDotNet.Storage.Spill.SpillStoreOptions.UseSpillStore
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.UseSpillStore
+  nameWithType: SpillStoreOptions.UseSpillStore
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.UseSpillStore*
+  name: UseSpillStore
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_UseSpillStore_
+  commentId: Overload:FlowtideDotNet.Storage.Spill.SpillStoreOptions.UseSpillStore
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.UseSpillStore
+  nameWithType: SpillStoreOptions.UseSpillStore
 - uid: FlowtideDotNet.Storage.SqlServer
   name: FlowtideDotNet.Storage.SqlServer
   href: api/FlowtideDotNet.Storage.SqlServer.html

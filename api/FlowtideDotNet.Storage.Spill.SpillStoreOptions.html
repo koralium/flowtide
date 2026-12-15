@@ -314,7 +314,7 @@
   <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Spill/SpillStoreOptions.cs/#L49"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Memory budget for in-flight spill write chunks (reserved for the upcoming tiered spill store).</p>
+  <div class="markdown level1 summary"><p>Memory budget for in-flight spill write chunks (default 8 MiB; values &gt; 8 MiB enable write-back ring hysteresis).</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
@@ -378,7 +378,7 @@
   <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Spill/SpillStoreOptions.cs/#L79"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Forces local-disk-only spill mode even when remote storage is configured (reserved for the upcoming tiered spill store).</p>
+  <div class="markdown level1 summary"><p>Forces local-disk-only spill mode even when remote storage is configured (reserved for Tier-2 cloud offload).</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
@@ -410,7 +410,7 @@
   <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Spill/SpillStoreOptions.cs/#L29"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Directory for local spill files (reserved for the upcoming tiered spill store).</p>
+  <div class="markdown level1 summary"><p>Directory for local spill files.</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
@@ -442,7 +442,7 @@
   <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Spill/SpillStoreOptions.cs/#L34"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Soft local disk target used only when a remote spill store is configured (reserved for the upcoming tiered spill store).</p>
+  <div class="markdown level1 summary"><p>Soft local disk target used only when a remote spill store is configured (reserved for Tier-2 cloud offload).</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
@@ -474,7 +474,7 @@
   <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Spill/SpillStoreOptions.cs/#L39"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Optional hard cap on local spill bytes; -1 is unbounded (reserved for the upcoming tiered spill store).</p>
+  <div class="markdown level1 summary"><p>Optional hard cap on local spill bytes; -1 is unbounded.</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
@@ -570,7 +570,7 @@
   <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Spill/SpillStoreOptions.cs/#L44"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Optional hard cap on remote spill bytes; -1 is unbounded (reserved for the upcoming tiered spill store).</p>
+  <div class="markdown level1 summary"><p>Optional hard cap on remote spill bytes; -1 is unbounded (reserved for Tier-2 cloud offload).</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
@@ -602,7 +602,7 @@
   <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Spill/SpillStoreOptions.cs/#L64"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Optional ceiling for native spill metadata bytes; -1 is unbounded (reserved for the upcoming tiered spill store).</p>
+  <div class="markdown level1 summary"><p>Optional ceiling for native spill metadata bytes; -1 is unbounded.</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
@@ -634,7 +634,7 @@
   <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Spill/SpillStoreOptions.cs/#L54"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Memory budget for eviction serialization scratch buffers (reserved for the upcoming tiered spill store).</p>
+  <div class="markdown level1 summary"><p>Memory budget for eviction serialization and read scratch buffers (default 32 MiB).</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
@@ -649,6 +649,40 @@
   <h4 class="section">Property Value</h4>
   <dl class="parameters">
     <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int64">long</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+  <a id="FlowtideDotNet_Storage_Spill_SpillStoreOptions_UseSpillStore_" data-uid="FlowtideDotNet.Storage.Spill.SpillStoreOptions.UseSpillStore*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Storage_Spill_SpillStoreOptions_UseSpillStore" data-uid="FlowtideDotNet.Storage.Spill.SpillStoreOptions.UseSpillStore">
+    <span dir="auto">UseSpillStore</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Spill/SpillStoreOptions.cs/#L86"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>Opt-in flag to use the unified native <span class="xref">FlowtideDotNet.Storage.Spill.SpillStore</span> instead of legacy <span class="xref">FlowtideDotNet.Storage.FileCache.FileCache</span>
+when no custom <a class="xref" href="FlowtideDotNet.Storage.FileCache.IFileCacheFactory.html">IFileCacheFactory</a> is configured.
+Can also be enabled globally via the <code>Flowtide.UseSpillStore</code> AppContext switch.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public bool? UseSpillStore { get; set; }</code></pre>
+  </div>
+
+
+
+
+
+  <h4 class="section">Property Value</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a>?</dt>
     <dd></dd>
   </dl>
 
