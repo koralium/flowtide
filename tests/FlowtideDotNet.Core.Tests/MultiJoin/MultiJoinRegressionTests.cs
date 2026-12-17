@@ -153,7 +153,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         {
             var functions = new FunctionsRegister();
             BuiltinFunctions.RegisterFunctions(functions);
-            var op = new MultiJoinOperator(plan, functions, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
+            var op = MultiJoinOperator.Create(plan, functions, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
             _asyncDisposables.Add(op);
             var output = new BufferBlock<IStreamEvent>();
             op.LinkTo(output, new DataflowLinkOptions() { PropagateCompletion = true });

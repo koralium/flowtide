@@ -157,7 +157,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             {
                 options.TaskScheduler = scheduler;
             }
-            var op = new MultiJoinOperator(plan, functions, options);
+            var op = MultiJoinOperator.Create(plan, functions, options);
             _asyncDisposables.Add(op);
             op.Setup(streamName, "1");
             op.CreateBlock();

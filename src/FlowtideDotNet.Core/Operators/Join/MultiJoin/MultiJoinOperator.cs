@@ -26,7 +26,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
     /// <summary>
     /// Joins several inputs and stores every input once, no join results are stored.
     /// </summary>
-    internal sealed class MultiJoinOperator : MultipleInputRoundVertex<StreamEventBatch>
+    internal class MultiJoinOperator : MultipleInputRoundVertex<StreamEventBatch>
     {
         public const int DefaultRowBudget = 1024;
 
@@ -66,10 +66,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         // A lookup of a round gives this many row budgets at a time: a batch in one part lets go of its trees for the next batch
         internal static int RoundPartBudgets = 8;
 
-        private readonly MultiJoinPlan _plan;
+        protected readonly MultiJoinPlan _plan;
         private readonly TaskScheduler _scheduler;
         private readonly IFunctionsRegister _functionsRegister;
-        private readonly MultiJoinInputState[] _inputs;
+        protected readonly MultiJoinInputState[] _inputs;
         private readonly MultiJoinPadTable[] _tables;
 
         // Per input the cursor that carries its changes up
@@ -77,7 +77,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
 
         // One per input for the batches of a round, with lookups of their own. Empty when the plan has joins that keep unmatched rows
         private MultiJoinCursor[] _roundCursors = Array.Empty<MultiJoinCursor>();
-        private ICounter<long>? _roundBatches;
+        protected ICounter<long>? _roundBatches;
 
         internal static readonly StagedTreeDefaults StagedDefaults = new StagedTreeDefaults();
 
@@ -135,7 +135,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             set => StagedDefaults.DrainPages = value;
         }
 
-        private readonly StagedTreeCoordinator _stagedCoordinator;
+        protected readonly StagedTreeCoordinator _stagedCoordinator;
 
         /// <summary>
         /// Number of staged temporary tree swaps performed, for tests.
@@ -267,19 +267,54 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
         }
 
-        private readonly bool _hasSecondaries;
+        protected readonly bool _hasSecondaries;
         private volatile bool _anySecondaryActive;
         private ProbedSecondarySpec[][] _probedSecondaries = Array.Empty<ProbedSecondarySpec[]>();
 
         // The order the stored trees were written in, so rows are never read back in another one
         private IObjectState<string>? _storedLayout;
-        private ICounter<long>? _eventsProcessed;
+        protected ICounter<long>? _eventsProcessed;
 
         internal MultiJoinSecondaryStage GetSecondaryStageForTests(int input, int secIdx) => _inputs[input].GetSecondaryStageForTests(secIdx);
 
         internal long WaveSwitchesForTests => _stagedCoordinator.WaveSwitchesForTests;
 
-        public MultiJoinOperator(MultiJoinPlan plan, IFunctionsRegister functionsRegister, ExecutionDataflowBlockOptions executionDataflowBlockOptions)
+        internal virtual OuterIdleNotifier? IdleNotifierForTests => null;
+
+        internal OuterInputPlan? OuterPlanForTests => _stagedCoordinator.OuterPlan;
+
+        internal virtual Action<int>? OuterParticipantProcessedHookForTests
+        {
+            get => null;
+            set { }
+        }
+
+        internal static MultiJoinOperator Create(
+            MultiJoinPlan plan,
+            IFunctionsRegister functionsRegister,
+            ExecutionDataflowBlockOptions executionDataflowBlockOptions,
+            TimeProvider? timeProvider = null,
+            Func<ControlTargetLease, TriggerEvent, CancellationToken, Task<bool>>? idleSendFunc = null)
+        {
+            if (OuterInputPlan.HasAnyOuterJoin(plan))
+            {
+                return new OuterMultiJoinOperator(
+                    plan,
+                    functionsRegister,
+                    executionDataflowBlockOptions,
+                    OuterInputPlan.ForMultiJoin(plan),
+                    timeProvider,
+                    idleSendFunc);
+            }
+            return new InnerMultiJoinOperator(plan, functionsRegister, executionDataflowBlockOptions);
+        }
+
+        protected MultiJoinOperator(
+            MultiJoinPlan plan,
+            IFunctionsRegister functionsRegister,
+            ExecutionDataflowBlockOptions executionDataflowBlockOptions,
+            OuterInputPlan? outerInputPlan,
+            TimeProvider? timeProvider)
             : base(plan.Inputs.Count, executionDataflowBlockOptions)
         {
             _functionsRegister = functionsRegister;
@@ -287,10 +322,9 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             _plan = plan;
             _scheduler = executionDataflowBlockOptions.TaskScheduler;
             _inputs = new MultiJoinInputState[plan.Inputs.Count];
-            var nullableInputs = new bool[plan.Inputs.Count];
-            MarkOuterJoinNullableInputs(plan.Root, nullableInputs);
             var stagedSpecs = new StagedTreeInputSpec[plan.Inputs.Count];
             bool hasSecondaries = false;
+            bool isOuter = outerInputPlan != null && outerInputPlan.HasNullableInputs;
             for (int i = 0; i < _inputs.Length; i++)
             {
                 _inputs[i] = new MultiJoinInputState(plan.Inputs[i], i);
@@ -304,7 +338,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                     $"stg{i}",
                     _inputs[i].Defer,
                     _inputs[i].Staged,
-                    isOuterJoinNullableSide: nullableInputs[i]);
+                    isOuterJoinNullableSide: isOuter && outerInputPlan!.IsNullable(i));
             }
             _hasSecondaries = hasSecondaries;
             if (hasSecondaries)
@@ -315,11 +349,14 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                     _probedSecondaries[i] = Array.Empty<ProbedSecondarySpec>();
                 }
             }
+            StagedProcessDirectDelegate processDirect = isOuter
+                ? (targetId, msg, _) => ProcessOuterDirect(targetId, msg)
+                : (targetId, msg, _) => Process(targetId, msg);
             _stagedCoordinator = new StagedTreeCoordinator(
                 stagedSpecs,
                 StagedDefaults,
                 _scheduler,
-                (targetId, msg, _) => Process(targetId, msg),
+                processDirect,
                 ProcessPreSortedChunkToChannel,
                 AbandonLookups,
                 count => _eventsCounter!.Add(count),
@@ -334,7 +371,13 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 enableWaveScheduling: hasSecondaries,
                 rootFlushL1WaitMs: hasSecondaries ? 100 : -1,
                 l1FlushBytesOverride: hasSecondaries ? 16L * 1024 * 1024 : 0,
-                maxGroupFlushBytesOverride: hasSecondaries ? 48L * 1024 * 1024 : 0);
+                maxGroupFlushBytesOverride: hasSecondaries ? 48L * 1024 * 1024 : 0,
+                outerInputPlan: outerInputPlan,
+                timeProvider: timeProvider,
+                hasExtraStagedDataForInput: isOuter && hasSecondaries ? HasStagedSecondaryDataForInput : null,
+                flushExtraStagedDataForInputAsync: isOuter && hasSecondaries ? FlushSecondaryStagesForInputAsync : null,
+                onInputWatermarkClearExtra: isOuter && hasSecondaries ? ClearSecondaryEscalationForInput : null,
+                throwIfExtraFaultedForInput: isOuter && hasSecondaries ? ThrowIfSecondaryFaultedForInput : null);
             _tables = new MultiJoinPadTable[plan.PadTables.Count];
             for (int i = 0; i < _tables.Length; i++)
             {
@@ -342,36 +385,9 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
         }
 
-        private static void MarkOuterJoinNullableInputs(MultiJoinNode node, bool[] nullableInputs)
+        protected virtual IAsyncEnumerable<StreamEventBatch> ProcessOuterDirect(int targetId, StreamEventBatch msg)
         {
-            if (node.IsLeaf)
-            {
-                return;
-            }
-            if ((node.PadRight || node.IsMark) && node.Right != null)
-            {
-                var leaves = node.Right.Leaves;
-                for (int i = 0; i < leaves.Count; i++)
-                {
-                    nullableInputs[leaves[i]] = true;
-                }
-            }
-            if (node.PadLeft && node.Left != null)
-            {
-                var leaves = node.Left.Leaves;
-                for (int i = 0; i < leaves.Count; i++)
-                {
-                    nullableInputs[leaves[i]] = true;
-                }
-            }
-            if (node.Left != null)
-            {
-                MarkOuterJoinNullableInputs(node.Left, nullableInputs);
-            }
-            if (node.Right != null)
-            {
-                MarkOuterJoinNullableInputs(node.Right, nullableInputs);
-            }
+            return Process(targetId, msg);
         }
 
         private void OnSecondaryActivated()
@@ -398,6 +414,46 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
             _anySecondaryActive = any;
             _stagedCoordinator.SetSecondaryActive(any);
+        }
+
+        private bool HasStagedSecondaryDataForInput(int input)
+        {
+            if (!_hasSecondaries)
+            {
+                return false;
+            }
+            if (_inputs[input].HasSecondaryFault)
+            {
+                return true;
+            }
+            return _anySecondaryActive && _inputs[input].HasStagedSecondaryData;
+        }
+
+        private void ThrowIfSecondaryFaultedForInput(int input)
+        {
+            if (_hasSecondaries)
+            {
+                _inputs[input].ThrowIfSecondaryFaulted();
+            }
+        }
+
+        private Task FlushSecondaryStagesForInputAsync(int input, CancellationToken ct)
+        {
+            if (!_hasSecondaries)
+            {
+                return Task.CompletedTask;
+            }
+            return _inputs[input].FlushAllSecondaryStagesAsync(ct);
+        }
+
+        private void ClearSecondaryEscalationForInput(int input)
+        {
+            if (!_hasSecondaries)
+            {
+                return;
+            }
+            _inputs[input].ClearSecondaryEscalationForWatermark();
+            RefreshAnySecondaryActive();
         }
 
         private bool HasAnyStagedSecondaryData()
@@ -873,7 +929,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         }
 
         // The batches of one input as one batch, the rows in the order they arrived
-        private StreamEventBatch Merge(List<StreamEventBatch> batches)
+        protected StreamEventBatch Merge(List<StreamEventBatch> batches)
         {
             int rows = 0;
             for (int b = 0; b < batches.Count; b++)
@@ -1337,7 +1393,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
         }
 
-        public override async ValueTask DisposeAsync()
+        protected async ValueTask DisposeJoinStateOnlyAsync()
         {
             Exception? firstError = null;
             try
@@ -1366,6 +1422,23 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             try
             {
                 DisposeCursors();
+            }
+            catch (Exception ex)
+            {
+                firstError ??= ex;
+            }
+            if (firstError != null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstError).Throw();
+            }
+        }
+
+        public override async ValueTask DisposeAsync()
+        {
+            Exception? firstError = null;
+            try
+            {
+                await DisposeJoinStateOnlyAsync();
             }
             catch (Exception ex)
             {
@@ -1477,7 +1550,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
         }
 
-        private async IAsyncEnumerable<StreamEventBatch> Process(int targetId, StreamEventBatch msg)
+        protected async IAsyncEnumerable<StreamEventBatch> Process(int targetId, StreamEventBatch msg)
         {
             int count = msg.Data.Weights.Count;
             if (count == 0)
@@ -1589,6 +1662,386 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 // The other inputs were read as they were before this batch, now it becomes part of the stored rows
                 await Insert(targetId, msg, count, false);
             }
+        }
+    }
+
+    /// <summary>Baseline inner-only MultiJoin leaf preserving untouched inner routing and scheduling.</summary>
+    internal sealed class InnerMultiJoinOperator : MultiJoinOperator
+    {
+        public InnerMultiJoinOperator(
+            MultiJoinPlan plan,
+            IFunctionsRegister functionsRegister,
+            ExecutionDataflowBlockOptions executionDataflowBlockOptions)
+            : base(plan, functionsRegister, executionDataflowBlockOptions, outerInputPlan: null, timeProvider: null)
+        {
+        }
+    }
+
+    /// <summary>Serial outer-join MultiJoin leaf with topology ordering, scoped drains, and idle notification.</summary>
+    internal sealed class OuterMultiJoinOperator : MultiJoinOperator
+    {
+        private readonly OuterInputPlan _outerPlan;
+        private readonly OuterOperatorLifecycle _lifecycle;
+        private readonly bool[] _activeOuterRoundApplied;
+        private readonly bool[] _roundParticipants;
+        private readonly List<StreamEventBatch>[] _roundGroups;
+        private bool _inOuterRound;
+        private Action<int>? _outerParticipantProcessedHookForTests;
+        internal Action<int>? BeforeSecondaryBarrierHookForTests;
+        internal OuterOperatorLifecycle LifecycleForTests => _lifecycle;
+
+        public OuterMultiJoinOperator(
+            MultiJoinPlan plan,
+            IFunctionsRegister functionsRegister,
+            ExecutionDataflowBlockOptions executionDataflowBlockOptions,
+            OuterInputPlan outerPlan,
+            TimeProvider? timeProvider = null,
+            Func<ControlTargetLease, TriggerEvent, CancellationToken, Task<bool>>? idleSendFunc = null)
+            : base(
+                plan,
+                functionsRegister,
+                MultipleInputBlockOptionsHelper.CloneForSerialOuter(executionDataflowBlockOptions),
+                outerPlan,
+                timeProvider)
+        {
+            _outerPlan = outerPlan;
+            _lifecycle = new OuterOperatorLifecycle(_stagedCoordinator, "MultiJoin", timeProvider, idleSendFunc);
+            int inputCount = plan.Inputs.Count;
+            _activeOuterRoundApplied = new bool[inputCount];
+            _roundParticipants = new bool[inputCount];
+            _roundGroups = new List<StreamEventBatch>[inputCount];
+            for (int i = 0; i < inputCount; i++)
+            {
+                _roundGroups[i] = new List<StreamEventBatch>(2);
+            }
+        }
+
+        internal override OuterIdleNotifier? IdleNotifierForTests => _lifecycle.IdleNotifier;
+
+        internal override Action<int>? OuterParticipantProcessedHookForTests
+        {
+            get => _outerParticipantProcessedHookForTests;
+            set => _outerParticipantProcessedHookForTests = value;
+        }
+
+        internal override void OnBlockReplacing(ForegroundLifetime previousLifetime)
+        {
+            _lifecycle.OnBlockReplacing(previousLifetime);
+        }
+
+        protected override Task InitializeOrRestore(IStateManagerClient stateManagerClient)
+        {
+            return _lifecycle.InitializeOrRestoreAsync(
+                stateManagerClient,
+                base.InitializeOrRestore,
+                QuiesceCurrentForegroundAsync,
+                DisposeJoinStateOnlyAsync,
+                () => CurrentControlTargetLease);
+        }
+
+        public override ValueTask DisposeAsync()
+        {
+            return _lifecycle.DisposeAsync(
+                () => QuiesceCurrentForegroundAsync(),
+                () => base.DisposeAsync());
+        }
+
+        protected override IAsyncEnumerable<StreamEventBatch> ProcessOuterDirect(int targetId, StreamEventBatch msg)
+        {
+            if (!_inOuterRound)
+            {
+                return Process(targetId, msg);
+            }
+            return ProcessOuterRoundDirectAsync(targetId, msg);
+        }
+
+        private async IAsyncEnumerable<StreamEventBatch> ProcessOuterRoundDirectAsync(int targetId, StreamEventBatch msg)
+        {
+            await foreach (var part in Process(targetId, msg))
+            {
+                yield return part;
+            }
+            if (msg.Data.Weights.Count > 0)
+            {
+                _activeOuterRoundApplied[targetId] = true;
+            }
+        }
+
+        public override IAsyncEnumerable<StreamEventBatch> OnRecieve(int targetId, StreamEventBatch msg, long time)
+        {
+            _eventsProcessed!.Add(msg.Data.Weights.Count);
+            bool useSecondaries = _hasSecondaries && _stagedCoordinator.HasSecondaryExtensionsActive;
+            bool routedHit = _stagedCoordinator.TryRouteOuterSingle(targetId, msg, time, useSecondaries, out var routed);
+            if (!routedHit && !_hasSecondaries && !_lifecycle.HasPendingIdleWork && _outerParticipantProcessedHookForTests == null && _lifecycle.ForegroundBoundaryHookForTests == null)
+            {
+                return Process(targetId, msg);
+            }
+            var stream = routedHit ? routed! : Process(targetId, msg);
+            if (_outerParticipantProcessedHookForTests == null)
+            {
+                return _lifecycle.DrainAndRearm(stream, "recv");
+            }
+            return OnRecieveOuterSingleAsync(targetId, msg.Data.Weights.Count > 0, stream);
+        }
+
+        private async IAsyncEnumerable<StreamEventBatch> OnRecieveOuterSingleAsync(int targetId, bool nonEmpty, IAsyncEnumerable<StreamEventBatch> stream)
+        {
+            bool completed = false;
+            try
+            {
+                await foreach (var part in stream)
+                {
+                    yield return part;
+                }
+                if (nonEmpty)
+                {
+                    _outerParticipantProcessedHookForTests?.Invoke(targetId);
+                }
+                completed = true;
+            }
+            finally
+            {
+                if (completed)
+                {
+                    _lifecycle.RearmIdleNotifier();
+                }
+                else
+                {
+                    _lifecycle.InvalidateIdleNotifierSynchronously();
+                }
+            }
+        }
+
+        public override IAsyncEnumerable<StreamEventBatch> OnRecieveRound(IReadOnlyList<RoundMessage<StreamEventBatch>> messages, long time)
+        {
+            if (_lifecycle.ForegroundBoundaryHookForTests != null)
+            {
+                return _lifecycle.DrainAndRearm(OnRecieveOuterRoundAsync(messages, time), "round");
+            }
+            return OnRecieveOuterRoundAsync(messages, time);
+        }
+
+        private async IAsyncEnumerable<StreamEventBatch> OnRecieveOuterRoundAsync(IReadOnlyList<RoundMessage<StreamEventBatch>> messages, long time)
+        {
+            long roundNow = _stagedCoordinator.GetOuterTimestamp();
+            Array.Clear(_roundParticipants);
+            int participantCount = 0;
+            int nonEmptyBatchCount = 0;
+
+            for (int i = 0; i < messages.Count; i++)
+            {
+                var msg = messages[i].Message;
+                int input = messages[i].TargetId;
+                _eventsProcessed!.Add(msg.Data.Weights.Count);
+                if (msg.Data.Weights.Count == 0)
+                {
+                    continue;
+                }
+                nonEmptyBatchCount++;
+                if (!_roundParticipants[input])
+                {
+                    _roundParticipants[input] = true;
+                    participantCount++;
+                }
+                _roundGroups[input].Add(msg);
+            }
+
+            if (nonEmptyBatchCount > 0)
+            {
+                _roundBatches?.Add(nonEmptyBatchCount);
+            }
+
+            bool completed = false;
+            _inOuterRound = true;
+            Array.Clear(_activeOuterRoundApplied);
+            try
+            {
+                var order = _outerPlan.PreferredOrder;
+
+                if (participantCount == 0)
+                {
+                    // Even an all-empty round must drain expired nullable peers before returning
+                    for (int idx = 0; idx < order.Length; idx++)
+                    {
+                        int id = order[idx];
+                        if (_stagedCoordinator.IsOuterInputQuietExpired(id, roundNow))
+                        {
+                            await foreach (var part in _stagedCoordinator.DrainOuterInputAsync(id, OuterDrainReason.QuietExpiry))
+                            {
+                                yield return part;
+                            }
+                        }
+                    }
+                    completed = true;
+                    yield break;
+                }
+
+                // Refresh all nonempty participants from the single captured round timestamp and exclude them throughout
+                for (int i = 0; i < _roundParticipants.Length; i++)
+                {
+                    if (_roundParticipants[i])
+                    {
+                        _stagedCoordinator.RecordOuterArrival(i, roundNow);
+                    }
+                }
+
+                // Complete expired nonparticipants in preferred order before admitting any participant
+                for (int idx = 0; idx < order.Length; idx++)
+                {
+                    int id = order[idx];
+                    if (!_roundParticipants[id] && _stagedCoordinator.IsOuterInputQuietExpired(id, roundNow))
+                    {
+                        await foreach (var part in _stagedCoordinator.DrainOuterInputAsync(id, OuterDrainReason.QuietExpiry))
+                        {
+                            yield return part;
+                        }
+                    }
+                }
+
+                if (_hasSecondaries && _stagedCoordinator.HasPeerCoalescedInputs && _stagedCoordinator.HasExpiredPeerCoalescedNonParticipant(_roundParticipants))
+                {
+                    await foreach (var part in _stagedCoordinator.FlushExpiredPeerCoalescedNonParticipantsAsync(_roundParticipants))
+                    {
+                        yield return part;
+                    }
+                }
+
+                // Process participant groups in preferred order, keeping message order within each input
+                for (int idx = 0; idx < order.Length; idx++)
+                {
+                    int id = order[idx];
+                    var group = _roundGroups[id];
+                    if (group.Count == 0)
+                    {
+                        continue;
+                    }
+                    bool useSecondaries = _hasSecondaries && _stagedCoordinator.HasSecondaryExtensionsActive;
+                    if (group.Count > 1 && _stagedCoordinator.CanMergeDirectOuterParticipant(id, useSecondaries))
+                    {
+                        var merged = Merge(group);
+                        try
+                        {
+                            var stream = _stagedCoordinator.TryRouteOuterAdmittedCore(id, merged, time, useSecondaries, out var routed)
+                                ? routed
+                                : ProcessOuterDirect(id, merged);
+                            await foreach (var part in stream)
+                            {
+                                yield return part;
+                            }
+                        }
+                        finally
+                        {
+                            merged.Return();
+                        }
+                    }
+                    else
+                    {
+                        for (int m = 0; m < group.Count; m++)
+                        {
+                            var batch = group[m];
+                            useSecondaries = _hasSecondaries && _stagedCoordinator.HasSecondaryExtensionsActive;
+                            var stream = _stagedCoordinator.TryRouteOuterAdmittedCore(id, batch, time, useSecondaries, out var routed)
+                                ? routed
+                                : ProcessOuterDirect(id, batch);
+                            await foreach (var part in stream)
+                            {
+                                yield return part;
+                            }
+                        }
+                    }
+                    bool hasNextParticipant = false;
+                    for (int next = idx + 1; next < order.Length; next++)
+                    {
+                        if (_roundGroups[order[next]].Count > 0)
+                        {
+                            hasNextParticipant = true;
+                            break;
+                        }
+                    }
+
+                    // Complete secondary-only visibility before the next participant if foreground work was applied
+                    if (hasNextParticipant && _hasSecondaries && _activeOuterRoundApplied[id])
+                    {
+                        BeforeSecondaryBarrierHookForTests?.Invoke(id);
+                        await foreach (var part in _stagedCoordinator.FlushInputSecondariesOnlyOuterAsync(id))
+                        {
+                            yield return part;
+                        }
+                    }
+                    _outerParticipantProcessedHookForTests?.Invoke(id);
+                }
+                completed = true;
+            }
+            finally
+            {
+                _inOuterRound = false;
+                Array.Clear(_activeOuterRoundApplied);
+                Array.Clear(_roundParticipants);
+                for (int i = 0; i < _roundGroups.Length; i++)
+                {
+                    _roundGroups[i].Clear();
+                }
+                if (completed)
+                {
+                    _lifecycle.RearmIdleNotifier();
+                }
+                else
+                {
+                    _lifecycle.InvalidateIdleNotifierSynchronously();
+                }
+            }
+        }
+
+        protected override IAsyncEnumerable<StreamEventBatch> OnInputWatermark(int targetId)
+        {
+            return _lifecycle.DrainAndRearm(_stagedCoordinator.OnOuterInputWatermark(targetId), "input_wm");
+        }
+
+        protected override IAsyncEnumerable<StreamEventBatch> OnWatermark(Watermark watermark)
+        {
+            return _lifecycle.DrainAndRearm(_stagedCoordinator.FlushAllOuterAsync(OuterDrainReason.CombinedWatermark), "wm");
+        }
+
+        protected override IAsyncEnumerable<StreamEventBatch> OnCheckpointFlush()
+        {
+            return _lifecycle.DrainAndRearm(_stagedCoordinator.FlushAllOuterAsync(OuterDrainReason.CheckpointOrLocking), "cp_flush");
+        }
+
+        protected override IAsyncEnumerable<StreamEventBatch> OnLockingEventPrepare()
+        {
+            return _lifecycle.DrainAndRearm(_stagedCoordinator.FlushAllOuterAsync(OuterDrainReason.CheckpointOrLocking), "prepare");
+        }
+
+        public override Task OnCheckpoint()
+        {
+            var hook = _lifecycle.ForegroundBoundaryHookForTests;
+            if (hook == null)
+            {
+                return base.OnCheckpoint();
+            }
+            return OnCheckpointHookedAsync(hook);
+        }
+
+        private async Task OnCheckpointHookedAsync(Func<string, Task> hook)
+        {
+            await hook("cp:enter").ConfigureAwait(false);
+            try
+            {
+                await base.OnCheckpoint().ConfigureAwait(false);
+            }
+            finally
+            {
+                await hook("cp:dispose").ConfigureAwait(false);
+            }
+        }
+
+        public override IAsyncEnumerable<StreamEventBatch> OnTrigger(string name, object? state)
+        {
+            if (name == OuterIdleNotifier.IdleTriggerName)
+            {
+                return _lifecycle.HandleOuterIdleTriggerAsync(state);
+            }
+            return base.OnTrigger(name, state);
         }
     }
 }

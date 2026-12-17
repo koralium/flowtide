@@ -111,18 +111,16 @@ namespace FlowtideDotNet.Core.Tests.MergeJoin
             bool staged,
             bool deferEveryBatch = false)
         {
-            var op = new ColumnBulkMergeJoin(relation, FunctionsRegister, new ExecutionDataflowBlockOptions()
+            var op = ColumnBulkMergeJoin.Create(relation, FunctionsRegister, new ExecutionDataflowBlockOptions()
             {
                 BoundedCapacity = 100,
                 MaxDegreeOfParallelism = 1
-            })
-            {
-                StagedTreeBufferingOverride = staged,
-                StageEveryBatchForTests = staged,
-                DeferEveryBatchForTests = deferEveryBatch,
-                StagedTreeMinSwapBytesOverride = 512,
-                StagedTreeDrainPagesOverride = 1
-            };
+            });
+            op.StagedTreeBufferingOverride = staged;
+            op.StageEveryBatchForTests = staged;
+            op.DeferEveryBatchForTests = deferEveryBatch;
+            op.StagedTreeMinSwapBytesOverride = 512;
+            op.StagedTreeDrainPagesOverride = 1;
             _operators.Add(op);
             var output = new BufferBlock<IStreamEvent>();
             op.LinkTo(output, new DataflowLinkOptions());

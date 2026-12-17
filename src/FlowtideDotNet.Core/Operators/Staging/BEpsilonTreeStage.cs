@@ -213,6 +213,9 @@ namespace FlowtideDotNet.Core.Operators
         public long TotalTrackedBytes => Volatile.Read(ref _liveRawBytes) + _buckets.TotalBufferedBytes + _buckets.InFlightBytes;
         public long EffectiveMaxBufferedBytes => _buckets.EffectiveMaxBufferedBytes;
         public int BucketCount => _buckets.BucketCount;
+        public bool IsDrainingToWatermark => _buckets.IsDrainingToWatermark;
+        public bool IsOuterProducerParkedIdle => _buckets.IsOuterProducerParkedIdle;
+        internal BEpsilonSiblingBuckets BucketsForTests => _buckets;
         public bool IsHalfFull => TotalTrackedBytes >= EffectiveMaxBufferedBytes / 2;
         public bool ShouldFlushRoot => Volatile.Read(ref _liveRawBytes) >= _rootFlushBytes;
         public bool IsBufferBackpressured => _buckets.IsBackpressured(Volatile.Read(ref _liveRawBytes));
@@ -2377,6 +2380,417 @@ namespace FlowtideDotNet.Core.Operators
                             else
                             {
                                 nextItem = await _buckets.TakeNextBucketAsync(ct);
+                            }
+                            if (nextItem == null)
+                            {
+                                goto ProducerDone;
+                            }
+                            if (nextItem.HeightAboveLeaves >= 2)
+                            {
+                                await CascadeInternalWorkItemAsync(stores, nextItem, chunkWriter, allocator, ct);
+                                continue;
+                            }
+                            try
+                            {
+                                preparedItem = nextItem;
+                                preparedTask = StartPrepareBucketOnScheduler(stores, nextItem, allocator, prepareCts.Token);
+                            }
+                            catch
+                            {
+                                preparedItem = null;
+                                try
+                                {
+                                    FreeRunPages(stores, nextItem.Pages);
+                                }
+                                finally
+                                {
+                                    _buckets.ReleaseInFlightBytes(nextItem.ByteSize, nextItem);
+                                }
+                                throw;
+                            }
+                            break;
+                        }
+                    }
+                }
+            ProducerDone:;
+            }
+            catch (Exception ex)
+            {
+                prodErr = ex;
+                throw;
+            }
+            finally
+            {
+                prepareCts.Cancel();
+                if (pendingCascadeItem != null)
+                {
+                    try
+                    {
+                        if (stores != null)
+                        {
+                            FreeRunPages(stores, pendingCascadeItem.Pages);
+                        }
+                    }
+                    finally
+                    {
+                        _buckets.ReleaseInFlightBytes(pendingCascadeItem.ByteSize, pendingCascadeItem);
+                        pendingCascadeItem = null;
+                    }
+                }
+                if (preparedTask != null)
+                {
+                    long leftoverLease = 0;
+                    long leftoverInFlightBytes = preparedItem?.ByteSize ?? 0;
+                    BEpsilonWorkItem? leftoverItem = preparedItem;
+                    try
+                    {
+                        var leftover = await preparedTask;
+                        leftoverLease = leftover.LeasedMergeBytes;
+                        leftoverInFlightBytes = leftover.ReleaseBytes;
+                        leftoverItem = leftover.WorkItem ?? leftoverItem;
+                        if (leftover.DirectPages != null)
+                        {
+                            for (int k = 0; k < leftover.DirectPages.Count; k++)
+                            {
+                                leftover.DirectPages[k].Dispose();
+                            }
+                        }
+                        if (leftover.Runs != null && stores != null)
+                        {
+                            for (int r = 0; r < leftover.Runs.Count; r++)
+                            {
+                                FreeRunPages(stores, leftover.Runs[r]);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                    finally
+                    {
+                        ReleaseMergeMemoryLease(leftoverLease);
+                        if (leftoverInFlightBytes > 0 || leftoverItem != null)
+                        {
+                            _buckets.ReleaseInFlightBytes(leftoverInFlightBytes, leftoverItem);
+                        }
+                    }
+                }
+                chunkWriter.TryComplete(prodErr);
+            }
+        }
+
+        private interface IOuterProducerBucketPolicy
+        {
+            ValueTask<BEpsilonWorkItem?> TakeNextAsync(BEpsilonSiblingBuckets buckets, Action? onParkedIdle, CancellationToken ct);
+            BEpsilonWorkItem? TryTakeLookahead(BEpsilonSiblingBuckets buckets);
+        }
+
+        private readonly struct OuterPreservedBucketPolicy : IOuterProducerBucketPolicy
+        {
+            public ValueTask<BEpsilonWorkItem?> TakeNextAsync(BEpsilonSiblingBuckets buckets, Action? onParkedIdle, CancellationToken ct)
+                => buckets.TakeNextBucketOuterPreservedAsync(onParkedIdle, ct);
+
+            public BEpsilonWorkItem? TryTakeLookahead(BEpsilonSiblingBuckets buckets)
+                => buckets.TryTakeNextBucketForLookahead();
+        }
+
+        private readonly struct OuterNullableBucketPolicy : IOuterProducerBucketPolicy
+        {
+            public ValueTask<BEpsilonWorkItem?> TakeNextAsync(BEpsilonSiblingBuckets buckets, Action? onParkedIdle, CancellationToken ct)
+                => buckets.TakeNextBucketOuterNullableAsync(onParkedIdle, ct);
+
+            public BEpsilonWorkItem? TryTakeLookahead(BEpsilonSiblingBuckets buckets)
+                => buckets.TryTakeNextBucketForLookaheadOuterNullable();
+        }
+
+        public Task RunContinuousElevatorProducerOuterAsync(
+            ChannelWriter<BEpsilonChunkResult> chunkWriter,
+            IMemoryAllocator allocator,
+            bool drainIdleSubThreshold,
+            Action? onProducerParkedIdle,
+            CancellationToken ct,
+            bool incrementalInFlightRelease = false)
+        {
+            return drainIdleSubThreshold
+                ? RunContinuousElevatorProducerOuterCoreAsync<OuterNullableBucketPolicy>(chunkWriter, allocator, onProducerParkedIdle, ct, incrementalInFlightRelease)
+                : RunContinuousElevatorProducerOuterCoreAsync<OuterPreservedBucketPolicy>(chunkWriter, allocator, onProducerParkedIdle, ct, incrementalInFlightRelease);
+        }
+
+        private async Task RunContinuousElevatorProducerOuterCoreAsync<TPolicy>(
+            ChannelWriter<BEpsilonChunkResult> chunkWriter,
+            IMemoryAllocator allocator,
+            Action? onProducerParkedIdle,
+            CancellationToken ct,
+            bool incrementalInFlightRelease)
+            where TPolicy : struct, IOuterProducerBucketPolicy
+        {
+            TPolicy policy = default;
+            Exception? prodErr = null;
+            Task<PreparedBucket>? preparedTask = null;
+            BEpsilonWorkItem? preparedItem = null;
+            BEpsilonWorkItem? pendingCascadeItem = null;
+            MultiJoinTreeWriter[]? stores = null;
+            using var prepareCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            try
+            {
+                var firstItem = await policy.TakeNextAsync(_buckets, onProducerParkedIdle, ct);
+                if (firstItem == null)
+                {
+                    return;
+                }
+
+                stores = await EnsureBufferStoresAsync(allocator);
+                while (firstItem.HeightAboveLeaves >= 2)
+                {
+                    await CascadeInternalWorkItemAsync(stores, firstItem, chunkWriter, allocator, ct);
+                    firstItem = await policy.TakeNextAsync(_buckets, onProducerParkedIdle, ct);
+                    if (firstItem == null)
+                    {
+                        return;
+                    }
+                }
+
+                try
+                {
+                    preparedItem = firstItem;
+                    preparedTask = StartPrepareBucketOnScheduler(stores, firstItem, allocator, prepareCts.Token);
+                }
+                catch
+                {
+                    preparedItem = null;
+                    try
+                    {
+                        FreeRunPages(stores, firstItem.Pages);
+                    }
+                    finally
+                    {
+                        _buckets.ReleaseInFlightBytes(firstItem.ByteSize, firstItem);
+                    }
+                    throw;
+                }
+
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var current = await preparedTask!;
+                    preparedTask = null;
+                    preparedItem = null;
+                    bool currentOwned = true;
+                    bool currentInFlightReleased = false;
+                    long remainingReleaseBytes = current.ReleaseBytes;
+                    try
+                    {
+                        bool allowLookahead = !_buckets.IsDrainingToWatermark &&
+                            (_client is not IStreamMergeMemoryBudget mb ||
+                             mb.MergeMemoryBudgetBytes <= 0 ||
+                             mb.MergeMemoryInUseBytes < mb.MergeMemoryBudgetBytes - mb.MergeMemoryInUseBytes);
+                        var nextImmediate = allowLookahead ? policy.TryTakeLookahead(_buckets) : null;
+                        if (nextImmediate != null)
+                        {
+                            if (nextImmediate.HeightAboveLeaves >= 2)
+                            {
+                                pendingCascadeItem = nextImmediate;
+                            }
+                            else
+                            {
+                                try
+                                {
+                                    preparedItem = nextImmediate;
+                                    preparedTask = StartPrepareBucketOnScheduler(stores, nextImmediate, allocator, prepareCts.Token);
+                                }
+                                catch
+                                {
+                                    preparedItem = null;
+                                    try
+                                    {
+                                        FreeRunPages(stores, nextImmediate.Pages);
+                                    }
+                                    finally
+                                    {
+                                        _buckets.ReleaseInFlightBytes(nextImmediate.ByteSize, nextImmediate);
+                                    }
+                                    throw;
+                                }
+                            }
+                        }
+
+                        bool emittedAny = false;
+                        BEpsilonStats.Increment(ref BEpsilonStats.L1NodeFlushes);
+                        int emitRows = ComputeEffectiveEmitChunkRows(current.WorkItem);
+                        int emitMaxBytes = EffectiveEmitChunkMaxBytes;
+
+                        if (current.DirectPages != null)
+                        {
+                            currentOwned = false;
+                            using var merger = new BEpsilonPageMerger(
+                                current.DirectPages,
+                                null,
+                                _columnCount,
+                                _keyCol0,
+                                _remainingCols,
+                                _keepZeroWeightTombstones,
+                                allocator,
+                                current.WorkItem?.Pages);
+                            while (true)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                var nextChunk = merger.ReadNextChunk(emitRows, _alignChunksToKeyOrder, _keyOrder, emitMaxBytes);
+                                if (nextChunk.Chunk == null && nextChunk.CanceledRows == 0)
+                                {
+                                    break;
+                                }
+                                emittedAny = true;
+                                if (nextChunk.Chunk != null)
+                                {
+                                    Interlocked.Add(ref _totalStagedRows, -nextChunk.Chunk.Count);
+                                }
+                                if (nextChunk.CanceledRows != 0)
+                                {
+                                    Interlocked.Add(ref _totalStagedRows, -nextChunk.CanceledRows);
+                                }
+                                long chunkRelease = 0;
+                                if (incrementalInFlightRelease && nextChunk.Chunk != null && remainingReleaseBytes > 1)
+                                {
+                                    chunkRelease = ComputeConservativePageRelease(merger.TotalSourceBytes, merger.ConsumedSourceBytes, remainingReleaseBytes);
+                                }
+                                var toSend = chunkRelease > 0
+                                    ? new BEpsilonChunkResult(nextChunk.Chunk, nextChunk.CanceledRows, nextChunk.LastGroupContinues, chunkRelease)
+                                    : nextChunk;
+                                try
+                                {
+                                    await chunkWriter.WriteAsync(toSend, ct);
+                                    remainingReleaseBytes -= chunkRelease;
+                                }
+                                catch
+                                {
+                                    nextChunk.Chunk?.Return();
+                                    throw;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            var runs = current.Runs!;
+                            if (current.Pass1Canceled != 0)
+                            {
+                                Interlocked.Add(ref _totalStagedRows, -current.Pass1Canceled);
+                                emittedAny = true;
+                                await chunkWriter.WriteAsync(new BEpsilonChunkResult(null, current.Pass1Canceled, false), ct);
+                            }
+
+                            currentOwned = false;
+                            await using var merger = await BEpsilonPageMerger.CreateStreamingAsync(
+                                runs,
+                                stores,
+                                _columnCount,
+                                _keyCol0,
+                                _remainingCols,
+                                _keepZeroWeightTombstones,
+                                allocator,
+                                ct,
+                                _scheduler,
+                                _spillWorkerBudget);
+                            while (true)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                var nextChunk = await merger.ReadNextChunkAsync(emitRows, _alignChunksToKeyOrder, _keyOrder, ct, emitMaxBytes);
+                                if (nextChunk.Chunk == null && nextChunk.CanceledRows == 0)
+                                {
+                                    break;
+                                }
+                                emittedAny = true;
+                                if (nextChunk.Chunk != null)
+                                {
+                                    Interlocked.Add(ref _totalStagedRows, -nextChunk.Chunk.Count);
+                                }
+                                if (nextChunk.CanceledRows != 0)
+                                {
+                                    Interlocked.Add(ref _totalStagedRows, -nextChunk.CanceledRows);
+                                }
+                                long chunkRelease = 0;
+                                if (incrementalInFlightRelease && nextChunk.Chunk != null && remainingReleaseBytes > 1)
+                                {
+                                    chunkRelease = ComputeConservativePageRelease(merger.TotalSourceBytes, merger.ConsumedSourceBytes, remainingReleaseBytes);
+                                }
+                                var toSend = chunkRelease > 0
+                                    ? new BEpsilonChunkResult(nextChunk.Chunk, nextChunk.CanceledRows, nextChunk.LastGroupContinues, chunkRelease)
+                                    : nextChunk;
+                                try
+                                {
+                                    await chunkWriter.WriteAsync(toSend, ct);
+                                    remainingReleaseBytes -= chunkRelease;
+                                }
+                                catch
+                                {
+                                    nextChunk.Chunk?.Return();
+                                    throw;
+                                }
+                            }
+                        }
+
+                        if (remainingReleaseBytes > 0 || current.WorkItem != null)
+                        {
+                            if (emittedAny)
+                            {
+                                if (_keyBoundPrefixLength > 0 && current.WorkItem != null)
+                                {
+                                    _buckets.EnqueuePendingCompletedItem(current.WorkItem);
+                                }
+                                await chunkWriter.WriteAsync(new BEpsilonChunkResult(null, 0, false, remainingReleaseBytes), ct);
+                                currentInFlightReleased = true;
+                            }
+                            else
+                            {
+                                _buckets.ReleaseInFlightBytes(remainingReleaseBytes, current.WorkItem);
+                                currentInFlightReleased = true;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            if (currentOwned)
+                            {
+                                if (current.DirectPages != null)
+                                {
+                                    for (int k = 0; k < current.DirectPages.Count; k++)
+                                    {
+                                        current.DirectPages[k].Dispose();
+                                    }
+                                }
+                                if (current.Runs != null)
+                                {
+                                    for (int r = 0; r < current.Runs.Count; r++)
+                                    {
+                                        FreeRunPages(stores, current.Runs[r]);
+                                    }
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            ReleaseMergeMemoryLease(current.LeasedMergeBytes);
+                            if (!currentInFlightReleased && (remainingReleaseBytes > 0 || current.WorkItem != null))
+                            {
+                                _buckets.ReleaseInFlightBytes(remainingReleaseBytes, current.WorkItem);
+                            }
+                        }
+                    }
+
+                    if (preparedTask == null)
+                    {
+                        while (true)
+                        {
+                            BEpsilonWorkItem? nextItem;
+                            if (pendingCascadeItem != null)
+                            {
+                                nextItem = pendingCascadeItem;
+                                pendingCascadeItem = null;
+                            }
+                            else
+                            {
+                                nextItem = await policy.TakeNextAsync(_buckets, onProducerParkedIdle, ct);
                             }
                             if (nextItem == null)
                             {

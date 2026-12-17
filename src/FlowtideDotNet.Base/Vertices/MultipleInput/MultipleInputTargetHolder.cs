@@ -60,9 +60,16 @@ namespace FlowtideDotNet.Base.Vertices
             this.blockOptions = blockOptions;
         }
 
+        internal ITargetBlock<IStreamEvent>? CurrentTarget => target;
+
         internal void Initialize()
         {
             target = new MultipleInputTarget<IStreamEvent>(targetId, blockOptions);
+        }
+
+        internal void TryComplete()
+        {
+            target?.Complete();
         }
 
         internal void LinkTo(ITargetBlock<KeyValuePair<int, IStreamEvent>> sourceBlock, DataflowLinkOptions dataflowLinkOptions)

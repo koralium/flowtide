@@ -353,7 +353,7 @@ namespace FlowtideDotNet.Core.Engine
                 }
                 var multiJoinPlan = Operators.Join.MultiJoin.MultiJoinPlanBuilder.Build(mergeJoinRelation);
                 var multiJoinId = _operatorId++;
-                var multiJoin = new Operators.Join.MultiJoin.MultiJoinOperator(multiJoinPlan, functionsRegister, DefaultBlockOptions);
+                var multiJoin = Operators.Join.MultiJoin.MultiJoinOperator.Create(multiJoinPlan, functionsRegister, DefaultBlockOptions);
                 if (state != null)
                 {
                     multiJoin.LinkTo(state);
@@ -397,7 +397,7 @@ namespace FlowtideDotNet.Core.Engine
                     MultipleInputVertex<StreamEventBatch> op;
                     if (_useColumnStore)
                     {
-                        op = new ColumnBulkMergeJoin(mergeJoinRelation, functionsRegister, DefaultBlockOptions);
+                        op = ColumnBulkMergeJoin.Create(mergeJoinRelation, functionsRegister, DefaultBlockOptions);
                     }
                     else
                     {
@@ -425,7 +425,7 @@ namespace FlowtideDotNet.Core.Engine
                 MultipleInputVertex<StreamEventBatch> op;
                 if (_useColumnStore)
                 {
-                    op = new ColumnBulkMergeJoin(mergeJoinRelation, functionsRegister, DefaultBlockOptions);
+                    op = ColumnBulkMergeJoin.Create(mergeJoinRelation, functionsRegister, DefaultBlockOptions);
                 }
                 else
                 {

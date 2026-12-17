@@ -44,7 +44,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             bool forcedBefore = MultiJoinOperator.ParallelLookupsAlways;
             using var host = new Host();
             var plan = MultiJoinPlanBuilder.Discover(MultiJoinSignedTests.NamedPlan("star"), 9)!;
-            await using var op = new MultiJoinOperator(plan, host.FunctionsRegister,
+            await using var op = MultiJoinOperator.Create(plan, host.FunctionsRegister,
                 new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
             long reported = 0;
             using var listener = new MeterListener();
@@ -142,7 +142,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         {
             using var host = new Host();
             var plan = MultiJoinPlanBuilder.Discover(MultiJoinSignedTests.NamedPlan("star"), 9)!;
-            await using var op = new MultiJoinOperator(plan, host.FunctionsRegister,
+            await using var op = MultiJoinOperator.Create(plan, host.FunctionsRegister,
                 new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
             op.LinkTo(new BufferBlock<IStreamEvent>());
             await host.InitializeOperator(op);
@@ -180,7 +180,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         {
             using var host = new Host();
             var plan = MultiJoinPlanBuilder.Discover(MultiJoinSignedTests.NamedPlan("star"), 9)!;
-            await using var op = new MultiJoinOperator(plan, host.FunctionsRegister,
+            await using var op = MultiJoinOperator.Create(plan, host.FunctionsRegister,
                 new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
             op.LinkTo(new BufferBlock<IStreamEvent>());
             await host.InitializeOperator(op);

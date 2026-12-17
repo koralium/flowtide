@@ -632,7 +632,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             MultiJoinOperator.RowBudget = rowBudget;
             try
             {
-                var op = new MultiJoinOperator(plan, FunctionsRegister, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
+                var op = MultiJoinOperator.Create(plan, FunctionsRegister, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
                 _operators.Add(op);
                 op.LinkTo(_outputBlock);
                 await InitializeOperator(op);
@@ -695,7 +695,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         {
             var plan = MultiJoinPlanBuilder.Discover(root, 9);
             Assert.NotNull(plan);
-            var op = new MultiJoinOperator(plan, FunctionsRegister, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
+            var op = MultiJoinOperator.Create(plan, FunctionsRegister, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
             _operators.Add(op);
             op.LinkTo(_outputBlock);
             await InitializeOperator(op);
@@ -1366,7 +1366,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         {
             var plan = MultiJoinPlanBuilder.Discover(Chain(), 9);
             Assert.NotNull(plan);
-            var op = new MultiJoinOperator(plan, FunctionsRegister, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
+            var op = MultiJoinOperator.Create(plan, FunctionsRegister, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
             _operators.Add(op);
             op.LinkTo(_outputBlock);
             await InitializeOperator(op);
@@ -1628,7 +1628,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 (1, new[] { Row(1, 1, 1, 0) }));
             // The same inputs with c joined to a: a is looked up by another column and its trees are laid out differently
             var plan = MultiJoinPlanBuilder.Discover(Join(Join(Read("a", 2), Read("b", 3), (0, 2)), Read("c", 2), (1, 5)), 9)!;
-            var second = new MultiJoinOperator(plan, FunctionsRegister, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
+            var second = MultiJoinOperator.Create(plan, FunctionsRegister, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
             _operators.Add(second);
             second.Setup("stream", "1");
             second.CreateBlock();

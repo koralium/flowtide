@@ -11,10 +11,12 @@
 // limitations under the License.
 
 using FlowtideDotNet.Base;
+using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.ColumnStore;
 using FlowtideDotNet.Core.ColumnStore.DataValues;
 using FlowtideDotNet.Core.Operators;
 using FlowtideDotNet.Core.Operators.Join.MultiJoin;
+using FlowtideDotNet.Core.Tests.Operators;
 using FlowtideDotNet.Storage;
 using FlowtideDotNet.Storage.DataStructures;
 using FlowtideDotNet.Storage.Memory;
@@ -126,19 +128,27 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             return Join(JoinType.Inner, Join(JoinType.Inner, Read("a", 3), Read("b", 2), (0, 3)), Read("c", 2), (1, 5));
         }
 
-        private async Task<MultiJoinOperator> Start(MergeJoinRelation root, TaskScheduler? scheduler = null)
+        private Task<MultiJoinOperator> Start(MergeJoinRelation root, TaskScheduler? scheduler = null)
+            => Start(root, scheduler, timeProvider: null, maxDegreeOfParallelism: 1, idleSendFunc: null);
+
+        private async Task<MultiJoinOperator> Start(
+            MergeJoinRelation root,
+            TaskScheduler? scheduler,
+            TimeProvider? timeProvider,
+            int maxDegreeOfParallelism = 1,
+            Func<ControlTargetLease, TriggerEvent, CancellationToken, Task<bool>>? idleSendFunc = null)
         {
             var plan = MultiJoinPlanBuilder.Discover(root, 9)!;
             var options = new ExecutionDataflowBlockOptions()
             {
                 BoundedCapacity = 100,
-                MaxDegreeOfParallelism = 1
+                MaxDegreeOfParallelism = maxDegreeOfParallelism
             };
             if (scheduler != null)
             {
                 options.TaskScheduler = scheduler;
             }
-            var op = new MultiJoinOperator(plan, FunctionsRegister, options);
+            var op = MultiJoinOperator.Create(plan, FunctionsRegister, options, timeProvider, idleSendFunc);
             _operators.Add(op);
             op.LinkTo(_outputBlock, new DataflowLinkOptions());
             await InitializeOperator(op);
@@ -1722,6 +1732,1570 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             Assert.Equal(1L, actual[("1|a_iter5|1|2|b1|2|c1", 5u)]);
             Assert.False(op.HasDeferredRows);
             Assert.False(op.IsStagedActiveForTests(0));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task LeftJoin_EarlyRightInitialDataDoneAndWatermark_DrainsRightWithoutNullRetractions(bool withSecondaryIndex)
+        {
+            using var scope = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 64 * 1024, drainPages: 2);
+            // withSecondaryIndex=false: a(k1,v) LEFT JOIN b(k1,v) LEFT JOIN c(k1,v) (0 secondary indexes -> verifies auto wave scheduling too).
+            // withSecondaryIndex=true:  a(k1,v) LEFT JOIN b(k1,k2,v) LEFT JOIN c(k2,v) (b has secondary index on k2).
+            MergeJoinRelation root = withSecondaryIndex
+                ? Chain(JoinType.Left, JoinType.Left)
+                : Join(JoinType.Left, Join(JoinType.Left, Read("a", 2), Read("b", 2), (0, 2)), Read("c", 2), (0, 4));
+
+            var op = await Start(root);
+            Assert.True(op.CoordinatorForTests.WaveSchedulingEnabledForTests);
+            // Push idle expiry out of reach so only per-input completion markers can drain right inputs
+            op.CoordinatorForTests.NullableIdleFlushMsOverride = 600_000;
+
+            await op.Targets[0].SendAsync(new InitWatermarksEvent(new HashSet<string> { "sa" }));
+            await op.Targets[1].SendAsync(new InitWatermarksEvent(new HashSet<string> { "sb" }));
+            await op.Targets[2].SendAsync(new InitWatermarksEvent(new HashSet<string> { "sc" }));
+            Assert.IsType<InitWatermarksEvent>(await ReceiveOrFail(op));
+
+            // Load right-side inputs (b and c) first: smaller than MinSwapBytes (64 KiB) so they sit in Tier-3 _liveRawBatches!
+            const int rowCount = 40;
+            var bRows = withSecondaryIndex
+                ? Enumerable.Range(0, rowCount).Select(i => (new object?[] { (long)i, (long)i, $"b{i}" }, 1)).ToList()
+                : Enumerable.Range(0, rowCount).Select(i => (new object?[] { (long)i, $"b{i}" }, 1)).ToList();
+            var cRows = Enumerable.Range(0, rowCount).Select(i => (new object?[] { (long)i, $"c{i}" }, 1)).ToList();
+
+            await op.Targets[1].SendAsync(CreateMessage(bRows, withSecondaryIndex ? 3 : 2));
+            await op.Targets[2].SendAsync(CreateMessage(cRows, 2));
+            await WaitUntilAsync(() => op.HasDeferredRows);
+
+            // Right-side sources finish initial load via InitialDataDoneEvent (input 1) and Watermark (input 2)
+            // BEFORE left input 0 sends any rows. Both must flush immediately with ZERO downstream watermark emitted!
+            await op.Targets[1].SendAsync(new InitialDataDoneEvent());
+            await SendWatermark(op.Targets[2], "sc", 10);
+
+            await WaitUntilAsync(() => !op.HasDeferredRows);
+            Assert.False(_outputBlock.TryReceive(out _),
+                "No Watermark or InitialDataDoneEvent may be forwarded downstream while left input 0 has not reported.");
+
+            // Now stream preserved left input 0, then checkpoint -> count ALL emitted rows and assert ZERO negative weights (-1 NULL retractions)!
+            var aRows = Enumerable.Range(0, rowCount).Select(i => (new object?[] { (long)i, $"a{i}" }, 1)).ToList();
+            await op.Targets[0].SendAsync(CreateMessage(aRows, 2));
+
+            var actual = new Dictionary<string, long>();
+            long totalEmittedRows = 0;
+            long negativeWeightRows = 0;
+            var cp = new Checkpoint(0, 1, 1);
+            for (int i = 0; i < op.Targets.Length; i++)
+            {
+                await op.Targets[i].SendAsync(cp);
+            }
+            while (true)
+            {
+                var ev = await ReceiveOrFail(op);
+                if (ev is StreamMessage<StreamEventBatch> msg)
+                {
+                    totalEmittedRows += msg.Data.Data.Count;
+                    for (int r = 0; r < msg.Data.Data.Count; r++)
+                    {
+                        if (msg.Data.Data.Weights[r] < 0)
+                        {
+                            negativeWeightRows++;
+                        }
+                    }
+                    Accumulate(msg.Data, actual);
+                    msg.Data.Return();
+                }
+                else if (ev is Checkpoint)
+                {
+                    break;
+                }
+                else
+                {
+                    Assert.Fail($"Unexpected control event before checkpoint: {ev.GetType().Name}");
+                }
+            }
+
+            Assert.Equal(0L, negativeWeightRows);
+            Assert.Equal(rowCount, totalEmittedRows);
+            Assert.Equal(rowCount, actual.Count);
+            for (int i = 0; i < rowCount; i++)
+            {
+                string expectedKey = withSecondaryIndex
+                    ? $"{i}|a{i}|{i}|{i}|b{i}|{i}|c{i}"
+                    : $"{i}|a{i}|{i}|b{i}|{i}|c{i}";
+                Assert.True(actual.TryGetValue(expectedKey, out long w) && w == 1, $"Missing expected row: {expectedKey}");
+            }
+        }
+
+        [Fact]
+        public async Task LeftJoin_ProcessRound_ProcessesNullableRightBeforePreservedLeft_ZeroNullRetractions()
+        {
+            using var _ = WithStagedSettings(stageEveryBatch: false);
+            var root = Join(JoinType.Left, Join(JoinType.Left, Read("a", 2), Read("b", 2), (0, 2)), Read("c", 2), (0, 4));
+            var op = await Start(root);
+
+            var aMsg = CreateMessage(Enumerable.Range(0, 10).Select(i => (new object?[] { (long)i, $"a{i}" }, 1)).ToList(), 2);
+            var bMsg = CreateMessage(Enumerable.Range(0, 10).Select(i => (new object?[] { (long)i, $"b{i}" }, 1)).ToList(), 2);
+            var cMsg = CreateMessage(Enumerable.Range(0, 10).Select(i => (new object?[] { (long)i, $"c{i}" }, 1)).ToList(), 2);
+            var round = new List<RoundMessage<StreamEventBatch>>
+            {
+                // Deliberately put preserved input 0 FIRST in the round ahead of nullable inputs 1 & 2.
+                new RoundMessage<StreamEventBatch>(0, aMsg.Data),
+                new RoundMessage<StreamEventBatch>(1, bMsg.Data),
+                new RoundMessage<StreamEventBatch>(2, cMsg.Data)
+            };
+
+            var actual = new Dictionary<string, long>();
+            long totalEmitted = 0;
+            long negativeWeights = 0;
+            try
+            {
+                await foreach (var part in op.OnRecieveRound(round, 1))
+                {
+                    part.Rent(1);
+                    try
+                    {
+                        totalEmitted += part.Data.Count;
+                        for (int r = 0; r < part.Data.Count; r++)
+                        {
+                            if (part.Data.Weights[r] < 0)
+                            {
+                                negativeWeights++;
+                            }
+                        }
+                        Accumulate(part, actual);
+                    }
+                    finally
+                    {
+                        part.Return();
+                    }
+                }
+            }
+            finally
+            {
+                aMsg.Data.Data.Return();
+                bMsg.Data.Data.Return();
+                cMsg.Data.Data.Return();
+            }
+
+            Assert.Equal(0L, negativeWeights);
+            Assert.Equal(10L, totalEmitted);
+            Assert.Equal(10, actual.Count);
+            for (int i = 0; i < 10; i++)
+            {
+                Assert.Equal(1L, actual[$"{i}|a{i}|{i}|b{i}|{i}|c{i}"]);
+            }
+        }
+
+        [Fact]
+        public async Task OuterInputPlan_TopologyOrder_AndSignedMultiJoinOrder()
+        {
+            // Verify OuterInputPlan preferred order and nullable masks across all required nested and 2-way shapes.
+            var rightNested = Join(JoinType.Left, Read("a", 2), Join(JoinType.Left, Read("b", 2), Read("c", 2), (0, 2)), (0, 2));
+            var rightNestedPlan = OuterInputPlan.ForMultiJoin(MultiJoinPlanBuilder.Discover(rightNested, 9)!);
+            Assert.Equal(new[] { false, true, true }, rightNestedPlan.NullableMask);
+            Assert.Equal(new[] { 2, 1, 0 }, rightNestedPlan.PreferredOrder);
+
+            var fourWay = Join(
+                JoinType.Left,
+                Join(JoinType.Left, Read("a", 2), Read("b", 2), (0, 2)),
+                Join(JoinType.Left, Read("c", 2), Read("d", 2), (0, 2)),
+                (0, 4));
+            var fourWayPlan = OuterInputPlan.ForMultiJoin(MultiJoinPlanBuilder.Discover(fourWay, 9)!);
+            Assert.Equal(new[] { false, true, true, true }, fourWayPlan.NullableMask);
+            Assert.Equal(new[] { 3, 2, 1, 0 }, fourWayPlan.PreferredOrder);
+
+            var fullLeft = Join(JoinType.Left, Join(JoinType.Outer, Read("a", 2), Read("b", 2), (0, 2)), Read("c", 2), (0, 4));
+            var fullLeftPlan = OuterInputPlan.ForMultiJoin(MultiJoinPlanBuilder.Discover(fullLeft, 9)!);
+            Assert.Equal(new[] { true, true, true }, fullLeftPlan.NullableMask);
+            Assert.Equal(new[] { 2, 0, 1 }, fullLeftPlan.PreferredOrder);
+
+            var rightChain = Join(JoinType.Right, Join(JoinType.Right, Read("a", 2), Read("b", 2), (0, 2)), Read("c", 2), (2, 4));
+            var rightChainPlan = OuterInputPlan.ForMultiJoin(MultiJoinPlanBuilder.Discover(rightChain, 9)!);
+            Assert.Equal(new[] { true, true, false }, rightChainPlan.NullableMask);
+            Assert.Equal(new[] { 0, 1, 2 }, rightChainPlan.PreferredOrder);
+
+            var mergeLeft = OuterInputPlan.ForMergeJoin(JoinType.Left);
+            Assert.Equal(new[] { false, true }, mergeLeft.NullableMask);
+            Assert.Equal(new[] { 1, 0 }, mergeLeft.PreferredOrder);
+            var mergeRight = OuterInputPlan.ForMergeJoin(JoinType.Right);
+            Assert.Equal(new[] { true, false }, mergeRight.NullableMask);
+            Assert.Equal(new[] { 0, 1 }, mergeRight.PreferredOrder);
+            var mergeFull = OuterInputPlan.ForMergeJoin(JoinType.Outer);
+            Assert.Equal(new[] { true, true }, mergeFull.NullableMask);
+            Assert.Equal(new[] { 0, 1 }, mergeFull.PreferredOrder);
+            var mergeMark = OuterInputPlan.ForMergeJoin(JoinType.LeftMark);
+            Assert.Equal(new[] { false, true }, mergeMark.NullableMask);
+            Assert.Equal(new[] { 1, 0 }, mergeMark.PreferredOrder);
+
+            using var _ = WithStagedSettings(stageEveryBatch: false);
+
+            // End-to-end (A FULL B) LEFT C: C, A, B must produce +(A,NULL,C), -(A,NULL,C), +(A,B,C) and final multiset.
+            var fullOp = await Start(fullLeft);
+            var fullProcessed = new List<int>();
+            fullOp.OuterParticipantProcessedHookForTests = id => fullProcessed.Add(id);
+
+            var aMsg = CreateMessage(new[] { (new object?[] { 1L, "a1" }, 1) }, 2);
+            var bMsg = CreateMessage(new[] { (new object?[] { 1L, "b1" }, 1) }, 2);
+            var cMsg = CreateMessage(new[] { (new object?[] { 1L, "c1" }, 1) }, 2);
+            var signedSequence = new List<(int Weight, string Row)>();
+            var fullActual = new Dictionary<string, long>();
+            try
+            {
+                var round = new List<RoundMessage<StreamEventBatch>>
+                {
+                    new RoundMessage<StreamEventBatch>(1, bMsg.Data),
+                    new RoundMessage<StreamEventBatch>(0, aMsg.Data),
+                    new RoundMessage<StreamEventBatch>(2, cMsg.Data)
+                };
+                var container = new DataValueContainer();
+                await foreach (var part in fullOp.OnRecieveRound(round, 1))
+                {
+                    part.Rent(1);
+                    try
+                    {
+                        var data = part.Data.EventBatchData;
+                        for (int r = 0; r < part.Data.Count; r++)
+                        {
+                            var cols = new string[data.Columns.Count];
+                            for (int c = 0; c < data.Columns.Count; c++)
+                            {
+                                data.Columns[c].GetValueAt(r, container, default);
+                                cols[c] = container.IsNull ? "null" : container.Type == ArrowTypeId.Int64 ? container.AsLong.ToString() : container.AsString.ToString();
+                            }
+                            signedSequence.Add((part.Data.Weights[r], string.Join("|", cols)));
+                        }
+                        Accumulate(part, fullActual);
+                    }
+                    finally
+                    {
+                        part.Return();
+                    }
+                }
+            }
+            finally
+            {
+                aMsg.Data.Data.Return();
+                bMsg.Data.Data.Return();
+                cMsg.Data.Data.Return();
+            }
+
+            Assert.Equal(new[] { 2, 0, 1 }, fullProcessed);
+            Assert.Equal(new (int, string)[]
+            {
+                (1, "1|a1|null|null|1|c1"),
+                (1, "1|a1|1|b1|1|c1"),
+                (-1, "1|a1|null|null|1|c1")
+            }, signedSequence);
+            Assert.Single(fullActual);
+            Assert.Equal(1L, fullActual["1|a1|1|b1|1|c1"]);
+
+            // End-to-end A LEFT (B LEFT C): assert exact participant order [2, 1, 0], zero retractions, and final multiset.
+            var nestedOp = await Start(rightNested);
+            var nestedProcessed = new List<int>();
+            nestedOp.OuterParticipantProcessedHookForTests = id => nestedProcessed.Add(id);
+
+            var na = CreateMessage(new[] { (new object?[] { 1L, "a1" }, 1) }, 2);
+            var nb = CreateMessage(new[] { (new object?[] { 1L, "b1" }, 1) }, 2);
+            var nc = CreateMessage(new[] { (new object?[] { 1L, "c1" }, 1) }, 2);
+            var nestedActual = new Dictionary<string, long>();
+            long nestedNeg = 0;
+            try
+            {
+                var round = new List<RoundMessage<StreamEventBatch>>
+                {
+                    new RoundMessage<StreamEventBatch>(0, na.Data),
+                    new RoundMessage<StreamEventBatch>(1, nb.Data),
+                    new RoundMessage<StreamEventBatch>(2, nc.Data)
+                };
+                await foreach (var part in nestedOp.OnRecieveRound(round, 1))
+                {
+                    part.Rent(1);
+                    try
+                    {
+                        for (int r = 0; r < part.Data.Count; r++)
+                        {
+                            if (part.Data.Weights[r] < 0) nestedNeg++;
+                        }
+                        Accumulate(part, nestedActual);
+                    }
+                    finally
+                    {
+                        part.Return();
+                    }
+                }
+            }
+            finally
+            {
+                na.Data.Data.Return();
+                nb.Data.Data.Return();
+                nc.Data.Data.Return();
+            }
+
+            Assert.Equal(new[] { 2, 1, 0 }, nestedProcessed);
+            Assert.Equal(0L, nestedNeg);
+            Assert.Single(nestedActual);
+            Assert.Equal(1L, nestedActual["1|a1|1|b1|1|c1"]);
+        }
+
+        [Fact]
+        public async Task OuterMultiJoin_CompleteSilence_IdleNotifierDrainsWithoutArrivals()
+        {
+            using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 64 * 1024, drainPages: 2);
+            var clock = new ManualTimeProvider(initialTicks: 0);
+            var op = await Start(Chain(JoinType.Left, JoinType.Left), scheduler: null, timeProvider: clock);
+            op.CoordinatorForTests.NullableIdleFlushMsOverride = 500;
+
+            const int rowCount = 20;
+            var bRows = Enumerable.Range(0, rowCount).Select(i => (new object?[] { (long)i, (long)i, $"b{i}" }, 1)).ToList();
+            var cRows = Enumerable.Range(0, rowCount).Select(i => (new object?[] { (long)i, $"c{i}" }, 1)).ToList();
+
+            await op.Targets[1].SendAsync(CreateMessage(bRows, 3));
+            await op.Targets[2].SendAsync(CreateMessage(cRows, 2));
+            await WaitUntilAsync(() =>
+                op.CoordinatorForTests.HasPrimaryStagedOrBufferedDataForTests(1) &&
+                op.CoordinatorForTests.HasPrimaryStagedOrBufferedDataForTests(2) &&
+                op.IdleNotifierForTests!.NextDueTimestampForTests.HasValue);
+
+            // At 499 ms, nothing may fire or expire yet.
+            clock.Advance(TimeSpan.FromMilliseconds(499));
+            Assert.False(op.IdleNotifierForTests!.HasOutstandingNotificationForTests);
+            Assert.True(op.HasDeferredRows);
+
+            // At 500 ms with complete silence (zero further arrivals), the autonomous notifier drains both right inputs.
+            clock.Advance(TimeSpan.FromMilliseconds(1));
+            await WaitUntilAsync(() => !op.HasDeferredRows);
+
+            // Preserved left rows arrive afterward and match cleanly with zero NULL retractions.
+            var aRows = Enumerable.Range(0, rowCount).Select(i => (new object?[] { (long)i, $"a{i}" }, 1)).ToList();
+            await op.Targets[0].SendAsync(CreateMessage(aRows, 2));
+            var cp = new Checkpoint(0, 1, 1);
+            for (int i = 0; i < op.Targets.Length; i++)
+            {
+                await op.Targets[i].SendAsync(cp);
+            }
+
+            var actual = new Dictionary<string, long>();
+            long negativeWeights = 0;
+            while (true)
+            {
+                var ev = await ReceiveOrFail(op);
+                if (ev is StreamMessage<StreamEventBatch> msg)
+                {
+                    for (int r = 0; r < msg.Data.Data.Count; r++)
+                    {
+                        if (msg.Data.Data.Weights[r] < 0) negativeWeights++;
+                    }
+                    Accumulate(msg.Data, actual);
+                    msg.Data.Return();
+                }
+                else if (ev is Checkpoint)
+                {
+                    break;
+                }
+                else
+                {
+                    Assert.Fail($"Unexpected control event before checkpoint: {ev.GetType().Name}");
+                }
+            }
+
+            Assert.Equal(0L, negativeWeights);
+            Assert.Equal(rowCount, actual.Count);
+            for (int i = 0; i < rowCount; i++)
+            {
+                string expectedKey = $"{i}|a{i}|{i}|{i}|b{i}|{i}|c{i}";
+                Assert.True(actual.TryGetValue(expectedKey, out long w) && w == 1,
+                    $"Missing expected matched row after complete-silence drain: {expectedKey}");
+            }
+        }
+
+        [Fact]
+        public async Task OuterMultiJoin_NonExpiredRoundPreservesPrimaryCoalescingAndAppliesSecondaryOnlyBarrier()
+        {
+            using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 64 * 1024, drainPages: 2);
+            var clock = new ManualTimeProvider(initialTicks: 0);
+            var op = await Start(Chain(JoinType.Left, JoinType.Left), scheduler: null, timeProvider: clock);
+            op.CoordinatorForTests.NullableIdleFlushMsOverride = 500;
+
+            // Part A: Non-expired round retains primary Tier-3 staging even if fake time advances past 500 ms during an earlier participant,
+            // and RearmIdleNotifier in finally rearms from the original arrival timestamp so the expired nullable input drains asynchronously afterward.
+            var aStage = CreateMessage(new[] { (new object?[] { 1L, "a1" }, 1) }, 2);
+            var bStage = CreateMessage(new[] { (new object?[] { 1L, 10L, "b1" }, 1) }, 3);
+            bool bStagedDuringParticipant0 = false;
+            op.OuterParticipantProcessedHookForTests = id =>
+            {
+                if (id == 1)
+                {
+                    clock.Advance(TimeSpan.FromMilliseconds(600));
+                }
+                else if (id == 0)
+                {
+                    bStagedDuringParticipant0 = op.CoordinatorForTests.HasPrimaryStagedOrBufferedDataForTests(1);
+                }
+            };
+            try
+            {
+                var round = new List<RoundMessage<StreamEventBatch>>
+                {
+                    new RoundMessage<StreamEventBatch>(0, aStage.Data),
+                    new RoundMessage<StreamEventBatch>(1, bStage.Data)
+                };
+                await foreach (var part in op.OnRecieveRound(round, 1))
+                {
+                    part.Rent(1);
+                    part.Return();
+                }
+            }
+            finally
+            {
+                op.OuterParticipantProcessedHookForTests = null;
+                aStage.Data.Data.Return();
+                bStage.Data.Data.Return();
+            }
+
+            // Advancing clock during participant 1 must NOT expire participant 1 while participant 0 runs in the same round.
+            Assert.True(bStagedDuringParticipant0, "Expected participant 1 to remain staged throughout participant 0 in the same round.");
+            // Once OnRecieveRound exits finally, RearmIdleNotifier rearms from original timestamp 0 (<= 600 ms) and drains input 1 while input 0 remains staged.
+            await WaitUntilAsync(() => !op.CoordinatorForTests.HasPrimaryStagedOrBufferedDataForTests(1));
+            Assert.True(op.CoordinatorForTests.HasPrimaryStagedOrBufferedDataForTests(0));
+            await DrainUntilCheckpoint(op, new Dictionary<string, long>(), 1);
+            Assert.False(op.HasDeferredRows);
+
+            // Part B: Direct-applied nullable participant with forced secondary staging completes its secondary-only barrier
+            // before the dependent peer probes it, while a non-expired staged primary peer (input 2) remains coalesced.
+            clock.Advance(TimeSpan.FromMilliseconds(10));
+            await StageDirect(op, 2, new[] { (new object?[] { 99L, "c99" }, 1) }, 2);
+            Assert.True(op.CoordinatorForTests.HasPrimaryStagedOrBufferedDataForTests(2));
+
+            MultiJoinOperator.StageEveryBatch = false;
+            var bSecStage = op.GetSecondaryStageForTests(1, 0);
+            bSecStage.ForceEscalatedForTests();
+            bSecStage.RootFlushBytesOverrideForTests = 64 * 1024;
+            bool bSecondaryWasStagedBeforeBarrier = false;
+            bool bSecondaryWasClearBeforeCProbed = false;
+            var bDirect = CreateMessage(new[] { (new object?[] { 2L, 20L, "b2" }, 1) }, 3);
+            var aDirect = CreateMessage(new[] { (new object?[] { 2L, "a2" }, 1) }, 2);
+            var outerOp = Assert.IsType<OuterMultiJoinOperator>(op);
+            outerOp.BeforeSecondaryBarrierHookForTests = id =>
+            {
+                if (id == 1)
+                {
+                    bSecondaryWasStagedBeforeBarrier = bSecStage.HasStagedData;
+                }
+            };
+            op.OuterParticipantProcessedHookForTests = id =>
+            {
+                if (id == 1)
+                {
+                    bSecondaryWasClearBeforeCProbed = !bSecStage.HasStagedData;
+                }
+            };
+            var actual = new Dictionary<string, long>();
+            try
+            {
+                var round = new List<RoundMessage<StreamEventBatch>>
+                {
+                    new RoundMessage<StreamEventBatch>(0, aDirect.Data),
+                    new RoundMessage<StreamEventBatch>(1, bDirect.Data)
+                };
+                await foreach (var part in op.OnRecieveRound(round, 2))
+                {
+                    part.Rent(1);
+                    try
+                    {
+                        Accumulate(part, actual);
+                    }
+                    finally
+                    {
+                        part.Return();
+                    }
+                }
+            }
+            finally
+            {
+                outerOp.BeforeSecondaryBarrierHookForTests = null;
+                op.OuterParticipantProcessedHookForTests = null;
+                bDirect.Data.Data.Return();
+                aDirect.Data.Data.Return();
+            }
+
+            Assert.True(bSecondaryWasStagedBeforeBarrier, "Expected participant 1 secondary stage to hold staged rows BEFORE secondary-only barrier ran.");
+            Assert.True(bSecondaryWasClearBeforeCProbed, "Expected applied participant 1 secondary stage to flush before dependent participant 0.");
+            Assert.False(bSecStage.HasStagedData);
+            Assert.True(op.CoordinatorForTests.HasPrimaryStagedOrBufferedDataForTests(2), "Expected non-expired primary staging on input 2 to remain intact.");
+            Assert.Single(actual);
+            Assert.Equal(1L, actual["2|a2|2|20|b2|null|null"]);
+
+            // Part C: Buffered-flush (Tier-2 flush inside round) and non-zero-iteration receipt also flush participant 1's secondary stage before dependent probes.
+            clock.Advance(TimeSpan.FromMilliseconds(10));
+            op.CoordinatorForTests.DeferEveryBatchOverride = true;
+            await StageDirect(op, 1, new[] { (new object?[] { 3L, 30L, "b3" }, 1) }, 3);
+            Assert.True(op.CoordinatorForTests.GetDefer(1).HasPending);
+            op.CoordinatorForTests.DeferEveryBatchOverride = false;
+
+            bool bufferedFlushSawSecondaryStaged = false;
+            outerOp.BeforeSecondaryBarrierHookForTests = id =>
+            {
+                if (id == 1)
+                {
+                    bufferedFlushSawSecondaryStaged = bSecStage.HasStagedData;
+                }
+            };
+            var bFlush = CreateMessage(new[] { (new object?[] { 4L, 40L, "b4" }, 1) }, 3);
+            var aFlush = CreateMessage(new[] { (new object?[] { 3L, "a3" }, 1), (new object?[] { 4L, "a4" }, 1) }, 2);
+            var actualBuffered = new Dictionary<string, long>();
+            try
+            {
+                var round = new List<RoundMessage<StreamEventBatch>>
+                {
+                    new RoundMessage<StreamEventBatch>(0, aFlush.Data),
+                    new RoundMessage<StreamEventBatch>(1, bFlush.Data)
+                };
+                await foreach (var part in op.OnRecieveRound(round, 3))
+                {
+                    part.Rent(1);
+                    try
+                    {
+                        Accumulate(part, actualBuffered);
+                    }
+                    finally
+                    {
+                        part.Return();
+                    }
+                }
+            }
+            finally
+            {
+                outerOp.BeforeSecondaryBarrierHookForTests = null;
+                bFlush.Data.Data.Return();
+                aFlush.Data.Data.Return();
+            }
+            Assert.True(bufferedFlushSawSecondaryStaged, "Expected Tier-2 buffered-flush round receipt to stage into secondary before secondary-only barrier.");
+            Assert.False(bSecStage.HasStagedData);
+            Assert.Equal(1L, actualBuffered["3|a3|3|30|b3|null|null"]);
+            Assert.Equal(1L, actualBuffered["4|a4|4|40|b4|null|null"]);
+
+            // Part D: Zero-output insertion, non-zero-iteration, and old-iteration Tier-2 flush all trigger participant 1's secondary-only barrier.
+            // D1. Zero-output insertion (unmatched b row yields 0 outputs yet still triggers secondary-only barrier before participant 0 probes).
+            clock.Advance(TimeSpan.FromMilliseconds(10));
+            bool zeroOutputSawSecondaryStaged = false;
+            bool zeroOutputClearedBeforeNext = false;
+            bool bProducedZeroOutputsBeforeBarrier = false;
+            var zeroOutActual = new Dictionary<string, long>();
+            outerOp.BeforeSecondaryBarrierHookForTests = id =>
+            {
+                if (id == 1)
+                {
+                    zeroOutputSawSecondaryStaged = bSecStage.HasStagedData;
+                    bProducedZeroOutputsBeforeBarrier = zeroOutActual.Count == 0;
+                }
+            };
+            op.OuterParticipantProcessedHookForTests = id =>
+            {
+                if (id == 1) zeroOutputClearedBeforeNext = !bSecStage.HasStagedData;
+            };
+            var bZeroOut = CreateMessage(new[] { (new object?[] { 50L, 500L, "b50" }, 1) }, 3);
+            var aUnmatched = CreateMessage(new[] { (new object?[] { 51L, "a51" }, 1) }, 2);
+            try
+            {
+                var round = new List<RoundMessage<StreamEventBatch>>
+                {
+                    new RoundMessage<StreamEventBatch>(0, aUnmatched.Data),
+                    new RoundMessage<StreamEventBatch>(1, bZeroOut.Data)
+                };
+                await foreach (var part in op.OnRecieveRound(round, 4))
+                {
+                    part.Rent(1);
+                    try { Accumulate(part, zeroOutActual); } finally { part.Return(); }
+                }
+            }
+            finally
+            {
+                outerOp.BeforeSecondaryBarrierHookForTests = null;
+                op.OuterParticipantProcessedHookForTests = null;
+                bZeroOut.Data.Data.Return();
+                aUnmatched.Data.Data.Return();
+            }
+            Assert.True(bProducedZeroOutputsBeforeBarrier, "Expected unmatched b insertion to yield 0 outputs before secondary-only barrier.");
+            Assert.True(zeroOutputSawSecondaryStaged, "Expected zero-output b insertion to stage into secondary before secondary-only barrier.");
+            Assert.True(zeroOutputClearedBeforeNext, "Expected zero-output b insertion to flush secondary before participant 0.");
+            Assert.False(bSecStage.HasStagedData);
+            Assert.Equal(1L, zeroOutActual["51|a51|null|null|null|null|null"]);
+
+            // D2. Non-zero-iteration direct receipt (with no pending primary staging) still triggers participant 1's secondary-only barrier before participant 0 probes.
+            await DrainUntilCheckpoint(op, new Dictionary<string, long>(), 2);
+            bSecStage.ForceEscalatedForTests();
+            bSecStage.RootFlushBytesOverrideForTests = 64 * 1024;
+            clock.Advance(TimeSpan.FromMilliseconds(10));
+            bool iterSawSecondaryStaged = false;
+            bool iterClearedBeforeNext = false;
+            outerOp.BeforeSecondaryBarrierHookForTests = id =>
+            {
+                if (id == 1) iterSawSecondaryStaged = bSecStage.HasStagedData;
+            };
+            op.OuterParticipantProcessedHookForTests = id =>
+            {
+                if (id == 1) iterClearedBeforeNext = !bSecStage.HasStagedData;
+            };
+            var bIter = CreateMessage(new[] { (new object?[] { 6L, 60L, "b6" }, 1) }, 3, iteration: 1);
+            var aIter = CreateMessage(new[] { (new object?[] { 6L, "a6" }, 1) }, 2, iteration: 1);
+            var iterActual = new Dictionary<string, long>();
+            try
+            {
+                var round = new List<RoundMessage<StreamEventBatch>>
+                {
+                    new RoundMessage<StreamEventBatch>(0, aIter.Data),
+                    new RoundMessage<StreamEventBatch>(1, bIter.Data)
+                };
+                await foreach (var part in op.OnRecieveRound(round, 5))
+                {
+                    part.Rent(1);
+                    try { Accumulate(part, iterActual); } finally { part.Return(); }
+                }
+            }
+            finally
+            {
+                outerOp.BeforeSecondaryBarrierHookForTests = null;
+                op.OuterParticipantProcessedHookForTests = null;
+                bIter.Data.Data.Return();
+                aIter.Data.Data.Return();
+            }
+            Assert.True(iterSawSecondaryStaged, "Expected non-zero-iteration participant 1 receipt to stage into secondary before secondary-only barrier.");
+            Assert.True(iterClearedBeforeNext, "Expected non-zero-iteration participant 1 receipt to flush secondary before participant 0 probes.");
+            Assert.False(bSecStage.HasStagedData);
+            Assert.Equal(1L, iterActual["6|a6|6|60|b6|null|null"]);
+
+            // D3. L1-wrapped processing (ProcessWithL1Lock while sibling input 0 is actively draining) still sets applied receipt and flushes participant 1's secondary stage before participant 0 probes.
+            // Use input 0 (a) as the draining sibling because a probes b's primary index (never b's secondary index), so a's drainer cannot flush bSecStage before BeforeSecondaryBarrierHookForTests.
+            await DrainUntilCheckpoint(op, new Dictionary<string, long>(), 3);
+            op.CoordinatorForTests.StagedTreeDrainPagesOverride = 1;
+            op.CoordinatorForTests.StageEveryBatchOverride = true;
+            var chunk0Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var l1ContendedDuringParticipant1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var releaseChunk0 = new ManualResetEventSlim(false);
+            int chunk0Count = 0;
+            int inParticipant1 = 1;
+            op.CoordinatorForTests.StagedDrainChunkHookForTests = id =>
+            {
+                if (id == 0 && Interlocked.Increment(ref chunk0Count) == 1)
+                {
+                    chunk0Entered.TrySetResult();
+                    releaseChunk0.Wait(TimeSpan.FromSeconds(10));
+                }
+            };
+            op.CoordinatorForTests.L1LockContendedHookForTests = () =>
+            {
+                if (Volatile.Read(ref inParticipant1) == 1)
+                {
+                    l1ContendedDuringParticipant1.TrySetResult();
+                }
+                releaseChunk0.Set();
+            };
+
+            bool l1SawSecondaryStaged = false;
+            bool l1ClearedBeforeNext = false;
+            var aPad = new string('z', 320);
+            var aDrainRows = Enumerable.Range(100, 260).Select(i => (new object?[] { (long)i, $"a{i}_{aPad}" }, 1)).ToList();
+            var bL1 = CreateMessage(new[] { (new object?[] { 7L, 70L, "b7_l1" }, 1) }, 3);
+            var aL1 = CreateMessage(new[] { (new object?[] { 7L, "a7" }, 1) }, 2);
+            var l1Actual = new Dictionary<string, long>();
+            try
+            {
+                await StageDirect(op, 0, aDrainRows, 2);
+                await chunk0Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.True(op.CoordinatorForTests.IsStagedDraining(0));
+
+                op.CoordinatorForTests.StageEveryBatchOverride = false;
+                bSecStage.ForceEscalatedForTests();
+                bSecStage.RootFlushBytesOverrideForTests = 64 * 1024;
+                outerOp.BeforeSecondaryBarrierHookForTests = id =>
+                {
+                    if (id == 1)
+                    {
+                        Volatile.Write(ref inParticipant1, 0);
+                        l1SawSecondaryStaged = bSecStage.HasStagedData;
+                    }
+                };
+                op.OuterParticipantProcessedHookForTests = id =>
+                {
+                    if (id == 1) l1ClearedBeforeNext = !bSecStage.HasStagedData;
+                };
+
+                var round = new List<RoundMessage<StreamEventBatch>>
+                {
+                    new RoundMessage<StreamEventBatch>(0, aL1.Data),
+                    new RoundMessage<StreamEventBatch>(1, bL1.Data)
+                };
+                await foreach (var part in op.OnRecieveRound(round, 6))
+                {
+                    part.Rent(1);
+                    try { Accumulate(part, l1Actual); } finally { part.Return(); }
+                }
+            }
+            finally
+            {
+                releaseChunk0.Set();
+                op.CoordinatorForTests.StagedDrainChunkHookForTests = null;
+                op.CoordinatorForTests.L1LockContendedHookForTests = null;
+                op.CoordinatorForTests.StageEveryBatchOverride = false;
+                outerOp.BeforeSecondaryBarrierHookForTests = null;
+                op.OuterParticipantProcessedHookForTests = null;
+                bL1.Data.Data.Return();
+                aL1.Data.Data.Return();
+            }
+            Assert.True(l1ContendedDuringParticipant1.Task.IsCompletedSuccessfully, "Expected participant 1 round receipt itself to route through L1-wrapped ProcessWithL1Lock while sibling 0 drained.");
+            Assert.True(l1SawSecondaryStaged, "Expected L1-wrapped participant 1 receipt to stage into secondary before secondary-only barrier.");
+            Assert.True(l1ClearedBeforeNext, "Expected L1-wrapped secondary rows to flush before participant 0 probed.");
+            Assert.False(bSecStage.HasStagedData);
+            Assert.Equal(1L, l1Actual["7|a7|7|70|b7_l1|null|null"]);
+        }
+
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        [InlineData(DataflowBlockOptions.Unbounded)]
+        public async Task OuterMultiJoin_ConfiguredMultiDopSerializesForegroundExecution(int configuredDop)
+        {
+            using var _ = WithStagedSettings(stageEveryBatch: false);
+            var clock = new ManualTimeProvider(initialTicks: 0);
+            var plan = MultiJoinPlanBuilder.Discover(Chain(JoinType.Left, JoinType.Left), 9)!;
+            var callerOptions = new ExecutionDataflowBlockOptions
+            {
+                BoundedCapacity = 100,
+                MaxDegreeOfParallelism = configuredDop
+            };
+            var op = MultiJoinOperator.Create(plan, FunctionsRegister, callerOptions, clock);
+            Assert.Equal(configuredDop, callerOptions.MaxDegreeOfParallelism);
+            var outerOp = Assert.IsType<OuterMultiJoinOperator>(op);
+            _operators.Add(op);
+            op.LinkTo(_outputBlock, new DataflowLinkOptions());
+            await InitializeOperator(op);
+
+            // Serial ActionBlock mode must be active regardless of caller DOP
+            var parallelField = typeof(FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex<StreamEventBatch>)
+                .GetField("_parallelTransformBlock", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            Assert.Null(parallelField.GetValue(op));
+
+            await op.Targets[0].SendAsync(new InitWatermarksEvent(new HashSet<string> { "sa" }));
+            await op.Targets[1].SendAsync(new InitWatermarksEvent(new HashSet<string> { "sb" }));
+            await op.Targets[2].SendAsync(new InitWatermarksEvent(new HashSet<string> { "sc" }));
+            Assert.IsType<InitWatermarksEvent>(await ReceiveOrFail(op));
+
+            int inFlight = 0;
+            int maxObservedInFlight = 0;
+            int gatedFirst = 0;
+            int sawYield = 0;
+            int sawDispose = 0;
+            int sawInputWm = 0;
+            int sawTrigger = 0;
+            int sawPrepare = 0;
+            int sawCheckpoint = 0;
+
+            var enteredAwait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseAwait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var enteredYield = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseYield = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var enteredDispose = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseDispose = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            static void RecordMax(ref int maxField, int val)
+            {
+                int prev;
+                do
+                {
+                    prev = Volatile.Read(ref maxField);
+                }
+                while (val > prev && Interlocked.CompareExchange(ref maxField, val, prev) != prev);
+            }
+
+            outerOp.LifecycleForTests.ForegroundBoundaryHookForTests = async phase =>
+            {
+                if (phase.EndsWith(":enter", StringComparison.Ordinal))
+                {
+                    int cur = Interlocked.Increment(ref inFlight);
+                    RecordMax(ref maxObservedInFlight, cur);
+                    if (phase.StartsWith("input_wm", StringComparison.Ordinal)) Interlocked.Increment(ref sawInputWm);
+                    else if (phase.StartsWith("trigger", StringComparison.Ordinal)) Interlocked.Increment(ref sawTrigger);
+                    else if (phase.StartsWith("prepare", StringComparison.Ordinal)) Interlocked.Increment(ref sawPrepare);
+                    else if (phase.StartsWith("cp:", StringComparison.Ordinal)) Interlocked.Increment(ref sawCheckpoint);
+
+                    if ((phase == "recv:enter" || phase == "round:enter") && Interlocked.CompareExchange(ref gatedFirst, 1, 0) == 0)
+                    {
+                        enteredAwait.TrySetResult();
+                        await releaseAwait.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    }
+                }
+                else if (phase == "recv:yield" || phase == "round:yield")
+                {
+                    RecordMax(ref maxObservedInFlight, Volatile.Read(ref inFlight));
+                    if (Interlocked.CompareExchange(ref sawYield, 1, 0) == 0)
+                    {
+                        enteredYield.TrySetResult();
+                        await releaseYield.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    }
+                }
+                else if (phase.EndsWith(":dispose", StringComparison.Ordinal))
+                {
+                    RecordMax(ref maxObservedInFlight, Volatile.Read(ref inFlight));
+                    if ((phase == "recv:dispose" || phase == "round:dispose") && Interlocked.CompareExchange(ref sawDispose, 1, 0) == 0)
+                    {
+                        enteredDispose.TrySetResult();
+                        await releaseDispose.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    }
+                    Interlocked.Decrement(ref inFlight);
+                }
+            };
+
+            try
+            {
+                // First receive on preserved input 0 produces a NULL-padded output batch so enter, yield, and dispose gates all fire
+                await op.Targets[0].SendAsync(CreateMessage(new[] { (new object?[] { 0L, "a0" }, 1) }, 2));
+                await enteredAwait.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+                // While callback 1 is suspended at await, enqueue competing receives, watermark (on target 0 ahead of prepare so FIFO holds), idle trigger, prepare, and checkpoint
+                await op.Targets[1].SendAsync(CreateMessage(new[] { (new object?[] { 0L, 0L, "b0" }, 1) }, 3));
+                await op.Targets[2].SendAsync(CreateMessage(new[] { (new object?[] { 0L, "c0" }, 1) }, 2));
+                await op.Targets[0].SendAsync(new Watermark("sa", LongWatermarkValue.Create(1)));
+                await op.Targets[0].SendAsync(new TriggerEvent(OuterIdleNotifier.IdleTriggerName, null));
+                var cp = new Checkpoint(0, 1, 1);
+                await op.Targets[0].SendAsync(new LockingEventPrepare(cp, isInitEvent: true));
+                await op.Targets[0].SendAsync(cp);
+                await op.Targets[1].SendAsync(cp);
+                await op.Targets[2].SendAsync(cp);
+
+                Assert.Equal(1, Volatile.Read(ref maxObservedInFlight));
+                releaseAwait.TrySetResult();
+
+                // Hold at first yielded output boundary while peer receives and controls remain queued
+                await enteredYield.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal(1, Volatile.Read(ref maxObservedInFlight));
+                releaseYield.TrySetResult();
+
+                // Hold inside async iterator DisposeAsync boundary while peer receives and controls remain queued
+                await enteredDispose.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal(1, Volatile.Read(ref maxObservedInFlight));
+                releaseDispose.TrySetResult();
+
+                var actual = new Dictionary<string, long>();
+                while (true)
+                {
+                    var ev = await ReceiveOrFail(op);
+                    if (ev is StreamMessage<StreamEventBatch> msg)
+                    {
+                        Accumulate(msg.Data, actual);
+                        msg.Data.Return();
+                    }
+                    else if (ev is Checkpoint)
+                    {
+                        break;
+                    }
+                }
+
+                Assert.Equal(1, Volatile.Read(ref maxObservedInFlight));
+                Assert.Equal(1, Volatile.Read(ref sawYield));
+                Assert.Equal(1, Volatile.Read(ref sawDispose));
+                Assert.True(Volatile.Read(ref sawInputWm) >= 1);
+                Assert.True(Volatile.Read(ref sawTrigger) >= 1);
+                Assert.True(Volatile.Read(ref sawPrepare) >= 1);
+                Assert.True(Volatile.Read(ref sawCheckpoint) >= 1);
+                Assert.Single(actual);
+                Assert.Equal(1L, actual["0|a0|0|0|b0|0|c0"]);
+            }
+            finally
+            {
+                releaseAwait.TrySetResult();
+                releaseYield.TrySetResult();
+                releaseDispose.TrySetResult();
+                outerOp.LifecycleForTests.ForegroundBoundaryHookForTests = null;
+            }
+        }
+
+        [Fact]
+        public async Task OuterMultiJoin_DisposeAfterBlockReplacement_JoinsPredecessorCleanup()
+        {
+            using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 64 * 1024, drainPages: 2);
+            var clock = new ManualTimeProvider(initialTicks: 0);
+            var plan = MultiJoinPlanBuilder.Discover(Chain(JoinType.Left, JoinType.Left), 9)!;
+            var op = MultiJoinOperator.Create(plan, FunctionsRegister, new ExecutionDataflowBlockOptions { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 }, clock);
+            var predecessorGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            op.WrapFunnelCleanupForTests = async inner =>
+            {
+                await inner;
+                await predecessorGate.Task;
+            };
+            op.LinkTo(_outputBlock, new DataflowLinkOptions());
+            await InitializeOperator(op);
+            foreach (var target in op.Targets)
+            {
+                target.Complete();
+            }
+            await op.CurrentForegroundLifetimeForTests.ActorCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+            var predecessorCleanup = op.CurrentForegroundLifetimeForTests.CleanupCompletion;
+            Assert.False(predecessorCleanup.IsCompleted);
+
+            op.WrapFunnelCleanupForTests = null;
+            op.CreateBlock();
+            var disposeEnteredWait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var outerOp = Assert.IsType<OuterMultiJoinOperator>(op);
+            outerOp.LifecycleForTests.OnDisposeWaitingPredecessorForTests = () => disposeEnteredWait.TrySetResult();
+            Task? disposal = null;
+            try
+            {
+                disposal = op.DisposeAsync().AsTask();
+                await disposeEnteredWait.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.False(disposal.IsCompleted, "DisposeAsync must await the captured predecessor funnel cleanup before returning.");
+                Assert.False(predecessorCleanup.IsCompleted);
+            }
+            finally
+            {
+                outerOp.LifecycleForTests.OnDisposeWaitingPredecessorForTests = null;
+                predecessorGate.TrySetResult();
+                await predecessorCleanup.WaitAsync(TimeSpan.FromSeconds(10));
+                if (disposal != null)
+                {
+                    await disposal.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+            }
+        }
+
+        [Fact]
+        public async Task OuterMultiJoin_Lifecycle_PendingFunnelCleanupRejectionOfLiveActorAndPartialInitFailure()
+        {
+            using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 64 * 1024, drainPages: 2);
+            var clock = new ManualTimeProvider(initialTicks: 0);
+            var plan = MultiJoinPlanBuilder.Discover(Chain(JoinType.Left, JoinType.Left), 9)!;
+            var funnelGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var op = MultiJoinOperator.Create(plan, FunctionsRegister, new ExecutionDataflowBlockOptions { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 }, clock);
+            try
+            {
+                op.WrapFunnelCleanupForTests = async inner =>
+                {
+                    await inner;
+                    await funnelGate.Task;
+                };
+                op.LinkTo(_outputBlock, new DataflowLinkOptions());
+                await InitializeOperator(op);
+
+                // 1. Live actor must reject synchronous CreateBlock replacement.
+                Assert.Throws<InvalidOperationException>(() => op.CreateBlock());
+
+                // 2. Complete all inputs so actor finishes while _funnelEnded stays gated pending -> CreateBlock MUST succeed
+                // and DisposeAsync MUST await the pending funnel cleanup before returning.
+                for (int i = 0; i < op.Targets.Length; i++)
+                {
+                    op.Targets[i].Complete();
+                }
+                await op.CurrentForegroundLifetimeForTests.ActorCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.False(op.CurrentForegroundLifetimeForTests.CleanupCompletion.IsCompleted);
+
+                op.CreateBlock();
+                var disposeWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var afterJoin = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                bool afterJoinBeforeGateReleased = false;
+                var outerLifecycle = Assert.IsType<OuterMultiJoinOperator>(op).LifecycleForTests;
+                outerLifecycle.OnDisposeWaitingPredecessorForTests = () => disposeWaiting.TrySetResult();
+                outerLifecycle.OnDisposeAfterPredecessorJoinForTests = () =>
+                {
+                    if (!funnelGate.Task.IsCompleted)
+                    {
+                        afterJoinBeforeGateReleased = true;
+                    }
+                    afterJoin.TrySetResult();
+                };
+                var disposeTask = op.DisposeAsync().AsTask();
+                await disposeWaiting.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.False(afterJoin.Task.IsCompleted, "DisposeAsync must block on predecessor funnel cleanup before advancing.");
+                Assert.False(disposeTask.IsCompleted, "DisposeAsync must await pending predecessor funnel cleanup before completing.");
+
+                funnelGate.TrySetResult();
+                await disposeTask.WaitAsync(TimeSpan.FromSeconds(10));
+                await afterJoin.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.False(afterJoinBeforeGateReleased, "DisposeAsync proceeded past predecessor cleanup before funnelGate completed.");
+            }
+            finally
+            {
+                funnelGate.TrySetResult();
+            }
+
+            // 3a. Failed restore with staged native memory (before base.InitializeOrRestore runs) returns streamMem to 0 BEFORE DisposeAsync.
+            var metrics = new FlowtideDotNet.Base.Metrics.StreamMetrics("test");
+            using var stagedMem = new StreamMemoryManager("test-staged-fail");
+            using var stagedMeter = new System.Diagnostics.Metrics.Meter("test");
+            var stagedOpMem = new OperatorMemoryManager("test", "fail-staged", stagedMeter, stagedMem);
+            var stagedClient = GetStateClient($"fail_staged_{Guid.NewGuid():N}");
+            var stagedCleanupGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var stagedFailOp = MultiJoinOperator.Create(plan, FunctionsRegister, new ExecutionDataflowBlockOptions { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 }, clock);
+            try
+            {
+                var stagedOut = new BufferBlock<IStreamEvent>();
+                stagedFailOp.Setup("test", "fail-staged");
+                stagedFailOp.LinkTo(stagedOut, new DataflowLinkOptions());
+                stagedFailOp.WrapFunnelCleanupForTests = async inner =>
+                {
+                    await inner;
+                    await stagedCleanupGate.Task;
+                };
+                stagedFailOp.CreateBlock();
+                stagedFailOp.Link();
+                var stagedHandler = new FlowtideDotNet.Base.Engine.Internal.VertexHandler(
+                    "test",
+                    "fail-staged",
+                    (_, _) => { },
+                    (_, _, _) => Task.CompletedTask,
+                    metrics.GetOrCreateVertexMeter("fail-staged", () => ""),
+                    stagedClient,
+                    Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+                    stagedOpMem,
+                    (_, _) => Task.CompletedTask);
+                await stagedFailOp.Initialize("fail-staged", 0, 0, stagedHandler, null);
+                stagedFailOp.CoordinatorForTests.StagedTreeBufferingOverride = true;
+                stagedFailOp.CoordinatorForTests.StageEveryBatchOverride = true;
+                stagedFailOp.CoordinatorForTests.StagedTreeMinSwapBytesOverride = 64 * 1024;
+                stagedFailOp.CoordinatorForTests.NullableIdleFlushMsOverride = 600_000;
+                await stagedFailOp.Targets[1].SendAsync(CreateMessage(new[] { (new object?[] { 1L, 10L, "b1" }, 1) }, 3));
+                await WaitUntilAsync(() => stagedFailOp.HasDeferredRows && stagedMem.GetAllocatedMemory() > 0,
+                    "Expected staged MultiJoin rows to allocate native memory before failed restore.");
+                for (int i = 0; i < stagedFailOp.Targets.Length; i++) stagedFailOp.Targets[i].Complete();
+                await stagedFailOp.CurrentForegroundLifetimeForTests.ActorCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+                stagedFailOp.WrapFunnelCleanupForTests = null;
+                stagedFailOp.CreateBlock();
+                stagedFailOp.Link();
+                stagedCleanupGate.TrySetException(new InvalidOperationException("Simulated staged predecessor failure"));
+                Assert.True(stagedMem.GetAllocatedMemory() > 0,
+                    "Expected staged native memory to remain allocated immediately before failing restore.");
+                var stagedPredEx = await Assert.ThrowsAsync<InvalidOperationException>(() => stagedFailOp.Initialize("fail-staged", 0, 0, stagedHandler, null));
+                Assert.Contains("Simulated staged predecessor failure", stagedPredEx.Message);
+                Assert.True(stagedFailOp.CurrentForegroundLifetimeForTests.ActorCompletion.IsCompleted);
+                await Task.WhenAny(stagedFailOp.Completion, Task.Delay(TimeSpan.FromSeconds(10)));
+                Assert.True(stagedFailOp.Completion.IsCompleted);
+                Assert.Equal(0L, stagedMem.GetAllocatedMemory());
+                await stagedFailOp.DisposeAsync();
+                Assert.Equal(0L, stagedMem.GetAllocatedMemory());
+            }
+            finally
+            {
+                stagedCleanupGate.TrySetException(new InvalidOperationException("Simulated staged predecessor failure"));
+            }
+
+            // 3b. Mid-tree partial initialization failure actively frees operator-owned cursor/scratch memory BEFORE DisposeAsync.
+            using var streamMem = new StreamMemoryManager("test");
+            using var opMeter = new System.Diagnostics.Metrics.Meter("test");
+            await using var failOp = MultiJoinOperator.Create(plan, FunctionsRegister, new ExecutionDataflowBlockOptions { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 }, clock);
+            var failOut = new BufferBlock<IStreamEvent>();
+            failOp.Setup("test", "fail-init");
+            failOp.LinkTo(failOut, new DataflowLinkOptions());
+            failOp.CreateBlock();
+            failOp.Link();
+            var realClient = GetStateClient($"fail_partial_{Guid.NewGuid():N}");
+            var opMem = new OperatorMemoryManager("test", "fail-init", opMeter, streamMem);
+            var warmHandler = new FlowtideDotNet.Base.Engine.Internal.VertexHandler(
+                "test",
+                "fail-init",
+                (_, _) => { },
+                (_, _, _) => Task.CompletedTask,
+                metrics.GetOrCreateVertexMeter("fail-init", () => ""),
+                realClient,
+                Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+                opMem,
+                (_, _) => Task.CompletedTask);
+            await failOp.Initialize("fail-init", 0, 0, warmHandler, null);
+            // Store a and c first so a subsequent b probes a (level 0) then c from frame 0 (level 1, f=0 != level), allocating cursor _keyOffsets native scratch.
+            await failOp.Targets[0].SendAsync(CreateMessage(new[] { (new object?[] { 1L, "a1" }, 1) }, 2));
+            await failOp.Targets[2].SendAsync(CreateMessage(new[] { (new object?[] { 10L, "c10" }, 1) }, 2));
+            await failOp.Targets[0].SendAsync(new Checkpoint(0, 1, 1));
+            await failOp.Targets[1].SendAsync(new Checkpoint(0, 1, 1));
+            await failOp.Targets[2].SendAsync(new Checkpoint(0, 1, 1));
+            while (true)
+            {
+                var ev = await failOut.ReceiveAsync(TimeSpan.FromSeconds(10));
+                if (ev is StreamMessage<StreamEventBatch> m) m.Data.Return();
+                else if (ev is Checkpoint) break;
+            }
+            await failOp.Targets[1].SendAsync(CreateMessage(new[] { (new object?[] { 1L, 10L, "b1" }, 1) }, 3));
+            await failOp.Targets[0].SendAsync(new Checkpoint(1, 2, 2));
+            await failOp.Targets[1].SendAsync(new Checkpoint(1, 2, 2));
+            await failOp.Targets[2].SendAsync(new Checkpoint(1, 2, 2));
+            while (true)
+            {
+                var ev = await failOut.ReceiveAsync(TimeSpan.FromSeconds(10));
+                if (ev is StreamMessage<StreamEventBatch> m) m.Data.Return();
+                else if (ev is Checkpoint) break;
+            }
+            for (int i = 0; i < failOp.Targets.Length; i++) failOp.Targets[i].Complete();
+            await failOp.CurrentForegroundLifetimeForTests.ActorCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+            failOp.CreateBlock();
+            failOp.Link();
+            Assert.True(streamMem.GetAllocatedMemory() > 0, "Expected MultiJoin cursors/state to remain allocated immediately before failing restore.");
+
+            var nthFailClient = new FailOnNthTreeStateManagerClient(realClient, failOnCall: 2, () => streamMem.GetAllocatedMemory());
+            var handler = new FlowtideDotNet.Base.Engine.Internal.VertexHandler(
+                "test",
+                "fail-init",
+                (_, _) => { },
+                (_, _, _) => Task.CompletedTask,
+                metrics.GetOrCreateVertexMeter("fail-init", () => ""),
+                nthFailClient,
+                Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+                opMem,
+                (_, _) => Task.CompletedTask);
+
+            var initEx = await Assert.ThrowsAsync<InvalidOperationException>(() => failOp.Initialize("fail-init", 0, 0, handler, null));
+            Assert.Contains("Simulated partial state failure", initEx.Message);
+            Assert.True(nthFailClient.TreesCreated >= 1, "Expected at least one state tree to be created before injected failure.");
+            Assert.True(nthFailClient.AllocatedBytesAtFailure > 0, "Expected non-zero native memory to be allocated at the moment of partial init failure.");
+            Assert.True(failOp.CurrentForegroundLifetimeForTests.ActorCompletion.IsCompleted, "Partial initialization failure must terminate/fault the newly created actor.");
+            await Task.WhenAny(failOp.Completion, Task.Delay(TimeSpan.FromSeconds(10)));
+            Assert.True(failOp.Completion.IsCompleted);
+            long allocAfterFailedInit = streamMem.GetAllocatedMemory();
+            Assert.True(allocAfterFailedInit < nthFailClient.AllocatedBytesAtFailure,
+                $"Expected partial-init catch to free operator-owned cursor/scratch memory before DisposeAsync (atFailure={nthFailClient.AllocatedBytesAtFailure}, after={allocAfterFailedInit}).");
+            await failOp.DisposeAsync();
+            Assert.Equal(allocAfterFailedInit, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task InnerMultiJoin_UsesInnerLeafWithZeroOuterMachinery()
+        {
+            var innerOp = await Start(Chain(JoinType.Inner, JoinType.Inner));
+            Assert.Equal("InnerMultiJoinOperator", innerOp.GetType().Name);
+            Assert.Null(innerOp.OuterPlanForTests);
+            Assert.Null(innerOp.IdleNotifierForTests);
+            Assert.False(innerOp.CoordinatorForTests.IsOuterMode);
+
+            var outerOp = await Start(Chain(JoinType.Left, JoinType.Inner));
+            Assert.Equal("OuterMultiJoinOperator", outerOp.GetType().Name);
+            Assert.NotNull(outerOp.OuterPlanForTests);
+            Assert.NotNull(outerOp.IdleNotifierForTests);
+            Assert.True(outerOp.CoordinatorForTests.IsOuterMode);
+        }
+
+        [Fact]
+        public async Task OuterMultiJoin_FaultedCallbackDoesNotRearmIdlePost_AndFaultedPredecessorQuiescesCurrentActor()
+        {
+            using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 64 * 1024, drainPages: 2);
+            var clock = new ManualTimeProvider(initialTicks: 0);
+            int idleSendCalls = 0;
+            var op = await Start(
+                Chain(JoinType.Left, JoinType.Left),
+                scheduler: null,
+                timeProvider: clock,
+                maxDegreeOfParallelism: 1,
+                idleSendFunc: (lease, ev, ct) =>
+                {
+                    Interlocked.Increment(ref idleSendCalls);
+                    return lease.SendAsync(ev, ct);
+                });
+            op.CoordinatorForTests.NullableIdleFlushMsOverride = 500;
+
+            // Arm timer far in the future (10_000 ms) during initial staging so advancing clock to 600 ms does not fire the old timer,
+            // then tighten idle threshold to 500 ms so due (500 ms) <= now (600 ms) when the faulting callback enters finally!
+            op.CoordinatorForTests.NullableIdleFlushMsOverride = 10_000;
+            await StageDirect(op, 1, new[] { (new object?[] { 1L, 1L, "b1" }, 1) }, 3);
+            Assert.True(op.CoordinatorForTests.HasPrimaryStagedOrBufferedDataForTests(1));
+
+            op.CoordinatorForTests.NullableIdleFlushMsOverride = 500;
+            int sendsBeforeFault = Volatile.Read(ref idleSendCalls);
+            op.OuterParticipantProcessedHookForTests = _ =>
+            {
+                clock.Advance(TimeSpan.FromMilliseconds(600));
+                throw new InvalidOperationException("Simulated outer callback failure");
+            };
+            var triggerMsg = CreateMessage(new[] { (new object?[] { 2L, "c2" }, 1) }, 2);
+            try
+            {
+                await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                {
+                    await foreach (var part in op.OnRecieve(2, triggerMsg.Data, 0))
+                    {
+                        part.Rent(1);
+                        part.Return();
+                    }
+                });
+            }
+            finally
+            {
+                op.OuterParticipantProcessedHookForTests = null;
+                triggerMsg.Data.Data.Return();
+            }
+            Assert.Equal(sendsBeforeFault, Volatile.Read(ref idleSendCalls));
+            Assert.False(op.IdleNotifierForTests!.HasOutstandingNotificationForTests);
+
+            // Faulting predecessor cleanup during InitializeOrRestore must quiesce/fault the newly created actor cleanly.
+            var plan = MultiJoinPlanBuilder.Discover(Chain(JoinType.Left, JoinType.Left), 9)!;
+            var failOp = MultiJoinOperator.Create(plan, FunctionsRegister, new ExecutionDataflowBlockOptions { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 }, new ManualTimeProvider(initialTicks: 0));
+            var cleanupGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            failOp.WrapFunnelCleanupForTests = async inner =>
+            {
+                await inner;
+                await cleanupGate.Task;
+            };
+            failOp.LinkTo(_outputBlock, new DataflowLinkOptions());
+            await InitializeOperator(failOp);
+            foreach (var target in failOp.Targets)
+            {
+                target.Complete();
+            }
+            await failOp.CurrentForegroundLifetimeForTests.ActorCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+            failOp.WrapFunnelCleanupForTests = null;
+            failOp.CreateBlock();
+            failOp.Link();
+            cleanupGate.TrySetException(new InvalidOperationException("Predecessor cleanup boom"));
+
+            var metrics = new FlowtideDotNet.Base.Metrics.StreamMetrics("test-pred-fail");
+            using var predFailMem = new StreamMemoryManager("test-pred-fail");
+            using var predFailMeter = new System.Diagnostics.Metrics.Meter("test-pred-fail");
+            var handler = new FlowtideDotNet.Base.Engine.Internal.VertexHandler(
+                "test-pred-fail",
+                "pred-fail",
+                (_, _) => { },
+                (_, _, _) => Task.CompletedTask,
+                metrics.GetOrCreateVertexMeter("pred-fail", () => ""),
+                GetStateClient($"pred_fail_{Guid.NewGuid():N}"),
+                Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
+                new OperatorMemoryManager("test-pred-fail", "pred-fail", predFailMeter, predFailMem),
+                (_, _) => Task.CompletedTask);
+
+            var predEx = await Assert.ThrowsAsync<InvalidOperationException>(() => failOp.Initialize("pred-fail", 0, 0, handler, null));
+            Assert.Contains("Predecessor cleanup boom", predEx.Message);
+            Assert.True(failOp.CurrentForegroundLifetimeForTests.ActorCompletion.IsCompleted);
+            await Task.WhenAny(failOp.Completion, Task.Delay(TimeSpan.FromSeconds(10)));
+            Assert.True(failOp.Completion.IsCompleted, "Faulted predecessor cleanup must quiesce/fault the replacement actor.");
+            await failOp.DisposeAsync();
+        }
+
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        public async Task OuterRound_NonZeroIterationMergedParticipantFlushesPendingPeer(int batches)
+        {
+            using var scope = WithStagedSettings(stageEveryBatch: false, minSwapBytes: 1024 * 1024);
+            var root = Join(JoinType.Left,
+                Join(JoinType.Left, Read("a", 2), Read("b", 2), (0, 2)),
+                Read("c", 2), (0, 4));
+            var op = await Start(root, scheduler: null, timeProvider: new ManualTimeProvider(initialTicks: 0));
+            op.CoordinatorForTests.DeferEveryBatchOverride = true;
+            await StageDirect(op, 0, new[] { (new object?[] { 1L, "a1" }, 1) }, 2);
+            Assert.True(op.CoordinatorForTests.HasPrimaryStagedOrBufferedDataForTests(0));
+            op.CoordinatorForTests.DeferEveryBatchOverride = false;
+
+            var messages = new List<RoundMessage<StreamEventBatch>>();
+            for (int i = 0; i < batches; i++)
+            {
+                messages.Add(new RoundMessage<StreamEventBatch>(1,
+                    CreateMessage(new[] { (new object?[] { 1L, "b" + i }, 1) }, 2, iteration: 5).Data));
+            }
+            try
+            {
+                await foreach (var part in op.OnRecieveRound(messages, 1))
+                {
+                    part.Rent(1);
+                    part.Return();
+                }
+            }
+            finally
+            {
+                foreach (var message in messages)
+                {
+                    message.Message.Data.Return();
+                }
+            }
+
+            Assert.False(op.CoordinatorForTests.HasPrimaryStagedOrBufferedDataForTests(0),
+                "A nonzero-iteration participant must flush the pending iteration-zero peer before it probes, including when its batches merge.");
+        }
+
+        [Fact]
+        public async Task OuterMultiJoin_RoundMergeWithPeerTier2Pending_FlushesBeforeIterationBatch()
+        {
+            using var _ = WithStagedSettings(stageEveryBatch: false);
+            var clock = new ManualTimeProvider(initialTicks: 0);
+            var op = await Start(Chain(JoinType.Left, JoinType.Left), scheduler: null, timeProvider: clock);
+            op.IdleNotifierForTests!.AutonomousTimerEnabled = false;
+
+            // Buffer input 1 (nullable) into Tier-2 only, then turn off DeferEveryBatch so input 0 is not buffering
+            op.CoordinatorForTests.DeferEveryBatchOverride = true;
+            await StageDirect(op, 1, new[] { (new object?[] { 1L, 10L, "b1" }, 1) }, 3);
+            op.CoordinatorForTests.DeferEveryBatchOverride = false;
+            Assert.True(op.CoordinatorForTests.GetDefer(1).HasPending);
+            Assert.False(op.CoordinatorForTests.GetDefer(0).HasPending);
+
+            // Within 500ms (input 1 not quiet-expired), deliver a round with 2 batches for input 0 where one has iteration=1
+            clock.Advance(TimeSpan.FromMilliseconds(10));
+            var a0 = CreateMessage(new[] { (new object?[] { 1L, "a1" }, 1) }, 2, iteration: 1);
+            var a1 = CreateMessage(new[] { (new object?[] { 2L, "a2" }, 1) }, 2, iteration: 0);
+            var actual = new Dictionary<string, long>();
+            try
+            {
+                var round = new List<RoundMessage<StreamEventBatch>>
+                {
+                    new RoundMessage<StreamEventBatch>(0, a0.Data),
+                    new RoundMessage<StreamEventBatch>(0, a1.Data)
+                };
+                await foreach (var part in op.OnRecieveRound(round, 1))
+                {
+                    part.Rent(1);
+                    try
+                    {
+                        Accumulate(part, actual);
+                    }
+                    finally
+                    {
+                        part.Return();
+                    }
+                }
+            }
+            finally
+            {
+                a0.Data.Data.Return();
+                a1.Data.Data.Return();
+            }
+
+            Assert.False(op.CoordinatorForTests.GetDefer(1).HasPending, "Peer Tier-2 pending data must be flushed before non-zero iteration round merge.");
+            Assert.True(actual.ContainsKey("1|a1|1|10|b1|null|null"), "Expected matched row for key 1 rather than NULL-padded row from un-flushed Tier-2 peer.");
+            Assert.False(actual.ContainsKey("1|a1|null|null|null|null|null"), "Must not emit false NULL-padded row when peer had pending Tier-2 match.");
+        }
+
+        [Theory]
+        [InlineData(2)]
+        [InlineData(DataflowBlockOptions.Unbounded)]
+        public async Task OuterMultiJoin_CreateBlockAfterFailedSiblingStart_RestoreAndIdleTriggerDuringCheckpointAlignment(int boundedCapacity)
+        {
+            using var _ = WithStagedSettings(stageEveryBatch: true, minSwapBytes: 64 * 1024, drainPages: 2);
+            var clock = new ManualTimeProvider(initialTicks: 0);
+            var plan = MultiJoinPlanBuilder.Discover(Chain(JoinType.Left, JoinType.Left), 9)!;
+            var op = MultiJoinOperator.Create(
+                plan,
+                FunctionsRegister,
+                new ExecutionDataflowBlockOptions { BoundedCapacity = boundedCapacity, MaxDegreeOfParallelism = 1 },
+                clock);
+            _operators.Add(op);
+            op.LinkTo(_outputBlock, new DataflowLinkOptions());
+
+            // 1. Simulate StartStreamState failure in a sibling CreateBlock BEFORE Initialize runs:
+            // uninitialized live predecessor must NOT wedge a subsequent CreateBlock + Initialize restart.
+            op.Setup("test", "sibling-fail-restart");
+            op.CreateBlock();
+            op.Link();
+            op.CreateBlock();
+            op.Link();
+            await InitializeOperator(op);
+
+            // Once initialized, a genuinely live foreground actor must still reject CreateBlock.
+            Assert.Throws<InvalidOperationException>(() => op.CreateBlock());
+
+            // 2. Idle trigger arriving during checkpoint alignment (after target 0 sent Checkpoint, before targets 1 & 2)
+            op.CoordinatorForTests.NullableIdleFlushMsOverride = 500;
+            await op.Targets[1].SendAsync(CreateMessage(new[] { (new object?[] { 1L, 10L, "b1" }, 1) }, 3));
+            await op.Targets[2].SendAsync(CreateMessage(new[] { (new object?[] { 10L, "c10" }, 1) }, 2));
+            await WaitUntilAsync(() => op.HasDeferredRows && op.IdleNotifierForTests!.NextDueTimestampForTests.HasValue);
+
+            var cp = new Checkpoint(0, 1, 1);
+            await op.Targets[0].SendAsync(CreateMessage(new[] { (new object?[] { 1L, "a1" }, 1) }, 2));
+            await WaitUntilAsync(() => op.CoordinatorForTests.HasPrimaryStagedOrBufferedDataForTests(0),
+                "Expected target 0 batch to finish staging before checkpoint alignment and clock advance.");
+            await op.Targets[0].SendAsync(cp);
+            // Record boundary order and gate trigger:enter through full checkpoint + trigger completion so the hook stays valid and ordering is structural.
+            var triggerEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseTrigger = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var boundariesLock = new object();
+            var boundaries = new List<string>();
+            var outerLifecycle = Assert.IsType<OuterMultiJoinOperator>(op).LifecycleForTests;
+            outerLifecycle.ForegroundBoundaryHookForTests = boundary =>
+            {
+                if (boundary == "cp:enter" || boundary == "trigger:enter")
+                {
+                    lock (boundariesLock)
+                    {
+                        boundaries.Add(boundary);
+                    }
+                }
+                if (boundary == "trigger:enter")
+                {
+                    triggerEntered.TrySetResult();
+                    return releaseTrigger.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+                return Task.CompletedTask;
+            };
+            var actual = new Dictionary<string, long>();
+            try
+            {
+                // Fire idle trigger while target 0 is checkpoint-aligned waiting for targets 1 & 2
+                clock.Advance(TimeSpan.FromMilliseconds(500));
+                if (boundedCapacity == DataflowBlockOptions.Unbounded)
+                {
+                    await triggerEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    Assert.True(op.IdleNotifierForTests!.HasOutstandingNotificationForTests,
+                        "Expected idle notification slot to remain occupied while unbounded trigger handler is gated before AcknowledgeTrigger.");
+                    releaseTrigger.TrySetResult();
+                }
+                else
+                {
+                    Assert.True(op.IdleNotifierForTests!.HasOutstandingNotificationForTests,
+                        "Expected idle timer to fire and hold an outstanding notification while bounded target 0 is checkpoint-aligned.");
+                    releaseTrigger.TrySetResult();
+                }
+                await op.Targets[1].SendAsync(cp);
+                await op.Targets[2].SendAsync(cp);
+                while (true)
+                {
+                    var ev = await ReceiveOrFail(op);
+                    if (ev is StreamMessage<StreamEventBatch> msg)
+                    {
+                        Accumulate(msg.Data, actual);
+                        msg.Data.Return();
+                    }
+                    else if (ev is Checkpoint)
+                    {
+                        break;
+                    }
+                }
+                await triggerEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                await WaitUntilAsync(() => !op.IdleNotifierForTests!.HasOutstandingNotificationForTests,
+                    "Expected idle trigger notification slot to clear after handling.");
+            }
+            finally
+            {
+                releaseTrigger.TrySetResult();
+                outerLifecycle.ForegroundBoundaryHookForTests = null;
+            }
+            Assert.Single(actual);
+            Assert.Equal(1L, actual["1|a1|1|10|b1|10|c10"]);
+            int cpIdx;
+            int triggerIdx;
+            lock (boundariesLock)
+            {
+                cpIdx = boundaries.IndexOf("cp:enter");
+                triggerIdx = boundaries.IndexOf("trigger:enter");
+            }
+            Assert.True(cpIdx >= 0 && triggerIdx >= 0, $"Expected both cp:enter and trigger:enter boundaries (cp={cpIdx}, trigger={triggerIdx}).");
+            if (boundedCapacity == DataflowBlockOptions.Unbounded)
+            {
+                Assert.True(triggerIdx < cpIdx, $"Expected unbounded target to handle idle trigger before checkpoint (trigger={triggerIdx}, cp={cpIdx}).");
+            }
+            else
+            {
+                Assert.True(cpIdx < triggerIdx, $"Expected bounded target to postpone idle trigger until after checkpoint alignment (cp={cpIdx}, trigger={triggerIdx}).");
+            }
+
+            // 3. Complete + recreate + restore outer MultiJoin cleanly
+            foreach (var target in op.Targets)
+            {
+                target.Complete();
+            }
+            await op.CurrentForegroundLifetimeForTests.ActorCompletion.WaitAsync(TimeSpan.FromSeconds(10));
+            op.CreateBlock();
+            op.Link();
+            await ReinitializeOperator(op);
+            await op.Targets[0].SendAsync(CreateMessage(new[] { (new object?[] { 2L, "a2" }, 1) }, 2));
+            await op.Targets[1].SendAsync(CreateMessage(new[] { (new object?[] { 2L, 20L, "b2" }, 1) }, 3));
+            await op.Targets[2].SendAsync(CreateMessage(new[] { (new object?[] { 20L, "c20" }, 1) }, 2));
+            var afterRestore = new Dictionary<string, long>();
+            await DrainUntilCheckpoint(op, afterRestore, 2);
+            Assert.Equal(1L, afterRestore["2|a2|2|20|b2|20|c20"]);
+        }
+
+        private static async Task WaitUntilAsync(Func<bool> predicate, string? failureMessage = null, int timeoutMs = 10_000)
+        {
+            var deadline = System.Diagnostics.Stopwatch.GetTimestamp() + (long)(timeoutMs * (System.Diagnostics.Stopwatch.Frequency / 1000.0));
+            while (!predicate())
+            {
+                if (System.Diagnostics.Stopwatch.GetTimestamp() >= deadline)
+                {
+                    Assert.Fail(failureMessage ?? $"Condition was not satisfied within {timeoutMs} ms.");
+                }
+                await Task.Delay(1);
+            }
+        }
+
+        private sealed class FailOnNthTreeStateManagerClient : IStateManagerClient
+        {
+            private readonly IStateManagerClient _inner;
+            private readonly int _failOnCall;
+            private readonly Func<long>? _readAllocatedBytes;
+            private int _calls;
+
+            public int TreesCreated { get; private set; }
+            public long AllocatedBytesAtFailure { get; private set; }
+
+            public FailOnNthTreeStateManagerClient(IStateManagerClient inner, int failOnCall, Func<long>? readAllocatedBytes = null)
+            {
+                _inner = inner;
+                _failOnCall = failOnCall;
+                _readAllocatedBytes = readAllocatedBytes;
+            }
+
+            public ValueTask<IObjectState<T>> GetOrCreateObjectStateAsync<T>(string name)
+                => _inner.GetOrCreateObjectStateAsync<T>(name);
+
+            public async ValueTask<FlowtideDotNet.Storage.Tree.IBPlusTree<K, V, TKeyContainer, TValueContainer>> GetOrCreateTree<K, V, TKeyContainer, TValueContainer>(
+                string name,
+                FlowtideDotNet.Storage.Tree.BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options)
+                where TKeyContainer : FlowtideDotNet.Storage.Tree.IKeyContainer<K>
+                where TValueContainer : FlowtideDotNet.Storage.Tree.IValueContainer<V>
+            {
+                int n = Interlocked.Increment(ref _calls);
+                if (n >= _failOnCall)
+                {
+                    AllocatedBytesAtFailure = _readAllocatedBytes?.Invoke() ?? 0;
+                    throw new InvalidOperationException("Simulated partial state failure");
+                }
+                var tree = await _inner.GetOrCreateTree(name, options);
+                TreesCreated++;
+                return tree;
+            }
+
+            public ValueTask<FlowtideDotNet.Storage.Tree.IBPlusTree<K, V, TKeyContainer, TValueContainer>> GetOrCreateEphemeralTree<K, V, TKeyContainer, TValueContainer>(
+                string name,
+                FlowtideDotNet.Storage.Tree.BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options)
+                where TKeyContainer : FlowtideDotNet.Storage.Tree.IKeyContainer<K>
+                where TValueContainer : FlowtideDotNet.Storage.Tree.IValueContainer<V>
+                => _inner.GetOrCreateEphemeralTree(name, options);
+
+            public ValueTask<FlowtideDotNet.Storage.IAppendTree<K, V, TKeyContainer, TValueContainer>> GetOrCreateAppendTree<K, V, TKeyContainer, TValueContainer>(
+                string name,
+                FlowtideDotNet.Storage.Tree.BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options)
+                where TKeyContainer : FlowtideDotNet.Storage.Tree.IKeyContainer<K>
+                where TValueContainer : FlowtideDotNet.Storage.Tree.IValueContainer<V>
+                => _inner.GetOrCreateAppendTree(name, options);
+
+            public ValueTask<FlowtideDotNet.Storage.Queue.IFlowtideQueue<V, TValueContainer>> GetOrCreateQueue<V, TValueContainer>(
+                string name,
+                FlowtideDotNet.Storage.Queue.FlowtideQueueOptions<V, TValueContainer> options)
+                where TValueContainer : FlowtideDotNet.Storage.Tree.IValueContainer<V>
+                => _inner.GetOrCreateQueue(name, options);
+
+            public bool StateExists(string name) => _inner.StateExists(name);
+
+            public IStateManagerClient GetChildManager(string name) => _inner.GetChildManager(name);
+        }
+
+        private sealed class ThrowingStateManagerClient : IStateManagerClient
+        {
+            public ValueTask<IObjectState<T>> GetOrCreateObjectStateAsync<T>(string name)
+                => throw new InvalidOperationException("Simulated state initialization failure");
+
+            public ValueTask<FlowtideDotNet.Storage.Tree.IBPlusTree<K, V, TKeyContainer, TValueContainer>> GetOrCreateTree<K, V, TKeyContainer, TValueContainer>(
+                string name,
+                FlowtideDotNet.Storage.Tree.BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options)
+                where TKeyContainer : FlowtideDotNet.Storage.Tree.IKeyContainer<K>
+                where TValueContainer : FlowtideDotNet.Storage.Tree.IValueContainer<V>
+                => throw new InvalidOperationException("Simulated state initialization failure");
+
+            public ValueTask<FlowtideDotNet.Storage.IAppendTree<K, V, TKeyContainer, TValueContainer>> GetOrCreateAppendTree<K, V, TKeyContainer, TValueContainer>(
+                string name,
+                FlowtideDotNet.Storage.Tree.BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options)
+                where TKeyContainer : FlowtideDotNet.Storage.Tree.IKeyContainer<K>
+                where TValueContainer : FlowtideDotNet.Storage.Tree.IValueContainer<V>
+                => throw new InvalidOperationException("Simulated state initialization failure");
+
+            public ValueTask<FlowtideDotNet.Storage.Queue.IFlowtideQueue<V, TValueContainer>> GetOrCreateQueue<V, TValueContainer>(
+                string name,
+                FlowtideDotNet.Storage.Queue.FlowtideQueueOptions<V, TValueContainer> options)
+                where TValueContainer : FlowtideDotNet.Storage.Tree.IValueContainer<V>
+                => throw new InvalidOperationException("Simulated state initialization failure");
+
+            public bool StateExists(string name) => false;
+
+            public IStateManagerClient GetChildManager(string name) => this;
         }
 
         private static void AddWeight<TKey>(Dictionary<TKey, long> dict, TKey key, long delta) where TKey : notnull

@@ -10,6 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using FlowtideDotNet.Base;
 using FlowtideDotNet.Base.Metrics;
 using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.ColumnStore;
@@ -29,6 +30,7 @@ using System.Buffers;
 using System.Diagnostics.Metrics;
 using System.Reflection;
 using System.Threading.Channels;
+using System.Threading.Tasks.Dataflow;
 
 namespace FlowtideDotNet.Core.Tests.Operators
 {
@@ -5690,6 +5692,2746 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 releaseSibling.TrySetResult();
                 b0.Return();
                 b1.Return();
+            }
+        }
+
+        [Fact]
+        public async Task OuterJoinNullableSide_AutoEnablesWaveSchedulingAndDrainIdleSubThreshold()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_outer_auto_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_outer_auto_{Guid.NewGuid():N}", () => "");
+
+            // Outer-join coordinator enables outer wave scheduler even when enableWaveScheduling=false,
+            // while an inner coordinator with enableWaveScheduling=true stays strictly on baseline inner wave scheduling.
+            await using var outerCoord = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "auto_left", isOuterJoinNullableSide: false),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "auto_right", isOuterJoinNullableSide: true)
+                },
+                new StagedTreeDefaults { EnableWaveScheduling = false, BufferPageBytes = 512, MinSwapBytes = 256, L1FlushBytes = 256 },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (_, chunk, writer) => await writer.WriteAsync(new StreamEventBatch(chunk)),
+                enableWaveScheduling: false);
+
+            await using var innerCoord = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "in_left"),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "in_right")
+                },
+                new StagedTreeDefaults { EnableWaveScheduling = false, BufferPageBytes = 512, MinSwapBytes = 256, L1FlushBytes = 256 },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (_, chunk, writer) => await writer.WriteAsync(new StreamEventBatch(chunk)),
+                enableWaveScheduling: true);
+
+            Assert.True(outerCoord.IsOuterMode);
+            Assert.True(outerCoord.WaveSchedulingEnabledForTests);
+            Assert.NotNull(outerCoord.OuterWaveForTests);
+            Assert.Equal(new[] { 1, 0 }, outerCoord.OuterPlan!.PreferredOrder);
+
+            Assert.False(innerCoord.IsOuterMode);
+            Assert.True(innerCoord.WaveSchedulingEnabledForTests);
+            Assert.Null(innerCoord.OuterWaveForTests);
+
+            await outerCoord.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            outerCoord.StagedTreeBufferingOverride = true;
+            outerCoord.StageEveryBatchOverride = true;
+
+            var b0 = CreateBatch(new[] { (1L, "l", 1) });
+            var b1 = CreateBatch(new[] { (1L, "r", 1) });
+            try
+            {
+                Assert.True(outerCoord.TryRouteOuterSingle(0, b0, 0, useSecondaries: false, out var r0));
+                await Drain(r0!, new Dictionary<(long, string, uint), long>());
+                Assert.True(outerCoord.TryRouteOuterSingle(1, b1, 0, useSecondaries: false, out var r1));
+                await Drain(r1!, new Dictionary<(long, string, uint), long>());
+                await Drain(outerCoord.FlushAllOuterAsync(OuterDrainReason.CombinedWatermark), new Dictionary<(long, string, uint), long>());
+            }
+            finally
+            {
+                b0.Return();
+                b1.Return();
+            }
+        }
+
+        [Fact]
+        public async Task OuterJoinWaveScheduler_PreservedYieldsImmediatelyAndNullableDrainsContinuouslyUntilHalfFull()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_outer_wave_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_outer_wave_{Guid.NewGuid():N}", () => "");
+
+            var chunkOrder = new List<int>();
+            var rightChunk1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseRightChunk1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var leftChunk1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseLeftChunk1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int rightChunks = 0;
+            int leftChunks = 0;
+
+            await using var coordinator = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "wave_left", isOuterJoinNullableSide: false),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "wave_right", isOuterJoinNullableSide: true)
+                },
+                new StagedTreeDefaults
+                {
+                    BufferPageBytes = 512,
+                    MinSwapBytes = 256,
+                    L1FlushBytes = 256,
+                    WaveMinMs = 60_000,
+                    WaveMaxMs = 60_000,
+                    WaveMaxBytes = 100L * 1024 * 1024,
+                    OuterJoinWaveMaxMs = 60_000,
+                    OuterJoinWaveMaxBytes = 100L * 1024 * 1024,
+                    MaxBytes = 100L * 1024 * 1024,
+                    NullableIdleFlushMs = 0
+                },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (targetId, chunk, writer) =>
+                {
+                    lock (chunkOrder)
+                    {
+                        chunkOrder.Add(targetId);
+                    }
+                    if (targetId == 1 && Interlocked.Increment(ref rightChunks) == 1)
+                    {
+                        rightChunk1Entered.TrySetResult();
+                        await releaseRightChunk1.Task;
+                    }
+                    else if (targetId == 0 && Interlocked.Increment(ref leftChunks) == 1)
+                    {
+                        leftChunk1Entered.TrySetResult();
+                        await releaseLeftChunk1.Task;
+                    }
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                });
+
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 256;
+            coordinator.StagedTreeDrainPagesOverride = 1;
+
+            var rightRows1 = Enumerable.Range(0, 96).Select(i => ((long)i, $"r1_{i}_" + new string('b', 32), 1)).ToList();
+            var leftRows1 = Enumerable.Range(0, 96).Select(i => ((long)i, $"l1_{i}_" + new string('a', 32), 1)).ToList();
+            var bRight1 = CreateBatch(rightRows1);
+            var bLeft1 = CreateBatch(leftRows1);
+            try
+            {
+                // 1. Start preserved drainer 0 -> enters chunk 1 holding owner 0.
+                Assert.True(coordinator.TryRouteOuterSingle(0, bLeft1, 0, useSecondaries: false, out var rL1));
+                var rL1Task = Drain(rL1!, new Dictionary<(long, string, uint), long>());
+                await leftChunk1Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                await rL1Task;
+                Assert.Equal(0, coordinator.ActiveWaveOwnerForTests);
+
+                // 2. Start nullable drainer 1 -> enters waiting queue while left holds chunk 1.
+                Assert.True(coordinator.TryRouteOuterSingle(1, bRight1, 0, useSecondaries: false, out var rR1));
+                await Drain(rR1!, new Dictionary<(long, string, uint), long>());
+                await WaitUntilAsync(() => coordinator.IsWaveWaitingForTests(1));
+
+                // 3. Release left chunk 1 -> preserved MUST yield immediately (0 ms despite 60s budget) and nullable runs continuously BEFORE any watermark!
+                releaseLeftChunk1.TrySetResult();
+                await rightChunk1Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                releaseRightChunk1.TrySetResult();
+
+                // Assert streaming handoff and contiguous nullable draining BEFORE calling any watermark/flush!
+                await WaitUntilAsync(() => Volatile.Read(ref rightChunks) >= 3 && !coordinator.GetStaged(1).BEpsilon!.HasBufferedData);
+                List<int> streamingOrder;
+                lock (chunkOrder)
+                {
+                    streamingOrder = new List<int>(chunkOrder);
+                }
+                Assert.Equal(0, streamingOrder[0]);
+                Assert.Equal(1, streamingOrder[1]);
+                int lastStreaming1 = streamingOrder.LastIndexOf(1);
+                Assert.True(lastStreaming1 >= 3, $"Expected multiple contiguous streaming nullable chunks before watermark; order=[{string.Join(",", streamingOrder)}]");
+                for (int idx = 1; idx <= lastStreaming1; idx++)
+                {
+                    Assert.Equal(1, streamingOrder[idx]);
+                }
+
+                await Drain(coordinator.FlushAllOuterAsync(OuterDrainReason.CombinedWatermark), new Dictionary<(long, string, uint), long>());
+            }
+            finally
+            {
+                releaseRightChunk1.TrySetResult();
+                releaseLeftChunk1.TrySetResult();
+                bRight1.Return();
+                bLeft1.Return();
+            }
+        }
+
+        [Fact]
+        public async Task OuterJoinWaveScheduler_MultipleNullablePeersRotateAndBoundedOverdueServesPreserved()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_multi_null_wave_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_multi_null_wave_{Guid.NewGuid():N}", () => "");
+
+            var chunkOrder = new List<int>();
+            var leftChunk1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseLeftChunk1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int leftCount = 0;
+            int r1Count = 0;
+            int r2Count = 0;
+
+            await using var coordinator = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "mn_left", isOuterJoinNullableSide: false),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "mn_r1", isOuterJoinNullableSide: true),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "mn_r2", isOuterJoinNullableSide: true)
+                },
+                new StagedTreeDefaults
+                {
+                    BufferPageBytes = 512,
+                    MinSwapBytes = 256,
+                    L1FlushBytes = 256,
+                    WaveMinMs = 0,
+                    WaveMaxMs = 1,
+                    WaveMaxBytes = 1, // tiny budget forces quantum completion every chunk to test 1<->2 rotation and overdue bound
+                    OuterJoinWaveMaxMs = 60_000,
+                    OuterJoinWaveMaxBytes = 100L * 1024 * 1024,
+                    MaxBytes = 100L * 1024 * 1024,
+                    NullableIdleFlushMs = 0
+                },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (targetId, chunk, writer) =>
+                {
+                    lock (chunkOrder)
+                    {
+                        chunkOrder.Add(targetId);
+                    }
+                    if (targetId == 0 && Interlocked.Increment(ref leftCount) == 1)
+                    {
+                        leftChunk1Entered.TrySetResult();
+                        await releaseLeftChunk1.Task;
+                    }
+                    else if (targetId == 1)
+                    {
+                        Interlocked.Increment(ref r1Count);
+                    }
+                    else if (targetId == 2)
+                    {
+                        Interlocked.Increment(ref r2Count);
+                    }
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                });
+
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 256;
+            coordinator.StagedTreeDrainPagesOverride = 1;
+
+            var b0 = CreateBatch(Enumerable.Range(0, 128).Select(i => ((long)i, $"l0_{i}_" + new string('x', 40), 1)).ToList());
+            var b1 = CreateBatch(Enumerable.Range(0, 128).Select(i => ((long)i, $"r1_{i}_" + new string('y', 40), 1)).ToList());
+            var b2 = CreateBatch(Enumerable.Range(0, 128).Select(i => ((long)i, $"r2_{i}_" + new string('z', 40), 1)).ToList());
+            try
+            {
+                // 1. Start preserved input 0 -> enters chunk 1 holding owner 0.
+                Assert.True(coordinator.TryRouteOuterSingle(0, b0, 0, useSecondaries: false, out var r0));
+                var r0Task = Drain(r0!, new Dictionary<(long, string, uint), long>());
+                await leftChunk1Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                await r0Task;
+
+                // 2. Start both nullable inputs 1 & 2 -> both wait while preserved holds chunk 1.
+                Assert.True(coordinator.TryRouteOuterSingle(1, b1, 0, useSecondaries: false, out var r1));
+                await Drain(r1!, new Dictionary<(long, string, uint), long>());
+                Assert.True(coordinator.TryRouteOuterSingle(2, b2, 0, useSecondaries: false, out var r2));
+                await Drain(r2!, new Dictionary<(long, string, uint), long>());
+                await WaitUntilAsync(() => coordinator.IsWaveWaitingForTests(1) && coordinator.IsWaveWaitingForTests(2));
+
+                // 3. Release left chunk 1 BEFORE any watermark -> verify 1->2 AND 2->1 streaming rotation AND bounded overdue turn for preserved 0!
+                releaseLeftChunk1.TrySetResult();
+                await WaitUntilAsync(() => Volatile.Read(ref r1Count) >= 2 && Volatile.Read(ref r2Count) >= 2 && Volatile.Read(ref leftCount) >= 2);
+
+                List<int> streamingOrder;
+                lock (chunkOrder)
+                {
+                    streamingOrder = new List<int>(chunkOrder);
+                }
+                Assert.Equal(0, streamingOrder[0]);
+                bool saw1To2 = false;
+                bool saw2To1 = false;
+                for (int i = 1; i + 1 < streamingOrder.Count; i++)
+                {
+                    if (streamingOrder[i] == 1 && streamingOrder[i + 1] == 2) saw1To2 = true;
+                    if (streamingOrder[i] == 2 && streamingOrder[i + 1] == 1) saw2To1 = true;
+                }
+                Assert.True(saw1To2 && saw2To1, $"Expected both 1->2 and 2->1 streaming rotations before watermark; order=[{string.Join(",", streamingOrder)}]");
+                int second0 = streamingOrder.IndexOf(0, 1);
+                // Bounded overdue guarantee: preserved 0 waited at most 4 completed nonurgent quanta before its overdue turn!
+                Assert.True(second0 > 1 && second0 <= 5, $"Expected preserved 0 overdue turn within 4 quanta; order=[{string.Join(",", streamingOrder)}]");
+
+                await Drain(coordinator.FlushAllOuterAsync(OuterDrainReason.CombinedWatermark), new Dictionary<(long, string, uint), long>());
+            }
+            finally
+            {
+                releaseLeftChunk1.TrySetResult();
+                b0.Return();
+                b1.Return();
+                b2.Return();
+            }
+        }
+
+        [Fact]
+        public async Task OuterJoinWaveScheduler_PreservedIsHalfFullGetsProtectedReliefWaveWithoutPerChunkPingPong()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_half_full_relief_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_half_full_relief_{Guid.NewGuid():N}", () => "");
+
+            var chunkOrder = new List<int>();
+            var rightChunk1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseRightChunk1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int leftCount = 0;
+            int rightCount = 0;
+
+            await using var coordinator = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "hf_left", isOuterJoinNullableSide: false),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "hf_right", isOuterJoinNullableSide: true)
+                },
+                new StagedTreeDefaults
+                {
+                    BufferPageBytes = 512,
+                    MinSwapBytes = 256,
+                    L1FlushBytes = 256,
+                    WaveMinMs = 60_000,
+                    WaveMaxMs = 60_000,
+                    WaveMaxBytes = 100L * 1024 * 1024,
+                    OuterJoinWaveMaxMs = 60_000,
+                    OuterJoinWaveMaxBytes = 100L * 1024 * 1024,
+                    MaxBytes = 5000,
+                    NullableIdleFlushMs = 0
+                },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (targetId, chunk, writer) =>
+                {
+                    lock (chunkOrder)
+                    {
+                        chunkOrder.Add(targetId);
+                    }
+                    if (targetId == 0)
+                    {
+                        Interlocked.Increment(ref leftCount);
+                    }
+                    else if (targetId == 1 && Interlocked.Increment(ref rightCount) == 1)
+                    {
+                        rightChunk1Entered.TrySetResult();
+                        await releaseRightChunk1.Task;
+                    }
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                });
+
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 256;
+            coordinator.StagedTreeDrainPagesOverride = 1;
+
+            // Left has 256 rows (~14 KB >> 2500B IsHalfFull); right has 32 rows (< 2500B).
+            var bLeft = CreateBatch(Enumerable.Range(0, 256).Select(i => ((long)i, $"l_{i}_" + new string('a', 40), 1)).ToList());
+            var bRight = CreateBatch(Enumerable.Range(0, 32).Select(i => ((long)i, $"r_{i}_" + new string('b', 32), 1)).ToList());
+            try
+            {
+                // 1. Start right (nullable) first -> holds chunk 1 as owner 1.
+                Assert.True(coordinator.TryRouteOuterSingle(1, bRight, 0, useSecondaries: false, out var rR));
+                var rRTask = Drain(rR!, new Dictionary<(long, string, uint), long>());
+                await rightChunk1Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                await rRTask;
+
+                // 2. Start IsHalfFull preserved input 0 -> waits while right holds chunk 1.
+                Assert.True(coordinator.TryRouteOuterSingle(0, bLeft, 0, useSecondaries: false, out var rL));
+                await Drain(rL!, new Dictionary<(long, string, uint), long>());
+                await WaitUntilAsync(() => coordinator.IsWaveWaitingForTests(0));
+
+                // 3. Release right chunk 1 -> right hands off to IsHalfFull left (Relief grant), which runs consecutive relief chunks BEFORE watermark!
+                releaseRightChunk1.TrySetResult();
+                await WaitUntilAsync(() => Volatile.Read(ref leftCount) >= 3);
+
+                List<int> order;
+                lock (chunkOrder)
+                {
+                    order = new List<int>(chunkOrder);
+                }
+                Assert.Equal(1, order[0]);
+                Assert.Equal(0, order[1]);
+                Assert.Equal(0, order[2]);
+                Assert.Equal(0, order[3]);
+
+                await Drain(coordinator.FlushAllOuterAsync(OuterDrainReason.CombinedWatermark), new Dictionary<(long, string, uint), long>());
+            }
+            finally
+            {
+                releaseRightChunk1.TrySetResult();
+                bLeft.Return();
+                bRight.Return();
+            }
+        }
+
+        [Fact]
+        public async Task OuterWaveScheduler_NonOwnerParksBeforeReselection_DoesNotLeavePhantomOwner()
+        {
+            var clock = new ManualTimeProvider();
+            var scheduler = new OuterWaveScheduler(
+                OuterInputPlan.FromMask(new[] { false, true, true }),
+                _ => false,
+                clock.GetTimestamp,
+                start => clock.GetElapsedTime(start).TotalMilliseconds,
+                () => 1000, () => 1000, () => 100,
+                () => 1000, () => 100, () => 0.0);
+            await using var stage1 = new BEpsilonTreeStage(
+                _stateManager!.GetOrCreateClient($"ow_nonowner_{Guid.NewGuid():N}"),
+                GlobalMemoryManager.Instance, new List<int> { 0 }, 2, "nonowner",
+                false, false, 1024, 1024, 64 * 1024, 1024, TaskScheduler.Default);
+            var channel1 = Channel.CreateUnbounded<BEpsilonChunkResult>();
+            using var parkedCts = new CancellationTokenSource();
+            using var waitingCts = new CancellationTokenSource();
+            Task<BEpsilonWorkItem?>? parkedTask = null;
+            Task<long>? preservedTask = null;
+            try
+            {
+                long first1 = await scheduler.AcquireWaveGroupAsync(1, CancellationToken.None);
+                var secondTask = scheduler.AcquireWaveGroupAsync(2, CancellationToken.None).AsTask();
+                preservedTask = scheduler.AcquireWaveGroupAsync(0, waitingCts.Token).AsTask();
+                scheduler.CompleteWaveGroup(1, first1, 100);
+                long first2 = await secondTask.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(2, scheduler.VolatileOwner);
+
+                scheduler.SetConsumerWaiting(1, true);
+                scheduler.TryReleaseIdleOwner(1, stage1, channel1.Reader);
+                var parked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                parkedTask = stage1.BucketsForTests.TakeNextBucketOuterNullableAsync(() =>
+                {
+                    scheduler.TryReleaseIdleOwner(1, stage1, channel1.Reader);
+                    parked.TrySetResult();
+                }, parkedCts.Token).AsTask();
+                await parked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(stage1.IsOuterProducerParkedIdle);
+                Assert.Equal(2, scheduler.VolatileOwner);
+
+                scheduler.CompleteWaveGroup(2, first2, 1);
+                scheduler.ReleaseOnExit(2);
+
+                Assert.Equal(0, scheduler.VolatileOwner);
+                long preserved = await preservedTask.WaitAsync(TimeSpan.FromSeconds(5));
+                scheduler.CancelWaveGroup(0, preserved);
+            }
+            finally
+            {
+                parkedCts.Cancel();
+                waitingCts.Cancel();
+                if (parkedTask != null) { try { await parkedTask; } catch { } }
+                if (preservedTask != null) { try { await preservedTask; } catch { } }
+                scheduler.ReleaseOnExit(0);
+                scheduler.ReleaseOnExit(1);
+                scheduler.ReleaseOnExit(2);
+            }
+        }
+
+        [Fact]
+        public async Task OuterWaveScheduler_Fairness_RenewalsShortTurnsProtectionAndTieBreaking()
+        {
+            var clock = new ManualTimeProvider();
+            var halfFull = new bool[3];
+            var plan = OuterInputPlan.FromMask(new[] { false, true, true });
+            int waveMaxMs = 1000;
+            long waveMaxBytes = 100;
+            int outerMaxMs = 250;
+            long outerMaxBytes = 1000;
+
+            var scheduler = new OuterWaveScheduler(
+                plan,
+                i => Volatile.Read(ref halfFull[i]),
+                clock.GetTimestamp,
+                start => clock.GetElapsedTime(start).TotalMilliseconds,
+                () => 0,
+                () => waveMaxMs,
+                () => waveMaxBytes,
+                () => outerMaxMs,
+                () => outerMaxBytes,
+                () => 0.0);
+
+            // 1. Same-owner renewals increment Q and make waiting preserved input 0 overdue after 4 quanta.
+            long tok1 = await scheduler.AcquireWaveGroupAsync(1, CancellationToken.None);
+            var wait0 = scheduler.AcquireWaveGroupAsync(0, CancellationToken.None).AsTask();
+            Assert.True(scheduler.IsWaitingForTests(0));
+            for (int q = 1; q <= 4; q++)
+            {
+                scheduler.CompleteWaveGroup(1, tok1, accumulatedBytes: 100); // hits budget -> Q increments
+                Assert.Equal(q, scheduler.CompletedNonUrgentQuantaForTests);
+                if (q < 4)
+                {
+                    Assert.Equal(1, scheduler.VolatileOwner); // renewed to nullable 1
+                    tok1 = await scheduler.AcquireWaveGroupAsync(1, CancellationToken.None);
+                }
+            }
+            // At Q==4, preserved 0 MUST become Overdue and win immediately!
+            long tok0 = await wait0.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(0, scheduler.VolatileOwner);
+            Assert.Equal(OuterWaveGrantKind.Overdue, scheduler.CurrentGrantKindForTests);
+
+            // Overdue protection survives nullable peer waiting until Overdue budget is hit.
+            var wait1Again = scheduler.AcquireWaveGroupAsync(1, CancellationToken.None).AsTask();
+            scheduler.CompleteWaveGroup(0, tok0, accumulatedBytes: 10); // below 1000-byte Overdue budget
+            Assert.Equal(0, scheduler.VolatileOwner); // protected Overdue retained!
+            Assert.False(wait1Again.IsCompleted);
+            tok0 = await scheduler.AcquireWaveGroupAsync(0, CancellationToken.None);
+            scheduler.CompleteWaveGroup(0, tok0, accumulatedBytes: 1000); // Overdue budget hit -> hands off to nullable 1
+            long tok1After = await wait1Again.WaitAsync(TimeSpan.FromSeconds(5));
+            scheduler.CompleteWaveGroup(1, tok1After, accumulatedBytes: 10);
+            scheduler.ReleaseOnExit(1);
+            scheduler.ReleaseOnExit(0);
+
+            // 2. Relief grant protection survives crossing below IsHalfFull!
+            scheduler.Reset();
+            Volatile.Write(ref halfFull[0], true);
+            tok0 = await scheduler.AcquireWaveGroupAsync(0, CancellationToken.None);
+            Assert.Equal(OuterWaveGrantKind.Relief, scheduler.CurrentGrantKindForTests);
+            var waitNullable = scheduler.AcquireWaveGroupAsync(1, CancellationToken.None).AsTask();
+            Volatile.Write(ref halfFull[0], false); // drops below half-full mid-grant!
+            scheduler.CompleteWaveGroup(0, tok0, accumulatedBytes: 10); // still well under 1000-byte relief budget
+            Assert.Equal(0, scheduler.VolatileOwner);
+            Assert.Equal(OuterWaveGrantKind.Relief, scheduler.CurrentGrantKindForTests);
+            Assert.False(waitNullable.IsCompleted);
+            tok0 = await scheduler.AcquireWaveGroupAsync(0, CancellationToken.None);
+            scheduler.CompleteWaveGroup(0, tok0, accumulatedBytes: 1000); // exhaust relief budget -> hands off to nullable 1
+            long tokN = await waitNullable.WaitAsync(TimeSpan.FromSeconds(5));
+            scheduler.CompleteWaveGroup(1, tokN, accumulatedBytes: 10);
+            scheduler.ReleaseOnExit(0);
+            scheduler.ReleaseOnExit(1);
+
+            // 3. Alternating productive sub-budget short turns (park after 1 tiny chunk) MUST increment Q and serve preserved 0 at Q==4!
+            scheduler.Reset();
+            waveMaxBytes = 100L * 1024 * 1024; // huge budget so turns NEVER hit budget — only productive early departures!
+            var stage1 = new BEpsilonTreeStage(_stateManager!.GetOrCreateClient($"ow_s1_{Guid.NewGuid():N}"), GlobalMemoryManager.Instance, new List<int> { 0 }, 2, "s1", false, false, 1024, 1024, 64 * 1024, 1024, TaskScheduler.Default);
+            var stage2 = new BEpsilonTreeStage(_stateManager!.GetOrCreateClient($"ow_s2_{Guid.NewGuid():N}"), GlobalMemoryManager.Instance, new List<int> { 0 }, 2, "s2", false, false, 1024, 1024, 64 * 1024, 1024, TaskScheduler.Default);
+            var ch1 = Channel.CreateUnbounded<BEpsilonChunkResult>();
+            var ch2 = Channel.CreateUnbounded<BEpsilonChunkResult>();
+            using var parkCts1 = new CancellationTokenSource();
+            using var parkCts2 = new CancellationTokenSource();
+            var p1Parked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var p2Parked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var parkTask1 = stage1.BucketsForTests.TakeNextBucketOuterNullableAsync(() => p1Parked.TrySetResult(), parkCts1.Token).AsTask();
+            var parkTask2 = stage2.BucketsForTests.TakeNextBucketOuterNullableAsync(() => p2Parked.TrySetResult(), parkCts2.Token).AsTask();
+            await p1Parked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await p2Parked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            try
+            {
+                long first1 = await scheduler.AcquireWaveGroupAsync(1, CancellationToken.None).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+                var wait0Short = scheduler.AcquireWaveGroupAsync(0, CancellationToken.None).AsTask();
+                // Queue nullable 2 BEFORE nullable 1 parks so handoff goes deterministically 1 -> 2 (never waking 0 early).
+                var wait2Turn2 = scheduler.AcquireWaveGroupAsync(2, CancellationToken.None).AsTask();
+                Assert.False(wait0Short.IsCompleted);
+                Assert.False(wait2Turn2.IsCompleted);
+
+                // Turn 1: input 1 runs 1 tiny productive chunk (10 bytes << 100 MB) and parks idle -> Q becomes 1, hands off to nullable 2.
+                scheduler.CompleteWaveGroup(1, first1, accumulatedBytes: 10);
+                scheduler.SetConsumerWaiting(1, true);
+                scheduler.TryReleaseIdleOwner(1, stage1, ch1.Reader);
+                scheduler.SetConsumerWaiting(1, false);
+                Assert.Equal(1, scheduler.CompletedNonUrgentQuantaForTests);
+                long first2 = await wait2Turn2.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(2, scheduler.VolatileOwner);
+                Assert.False(wait0Short.IsCompleted);
+
+                // Turn 2: queue nullable 1, then input 2 runs 1 tiny chunk and parks -> Q becomes 2, hands off to nullable 1.
+                var wait1Turn3 = scheduler.AcquireWaveGroupAsync(1, CancellationToken.None).AsTask();
+                scheduler.CompleteWaveGroup(2, first2, accumulatedBytes: 10);
+                scheduler.SetConsumerWaiting(2, true);
+                scheduler.TryReleaseIdleOwner(2, stage2, ch2.Reader);
+                scheduler.SetConsumerWaiting(2, false);
+                Assert.Equal(2, scheduler.CompletedNonUrgentQuantaForTests);
+                long second1 = await wait1Turn3.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(1, scheduler.VolatileOwner);
+                Assert.False(wait0Short.IsCompleted);
+
+                // Turn 3: queue nullable 2, then input 1 runs 1 tiny chunk and parks -> Q becomes 3, hands off to nullable 2.
+                var wait2Turn4 = scheduler.AcquireWaveGroupAsync(2, CancellationToken.None).AsTask();
+                scheduler.CompleteWaveGroup(1, second1, accumulatedBytes: 10);
+                scheduler.SetConsumerWaiting(1, true);
+                scheduler.TryReleaseIdleOwner(1, stage1, ch1.Reader);
+                scheduler.SetConsumerWaiting(1, false);
+                Assert.Equal(3, scheduler.CompletedNonUrgentQuantaForTests);
+                long second2 = await wait2Turn4.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(2, scheduler.VolatileOwner);
+                Assert.False(wait0Short.IsCompleted);
+
+                // Turn 4: queue nullable 1, then input 2 runs 1 tiny chunk and parks -> Q becomes 4 -> preserved 0 MUST beat ready nullable 1!
+                var wait1Turn5 = scheduler.AcquireWaveGroupAsync(1, CancellationToken.None).AsTask();
+                scheduler.CompleteWaveGroup(2, second2, accumulatedBytes: 10);
+                scheduler.SetConsumerWaiting(2, true);
+                scheduler.TryReleaseIdleOwner(2, stage2, ch2.Reader);
+                scheduler.SetConsumerWaiting(2, false);
+                Assert.Equal(4, scheduler.CompletedNonUrgentQuantaForTests);
+
+                long overdue0 = await wait0Short.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(0, scheduler.VolatileOwner);
+                Assert.Equal(OuterWaveGrantKind.Overdue, scheduler.CurrentGrantKindForTests);
+                Assert.False(wait1Turn5.IsCompleted);
+                scheduler.CompleteWaveGroup(0, overdue0, accumulatedBytes: 10);
+                scheduler.ReleaseOnExit(0);
+
+                long afterOverdue1 = await wait1Turn5.WaitAsync(TimeSpan.FromSeconds(5));
+                scheduler.CompleteWaveGroup(1, afterOverdue1, accumulatedBytes: 10);
+                scheduler.ReleaseOnExit(1);
+                scheduler.ReleaseOnExit(2);
+            }
+            finally
+            {
+                parkCts1.Cancel();
+                parkCts2.Cancel();
+                try { await parkTask1; } catch { }
+                try { await parkTask2; } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task OuterWaveScheduler_ReservationCancelBusyPreemptionAndBothParkingOrders_ZeroNonOwnerLocks()
+        {
+            var clock = new ManualTimeProvider();
+            var plan = OuterInputPlan.FromMask(new[] { false, true });
+            var scheduler = new OuterWaveScheduler(
+                plan,
+                _ => false,
+                clock.GetTimestamp,
+                start => clock.GetElapsedTime(start).TotalMilliseconds,
+                () => 0,
+                () => 60_000,
+                () => 100L * 1024 * 1024,
+                () => 60_000,
+                () => 100L * 1024 * 1024,
+                () => 0.0);
+
+            var stage0 = new BEpsilonTreeStage(_stateManager!.GetOrCreateClient($"ow_p0_{Guid.NewGuid():N}"), GlobalMemoryManager.Instance, new List<int> { 0 }, 2, "p0", false, false, 1024, 1024, 64 * 1024, 1024, TaskScheduler.Default);
+            var ch0 = Channel.CreateUnbounded<BEpsilonChunkResult>();
+
+            // 1. Single-drainer reservation blocks preemption until group completes or cancels.
+            long tok0 = await scheduler.AcquireWaveGroupAsync(0, CancellationToken.None);
+            var wait1 = scheduler.AcquireWaveGroupAsync(1, CancellationToken.None).AsTask();
+            Assert.False(wait1.IsCompleted);
+            // Cancellation between reservation and L1 releases reservation and hands off immediately!
+            scheduler.CancelWaveGroup(0, tok0);
+            long tok1 = await wait1.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, scheduler.VolatileOwner);
+            scheduler.CompleteWaveGroup(1, tok1, accumulatedBytes: 10);
+            scheduler.ReleaseOnExit(1);
+
+            // 2. Non-owner empty TryRead takes ZERO _waveLock acquisitions!
+            scheduler.Reset();
+            long ownerTok = await scheduler.AcquireWaveGroupAsync(0, CancellationToken.None);
+            scheduler.ResetWaveLockAcquisitionsForTests();
+            scheduler.SetConsumerWaiting(1, true);
+            scheduler.TryReleaseIdleOwner(1, stage0, ch0.Reader); // non-owner 1 -> volatile check skips _waveLock!
+            scheduler.SetConsumerWaiting(1, false);
+            Assert.Equal(0L, scheduler.WaveLockAcquisitionsForTests);
+
+            // 3. Busy producer (IsOuterProducerParkedIdle == false) with empty channel keeps wave ownership!
+            scheduler.CompleteWaveGroup(0, ownerTok, accumulatedBytes: 10);
+            Assert.Equal(0, scheduler.VolatileOwner);
+            Assert.False(stage0.IsOuterProducerParkedIdle);
+            scheduler.SetConsumerWaiting(0, true);
+            scheduler.TryReleaseIdleOwner(0, stage0, ch0.Reader);
+            Assert.Equal(0, scheduler.VolatileOwner); // retained while producer is busy!
+            scheduler.ReleaseOnExit(0);
+
+            // 4. Urgent ready preserved peer preempts unreserved busy-producer nullable owner immediately!
+            long nullableTok = await scheduler.AcquireWaveGroupAsync(1, CancellationToken.None);
+            scheduler.CompleteWaveGroup(1, nullableTok, accumulatedBytes: 10);
+            Assert.Equal(1, scheduler.VolatileOwner);
+            var waitUrgent = scheduler.AcquireWaveGroupAsync(0, CancellationToken.None).AsTask();
+            Assert.False(waitUrgent.IsCompleted); // ordinary preserved cannot preempt unreserved busy nullable owner
+            long urgentScope = scheduler.BeginDrainScope(0);
+            long urgentTok = await waitUrgent.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(0, scheduler.VolatileOwner);
+            Assert.Equal(OuterWaveGrantKind.Urgent, scheduler.CurrentGrantKindForTests);
+            scheduler.EndDrainScope(urgentScope);
+            scheduler.CompleteWaveGroup(0, urgentTok, accumulatedBytes: 10);
+            scheduler.ReleaseOnExit(0);
+            scheduler.ReleaseOnExit(1);
+
+            // 5. Both parking-publication orders (consumer-first AND producer-first) release ownership cleanly!
+            // Order A: consumerWaiting published first, then producer parks.
+            scheduler.Reset();
+            tok0 = await scheduler.AcquireWaveGroupAsync(0, CancellationToken.None);
+            scheduler.CompleteWaveGroup(0, tok0, accumulatedBytes: 10);
+            scheduler.SetConsumerWaiting(0, true);
+            scheduler.TryReleaseIdleOwner(0, stage0, ch0.Reader); // producer not parked yet -> stays owner 0
+            Assert.Equal(0, scheduler.VolatileOwner);
+            using (var ctsA = new CancellationTokenSource())
+            {
+                var parkedA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var taskA = stage0.BucketsForTests.TakeNextBucketOuterPreservedAsync(() =>
+                {
+                    scheduler.TryReleaseIdleOwner(0, stage0, ch0.Reader);
+                    parkedA.TrySetResult();
+                }, ctsA.Token).AsTask();
+                await parkedA.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(-1, scheduler.VolatileOwner); // released when producer callback ran!
+                ctsA.Cancel();
+                try { await taskA; } catch { }
+            }
+            scheduler.SetConsumerWaiting(0, false);
+
+            // Order B: producer parks first, then consumer publishes consumerWaiting and checks TryReleaseIdleOwner.
+            scheduler.Reset();
+            tok0 = await scheduler.AcquireWaveGroupAsync(0, CancellationToken.None);
+            scheduler.CompleteWaveGroup(0, tok0, accumulatedBytes: 10);
+            using (var ctsB = new CancellationTokenSource())
+            {
+                var parkedB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var taskB = stage0.BucketsForTests.TakeNextBucketOuterPreservedAsync(() =>
+                {
+                    scheduler.TryReleaseIdleOwner(0, stage0, ch0.Reader); // consumerWaiting is still false -> stays owner 0
+                    parkedB.TrySetResult();
+                }, ctsB.Token).AsTask();
+                await parkedB.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(0, scheduler.VolatileOwner);
+                scheduler.SetConsumerWaiting(0, true);
+                scheduler.TryReleaseIdleOwner(0, stage0, ch0.Reader); // consumer sees producer already parked -> releases!
+                Assert.Equal(-1, scheduler.VolatileOwner);
+                ctsB.Cancel();
+                try { await taskB; } catch { }
+            }
+            scheduler.SetConsumerWaiting(0, false);
+        }
+
+        [Fact]
+        public async Task OnInputWatermark_FlushesTargetOnlyWhileSiblingDrains_PreservesSiblingEscalation()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_input_wm_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_input_wm_{Guid.NewGuid():N}", () => "");
+
+            var leftChunk1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseLeftChunk1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseLeftAfterWm = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var urgentPublished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int leftChunks = 0;
+            bool extra1HasData = true;
+            int extra1Flushed = 0;
+            int extra1Cleared = 0;
+            int extra0Flushed = 0;
+            int extra0Cleared = 0;
+            bool extra1FlushObservedL1LockHeld = false;
+
+            StagedTreeCoordinator? coordRef = null;
+            await using var coordinator = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "iwm_left", isOuterJoinNullableSide: false),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "iwm_right", isOuterJoinNullableSide: true)
+                },
+                new StagedTreeDefaults
+                {
+                    BufferPageBytes = 512,
+                    MinSwapBytes = 256,
+                    L1FlushBytes = 256,
+                    WaveMinMs = 60_000,
+                    WaveMaxMs = 60_000,
+                    WaveMaxBytes = 100L * 1024 * 1024,
+                    OuterJoinWaveMaxMs = 60_000,
+                    OuterJoinWaveMaxBytes = 100L * 1024 * 1024,
+                    NullableIdleFlushMs = 0
+                },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (targetId, chunk, writer) =>
+                {
+                    if (targetId == 0)
+                    {
+                        int n = Interlocked.Increment(ref leftChunks);
+                        if (n == 1)
+                        {
+                            leftChunk1Entered.TrySetResult();
+                            await releaseLeftChunk1.Task;
+                        }
+                        else if (Volatile.Read(ref extra1Flushed) > 0)
+                        {
+                            await releaseLeftAfterWm.Task;
+                        }
+                    }
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                },
+                hasExtraStagedDataForInput: i => i == 1 && Volatile.Read(ref extra1HasData),
+                flushExtraStagedDataForInputAsync: (i, _) =>
+                {
+                    if (i == 1)
+                    {
+                        extra1FlushObservedL1LockHeld = !coordRef!.L1LockAvailableForTests;
+                        Interlocked.Increment(ref extra1Flushed);
+                        Volatile.Write(ref extra1HasData, false);
+                    }
+                    else
+                    {
+                        Interlocked.Increment(ref extra0Flushed);
+                    }
+                    return Task.CompletedTask;
+                },
+                onInputWatermarkClearExtra: i =>
+                {
+                    if (i == 1) Interlocked.Increment(ref extra1Cleared);
+                    else Interlocked.Increment(ref extra0Cleared);
+                });
+            coordRef = coordinator;
+            coordinator.OuterWaveForTests!.OnUrgentPublishedForTests = (input, _) =>
+            {
+                if (input == 1)
+                {
+                    urgentPublished.TrySetResult();
+                }
+            };
+
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 2048;
+            coordinator.StagedTreeDrainPagesOverride = 1;
+
+            coordinator.GetStaged(0).Active = true;
+            coordinator.GetStaged(1).Active = true;
+            typeof(StagedTreeCoordinator).GetField("_stagedActiveCount", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(coordinator, 2);
+
+            var leftRows1 = Enumerable.Range(0, 48).Select(i => ((long)i, $"l_{i}_" + new string('a', 40), 1)).ToList();
+            var leftRows2 = Enumerable.Range(48, 48).Select(i => ((long)i, $"l_{i}_" + new string('a', 40), 1)).ToList();
+            var rightTail = new[] { (999L, "rtail", 1) };
+            var bLeft1 = CreateBatch(leftRows1);
+            var bLeft2 = CreateBatch(leftRows2);
+            var bRight = CreateBatch(rightTail);
+            var output = new Dictionary<(long, string, uint), long>();
+            try
+            {
+                Assert.True(coordinator.TryRouteOuterSingle(0, bLeft1, 0, useSecondaries: false, out var rL1));
+                var rL1Task = Drain(rL1!, output);
+                await leftChunk1Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                await rL1Task;
+                Assert.True(coordinator.IsStagedDraining(0));
+
+                // Queue a second work item on input 0 while chunk 1 holds L1 so input 0 definitely stays draining after input 1's watermark preempts.
+                Assert.True(coordinator.TryRouteOuterSingle(0, bLeft2, 0, useSecondaries: false, out var rL2));
+                await Drain(rL2!, output);
+
+                Assert.True(coordinator.TryRouteOuterSingle(1, bRight, 0, useSecondaries: false, out var rR));
+                await Drain(rR!, output);
+                Assert.False(coordinator.IsStagedDraining(1));
+
+                // Deterministic state publication gate: release left chunk 1 only AFTER urgency + watermark drain are published!
+                var inputWmTask = Task.Run(() => Drain(coordinator.OnOuterInputWatermark(1), output));
+                await urgentPublished.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                await WaitUntilAsync(() => coordinator.IsDrainingToWatermarkForTests(1));
+                releaseLeftChunk1.TrySetResult();
+                await inputWmTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+                Assert.True(output.ContainsKey((999L, "rtail", 0u)));
+                Assert.Equal(1, Volatile.Read(ref extra1Flushed));
+                Assert.Equal(1, Volatile.Read(ref extra1Cleared));
+                Assert.Equal(0, Volatile.Read(ref extra0Flushed));
+                Assert.Equal(0, Volatile.Read(ref extra0Cleared));
+                Assert.False(coordinator.IsStagedActive(1));
+                Assert.True(coordinator.IsStagedActive(0));
+                Assert.True(coordinator.IsStagedDraining(0));
+                Assert.True(extra1FlushObservedL1LockHeld);
+
+                releaseLeftAfterWm.TrySetResult();
+                await Drain(coordinator.FlushAllOuterAsync(OuterDrainReason.CombinedWatermark), output);
+                Assert.False(coordinator.HasDeferredRows);
+                Assert.Equal(97, output.Count);
+            }
+            finally
+            {
+                releaseLeftChunk1.TrySetResult();
+                releaseLeftAfterWm.TrySetResult();
+                bLeft1.Return();
+                bLeft2.Return();
+                bRight.Return();
+            }
+        }
+
+        [Fact]
+        public async Task OnOuterInputWatermark_FaultAbortAndAbandonedEnumerationFailClosed()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_iwm_fault_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_iwm_fault_{Guid.NewGuid():N}", () => "");
+
+            bool extraFaulted = true;
+            await using var coordFaultOnly = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "fl_0", isOuterJoinNullableSide: false),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "fl_1", isOuterJoinNullableSide: true)
+                },
+                new StagedTreeDefaults { BufferPageBytes = 512, MinSwapBytes = 64 * 1024, L1FlushBytes = 64 * 1024 },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (_, chunk, writer) => await writer.WriteAsync(new StreamEventBatch(chunk)),
+                hasExtraStagedDataForInput: _ => false,
+                flushExtraStagedDataForInputAsync: (_, _) => Task.CompletedTask,
+                throwIfExtraFaultedForInput: i =>
+                {
+                    if (i == 1 && extraFaulted)
+                    {
+                        throw new InvalidOperationException("secondary fault with zero rows");
+                    }
+                });
+            await coordFaultOnly.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+
+            // 1. Fault-only target with 0 buffered rows MUST throw, latch _aborted, and release urgency.
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Drain(coordFaultOnly.OnOuterInputWatermark(1), new Dictionary<(long, string, uint), long>()));
+            Assert.Equal(-1, coordFaultOnly.OuterWaveForTests!.VolatileUrgentInput);
+            Assert.True(coordFaultOnly.L1LockAvailableForTests);
+            // 2. Subsequent OnOuterInputWatermark after _aborted MUST fail closed!
+            extraFaulted = false;
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Drain(coordFaultOnly.OnOuterInputWatermark(0), new Dictionary<(long, string, uint), long>()));
+
+            // 3. Abandoned early enumeration clears urgency and latches _aborted!
+            await using var coordAbandon = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "ab_0", isOuterJoinNullableSide: false),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "ab_1", isOuterJoinNullableSide: true)
+                },
+                new StagedTreeDefaults { BufferPageBytes = 512, MinSwapBytes = 64 * 1024, L1FlushBytes = 64 * 1024 },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (_, chunk, writer) => await writer.WriteAsync(new StreamEventBatch(chunk)));
+            await coordAbandon.InitializeOrRestore(_stateManager!.GetOrCreateClient($"op_ab_{Guid.NewGuid():N}"), GlobalMemoryManager.Instance, metrics);
+            coordAbandon.StagedTreeBufferingOverride = true;
+            coordAbandon.StageEveryBatchOverride = true;
+            var batch = CreateBatch(new[] { (1L, "a", 1), (2L, "b", 1) });
+            try
+            {
+                Assert.True(coordAbandon.TryRouteOuterSingle(1, batch, 0, useSecondaries: false, out var r));
+                await Drain(r!, new Dictionary<(long, string, uint), long>());
+                await using (var enumerator = coordAbandon.OnOuterInputWatermark(1).GetAsyncEnumerator())
+                {
+                    Assert.True(await enumerator.MoveNextAsync());
+                    enumerator.Current.Rent(1);
+                    try
+                    {
+                        Assert.True(enumerator.Current.Data.Weights.Count > 0);
+                    }
+                    finally
+                    {
+                        enumerator.Current.Return();
+                    }
+                    // Dispose early before completion; producer yield-finally returns its own rent cleanly
+                }
+                Assert.Equal(-1, coordAbandon.OuterWaveForTests!.VolatileUrgentInput);
+                await Assert.ThrowsAsync<InvalidOperationException>(() => Drain(coordAbandon.OnOuterInputWatermark(1), new Dictionary<(long, string, uint), long>()));
+            }
+            finally
+            {
+                batch.Return();
+            }
+        }
+
+        [Fact]
+        public async Task FlushAllOuterAsync_OuterJoinFlushesNullableTier3Tier2AndExtraBeforePreserved()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_flush_order_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_flush_order_{Guid.NewGuid():N}", () => "");
+
+            var events = new List<string>();
+            bool extra1Pending = true;
+
+            await using var coordinator = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "fo_left", isOuterJoinNullableSide: false),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "fo_right", isOuterJoinNullableSide: true)
+                },
+                new StagedTreeDefaults
+                {
+                    BufferPageBytes = 512,
+                    MinSwapBytes = 64 * 1024,
+                    L1FlushBytes = 64 * 1024,
+                    NullableIdleFlushMs = 0
+                },
+                TaskScheduler.Default,
+                (targetId, msg, _) =>
+                {
+                    lock (events)
+                    {
+                        events.Add($"tier2:{targetId}");
+                    }
+                    return PassThroughDirect(targetId, msg, 0);
+                },
+                async (targetId, chunk, writer) =>
+                {
+                    lock (events)
+                    {
+                        events.Add($"tier3:{targetId}");
+                    }
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                },
+                hasExtraStagedData: () => Volatile.Read(ref extra1Pending),
+                flushExtraStagedDataAsync: _ =>
+                {
+                    lock (events)
+                    {
+                        events.Add("extra:all");
+                    }
+                    return Task.CompletedTask;
+                },
+                hasExtraStagedDataForInput: i => i == 1 && Volatile.Read(ref extra1Pending),
+                flushExtraStagedDataForInputAsync: (i, _) =>
+                {
+                    lock (events)
+                    {
+                        events.Add($"extra:{i}");
+                    }
+                    if (i == 1)
+                    {
+                        Volatile.Write(ref extra1Pending, false);
+                    }
+                    return Task.CompletedTask;
+                });
+
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.StagedTreeBufferingOverride = true;
+
+            coordinator.StageEveryBatchOverride = true;
+            var bLeftT3 = CreateBatch(new[] { (1L, "lt3", 1) });
+            var bRightT3 = CreateBatch(new[] { (1L, "rt3", 1) });
+            var bLeftT2 = CreateBatch(new[] { (2L, "lt2", 1) });
+            var bRightT2 = CreateBatch(new[] { (2L, "rt2", 1) });
+            try
+            {
+                Assert.True(coordinator.TryRouteOuterSingle(0, bLeftT3, 0, useSecondaries: false, out var r0));
+                await Drain(r0!, new Dictionary<(long, string, uint), long>());
+                Assert.True(coordinator.TryRouteOuterSingle(1, bRightT3, 0, useSecondaries: false, out var r1));
+                await Drain(r1!, new Dictionary<(long, string, uint), long>());
+
+                coordinator.StageEveryBatchOverride = false;
+                coordinator.DeferEveryBatchOverride = true;
+                Assert.True(coordinator.TryRouteOuterSingle(0, bLeftT2, 0, useSecondaries: false, out var d0));
+                await Drain(d0!, new Dictionary<(long, string, uint), long>());
+                Assert.True(coordinator.TryRouteOuterSingle(1, bRightT2, 0, useSecondaries: false, out var d1));
+                await Drain(d1!, new Dictionary<(long, string, uint), long>());
+
+                await Drain(coordinator.FlushAllOuterAsync(OuterDrainReason.CheckpointOrLocking), new Dictionary<(long, string, uint), long>());
+
+                int idxRightT3 = events.IndexOf("tier3:1");
+                int idxRightT2 = events.IndexOf("tier2:1");
+                int idxRightExtra = events.IndexOf("extra:1");
+                int idxLeftT3 = events.IndexOf("tier3:0");
+                int idxLeftT2 = events.IndexOf("tier2:0");
+                Assert.True(idxRightT3 >= 0 && idxRightT2 > idxRightT3 && idxRightExtra > idxRightT2,
+                    $"Expected right Tier3->Tier2->Extra order; got [{string.Join(",", events)}]");
+                Assert.True(idxLeftT3 > idxRightExtra && idxLeftT2 > idxLeftT3,
+                    $"Expected ALL right stages before left Tier3->Tier2; got [{string.Join(",", events)}]");
+            }
+            finally
+            {
+                bLeftT3.Return();
+                bRightT3.Return();
+                bLeftT2.Return();
+                bRightT2.Return();
+            }
+        }
+
+        [Fact]
+        public async Task IdleNullableTailFlush_TimestampZeroValid_499msNotExpired_500msExpired_AndUseSecondaries()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_idle_tail_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_idle_tail_{Guid.NewGuid():N}", () => "");
+
+            // Start fake clock at EXACTLY 0 ticks to prove timestamp 0 is valid!
+            var clock = new ManualTimeProvider(initialTicks: 0);
+            var order = new List<string>();
+            bool sec1HasData = false;
+
+            await using var coordinator = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "it_left", isOuterJoinNullableSide: false),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "it_right", isOuterJoinNullableSide: true)
+                },
+                new StagedTreeDefaults
+                {
+                    BufferPageBytes = 512,
+                    MinSwapBytes = 64 * 1024,
+                    L1FlushBytes = 64 * 1024,
+                    NullableIdleFlushMs = 500
+                },
+                TaskScheduler.Default,
+                (targetId, msg, _) =>
+                {
+                    lock (order)
+                    {
+                        order.Add($"direct:{targetId}:{msg.Data.Count}");
+                    }
+                    return PassThroughDirect(targetId, msg, 0);
+                },
+                async (targetId, chunk, writer) =>
+                {
+                    lock (order)
+                    {
+                        order.Add($"staged:{targetId}:{chunk.Count}");
+                    }
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                },
+                timeProvider: clock,
+                hasExtraStagedDataForInput: i => i == 1 && Volatile.Read(ref sec1HasData),
+                flushExtraStagedDataForInputAsync: (i, _) =>
+                {
+                    if (i == 1)
+                    {
+                        lock (order)
+                        {
+                            order.Add("sec:1");
+                        }
+                        Volatile.Write(ref sec1HasData, false);
+                    }
+                    return Task.CompletedTask;
+                });
+
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.StagedTreeBufferingOverride = true;
+
+            coordinator.GetDefer(1).OnBatchApplied(DeferredInsertBuffer.MinRowsForSignal, DeferredInsertBuffer.MinRowsForSignal);
+            Assert.True(coordinator.IsBuffering(1));
+            var r1 = CreateBatch(new[] { (1L, "r1", 1) });
+            var r2 = CreateBatch(new[] { (2L, "r2", 1) });
+            var l1 = CreateBatch(new[] { (1L, "l1", 1) });
+            var l2 = CreateBatch(new[] { (2L, "l2", 1) });
+            var r3 = CreateBatch(new[] { (3L, "r3", 1) });
+            var l3 = CreateBatch(new[] { (3L, "l3", 1) });
+            try
+            {
+                // Arrival at timestamp == 0!
+                Assert.True(coordinator.TryRouteOuterSingle(1, r1, 0, useSecondaries: true, out var rr1));
+                await Drain(rr1!, new Dictionary<(long, string, uint), long>());
+                Assert.True(coordinator.GetDefer(1).HasPending);
+
+                // 499ms elapsed -> MUST NOT expire!
+                clock.Advance(TimeSpan.FromMilliseconds(499));
+                Assert.False(coordinator.IsOuterInputQuietExpired(1, clock.GetTimestamp()));
+                Assert.False(coordinator.TryRouteOuterSingle(0, l1, 0, useSecondaries: true, out _));
+                Assert.True(coordinator.GetDefer(1).HasPending);
+
+                // Active right burst resets timestamp!
+                Assert.True(coordinator.TryRouteOuterSingle(1, r2, 0, useSecondaries: true, out var rr2));
+                await Drain(rr2!, new Dictionary<(long, string, uint), long>());
+                clock.Advance(TimeSpan.FromMilliseconds(499));
+                Assert.False(coordinator.IsOuterInputQuietExpired(1, clock.GetTimestamp()));
+
+                // +1ms -> 500ms since r2 -> MUST expire and flush Tier-2 + secondaries BEFORE preserved input 0 probes!
+                Volatile.Write(ref sec1HasData, true);
+                clock.Advance(TimeSpan.FromMilliseconds(1));
+                Assert.True(coordinator.IsOuterInputQuietExpired(1, clock.GetTimestamp()));
+                Assert.True(coordinator.TryRouteOuterSingle(0, l2, 0, useSecondaries: true, out var rl2));
+                await Drain(rl2!, new Dictionary<(long, string, uint), long>());
+                Assert.False(coordinator.GetDefer(1).HasPending);
+                Assert.Equal(new[] { "direct:1:2", "sec:1", "direct:0:1" }, order);
+
+                // Part 2: Tier-3 live-raw tail completes full visibility BEFORE preserved input 0 probes!
+                coordinator.GetStaged(1).Active = true;
+                typeof(StagedTreeCoordinator).GetField("_stagedActiveCount", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(coordinator, 1);
+                Assert.True(coordinator.TryRouteOuterSingle(1, r3, 0, useSecondaries: false, out var rr3));
+                await Drain(rr3!, new Dictionary<(long, string, uint), long>());
+                Assert.True(coordinator.GetStaged(1).BEpsilon!.HasLiveRawBatches);
+
+                clock.Advance(TimeSpan.FromMilliseconds(500));
+                Assert.True(coordinator.TryRouteOuterSingle(0, l3, 0, useSecondaries: false, out var rl3));
+                await Drain(rl3!, new Dictionary<(long, string, uint), long>());
+                // Visible BEFORE direct probe of input 0!
+                Assert.False(coordinator.GetStaged(1).BEpsilon!.HasData);
+                int idxStaged1 = order.IndexOf("staged:1:1");
+                int idxDirect0 = order.LastIndexOf("direct:0:1");
+                Assert.True(idxStaged1 >= 0 && idxDirect0 > idxStaged1, $"Expected Tier-3 visibility before peer probe; order=[{string.Join(",", order)}]");
+
+                await Drain(coordinator.FlushAllOuterAsync(OuterDrainReason.CombinedWatermark), new Dictionary<(long, string, uint), long>());
+                Assert.False(coordinator.HasDeferredRows);
+            }
+            finally
+            {
+                r1.Return();
+                r2.Return();
+                l1.Return();
+                l2.Return();
+                r3.Return();
+                l3.Return();
+            }
+        }
+
+        [Fact]
+        public async Task WaveScheduler_WatermarkFlushPeerPreemptsImmediatelyAndFinishesUninterrupted()
+        {
+            var client = _stateManager!.GetOrCreateClient($"op_wm_preempt_{Guid.NewGuid():N}");
+            var metrics = _streamMetrics!.GetOrCreateVertexMeter($"v_wm_preempt_{Guid.NewGuid():N}", () => "");
+
+            var chunkOrder = new List<int>();
+            var input0Chunk1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseInput0Chunk1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var urgentPublished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int input0Chunks = 0;
+
+            // Even with huge wave budgets and tiny MaxBytes (input 0 is IsHalfFull Relief!),
+            // urgent OnOuterInputWatermark(1) MUST preempt input 0 immediately after chunk 1 and finish uninterrupted.
+            await using var coordinator = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "wmp_0", isOuterJoinNullableSide: false),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "wmp_1", isOuterJoinNullableSide: true)
+                },
+                new StagedTreeDefaults
+                {
+                    BufferPageBytes = 512,
+                    MinSwapBytes = 256,
+                    L1FlushBytes = 256,
+                    WaveMinMs = 60_000,
+                    WaveMaxMs = 60_000,
+                    WaveMaxBytes = 100L * 1024 * 1024,
+                    OuterJoinWaveMaxMs = 60_000,
+                    OuterJoinWaveMaxBytes = 100L * 1024 * 1024,
+                    MaxBytes = 1024,
+                    NullableIdleFlushMs = 0
+                },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (targetId, chunk, writer) =>
+                {
+                    lock (chunkOrder)
+                    {
+                        chunkOrder.Add(targetId);
+                    }
+                    if (targetId == 0 && Interlocked.Increment(ref input0Chunks) == 1)
+                    {
+                        input0Chunk1Entered.TrySetResult();
+                        await releaseInput0Chunk1.Task;
+                    }
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                });
+            coordinator.OuterWaveForTests!.OnUrgentPublishedForTests = (input, _) =>
+            {
+                if (input == 1)
+                {
+                    urgentPublished.TrySetResult();
+                }
+            };
+
+            await coordinator.InitializeOrRestore(client, GlobalMemoryManager.Instance, metrics);
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 256;
+            coordinator.StagedTreeDrainPagesOverride = 1;
+
+            var b0 = CreateBatch(Enumerable.Range(0, 96).Select(i => ((long)i, $"a_{i}_" + new string('x', 32), 1)).ToList());
+            var b1 = CreateBatch(Enumerable.Range(0, 96).Select(i => ((long)i, $"b_{i}_" + new string('y', 32), 1)).ToList());
+            var output = new Dictionary<(long, string, uint), long>();
+            try
+            {
+                // 1. Start input 0 -> enters chunk 1 holding IsHalfFull Relief ownership.
+                Assert.True(coordinator.TryRouteOuterSingle(0, b0, 0, useSecondaries: false, out var r0));
+                var r0Task = Drain(r0!, output);
+                await input0Chunk1Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                await r0Task;
+                Assert.Equal(0, coordinator.ActiveWaveOwnerForTests);
+
+                // 2. Start input 1 -> waits while input 0 holds chunk 1.
+                Assert.True(coordinator.TryRouteOuterSingle(1, b1, 0, useSecondaries: false, out var r1));
+                await Drain(r1!, output);
+                await WaitUntilAsync(() => coordinator.IsWaveWaitingForTests(1));
+
+                // 3. Start OnOuterInputWatermark(1) -> wait deterministically for urgent publication BEFORE releasing input 0 chunk 1!
+                var wm1Task = Task.Run(() => Drain(coordinator.OnOuterInputWatermark(1), output));
+                await urgentPublished.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                releaseInput0Chunk1.TrySetResult();
+                await wm1Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+                await Drain(coordinator.FlushAllOuterAsync(OuterDrainReason.CombinedWatermark), output);
+
+                List<int> order;
+                lock (chunkOrder)
+                {
+                    order = new List<int>(chunkOrder);
+                }
+                Assert.Equal(0, order[0]);
+                Assert.Equal(1, order[1]); // Immediate urgent preemption of Relief owner after chunk 1!
+                int last1 = order.LastIndexOf(1);
+                Assert.True(last1 > 1, $"Expected multiple uninterrupted chunks for urgent input 1; order=[{string.Join(",", order)}]");
+                for (int idx = 1; idx <= last1; idx++)
+                {
+                    Assert.Equal(1, order[idx]);
+                }
+                Assert.Equal(192, output.Count);
+            }
+            finally
+            {
+                releaseInput0Chunk1.TrySetResult();
+                b0.Return();
+                b1.Return();
+            }
+        }
+
+        [Fact]
+        public async Task FullOuterJoin_IdleNullableTailDrainsWhenPeerIsAlsoNullable()
+        {
+            var clock = new ManualTimeProvider(initialTicks: TimeSpan.FromSeconds(10).Ticks);
+            await using var coordinator = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "full_outer_left", isOuterJoinNullableSide: true),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "full_outer_right", isOuterJoinNullableSide: true)
+                },
+                new StagedTreeDefaults
+                {
+                    BufferPageBytes = 512,
+                    MinSwapBytes = 64 * 1024,
+                    L1FlushBytes = 64 * 1024,
+                    NullableIdleFlushMs = 500
+                },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (_, chunk, writer) => await writer.WriteAsync(new StreamEventBatch(chunk)),
+                timeProvider: clock);
+            await coordinator.InitializeOrRestore(
+                _stateManager!.GetOrCreateClient($"full_outer_idle_{Guid.NewGuid():N}"),
+                GlobalMemoryManager.Instance,
+                _streamMetrics!.GetOrCreateVertexMeter($"full_outer_idle_{Guid.NewGuid():N}", () => ""));
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+
+            var right = CreateBatch(new[] { (1L, "right", 1) });
+            var left = CreateBatch(new[] { (1L, "left", 1) });
+            var output = new Dictionary<(long, string, uint), long>();
+            try
+            {
+                Assert.True(coordinator.TryRouteOuterSingle(1, right, 0, useSecondaries: false, out var routedRight));
+                await Drain(routedRight!, output);
+                Assert.True(coordinator.GetStaged(1).BEpsilon!.HasLiveRawBatches);
+
+                clock.Advance(TimeSpan.FromMilliseconds(600));
+                Assert.True(coordinator.TryRouteOuterSingle(0, left, 0, useSecondaries: false, out var routedLeft));
+                await Drain(routedLeft!, output);
+
+                Assert.False(coordinator.GetStaged(1).BEpsilon!.HasLiveRawBatches,
+                    "A FULL OUTER peer is also a preserved side; its arrival must trigger the quiet nullable tail safeguard.");
+                Assert.False(coordinator.GetStaged(1).BEpsilon!.HasData);
+                await Drain(coordinator.FlushAllOuterAsync(OuterDrainReason.CombinedWatermark), output);
+            }
+            finally
+            {
+                right.Return();
+                left.Return();
+            }
+        }
+
+        [Fact]
+        public async Task OuterIdleNotifier_SingleSlotHandlerBeforeSendContinuationAndGenerationFaultIsolation()
+        {
+            var clock = new ManualTimeProvider(initialTicks: 0);
+            var postedEvents = new List<TriggerEvent>();
+            var sendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseSend = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Exception? faultedGen1 = null;
+            Exception? faultedGen2 = null;
+
+            using var cts1 = new CancellationTokenSource();
+            using var cts2 = new CancellationTokenSource();
+            var target1 = new BufferBlock<IStreamEvent>();
+            var target2 = new BufferBlock<IStreamEvent>();
+            var lease1 = new ControlTargetLease(target1, cts1.Token, new TaskCompletionSource().Task, ex => faultedGen1 = ex);
+            var lease2 = new ControlTargetLease(target2, cts2.Token, new TaskCompletionSource().Task, ex => faultedGen2 = ex);
+
+            var notifier = new OuterIdleNotifier(clock, async (_, ev, ct) =>
+            {
+                lock (postedEvents)
+                {
+                    postedEvents.Add(ev);
+                }
+                sendStarted.TrySetResult();
+                return await releaseSend.Task.WaitAsync(ct);
+            });
+
+            // 1. Handler completes BEFORE SendAsync(true) continuation settles -> slot stays held until BOTH finish!
+            notifier.Activate(lease1);
+            notifier.RequestArm(clock.GetTimestamp() + TimeSpan.FromMilliseconds(500).Ticks);
+            clock.Advance(TimeSpan.FromMilliseconds(499));
+            Assert.False(notifier.HasOutstandingNotificationForTests);
+            clock.Advance(TimeSpan.FromMilliseconds(1));
+            await sendStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(notifier.HasOutstandingNotificationForTests);
+
+            TriggerEvent posted;
+            lock (postedEvents)
+            {
+                Assert.Single(postedEvents);
+                posted = postedEvents[0];
+            }
+            Assert.True(notifier.TryBeginHandleTrigger(posted.State, out var notif));
+            // Duplicate trigger delivery while active MUST be rejected!
+            Assert.False(notifier.TryBeginHandleTrigger(posted.State, out _));
+            // Handler acknowledges BEFORE SendAsync returns -> slot MUST stay occupied!
+            long nextDue = clock.GetTimestamp() + TimeSpan.FromMilliseconds(500).Ticks;
+            notifier.AcknowledgeTrigger(notif!, nextDue);
+            Assert.True(notifier.HasOutstandingNotificationForTests);
+
+            // Now SendAsync settles accepted=true -> slot clears and rearms for nextDue!
+            releaseSend.TrySetResult(true);
+            await notif!.SendFinished!.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(notifier.HasOutstandingNotificationForTests);
+            Assert.Equal(nextDue, notifier.NextDueTimestampForTests);
+            Assert.Null(faultedGen1);
+
+            // 2. Live send rejection faults ONLY the captured generation (verified on lease1 and independently on lease2).
+            var send2Started = new TaskCompletionSource<TriggerEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseSend2 = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var notifier2 = new OuterIdleNotifier(clock, async (_, ev, ct) =>
+            {
+                send2Started.TrySetResult(ev);
+                return await releaseSend2.Task.WaitAsync(ct);
+            });
+            notifier2.Activate(lease1);
+            notifier2.RequestArm(clock.GetTimestamp() + TimeSpan.FromMilliseconds(10).Ticks);
+            clock.Advance(TimeSpan.FromMilliseconds(10));
+            var ev2 = await send2Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var notif2 = Assert.IsType<OuterIdleNotifier.IdleNotification>(ev2.State);
+            releaseSend2.TrySetResult(false);
+            await notif2.SendFinished!.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.NotNull(Volatile.Read(ref faultedGen1));
+
+            // Live rejection on lease2 DOES fault lease2 (proving faultedGen2 is genuinely wired).
+            var send2bStarted = new TaskCompletionSource<TriggerEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var notifier2b = new OuterIdleNotifier(clock, (_, ev, _) =>
+            {
+                send2bStarted.TrySetResult(ev);
+                return Task.FromResult(false);
+            });
+            notifier2b.Activate(lease2);
+            notifier2b.RequestArm(clock.GetTimestamp() + TimeSpan.FromMilliseconds(10).Ticks);
+            clock.Advance(TimeSpan.FromMilliseconds(10));
+            var ev2b = await send2bStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.IsType<OuterIdleNotifier.IdleNotification>(ev2b.State).SendFinished!.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.NotNull(Volatile.Read(ref faultedGen2));
+            Volatile.Write(ref faultedGen2, null);
+            await notifier2b.StopAndJoinAllAsync();
+            await notifier2.StopAndJoinAllAsync();
+
+            // 3. Stopping cancellation during StopAndJoinAllAsync is harmless (never faults lease2!).
+            var send3Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var notifier3 = new OuterIdleNotifier(clock, async (_, _, ct) =>
+            {
+                send3Started.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                return true;
+            });
+            notifier3.Activate(lease2);
+            notifier3.RequestArm(clock.GetTimestamp() + TimeSpan.FromMilliseconds(10).Ticks);
+            clock.Advance(TimeSpan.FromMilliseconds(10));
+            await send3Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await notifier3.StopAndJoinAllAsync();
+            Assert.Null(faultedGen2);
+
+            await notifier.StopAndJoinAllAsync();
+        }
+
+        [Fact]
+        public async Task OuterIdleNotifier_AcceptedSendBeforeAcknowledge_KeepsSlotUntilHandlerAcknowledges()
+        {
+            var clock = new ManualTimeProvider(initialTicks: 0);
+            var posted = new TaskCompletionSource<TriggerEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseSend = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int sendCount = 0;
+            using var cts = new CancellationTokenSource();
+            var target = new BufferBlock<IStreamEvent>();
+            Exception? faulted = null;
+            var lease = new ControlTargetLease(target, cts.Token, new TaskCompletionSource().Task, ex => faulted = ex);
+            var notifier = new OuterIdleNotifier(clock, async (_, sent, ct) =>
+            {
+                int n = Interlocked.Increment(ref sendCount);
+                if (n == 1)
+                {
+                    posted.TrySetResult(sent);
+                    return await releaseSend.Task.WaitAsync(ct);
+                }
+                // Guard against synchronous re-entry recursion if FinishIfAcknowledgedLocked regresses
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                return false;
+            });
+
+            notifier.Activate(lease);
+            notifier.RequestArm(clock.GetTimestamp() + TimeSpan.FromMilliseconds(500).Ticks);
+            clock.Advance(TimeSpan.FromMilliseconds(500));
+            var ev = await posted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var notif = Assert.IsType<OuterIdleNotifier.IdleNotification>(ev.State);
+            // Clear pending due time before settling so a regression clearing the slot early fails the assertion cleanly
+            notifier.RequestArm(null);
+            releaseSend.TrySetResult(true);
+            await notif.SendFinished!.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(notif.SendSettled);
+            Assert.True(notif.Accepted);
+            Assert.Equal(1, Volatile.Read(ref sendCount));
+
+            // Acceptance alone keeps the slot occupied until handler acknowledges
+            Assert.True(notifier.HasOutstandingNotificationForTests);
+
+            Assert.True(notifier.TryBeginHandleTrigger(ev.State, out var handled));
+            notifier.AcknowledgeTrigger(handled!, null);
+            Assert.False(notifier.HasOutstandingNotificationForTests);
+            Assert.Null(faulted);
+            await notifier.StopAndJoinAllAsync();
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task OuterIdleNotifier_ReplacedGeneration_RejectsLateOldNotificationAndPostsToNewLease(bool oldSendAccepted)
+        {
+            var clock = new ManualTimeProvider(initialTicks: 0);
+            var oldPosted = new TaskCompletionSource<TriggerEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var newPosted = new TaskCompletionSource<ControlTargetLease>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseOld = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var cts1 = new CancellationTokenSource();
+            using var cts2 = new CancellationTokenSource();
+            var target1 = new BufferBlock<IStreamEvent>();
+            var target2 = new BufferBlock<IStreamEvent>();
+            Exception? fault1 = null;
+            Exception? fault2 = null;
+            var lease1 = new ControlTargetLease(target1, cts1.Token, new TaskCompletionSource().Task, ex => fault1 = ex);
+            var lease2 = new ControlTargetLease(target2, cts2.Token, new TaskCompletionSource().Task, ex => fault2 = ex);
+            var notifier = new OuterIdleNotifier(clock, async (postLease, sent, _) =>
+            {
+                if (ReferenceEquals(postLease, lease1))
+                {
+                    oldPosted.TrySetResult(sent);
+                    return await releaseOld.Task;
+                }
+                newPosted.TrySetResult(postLease);
+                return true;
+            });
+
+            notifier.Activate(lease1);
+            notifier.RequestArm(clock.GetTimestamp() + TimeSpan.FromMilliseconds(500).Ticks);
+            clock.Advance(TimeSpan.FromMilliseconds(500));
+            var oldEv = await oldPosted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            notifier.InvalidateSynchronously();
+            notifier.Activate(lease2);
+            Assert.False(notifier.HasOutstandingNotificationForTests);
+            Assert.False(notifier.TryBeginHandleTrigger(oldEv.State, out _));
+
+            releaseOld.TrySetResult(oldSendAccepted);
+            var oldNotif = Assert.IsType<OuterIdleNotifier.IdleNotification>(oldEv.State);
+            await oldNotif.SendFinished!.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(notifier.HasOutstandingNotificationForTests);
+            Assert.Null(fault1);
+            Assert.Null(fault2);
+
+            long due = clock.GetTimestamp() + TimeSpan.FromMilliseconds(500).Ticks;
+            notifier.RequestArm(due);
+            Assert.Equal(due, notifier.NextDueTimestampForTests);
+            clock.Advance(TimeSpan.FromMilliseconds(500));
+            var actualLease = await newPosted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Same(lease2, actualLease);
+            Assert.True(notifier.HasOutstandingNotificationForTests);
+            Assert.Null(fault1);
+            Assert.Null(fault2);
+            await notifier.StopAndJoinAllAsync();
+        }
+
+        [Fact]
+        public async Task OuterIdleNotifier_ThrowingFaultEndpoint_CompletesActualPostTaskSuccessfully()
+        {
+            var clock = new ManualTimeProvider(initialTicks: 0);
+            using var cts = new CancellationTokenSource();
+            int faultCalls = 0;
+            var lease = new ControlTargetLease(
+                new BufferBlock<IStreamEvent>(),
+                cts.Token,
+                new TaskCompletionSource().Task,
+                _ =>
+                {
+                    faultCalls++;
+                    throw new AggregateException("throwing fault endpoint");
+                });
+            var notifier = new OuterIdleNotifier(clock, (_, _, _) => Task.FromResult(false));
+            notifier.Activate(lease);
+            try
+            {
+                var generationField = typeof(OuterIdleNotifier).GetField("_current", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                var generation = Assert.IsType<OuterIdleNotifier.Generation>(generationField.GetValue(notifier));
+                var sendFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var notification = new OuterIdleNotifier.IdleNotification(generation, notificationId: 1)
+                {
+                    SendFinished = sendFinished.Task
+                };
+                generation.Outstanding = notification;
+
+                // Observe the actual posting task; SendFinished alone also succeeds when the post task faults
+                var postMethod = typeof(OuterIdleNotifier).GetMethod("PostNotificationAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                var postTask = Assert.IsAssignableFrom<Task>(postMethod.Invoke(notifier, new object[] { notification, sendFinished }));
+                await postTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.True(postTask.IsCompletedSuccessfully);
+                Assert.True(sendFinished.Task.IsCompletedSuccessfully);
+                Assert.True(generation.Stopping);
+                Assert.Equal(1, faultCalls);
+            }
+            finally
+            {
+                await notifier.StopAndJoinAllAsync();
+            }
+        }
+
+        [Fact]
+        public async Task OuterIdleNotifier_StoppingTokenUnexpectedSendExceptionFaultCallbackThrowFailTriggerAndStaleControl()
+        {
+            var clock = new ManualTimeProvider(initialTicks: 0);
+
+            // 1. Cancelled BlockLifetimeToken while generation is still current suppresses fault on rejected send
+            using (var cts = new CancellationTokenSource())
+            {
+                Exception? stoppingFault = null;
+                var sendStarted = new TaskCompletionSource<TriggerEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseSend = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var lease = new ControlTargetLease(new BufferBlock<IStreamEvent>(), cts.Token, new TaskCompletionSource().Task, ex => stoppingFault = ex);
+                var notifier = new OuterIdleNotifier(clock, async (_, ev, _) =>
+                {
+                    sendStarted.TrySetResult(ev);
+                    return await releaseSend.Task;
+                });
+                notifier.Activate(lease);
+                notifier.RequestArm(clock.GetTimestamp() + TimeSpan.FromMilliseconds(10).Ticks);
+                clock.Advance(TimeSpan.FromMilliseconds(10));
+                var ev = await sendStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                cts.Cancel();
+                releaseSend.TrySetResult(false);
+                await Assert.IsType<OuterIdleNotifier.IdleNotification>(ev.State).SendFinished!.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Null(stoppingFault);
+                await notifier.StopAndJoinAllAsync();
+            }
+
+            // 2. Throwing FaultCapturedLifetime callback inside OnSendResult is contained without unobserved task exception
+            using (var cts = new CancellationTokenSource())
+            {
+                int faultCalls = 0;
+                var sendEv = new TaskCompletionSource<TriggerEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var lease = new ControlTargetLease(
+                    new BufferBlock<IStreamEvent>(),
+                    cts.Token,
+                    new TaskCompletionSource().Task,
+                    _ =>
+                    {
+                        Interlocked.Increment(ref faultCalls);
+                        throw new AggregateException("throwing cancellation callback");
+                    });
+                var notifier = new OuterIdleNotifier(clock, (_, ev, _) =>
+                {
+                    sendEv.TrySetResult(ev);
+                    return Task.FromResult(false);
+                });
+                notifier.Activate(lease);
+                notifier.RequestArm(clock.GetTimestamp() + TimeSpan.FromMilliseconds(10).Ticks);
+                clock.Advance(TimeSpan.FromMilliseconds(10));
+                var ev = await sendEv.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var sendFinished = Assert.IsType<OuterIdleNotifier.IdleNotification>(ev.State).SendFinished!;
+                await sendFinished.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(sendFinished.IsCompletedSuccessfully);
+                Assert.Equal(1, Volatile.Read(ref faultCalls));
+                await notifier.StopAndJoinAllAsync();
+            }
+
+            // 3. Unexpected non-OCE send exception faults live generation
+            using (var cts = new CancellationTokenSource())
+            {
+                Exception? observedEx = null;
+                var sendEv = new TaskCompletionSource<TriggerEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var lease = new ControlTargetLease(new BufferBlock<IStreamEvent>(), cts.Token, new TaskCompletionSource().Task, ex => observedEx = ex);
+                var notifier = new OuterIdleNotifier(clock, (_, ev, _) =>
+                {
+                    sendEv.TrySetResult(ev);
+                    return Task.FromException<bool>(new IOException("send failed unexpectedly"));
+                });
+                notifier.Activate(lease);
+                notifier.RequestArm(clock.GetTimestamp() + TimeSpan.FromMilliseconds(10).Ticks);
+                clock.Advance(TimeSpan.FromMilliseconds(10));
+                var ev = await sendEv.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await Assert.IsType<OuterIdleNotifier.IdleNotification>(ev.State).SendFinished!.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.IsType<IOException>(observedEx);
+                await notifier.StopAndJoinAllAsync();
+            }
+
+            // 4. FailTrigger clears outstanding slot without rearming and rejects stale/non-IdleNotification controls
+            using (var cts = new CancellationTokenSource())
+            {
+                var sendEv = new TaskCompletionSource<TriggerEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var lease = new ControlTargetLease(new BufferBlock<IStreamEvent>(), cts.Token, new TaskCompletionSource().Task, _ => { });
+                var notifier = new OuterIdleNotifier(clock, (_, ev, _) =>
+                {
+                    sendEv.TrySetResult(ev);
+                    return Task.FromResult(true);
+                });
+                notifier.Activate(lease);
+                Assert.False(notifier.TryBeginHandleTrigger(null, out _));
+                Assert.False(notifier.TryBeginHandleTrigger("stale-string", out _));
+
+                notifier.RequestArm(clock.GetTimestamp() + TimeSpan.FromMilliseconds(10).Ticks);
+                clock.Advance(TimeSpan.FromMilliseconds(10));
+                var ev = await sendEv.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var notif = Assert.IsType<OuterIdleNotifier.IdleNotification>(ev.State);
+                await notif.SendFinished!.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(notifier.TryBeginHandleTrigger(ev.State, out var handled));
+                notifier.FailTrigger(handled!);
+                Assert.Null(notifier.NextDueTimestampForTests);
+                Assert.False(notifier.TryBeginHandleTrigger(ev.State, out _));
+                notifier.RequestArm(clock.GetTimestamp() + TimeSpan.FromMilliseconds(10).Ticks);
+                Assert.Null(notifier.NextDueTimestampForTests);
+                await notifier.StopAndJoinAllAsync();
+                Assert.False(notifier.HasOutstandingNotificationForTests);
+            }
+
+            // 5. Delayed old-generation timer callback firing after Invalidate + Activate(lease2) is ignored completely
+            using (var cts1 = new CancellationTokenSource())
+            using (var cts2 = new CancellationTokenSource())
+            {
+                var capturedCallbacks = new List<(TimerCallback Callback, object? State)>();
+                var capProvider = new CapturingCallbackTimeProvider(capturedCallbacks);
+                int sendCalls = 0;
+                var lease1 = new ControlTargetLease(new BufferBlock<IStreamEvent>(), cts1.Token, new TaskCompletionSource().Task, _ => { });
+                var lease2 = new ControlTargetLease(new BufferBlock<IStreamEvent>(), cts2.Token, new TaskCompletionSource().Task, _ => { });
+                var notifier = new OuterIdleNotifier(capProvider, (_, _, _) =>
+                {
+                    Interlocked.Increment(ref sendCalls);
+                    return Task.FromResult(true);
+                });
+                notifier.Activate(lease1);
+                notifier.RequestArm(capProvider.GetTimestamp() + TimeSpan.FromMilliseconds(500).Ticks);
+                Assert.Single(capturedCallbacks);
+                var oldTimer = capturedCallbacks[0];
+
+                notifier.InvalidateSynchronously();
+                notifier.Activate(lease2);
+                notifier.RequestArm(capProvider.GetTimestamp() + TimeSpan.FromMilliseconds(500).Ticks);
+
+                // Simulate delayed ThreadPool invocation of the old generation's timer callback
+                oldTimer.Callback(oldTimer.State);
+                Assert.Equal(0, Volatile.Read(ref sendCalls));
+                Assert.False(notifier.HasOutstandingNotificationForTests);
+                await notifier.StopAndJoinAllAsync();
+            }
+        }
+
+        private sealed class CapturingCallbackTimeProvider : TimeProvider
+        {
+            private readonly List<(TimerCallback Callback, object? State)> _captured;
+
+            public CapturingCallbackTimeProvider(List<(TimerCallback Callback, object? State)> captured) => _captured = captured;
+
+            public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+            public override long GetTimestamp() => 0;
+
+            public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+            {
+                _captured.Add((callback, state));
+                return new NoOpTimer();
+            }
+
+            private sealed class NoOpTimer : ITimer
+            {
+                public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+                public void Dispose() { }
+                public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+            }
+        }
+
+        [Fact]
+        public async Task OuterWaveScheduler_PreemptedConsumerWaitingOwner_MustNotBecomeZombieOwnerWhenProducerParks()
+        {
+            var clock = new ManualTimeProvider();
+            var plan = OuterInputPlan.FromMask(new[] { false, true });
+            bool input0HalfFull = false;
+            var scheduler = new OuterWaveScheduler(
+                plan,
+                id => id == 0 && input0HalfFull,
+                clock.GetTimestamp,
+                start => clock.GetElapsedTime(start).TotalMilliseconds,
+                () => 0,
+                () => 100,
+                () => 100L * 1024 * 1024,
+                () => 100,
+                () => 100L * 1024 * 1024,
+                () => 0.0);
+
+            await using var stage1 = new BEpsilonTreeStage(_stateManager!.GetOrCreateClient($"ow_zombie_{Guid.NewGuid():N}"), GlobalMemoryManager.Instance, new List<int> { 0 }, 2, "p1", false, false, 1024, 1024, 64 * 1024, 1024, TaskScheduler.Default);
+            var ch1 = Channel.CreateUnbounded<BEpsilonChunkResult>();
+
+            // Input 1 (nullable) owns the wave, finishes a group, and hits empty TryRead while producer 1 is busy.
+            long tok1 = await scheduler.AcquireWaveGroupAsync(1, CancellationToken.None);
+            scheduler.CompleteWaveGroup(1, tok1, accumulatedBytes: 10);
+            Assert.Equal(1, scheduler.VolatileOwner);
+            scheduler.SetConsumerWaiting(1, true);
+            scheduler.TryReleaseIdleOwner(1, stage1, ch1.Reader);
+            Assert.Equal(1, scheduler.VolatileOwner);
+
+            // Input 0 (preserved) becomes half-full and preempts unreserved owner 1 into a Relief grant.
+            input0HalfFull = true;
+            long tok0 = await scheduler.AcquireWaveGroupAsync(0, CancellationToken.None);
+            Assert.Equal(0, scheduler.VolatileOwner);
+            Assert.Equal(OuterWaveGrantKind.Relief, scheduler.CurrentGrantKindForTests);
+
+            // While input 0 owns the wave, producer 1 parks idle (VolatileOwner != 1 so callback skips TryReleaseIdleOwner).
+            using var cts1 = new CancellationTokenSource();
+            var parked1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var producer1Task = stage1.BucketsForTests.TakeNextBucketOuterNullableAsync(() =>
+            {
+                if (scheduler.VolatileOwner == 1)
+                {
+                    scheduler.TryReleaseIdleOwner(1, stage1, ch1.Reader);
+                }
+                parked1.TrySetResult();
+            }, cts1.Token).AsTask();
+            await parked1.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(stage1.IsOuterProducerParkedIdle);
+
+            try
+            {
+                // Input 0 drops below half-full and finishes its Relief grant at budget.
+                input0HalfFull = false;
+                clock.Advance(TimeSpan.FromMilliseconds(150));
+                scheduler.CompleteWaveGroup(0, tok0, accumulatedBytes: 10);
+
+                // Input 1's consumer is parked in WaitToReadAsync and its producer is parked idle;
+                // input 0 must not deadlock waiting behind a zombie owner 1.
+                long nextTok0 = await scheduler.AcquireWaveGroupAsync(0, CancellationToken.None).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+                Assert.Equal(0, scheduler.VolatileOwner);
+                scheduler.CompleteWaveGroup(0, nextTok0, accumulatedBytes: 10);
+                scheduler.ReleaseOnExit(0);
+            }
+            finally
+            {
+                cts1.Cancel();
+                try { await producer1Task; } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task OuterWaveScheduler_MultiGroupGrant_DoesNotCreditOwnQuantumTowardOverdueAge()
+        {
+            var clock = new ManualTimeProvider();
+            var plan = OuterInputPlan.FromMask(new[] { false, true, true });
+            var scheduler = new OuterWaveScheduler(
+                plan,
+                _ => false,
+                clock.GetTimestamp,
+                start => clock.GetElapsedTime(start).TotalMilliseconds,
+                () => 0,
+                () => 100,
+                () => 100L * 1024 * 1024,
+                () => 100,
+                () => 100L * 1024 * 1024,
+                () => 0.0);
+
+            // At Q = 0, preserved input 0 runs a 2-group grant (Group 1 below budget, Group 2 hits budget -> Q = 1).
+            long tok0a = await scheduler.AcquireWaveGroupAsync(0, CancellationToken.None);
+            scheduler.CompleteWaveGroup(0, tok0a, accumulatedBytes: 10);
+            long tok0b = await scheduler.AcquireWaveGroupAsync(0, CancellationToken.None);
+            var wait1 = scheduler.AcquireWaveGroupAsync(1, CancellationToken.None).AsTask();
+            var wait2 = scheduler.AcquireWaveGroupAsync(2, CancellationToken.None).AsTask();
+            clock.Advance(TimeSpan.FromMilliseconds(100));
+            scheduler.CompleteWaveGroup(0, tok0b, accumulatedBytes: 10);
+            Assert.Equal(1L, scheduler.CompletedNonUrgentQuantaForTests);
+
+            // Input 0 becomes ready again right after its grant ended at Q = 1.
+            var wait0 = scheduler.AcquireWaveGroupAsync(0, CancellationToken.None).AsTask();
+
+            // Run 3 nullable quanta (Q: 1->2, 2->3, 3->4). Input 0 has waited only 3 quanta (< 4), so it must NOT be Overdue yet.
+            long tok1 = await wait1.WaitAsync(TimeSpan.FromSeconds(5));
+            clock.Advance(TimeSpan.FromMilliseconds(100));
+            scheduler.CompleteWaveGroup(1, tok1, accumulatedBytes: 10);
+            Assert.Equal(2L, scheduler.CompletedNonUrgentQuantaForTests);
+
+            long tok2 = await wait2.WaitAsync(TimeSpan.FromSeconds(5));
+            wait1 = scheduler.AcquireWaveGroupAsync(1, CancellationToken.None).AsTask();
+            clock.Advance(TimeSpan.FromMilliseconds(100));
+            scheduler.CompleteWaveGroup(2, tok2, accumulatedBytes: 10);
+            Assert.Equal(3L, scheduler.CompletedNonUrgentQuantaForTests);
+
+            tok1 = await wait1.WaitAsync(TimeSpan.FromSeconds(5));
+            wait2 = scheduler.AcquireWaveGroupAsync(2, CancellationToken.None).AsTask();
+            clock.Advance(TimeSpan.FromMilliseconds(100));
+            scheduler.CompleteWaveGroup(1, tok1, accumulatedBytes: 10);
+            Assert.Equal(4L, scheduler.CompletedNonUrgentQuantaForTests);
+
+            // At Q = 4 (only 3 quanta since Q = 1), nullable input 2 must run, NOT Overdue input 0.
+            Assert.False(wait0.IsCompleted, "Input 0 should not be Overdue after only 3 peer quanta (its own grant at Q=0->1 must not count).");
+            Assert.Equal(2, scheduler.VolatileOwner);
+            Assert.Equal(OuterWaveGrantKind.Nullable, scheduler.CurrentGrantKindForTests);
+
+            // Cleanup
+            tok2 = await wait2.WaitAsync(TimeSpan.FromSeconds(5));
+            clock.Advance(TimeSpan.FromMilliseconds(100));
+            scheduler.CompleteWaveGroup(2, tok2, accumulatedBytes: 10);
+            long tok0Next = await wait0.WaitAsync(TimeSpan.FromSeconds(5));
+            scheduler.CompleteWaveGroup(0, tok0Next, accumulatedBytes: 10);
+            scheduler.ReleaseOnExit(0);
+            scheduler.ReleaseOnExit(1);
+            scheduler.ReleaseOnExit(2);
+        }
+
+        [Fact]
+        public async Task OuterIdleNotifier_RejectedCompletedEndpoint_WithLiveActor_MustFaultCapturedLifetime()
+        {
+            var clock = new ManualTimeProvider(initialTicks: 0);
+            var endpoint = new BufferBlock<IStreamEvent>();
+            endpoint.Complete();
+            await endpoint.Completion;
+            var actorCompletion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var lifetime = new CancellationTokenSource();
+            Exception? observedFault = null;
+            var lease = new ControlTargetLease(
+                endpoint,
+                lifetime.Token,
+                actorCompletion.Task,
+                ex => observedFault = ex);
+            int sendCount = 0;
+            var notifier = new OuterIdleNotifier(clock, (_, _, _) =>
+            {
+                sendCount++;
+                return Task.FromResult(false);
+            });
+            notifier.Activate(lease);
+            try
+            {
+                notifier.RequestArm(TimeSpan.FromMilliseconds(500).Ticks);
+                clock.Advance(TimeSpan.FromMilliseconds(500));
+
+                Assert.Equal(1, sendCount);
+                Assert.False(actorCompletion.Task.IsCompleted);
+                Assert.False(lifetime.IsCancellationRequested);
+                Assert.NotNull(observedFault);
+            }
+            finally
+            {
+                await notifier.StopAndJoinAllAsync();
+            }
+        }
+
+        [Fact]
+        public async Task OuterIterationFallback_WithOnlyTier2Pending_UsesPreferredOrder()
+        {
+            var order = new List<int>();
+            async IAsyncEnumerable<StreamEventBatch> RecordDirect(int targetId, StreamEventBatch msg, long time)
+            {
+                order.Add(targetId);
+                yield return msg;
+                await Task.CompletedTask;
+            }
+            await using var coordinator = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "outer_iteration_left"),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "outer_iteration_right", isOuterJoinNullableSide: true)
+                },
+                new StagedTreeDefaults { NullableIdleFlushMs = 0 },
+                TaskScheduler.Default,
+                RecordDirect,
+                async (_, chunk, writer) => await writer.WriteAsync(new StreamEventBatch(chunk)));
+            await coordinator.InitializeOrRestore(
+                _stateManager!.GetOrCreateClient($"outer_iteration_{Guid.NewGuid():N}"),
+                GlobalMemoryManager.Instance,
+                _streamMetrics!.GetOrCreateVertexMeter($"outer_iteration_{Guid.NewGuid():N}", () => ""));
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.DeferEveryBatchOverride = true;
+            var left = CreateBatch(new[] { (1L, "left", 1) });
+            var right = CreateBatch(new[] { (1L, "right", 1) });
+            var feedback = CreateBatch(new[] { (2L, "feedback", 1) }, iteration: 1);
+            var output = new Dictionary<(long, string, uint), long>();
+            try
+            {
+                Assert.True(coordinator.TryRouteOuterSingle(0, left, 0, false, out var l));
+                await Drain(l!, output);
+                Assert.True(coordinator.TryRouteOuterSingle(1, right, 0, false, out var r));
+                await Drain(r!, output);
+                Assert.True(coordinator.GetDefer(0).HasPending);
+                Assert.True(coordinator.GetDefer(1).HasPending);
+                Assert.Empty(order);
+
+                coordinator.StageEveryBatchOverride = true;
+                Assert.True(coordinator.TryRouteOuterSingle(1, feedback, 1, false, out var f));
+                await Drain(f!, output);
+                Assert.Equal(new[] { 1, 0, 1 }, order);
+            }
+            finally
+            {
+                left.Return();
+                right.Return();
+                feedback.Return();
+            }
+        }
+
+        [Fact]
+        public async Task OuterWaveScheduler_AcquireCancelledOnPreCancelledToken_HandsOffUnreservedOwner()
+        {
+            var clock = new ManualTimeProvider(initialTicks: 0);
+            var plan = OuterInputPlan.FromMask(new[] { false, true }, new[] { 1, 0 });
+            var scheduler = new OuterWaveScheduler(
+                plan,
+                _ => false,
+                () => clock.GetTimestamp(),
+                start => clock.GetElapsedTime(start, clock.GetTimestamp()).TotalMilliseconds,
+                () => 100,
+                () => 100,
+                () => long.MaxValue,
+                () => 100,
+                () => long.MaxValue,
+                () => 0);
+
+            long tok0 = await scheduler.AcquireWaveGroupAsync(0, CancellationToken.None);
+            scheduler.CompleteWaveGroup(0, tok0, accumulatedBytes: 10);
+            Assert.Equal(0, scheduler.VolatileOwner);
+
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => scheduler.AcquireWaveGroupAsync(0, cts.Token).AsTask());
+            Assert.Equal(-1, scheduler.VolatileOwner);
+        }
+
+        [Fact]
+        public async Task DrainBEpsilonOuter_FaultDuringActiveRootSpill_DoesNotClearStoresBeforeSpillJoins()
+        {
+            int chunkCount = 0;
+            var chunk1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseChunk1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var chunk2Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var failChunk2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var spillAfterWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var plan = OuterInputPlan.FromMask(new[] { false, true }, new[] { 1, 0 });
+            var clock = new ManualTimeProvider(initialTicks: 0);
+            var specs = new[]
+            {
+                new StagedTreeInputSpec(new List<int> { 0 }, 2, "outer_spill_fault_left", isOuterJoinNullableSide: false),
+                new StagedTreeInputSpec(new List<int> { 0 }, 2, "outer_spill_fault_right", isOuterJoinNullableSide: true)
+            };
+            await using var coordinator = new StagedTreeCoordinator(
+                specs,
+                new StagedTreeDefaults { NullableIdleFlushMs = 0, BufferPageBytes = 4 * 1024, L1FlushBytes = 1024, MaxGroupFlushBytes = 2048, RootFlushL1WaitMs = 5000 },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (inputId, chunk, writer) =>
+                {
+                    if (inputId == 1)
+                    {
+                        int n = Interlocked.Increment(ref chunkCount);
+                        if (n == 1)
+                        {
+                            chunk1Entered.TrySetResult();
+                            await releaseChunk1.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                            await writer.WriteAsync(new StreamEventBatch(chunk));
+                            return;
+                        }
+                        if (n == 2)
+                        {
+                            chunk2Entered.TrySetResult();
+                            await failChunk2.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                            throw new InvalidOperationException("Simulated outer drainer chunk fault");
+                        }
+                    }
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                },
+                outerInputPlan: plan,
+                timeProvider: clock);
+            int gateSpill = 0;
+            using var releaseSpill = new ManualResetEventSlim(false);
+            var l1WaitQueued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            coordinator.SpillWorkerBudgetForTests = new BEpsilonTreeStage.SpillWorkerBudget(4);
+            coordinator.OnRootFlushL1WaitQueuedForTests = () => l1WaitQueued.TrySetResult();
+            coordinator.OnSpillWorkItemAfterWriteForTests = _ =>
+            {
+                if (Volatile.Read(ref gateSpill) != 0 && spillAfterWrite.TrySetResult())
+                {
+                    releaseSpill.Wait(TimeSpan.FromSeconds(10));
+                }
+            };
+            await coordinator.InitializeOrRestore(
+                _stateManager!.GetOrCreateClient($"outer_spill_fault_{Guid.NewGuid():N}"),
+                GlobalMemoryManager.Instance,
+                _streamMetrics!.GetOrCreateVertexMeter($"outer_spill_fault_{Guid.NewGuid():N}", () => ""));
+            coordinator.SetKeyRouter(1, new MultiBucketKeyRouter(bucketCount: 8));
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 20 * 1024;
+
+            var pad = new string('p', 256);
+            var initBatches = new List<StreamEventBatch>();
+            for (int b = 0; b < 3; b++)
+            {
+                initBatches.Add(CreateBatch(Enumerable.Range(0, 32).Select(i => ((long)((i * 100 + b) % 1200), pad, 1)).ToArray()));
+            }
+            var spillBatches = new List<StreamEventBatch>();
+            for (int b = 0; b < 3; b++)
+            {
+                spillBatches.Add(CreateBatch(Enumerable.Range(0, 28).Select(i => ((long)((i * 100 + 10 + b) % 1200), pad, 1)).ToArray()));
+            }
+            var output = new Dictionary<(long, string, uint), long>();
+            Task? secondStageTask = null;
+            try
+            {
+                for (int b = 0; b < initBatches.Count; b++)
+                {
+                    Assert.True(coordinator.TryRouteOuterSingle(1, initBatches[b], b + 1, false, out var rb));
+                    await Drain(rb!, output);
+                }
+                await chunk1Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+                var bepsArr = (BEpsilonTreeStage?[])typeof(StagedTreeCoordinator)
+                    .GetField("_bEpsilon", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .GetValue(coordinator)!;
+                var beps = bepsArr[1]!;
+
+                // Append spillBatches[0..1] (< 20KB, no root flush yet), then enqueue spillBatches[2] onto _l1Lock BEFORE releasing chunk 1 so it wins _l1Lock FIFO and enters SpillWorkInlineAsync.
+                for (int b = 0; b < 2; b++)
+                {
+                    Assert.True(coordinator.TryRouteOuterSingle(1, spillBatches[b], 10 + b, false, out var rs));
+                    await Drain(rs!, output);
+                }
+                Volatile.Write(ref gateSpill, 1);
+                secondStageTask = Task.Run(async () =>
+                {
+                    Assert.True(coordinator.TryRouteOuterSingle(1, spillBatches[2], 12, false, out var rs));
+                    await Drain(rs!, output);
+                });
+                await l1WaitQueued.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                releaseChunk1.TrySetResult();
+                await spillAfterWrite.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                await chunk2Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+                long rowsBeforeFault = beps.TotalStagedRows;
+                Assert.True(rowsBeforeFault > 0);
+
+                var drainTask = coordinator.GetDrainTaskForTests(1)!;
+                failChunk2.TrySetResult();
+                await Assert.ThrowsAsync<InvalidOperationException>(() => drainTask.WaitAsync(TimeSpan.FromSeconds(10)));
+
+                // General catch must NOT clear stores or subtract TotalStagedRows while spill is still unjoined.
+                Assert.True(beps.TotalStagedRows >= rowsBeforeFault,
+                    $"Expected TotalStagedRows >= {rowsBeforeFault} while root spill is unjoined, got {beps.TotalStagedRows}.");
+                Assert.True(beps.HasData, "Expected staging buckets/stores to remain intact until spill joins.");
+
+                // Faulted drainer must fail closed on subsequent per-input and combined flush markers.
+                await Assert.ThrowsAsync<InvalidOperationException>(() => Drain(coordinator.OnOuterInputWatermark(1), output));
+                await Assert.ThrowsAsync<InvalidOperationException>(() => Drain(coordinator.FlushAllOuterAsync(OuterDrainReason.CombinedWatermark), output));
+
+                // Re-initializing while spill is gated must join the active root spill before resetting outer state.
+                bool resetBeforeSpillReleased = false;
+                var resetRan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                coordinator.OnResetOuterStateForTests = () =>
+                {
+                    if (!releaseSpill.IsSet)
+                    {
+                        resetBeforeSpillReleased = true;
+                    }
+                    resetRan.TrySetResult();
+                };
+                var restoreTask = coordinator.InitializeOrRestore(
+                    _stateManager!.GetOrCreateClient($"outer_spill_fault_restore_{Guid.NewGuid():N}"),
+                    GlobalMemoryManager.Instance,
+                    _streamMetrics!.GetOrCreateVertexMeter($"outer_spill_fault_restore_{Guid.NewGuid():N}", () => ""));
+                Assert.False(resetRan.Task.IsCompleted, "InitializeOrRestore must not reset outer state before the active root spill joins.");
+                Assert.False(restoreTask.IsCompleted, "InitializeOrRestore must join the active root spill before completing.");
+                releaseSpill.Set();
+                await restoreTask.WaitAsync(TimeSpan.FromSeconds(10));
+                await resetRan.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.False(resetBeforeSpillReleased, "ResetOuterState must run only after the active root spill joins.");
+                Assert.False(coordinator.HasDeferredRows);
+            }
+            finally
+            {
+                releaseChunk1.TrySetResult();
+                failChunk2.TrySetResult();
+                releaseSpill.Set();
+                if (secondStageTask != null)
+                {
+                    try { await secondStageTask.WaitAsync(TimeSpan.FromSeconds(10)); } catch { }
+                }
+                foreach (var ib in initBatches) ib.Return();
+                foreach (var sb in spillBatches) sb.Return();
+            }
+        }
+
+        private static async Task WaitUntilAsync(Func<bool> predicate, string? failureMessage = null, int timeoutMs = 10_000)
+        {
+            var deadline = System.Diagnostics.Stopwatch.GetTimestamp() + (long)(timeoutMs * (System.Diagnostics.Stopwatch.Frequency / 1000.0));
+            while (!predicate())
+            {
+                if (System.Diagnostics.Stopwatch.GetTimestamp() >= deadline)
+                {
+                    Assert.Fail(failureMessage ?? $"Condition was not satisfied within {timeoutMs} ms.");
+                }
+                await Task.Delay(1);
+            }
+        }
+
+        private sealed class ClearingCountChannelReader : ChannelReader<BEpsilonChunkResult>
+        {
+            private readonly Action _onCountRead;
+
+            public ClearingCountChannelReader(Action onCountRead) => _onCountRead = onCountRead;
+
+            public override bool CanCount => true;
+            public override int Count
+            {
+                get
+                {
+                    _onCountRead();
+                    return 0;
+                }
+            }
+            public override bool TryRead(out BEpsilonChunkResult item)
+            {
+                item = default;
+                return false;
+            }
+            public override ValueTask<bool> WaitToReadAsync(CancellationToken cancellationToken = default)
+                => new ValueTask<bool>(false);
+        }
+
+        [Fact]
+        public async Task OuterWaveScheduler_ReleaseReadOrder_AndUrgentReservedReclassification()
+        {
+            var clock = new ManualTimeProvider(initialTicks: 0);
+            var plan = OuterInputPlan.FromMask(new[] { false, true }, new[] { 1, 0 });
+            var scheduler = new OuterWaveScheduler(
+                plan,
+                _ => false,
+                clock.GetTimestamp,
+                start => clock.GetElapsedTime(start).TotalMilliseconds,
+                () => 100,
+                () => 100,
+                () => 1000,
+                () => 100,
+                () => 1000,
+                () => 0);
+
+            // 1. TryReleaseIdleOwner reads parked + Count BEFORE consumerWaiting so a consumer waking up to take a chunk keeps ownership
+            await using var stage = new BEpsilonTreeStage(
+                _stateManager!.GetOrCreateClient($"ow_order_{Guid.NewGuid():N}"),
+                GlobalMemoryManager.Instance,
+                new List<int> { 0 },
+                2,
+                "ow_order",
+                false,
+                false,
+                1024,
+                1024,
+                64 * 1024,
+                1024,
+                TaskScheduler.Default);
+            using var parkCts = new CancellationTokenSource();
+            var parked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var parkTask = stage.BucketsForTests.TakeNextBucketOuterNullableAsync(() => parked.TrySetResult(), parkCts.Token).AsTask();
+            await parked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            try
+            {
+                long tok1 = await scheduler.AcquireWaveGroupAsync(1, CancellationToken.None);
+                scheduler.CompleteWaveGroup(1, tok1, accumulatedBytes: 10);
+                scheduler.SetConsumerWaiting(1, true);
+                var racingReader = new ClearingCountChannelReader(() => scheduler.SetConsumerWaiting(1, false));
+                scheduler.TryReleaseIdleOwner(1, stage, racingReader);
+                Assert.Equal(1, scheduler.VolatileOwner);
+                Assert.Equal(0L, scheduler.CompletedNonUrgentQuantaForTests);
+                scheduler.ReleaseOnExit(1);
+            }
+            finally
+            {
+                parkCts.Cancel();
+                try { await parkTask; } catch { }
+            }
+
+            // 2. An already-owning input whose scope becomes urgent reclassifies to Urgent at group boundary without counting a non-urgent quantum
+            scheduler.Reset();
+            long tok = await scheduler.AcquireWaveGroupAsync(1, CancellationToken.None);
+            Assert.Equal(OuterWaveGrantKind.Nullable, scheduler.CurrentGrantKindForTests);
+            long scope = scheduler.BeginDrainScope(1);
+            scheduler.CompleteWaveGroup(1, tok, accumulatedBytes: 5000);
+            Assert.Equal(1, scheduler.VolatileOwner);
+            Assert.Equal(OuterWaveGrantKind.Urgent, scheduler.CurrentGrantKindForTests);
+            Assert.Equal(0L, scheduler.CompletedNonUrgentQuantaForTests);
+            scheduler.EndDrainScope(scope);
+            scheduler.ReleaseOnExit(1);
+        }
+
+        [Fact]
+        public async Task ConsumeDrainChunksOuter_ContinuationByteAccumulationAndReleaseOnlyTerminator_TriggersHandoffAndOneQuantum()
+        {
+            var clock = new ManualTimeProvider(initialTicks: 0);
+            var plan = OuterInputPlan.FromMask(new[] { false, true, true }, new[] { 1, 2, 0 });
+            using var l1Lock = new SemaphoreSlim(1, 1);
+            var processedCount = 0;
+            bool l1WasHeldAcrossAllContinuations = true;
+            var chunk3Processed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            await using var coordinator = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "cont_left", isOuterJoinNullableSide: false),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "cont_right1", isOuterJoinNullableSide: true),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "cont_right2", isOuterJoinNullableSide: true)
+                },
+                new StagedTreeDefaults
+                {
+                    WaveMinMs = 60_000,
+                    WaveMaxMs = 60_000,
+                    WaveMaxBytes = 250,
+                    OuterJoinWaveMaxMs = 60_000,
+                    OuterJoinWaveMaxBytes = 250,
+                    NullableIdleFlushMs = 0
+                },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (targetId, chunk, writer) =>
+                {
+                    if (l1Lock.CurrentCount != 0)
+                    {
+                        l1WasHeldAcrossAllContinuations = false;
+                    }
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                    if (Interlocked.Increment(ref processedCount) == 3)
+                    {
+                        chunk3Processed.TrySetResult();
+                    }
+                },
+                outerInputPlan: plan,
+                timeProvider: clock);
+            await coordinator.InitializeOrRestore(
+                _stateManager!.GetOrCreateClient($"cont_acc_{Guid.NewGuid():N}"),
+                GlobalMemoryManager.Instance,
+                _streamMetrics!.GetOrCreateVertexMeter($"cont_acc_{Guid.NewGuid():N}", () => ""));
+
+            await using var beps = new BEpsilonTreeStage(
+                _stateManager!.GetOrCreateClient($"cont_beps_{Guid.NewGuid():N}"),
+                GlobalMemoryManager.Instance,
+                new List<int> { 0 },
+                2,
+                "cont_beps",
+                false,
+                false,
+                4096,
+                4096,
+                64 * 1024,
+                4096,
+                TaskScheduler.Default);
+            var chunkChannel = Channel.CreateUnbounded<BEpsilonChunkResult>();
+            var outputChannel = Channel.CreateUnbounded<StreamEventBatch>();
+            var scheduler = coordinator.OuterWaveForTests!;
+
+            // 3 continuation chunks each ~100 bytes (< 250 budget individually, sum ~300 >= 250 budget), then release-only terminator
+            var pad = new string('c', 80);
+            var c1 = CreateBatch(new[] { (1L, pad, 1) }).Data;
+            var c2 = CreateBatch(new[] { (2L, pad, 1) }).Data;
+            var c3 = CreateBatch(new[] { (3L, pad, 1) }).Data;
+            long c1Bytes = c1.EventBatchData.GetByteSize() + (long)c1.Count * sizeof(int);
+            Assert.True(c1Bytes > 80 && c1Bytes < 200, $"Expected single continuation chunk between 80 and 200 bytes, got {c1Bytes}.");
+            Assert.True(c1Bytes * 3 >= 250, $"Expected 3 chunks sum >= 250, got {c1Bytes * 3}.");
+
+            var consumerTask = coordinator.ConsumeDrainChunksOuterForTestsAsync(1, beps, chunkChannel, outputChannel.Writer, l1Lock, CancellationToken.None);
+            try
+            {
+                await chunkChannel.Writer.WriteAsync(new BEpsilonChunkResult(c1, 0, lastGroupContinues: true, releaseBytes: 0));
+                await chunkChannel.Writer.WriteAsync(new BEpsilonChunkResult(c2, 0, lastGroupContinues: true, releaseBytes: 0));
+                await chunkChannel.Writer.WriteAsync(new BEpsilonChunkResult(c3, 0, lastGroupContinues: true, releaseBytes: 0));
+                await chunk3Processed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                // L1 lock must still be held and ready nullable peer 2 must wait until the release-only terminator completes the group
+                Assert.Equal(0, l1Lock.CurrentCount);
+                Assert.Equal(1, scheduler.VolatileOwner);
+                var peer2Acquire = scheduler.AcquireWaveGroupAsync(2, CancellationToken.None).AsTask();
+                Assert.False(peer2Acquire.IsCompleted);
+                Assert.False(beps.IsOuterProducerParkedIdle);
+
+                // Release-only group terminator triggers CompleteWaveGroup with accumulated continuation bytes (>= 250) -> releases L1, hands off to nullable peer 2, and records exactly 1 quantum
+                await chunkChannel.Writer.WriteAsync(new BEpsilonChunkResult(null, 0, lastGroupContinues: false, releaseBytes: 0));
+                long peer2Tok = await peer2Acquire.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(1, l1Lock.CurrentCount);
+                Assert.True(l1WasHeldAcrossAllContinuations);
+                Assert.Equal(2, scheduler.VolatileOwner);
+                Assert.Equal(1L, scheduler.CompletedNonUrgentQuantaForTests);
+
+                scheduler.CompleteWaveGroup(2, peer2Tok, accumulatedBytes: 10);
+                scheduler.ReleaseOnExit(2);
+                chunkChannel.Writer.Complete();
+                await consumerTask.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                chunkChannel.Writer.TryComplete();
+                while (outputChannel.Reader.TryRead(out var outBatch))
+                {
+                    outBatch.Return();
+                }
+            }
+        }
+
+        [Fact]
+        public async Task DrainOuterInput_OutputPressureDeadlock_PumpsFullSiblingChannelHoldingL1Lock()
+        {
+            var clock = new ManualTimeProvider(initialTicks: 0);
+            var plan = OuterInputPlan.FromMask(new[] { false, true }, new[] { 1, 0 });
+            var siblingBlockedOnWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var siblingChunkEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseSiblingWrites = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            await using var coordinator = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "op_deadlock_left", isOuterJoinNullableSide: false),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "op_deadlock_right", isOuterJoinNullableSide: true)
+                },
+                new StagedTreeDefaults
+                {
+                    BufferPageBytes = 512,
+                    MinSwapBytes = 1024,
+                    L1FlushBytes = 256,
+                    NullableIdleFlushMs = 0,
+                    RootFlushL1WaitMs = 5000
+                },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (targetId, chunk, writer) =>
+                {
+                    if (targetId == 0)
+                    {
+                        siblingChunkEntered.TrySetResult();
+                        await releaseSiblingWrites.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                        // Hold L1 while filling the four-entry drain channel and blocking on another write.
+                        for (int i = 0; i < 6; i++)
+                        {
+                            var b = CreateBatch(new[] { ((long)i, $"s{i}", 1) });
+                            try
+                            {
+                                await writer.WriteAsync(b);
+                            }
+                            finally
+                            {
+                                b.Return();
+                            }
+                        }
+                    }
+                    else
+                    {
+                        await writer.WriteAsync(new StreamEventBatch(chunk));
+                    }
+                },
+                outerInputPlan: plan,
+                timeProvider: clock);
+            coordinator.ChannelWriteBlockedHookForTests = () => siblingBlockedOnWrite.TrySetResult();
+
+            await coordinator.InitializeOrRestore(
+                _stateManager!.GetOrCreateClient($"op_deadlock_{Guid.NewGuid():N}"),
+                GlobalMemoryManager.Instance,
+                _streamMetrics!.GetOrCreateVertexMeter($"op_deadlock_{Guid.NewGuid():N}", () => ""));
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 1024;
+            coordinator.StagedTreeDrainPagesOverride = 1;
+
+            coordinator.SetKeyRouter(1, new MultiBucketKeyRouter(bucketCount: 8));
+            bool rootWaitObserved = false;
+            coordinator.OnRootFlushL1WaitQueuedForTests = () =>
+            {
+                rootWaitObserved = true;
+                Assert.Equal(1, coordinator.OuterWaveForTests!.VolatileUrgentInput);
+                Assert.Equal(4, coordinator.GetStaged(0).DrainChannel!.Reader.Count);
+                Assert.False(coordinator.L1LockAvailableForTests);
+            };
+
+            var left = CreateBatch(Enumerable.Range(0, 32).Select(i => ((long)i, $"l_{i}_" + new string('x', 64), 1)).ToList());
+            var right = CreateBatch(new[] { (999L, "r_wm", 1) });
+            var output = new Dictionary<(long, string, uint), long>();
+            try
+            {
+                // Stage the target (< MinSwapBytes so it stays in live raw batches) before any sibling output can be pumped by StageBatch.
+                Assert.True(coordinator.TryRouteOuterSingle(1, right, 2, false, out var r1));
+                await Drain(r1!, output);
+                Assert.True(coordinator.GetStaged(1).BEpsilon!.HasLiveRawBatches);
+                Assert.False(coordinator.IsStagedDraining(1));
+                Assert.True(coordinator.TryRouteOuterSingle(0, left, 1, false, out var r0));
+                await Drain(r0!, output);
+                await siblingChunkEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                releaseSiblingWrites.TrySetResult();
+                await siblingBlockedOnWrite.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal(4, coordinator.GetStaged(0).DrainChannel!.Reader.Count);
+                Assert.False(coordinator.L1LockAvailableForTests);
+                Assert.Empty(output);
+
+                // The marker must pump sibling output to acquire L1 and finish the target without falling back.
+                long fallbacksBefore = coordinator.StagedDirectFallbacksCountForTests;
+                await Drain(coordinator.OnOuterInputWatermark(1), output).WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.True(rootWaitObserved);
+                Assert.True(coordinator.RoutingTimeoutPumpedOutputsForTests > 0,
+                    "Expected timed root L1 wait to pump sibling output rather than escaping via timeout fallback.");
+                Assert.Equal(fallbacksBefore, coordinator.StagedDirectFallbacksCountForTests);
+                Assert.True(output.ContainsKey((999L, "r_wm", 0u)));
+                Assert.True(output.ContainsKey((0L, "s0", 0u)));
+
+                await Drain(coordinator.FlushAllOuterAsync(OuterDrainReason.CombinedWatermark), output).WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.False(coordinator.HasDeferredRows);
+            }
+            finally
+            {
+                releaseSiblingWrites.TrySetResult();
+                left.Return();
+                right.Return();
+            }
+        }
+
+        [Fact]
+        public async Task OuterWaveScheduler_UrgentPublishedBeforeRootWait_UnavailableUrgentProducer_AndBucketOrInFlightScopedCompletion()
+        {
+            // 1. Unavailable urgent producer does not block ready peer, and urgency is published before root/L1 wait
+            var clock = new ManualTimeProvider(initialTicks: 0);
+            var plan = OuterInputPlan.FromMask(new[] { false, true }, new[] { 1, 0 });
+            var scheduler = new OuterWaveScheduler(
+                plan,
+                _ => false,
+                clock.GetTimestamp,
+                start => clock.GetElapsedTime(start).TotalMilliseconds,
+                () => 100,
+                () => 100,
+                () => 1000,
+                () => 100,
+                () => 1000,
+                () => 0);
+
+            long scope = scheduler.BeginDrainScope(1);
+            // Urgent input 1 has no chunk ready yet -> ready peer 0 can still acquire without deadlocking
+            long tok0 = await scheduler.AcquireWaveGroupAsync(0, CancellationToken.None).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal(0, scheduler.VolatileOwner);
+            // Once urgent input 1 becomes ready, completing peer 0's group hands off immediately to urgent input 1
+            var urgentWait = scheduler.AcquireWaveGroupAsync(1, CancellationToken.None).AsTask();
+            scheduler.CompleteWaveGroup(0, tok0, accumulatedBytes: 10);
+            long tok1 = await urgentWait.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal(1, scheduler.VolatileOwner);
+            Assert.Equal(OuterWaveGrantKind.Urgent, scheduler.CurrentGrantKindForTests);
+            scheduler.EndDrainScope(scope);
+            scheduler.CompleteWaveGroup(1, tok1, accumulatedBytes: 10);
+            scheduler.ReleaseOnExit(0);
+            scheduler.ReleaseOnExit(1);
+
+            // 2. Bucket-only (no live raw batches) and in-flight-only scoped completion under OnOuterInputWatermark(1)
+            var inFlightEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseInFlight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var urgentPublishedDuringInFlight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int rightChunks = 0;
+
+            await using var coordinator = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "scoped_left", isOuterJoinNullableSide: false),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "scoped_right", isOuterJoinNullableSide: true)
+                },
+                new StagedTreeDefaults { BufferPageBytes = 512, MinSwapBytes = 256, L1FlushBytes = 256, NullableIdleFlushMs = 0 },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (targetId, chunk, writer) =>
+                {
+                    if (targetId == 1 && Interlocked.Increment(ref rightChunks) == 1)
+                    {
+                        inFlightEntered.TrySetResult();
+                        await releaseInFlight.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    }
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                },
+                outerInputPlan: plan,
+                timeProvider: clock);
+            coordinator.OuterWaveForTests!.OnUrgentPublishedForTests = (id, _) =>
+            {
+                if (id == 1) urgentPublishedDuringInFlight.TrySetResult();
+            };
+
+            await coordinator.InitializeOrRestore(
+                _stateManager!.GetOrCreateClient($"scoped_comp_{Guid.NewGuid():N}"),
+                GlobalMemoryManager.Instance,
+                _streamMetrics!.GetOrCreateVertexMeter($"scoped_comp_{Guid.NewGuid():N}", () => ""));
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 256;
+            coordinator.StagedTreeDrainPagesOverride = 1;
+
+            var b1 = CreateBatch(Enumerable.Range(0, 16).Select(i => ((long)i, $"r_{i}_" + new string('z', 32), 1)).ToList());
+            var output = new Dictionary<(long, string, uint), long>();
+            try
+            {
+                // Stage enough rows to flush root into bucket (so _liveRawBatches is empty, only bucket/in-flight remains)
+                Assert.True(coordinator.TryRouteOuterSingle(1, b1, 1, false, out var r1));
+                await Drain(r1!, output);
+                await inFlightEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+                var beps = coordinator.GetStaged(1).BEpsilon!;
+                Assert.False(beps.HasLiveRawBatches);
+                Assert.True(coordinator.IsStagedDraining(1));
+
+                var wmTask = Task.Run(() => Drain(coordinator.OnOuterInputWatermark(1), output));
+                await urgentPublishedDuringInFlight.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.False(wmTask.IsCompleted, "OnOuterInputWatermark must wait for in-flight chunk completion before returning.");
+                releaseInFlight.TrySetResult();
+                await wmTask.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal(16, output.Count);
+                Assert.False(coordinator.HasPrimaryStagedOrBufferedDataForTests(1));
+            }
+            finally
+            {
+                releaseInFlight.TrySetResult();
+                b1.Return();
+            }
+        }
+
+        [Fact]
+        public async Task OnOuterInputWatermark_EmptyTargetClearCallback_WaitsForSiblingL1Writer()
+        {
+            var chunkEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseChunk = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var lockContended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var clearEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int drainerHoldingL1 = 0;
+            bool clearRanWhileSiblingHeldL1 = false;
+            int clearCalls = 0;
+
+            await using var coordinator = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "empty_clear_left", isOuterJoinNullableSide: false),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "empty_clear_right", isOuterJoinNullableSide: true)
+                },
+                new StagedTreeDefaults { BufferPageBytes = 512, MinSwapBytes = 256, L1FlushBytes = 256, NullableIdleFlushMs = 0 },
+                TaskScheduler.Default,
+                PassThroughDirect,
+                async (targetId, chunk, writer) =>
+                {
+                    if (targetId == 1)
+                    {
+                        Volatile.Write(ref drainerHoldingL1, 1);
+                        try
+                        {
+                            chunkEntered.TrySetResult();
+                            await releaseChunk.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                        }
+                        finally
+                        {
+                            Volatile.Write(ref drainerHoldingL1, 0);
+                        }
+                    }
+                    await writer.WriteAsync(new StreamEventBatch(chunk));
+                },
+                outerInputPlan: OuterInputPlan.FromMask(new[] { false, true }, new[] { 1, 0 }),
+                onInputWatermarkClearExtra: input =>
+                {
+                    if (input == 0)
+                    {
+                        Interlocked.Increment(ref clearCalls);
+                        if (Volatile.Read(ref drainerHoldingL1) != 0)
+                        {
+                            clearRanWhileSiblingHeldL1 = true;
+                        }
+                        clearEntered.TrySetResult();
+                    }
+                });
+            coordinator.L1LockContendedHookForTests = () => lockContended.TrySetResult();
+            await coordinator.InitializeOrRestore(
+                _stateManager!.GetOrCreateClient($"empty_clear_{Guid.NewGuid():N}"),
+                GlobalMemoryManager.Instance,
+                _streamMetrics!.GetOrCreateVertexMeter($"empty_clear_{Guid.NewGuid():N}", () => ""));
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.StageEveryBatchOverride = true;
+            coordinator.StagedTreeMinSwapBytesOverride = 256;
+
+            var batch = CreateBatch(Enumerable.Range(0, 16).Select(i => ((long)i, new string('x', 64), 1)).ToList());
+            var output = new Dictionary<(long, string, uint), long>();
+            Task? markerTask = null;
+            try
+            {
+                Assert.True(coordinator.TryRouteOuterSingle(1, batch, 1, false, out var routed));
+                await Drain(routed!, output);
+                await chunkEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.False(coordinator.L1LockAvailableForTests);
+                Assert.False(coordinator.HasUnfinishedOuterWork(0));
+
+                markerTask = Task.Run(() => Drain(coordinator.OnOuterInputWatermark(0), output));
+
+                // Escalation clearing scans sibling secondary state and must serialize with its L1 writer.
+                var first = await Task.WhenAny(markerTask, lockContended.Task).WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Same(lockContended.Task, first);
+                Assert.False(clearEntered.Task.IsCompleted);
+                Assert.False(clearRanWhileSiblingHeldL1);
+                releaseChunk.TrySetResult();
+                await markerTask.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.True(clearEntered.Task.IsCompletedSuccessfully);
+                Assert.Equal(1, Volatile.Read(ref clearCalls));
+                Assert.False(clearRanWhileSiblingHeldL1);
+            }
+            finally
+            {
+                releaseChunk.TrySetResult();
+                if (markerTask != null)
+                {
+                    try { await markerTask.WaitAsync(TimeSpan.FromSeconds(10)); } catch { }
+                }
+                batch.Return();
+            }
+        }
+
+        [Fact]
+        public async Task OuterBufferBatch_SeparateTier2Iterations_OldIterationFlushInvokesProcessDirectReceipt()
+        {
+            var directApplied = new List<(int targetId, uint iteration)>();
+            await using var coordinator = new StagedTreeCoordinator(
+                new[]
+                {
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "old_iter_left", isOuterJoinNullableSide: false),
+                    new StagedTreeInputSpec(new List<int> { 0 }, 2, "old_iter_right", isOuterJoinNullableSide: true)
+                },
+                new StagedTreeDefaults { BufferPageBytes = 512, MinSwapBytes = 64 * 1024, NullableIdleFlushMs = 0 },
+                TaskScheduler.Default,
+                (targetId, msg, time) =>
+                {
+                    if (msg.Data.Weights.Count > 0)
+                    {
+                        directApplied.Add((targetId, msg.Data.Iterations[0]));
+                    }
+                    return PassThroughDirect(targetId, msg, time);
+                },
+                async (_, chunk, writer) => await writer.WriteAsync(new StreamEventBatch(chunk)),
+                separateTier2Iterations: true,
+                outerInputPlan: OuterInputPlan.FromMask(new[] { false, true }, new[] { 1, 0 }));
+            await coordinator.InitializeOrRestore(
+                _stateManager!.GetOrCreateClient($"old_iter_{Guid.NewGuid():N}"),
+                GlobalMemoryManager.Instance,
+                _streamMetrics!.GetOrCreateVertexMeter($"old_iter_{Guid.NewGuid():N}", () => ""));
+            coordinator.StagedTreeBufferingOverride = true;
+            coordinator.DeferEveryBatchOverride = true;
+
+            var oldIter = CreateBatch(new[] { (1L, "old", 1) }, iteration: 2);
+            var newIter = CreateBatch(new[] { (2L, "new", 1) }, iteration: 0);
+            var output = new Dictionary<(long, string, uint), long>();
+            try
+            {
+                Assert.True(coordinator.TryRouteOuterAdmittedCore(1, oldIter, 1, useSecondaries: true, out var rOld));
+                await Drain(rOld!, output);
+                Assert.True(coordinator.GetDefer(1).HasPending);
+                Assert.Empty(directApplied);
+
+                // Incoming iteration=0 triggers separateTier2Iterations flush of old iteration=2 through _processDirect while buffering iteration=0
+                Assert.True(coordinator.TryRouteOuterAdmittedCore(1, newIter, 2, useSecondaries: true, out var rNew));
+                await Drain(rNew!, output);
+                Assert.Single(directApplied);
+                Assert.Equal((1, 2u), directApplied[0]);
+                Assert.True(coordinator.GetDefer(1).HasPending);
+                Assert.True(output.ContainsKey((1L, "old", 2u)));
+                Assert.False(output.ContainsKey((2L, "new", 0u)));
+            }
+            finally
+            {
+                oldIter.Return();
+                newIter.Return();
             }
         }
     }

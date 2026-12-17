@@ -89,6 +89,9 @@ namespace FlowtideDotNet.Base.Vertices
         private bool _isHealthy = true;
         private CancellationTokenSource? tokenSource;
         protected CancellationToken CancellationToken => tokenSource?.Token ?? CancellationToken.None;
+        private ForegroundLifetime _currentForegroundLifetime = ForegroundLifetime.Completed;
+        private ControlTargetLease? _currentControlTargetLease;
+        internal Func<Task, Task>? WrapFunnelCleanupForTests;
         private IMemoryAllocator? _memoryAllocator;
         private readonly PauseGate _pauseGate = new PauseGate();
         private bool _initialWatermarkSent;
@@ -170,6 +173,8 @@ namespace FlowtideDotNet.Base.Vertices
 
         private void InitializeBlock()
         {
+            var previousLifetime = _currentForegroundLifetime;
+            OnBlockReplacing(previousLifetime);
             var previousOutput = _outputBlock;
             var previousTokenSource = tokenSource;
             var cts = new CancellationTokenSource();
@@ -298,12 +303,14 @@ namespace FlowtideDotNet.Base.Vertices
 
             _funnel.LinkTo(_transformBlock, new DataflowLinkOptions() { PropagateCompletion = true });
             // However the block ends, by a failure of its own too: the funnel of that block takes no more and lets go of what it holds
-            _funnelEnded = _transformBlock.Completion.ContinueWith(static (_, state) =>
+            var funnelCleanup = _transformBlock.Completion.ContinueWith(static (_, state) =>
             {
                 var funnel = (BufferBlock<KeyValuePair<int, IStreamEvent>>)state!;
                 funnel.Complete();
                 return ReleaseUntilEnded(funnel);
             }, _funnel, CancellationToken.None, Common.GetContinuationOptions(), TaskScheduler.Default).Unwrap();
+            _funnelEnded = WrapFunnelCleanupForTests != null ? WrapFunnelCleanupForTests(funnelCleanup) : funnelCleanup;
+            _currentForegroundLifetime = new ForegroundLifetime(_transformBlock.Completion, _funnelEnded);
 
             _targetInCheckpoint = new ILockingEvent[targetCount];
             _targetLockingPrepare = new Guid?[targetCount];
@@ -369,8 +376,94 @@ namespace FlowtideDotNet.Base.Vertices
                 funnel.Complete();
             }, (_funnel, (IDataflowBlock)_transformBlock, currentOutput), CancellationToken.None, Common.GetContinuationOptions(), TaskScheduler.Default);
 
+            _currentControlTargetLease = null;
+
             previousOutput?.Abandon();
             VertexOutput.CancelAndDisposeSafe(previousTokenSource);
+        }
+
+        private ControlTargetLease? CreateControlTargetLease()
+        {
+            if (_targetHolders.Length == 0 || _targetHolders[0].CurrentTarget == null || _transformBlock == null || _funnel == null || tokenSource == null)
+            {
+                return null;
+            }
+            var capturedTarget = _targetHolders[0].CurrentTarget!;
+            var capturedBlock = (IDataflowBlock)_transformBlock;
+            var capturedOutput = _outputBlock;
+            var capturedFunnel = _funnel;
+            var capturedCts = tokenSource;
+            return new ControlTargetLease(
+                capturedTarget,
+                capturedCts.Token,
+                capturedBlock.Completion,
+                ex =>
+                {
+                    if (capturedOutput != null)
+                    {
+                        VertexOutput.FaultVertex(capturedBlock, capturedOutput, ex);
+                    }
+                    else
+                    {
+                        capturedBlock.Fault(ex);
+                    }
+                    VertexOutput.CancelSafe(capturedCts);
+                    capturedFunnel.Complete();
+                    ReleaseQueued(capturedFunnel);
+                });
+        }
+
+        /// <summary>Called synchronously before CreateBlock replaces the current block generation.</summary>
+        internal virtual void OnBlockReplacing(ForegroundLifetime previousLifetime)
+        {
+        }
+
+        internal ForegroundLifetime CurrentForegroundLifetime => _currentForegroundLifetime;
+
+        internal ForegroundLifetime CurrentForegroundLifetimeForTests => _currentForegroundLifetime;
+
+        internal ControlTargetLease? CurrentControlTargetLease => _currentControlTargetLease ??= CreateControlTargetLease();
+
+        internal async ValueTask QuiesceCurrentForegroundAsync(Exception? fault = null)
+        {
+            var lifetime = _currentForegroundLifetime;
+            var funnel = _funnel;
+            var block = _transformBlock;
+            foreach (var target in _targetHolders)
+            {
+                target.TryComplete();
+            }
+            if (fault != null)
+            {
+                Fault(fault);
+            }
+            else
+            {
+                _outputBlock?.Abandon();
+                VertexOutput.CancelSafe(tokenSource);
+                funnel?.Complete();
+                block?.Complete();
+            }
+            if (funnel != null)
+            {
+                await ReleaseUntilEnded(funnel).ConfigureAwait(false);
+            }
+            try
+            {
+                await lifetime.ActorCompletion.ConfigureAwait(false);
+            }
+            catch
+            {
+                // Observe actor fault or cancellation during teardown
+            }
+            try
+            {
+                await lifetime.CleanupCompletion.ConfigureAwait(false);
+            }
+            catch
+            {
+                // Observe funnel cleanup fault or cancellation during teardown
+            }
         }
 
         private Task ProcessEventSingleAsync(KeyValuePair<int, IStreamEvent> r, BoundedOutputSource outputBlock, CancellationToken ct)
@@ -553,10 +646,18 @@ namespace FlowtideDotNet.Base.Vertices
         {
             if (!TryResolveInitialDataDone(targetId, out bool emitInitialMarker))
             {
+                if (!_isInIteration)
+                {
+                    await VertexOutput.EmitManyCheckedAsync(OnInputWatermark(targetId), outputBlock, _links.Count, _currentTime).ConfigureAwait(false);
+                }
                 return;
             }
             if (emitInitialMarker)
             {
+                if (!await VertexOutput.EmitManyCheckedAsync(OnInputWatermark(targetId), outputBlock, _links.Count, _currentTime).ConfigureAwait(false))
+                {
+                    return;
+                }
                 await VertexOutput.SendEventAsync(outputBlock, initialDataDoneEvent).ConfigureAwait(false);
                 return;
             }
@@ -567,6 +668,10 @@ namespace FlowtideDotNet.Base.Vertices
                     return;
                 }
                 _previousWatermark = _currentWatermark;
+            }
+            else if (!await VertexOutput.EmitManyCheckedAsync(OnInputWatermark(targetId), outputBlock, _links.Count, _currentTime).ConfigureAwait(false))
+            {
+                return;
             }
             await VertexOutput.SendEventAsync(outputBlock, _currentWatermark).ConfigureAwait(false);
         }
@@ -616,11 +721,7 @@ namespace FlowtideDotNet.Base.Vertices
         private async Task ProcessWatermarkSingleAsync(int targetId, Watermark watermark, BoundedOutputSource outputBlock)
         {
             var newWatermark = UpdateWatermarkState(targetId, watermark);
-            if (newWatermark == null)
-            {
-                return;
-            }
-            if (!_currentWatermark!.Equals(_previousWatermark))
+            if (newWatermark != null && !_currentWatermark!.Equals(_previousWatermark))
             {
                 if (!await VertexOutput.EmitManyCheckedAsync(OnWatermark(newWatermark), outputBlock, _links.Count, _currentTime).ConfigureAwait(false))
                 {
@@ -629,6 +730,11 @@ namespace FlowtideDotNet.Base.Vertices
                 _previousWatermark = _currentWatermark;
                 _initialWatermarkSent = true;
                 await VertexOutput.SendEventAsync(outputBlock, _currentWatermark).ConfigureAwait(false);
+                return;
+            }
+            if (!_isInIteration)
+            {
+                await VertexOutput.EmitManyCheckedAsync(OnInputWatermark(targetId), outputBlock, _links.Count, _currentTime).ConfigureAwait(false);
             }
         }
 
@@ -911,10 +1017,29 @@ namespace FlowtideDotNet.Base.Vertices
         {
             if (!TryResolveInitialDataDone(targetId, out bool emitInitialMarker))
             {
+                if (!_isInIteration)
+                {
+                    await foreach (var e in OnInputWatermark(targetId))
+                    {
+                        if (e is IRentable rentable)
+                        {
+                            rentable.Rent(_links.Count);
+                        }
+                        yield return new StreamMessage<T>(e, _currentTime);
+                    }
+                }
                 yield break;
             }
             if (emitInitialMarker)
             {
+                await foreach (var e in OnInputWatermark(targetId))
+                {
+                    if (e is IRentable rentable)
+                    {
+                        rentable.Rent(_links.Count);
+                    }
+                    yield return new StreamMessage<T>(e, _currentTime);
+                }
                 // If no watermark was sent, send an empty one
                 yield return initialDataDoneEvent;
                 yield break;
@@ -932,6 +1057,17 @@ namespace FlowtideDotNet.Base.Vertices
                 }
                 _previousWatermark = _currentWatermark;
             }
+            else
+            {
+                await foreach (var e in OnInputWatermark(targetId))
+                {
+                    if (e is IRentable rentable)
+                    {
+                        rentable.Rent(_links.Count);
+                    }
+                    yield return new StreamMessage<T>(e, _currentTime);
+                }
+            }
 
             yield return _currentWatermark;
         }
@@ -939,13 +1075,8 @@ namespace FlowtideDotNet.Base.Vertices
         private async IAsyncEnumerable<IStreamEvent> HandleWatermark(int targetId, Watermark watermark)
         {
             var newWatermark = UpdateWatermarkState(targetId, watermark);
-            if (newWatermark == null)
-            {
-                yield break;
-            }
-
-            // only output watermark if there is a difference in the numbers
-            if (!_currentWatermark!.Equals(_previousWatermark))
+            // Only emit watermark when values changed
+            if (newWatermark != null && !_currentWatermark!.Equals(_previousWatermark))
             {
                 await foreach (var e in OnWatermark(newWatermark))
                 {
@@ -958,10 +1089,28 @@ namespace FlowtideDotNet.Base.Vertices
                 _previousWatermark = _currentWatermark;
                 _initialWatermarkSent = true;
                 yield return _currentWatermark;
+                yield break;
+            }
+            if (!_isInIteration)
+            {
+                await foreach (var e in OnInputWatermark(targetId))
+                {
+                    if (e is IRentable rentable)
+                    {
+                        rentable.Rent(_links.Count);
+                    }
+                    yield return new StreamMessage<T>(e, _currentTime);
+                }
             }
         }
 
         protected virtual IAsyncEnumerable<T> OnWatermark(Watermark watermark)
+        {
+            return EmptyAsyncEnumerable<T>.Instance;
+        }
+
+        /// <summary>Flushes a single input on its watermark or initial-data marker without forwarding watermarks early.</summary>
+        protected virtual IAsyncEnumerable<T> OnInputWatermark(int targetId)
         {
             return EmptyAsyncEnumerable<T>.Instance;
         }

@@ -94,7 +94,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             var host = new Host();
             var plan = MultiJoinPlanBuilder.Discover(MultiJoinSignedTests.NamedPlan(planName), 9);
             Assert.NotNull(plan);
-            var op = new MultiJoinOperator(plan, host.FunctionsRegister, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
+            var op = MultiJoinOperator.Create(plan, host.FunctionsRegister, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
             op.LinkTo(new BufferBlock<IStreamEvent>());
             await host.InitializeOperator(op);
             host.Operator = op;
