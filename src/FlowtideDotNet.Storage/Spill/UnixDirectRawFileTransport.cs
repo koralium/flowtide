@@ -10,12 +10,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using Microsoft.Extensions.Logging;
 using Microsoft.Win32.SafeHandles;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
-using System.Reflection;
 using System.Runtime.InteropServices;
 
 namespace FlowtideDotNet.Storage.Spill
@@ -24,9 +25,8 @@ namespace FlowtideDotNet.Storage.Spill
     /// Linux O_DIRECT raw positional transport with STATX_DIOALIGN discovery, EINTR retry,
     /// alignment validation, and reference-counted handle retirement.
     /// </summary>
-    internal sealed unsafe class UnixDirectRawFileTransport : IRawFileTransport
+    internal sealed class UnixDirectRawFileTransport : IRawFileTransport
     {
-        private const string LibcName = "flowtide_libc";
         private const int O_RDWR = 0x0002;
         private const int O_CREAT = 0x0040;
         private const int O_EXCL = 0x0080;
@@ -35,9 +35,6 @@ namespace FlowtideDotNet.Storage.Spill
         private const int F_SETFL = 4;
         private const uint S_IRUSR = 0x100;
         private const uint S_IWUSR = 0x80;
-        private const int EINTR = 4;
-        private const int EINVAL = 22;
-        private const int EOPNOTSUPP = 95;
         private const int _SC_PAGESIZE = 30;
         private const int AT_EMPTY_PATH = 0x1000;
         private const uint STATX_DIOALIGN = 0x0000_2000u;
@@ -52,67 +49,38 @@ namespace FlowtideDotNet.Storage.Spill
 
         static UnixDirectRawFileTransport()
         {
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-            {
-                try
-                {
-                    NativeLibrary.SetDllImportResolver(typeof(UnixDirectRawFileTransport).Assembly, ResolveLibc);
-                }
-                catch (InvalidOperationException)
-                {
-                    // Another resolver is already registered for this assembly.
-                }
-            }
-        }
-
-        private static IntPtr ResolveLibc(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
-        {
-            if (!string.Equals(libraryName, LibcName, StringComparison.Ordinal))
-            {
-                return IntPtr.Zero;
-            }
-            if (NativeLibrary.TryLoad("libc.so.6", assembly, searchPath, out IntPtr handle))
-            {
-                return handle;
-            }
-            if (NativeLibrary.TryLoad("libc.musl-x86_64.so.1", assembly, searchPath, out handle))
-            {
-                return handle;
-            }
-            if (NativeLibrary.TryLoad("libc.musl-aarch64.so.1", assembly, searchPath, out handle))
-            {
-                return handle;
-            }
-            if (NativeLibrary.TryLoad("libc", assembly, searchPath, out handle))
-            {
-                return handle;
-            }
-            return NativeLibrary.GetMainProgramHandle();
+            LinuxNativeIo.EnsureLibcResolverRegistered();
         }
 
         private readonly string _filePath;
         private readonly int _fd;
         private readonly bool _unlinkedOnOpen;
+        private readonly ILinuxAsyncIoBackend? _asyncBackend;
         private int _ioState;
         private int _fdClosed;
 
-        private UnixDirectRawFileTransport(string filePath, int fd, int alignment, bool unlinkedOnOpen)
+        private UnixDirectRawFileTransport(string filePath, int fd, int alignment, bool unlinkedOnOpen, ILinuxAsyncIoBackend? asyncBackend)
         {
             _filePath = filePath;
             _fd = fd;
             Alignment = alignment;
             _unlinkedOnOpen = unlinkedOnOpen;
+            _asyncBackend = asyncBackend;
         }
 
         public int Alignment { get; }
 
         public bool RequiresAlignedTransfers => true;
 
-        public bool SupportsOverlappedAsyncReads => false;
+        public bool SupportsOverlappedAsyncReads => _asyncBackend != null;
 
-        public bool SupportsOverlappedAsyncWrites => false;
+        public bool SupportsOverlappedAsyncWrites => _asyncBackend != null;
+
+        internal LinuxAsyncIoBackendKind AsyncBackendKind => _asyncBackend?.Kind ?? LinuxAsyncIoBackendKind.None;
 
         public bool IsRetired => (Volatile.Read(ref _ioState) & RetiringBit) != 0;
+
+        internal bool IsClosedForTests => Volatile.Read(ref _fdClosed) != 0;
 
         public long Length
         {
@@ -184,19 +152,30 @@ namespace FlowtideDotNet.Storage.Spill
         [ThreadStatic]
         private static EnableDirectIoTestDelegate? t_enableDirectIoHookForTests;
 
-        /// <summary>
-        /// Optional thread-local test seam for deterministically simulating O_DIRECT rejection (e.g., EINVAL on pre-6.6 tmpfs)
-        /// on newer Linux kernels where tmpfs accepts O_DIRECT.
-        /// </summary>
+        [ThreadStatic]
+        private static Func<int, int, long, long, int>? t_fallocateHookForTests;
+
+        /// <summary>Optional thread-local test seam for simulating O_DIRECT rejection (e.g., EINVAL on pre-6.6 tmpfs).</summary>
         internal static EnableDirectIoTestDelegate? EnableDirectIoHookForTests
         {
             get => t_enableDirectIoHookForTests;
             set => t_enableDirectIoHookForTests = value;
         }
 
-        public static bool TryCreate(string filePath, [NotNullWhen(true)] out UnixDirectRawFileTransport? transport)
+        /// <summary>Optional thread-local test seam returning 0 or a positive errno to simulate fallocate outcomes.</summary>
+        internal static Func<int, int, long, long, int>? FallocateHookForTests
         {
-            if (TryCreateInternal(filePath, allowBufferedFallback: false, out var created) &&
+            get => t_fallocateHookForTests;
+            set => t_fallocateHookForTests = value;
+        }
+
+        public static bool TryCreate(
+            string filePath,
+            [NotNullWhen(true)] out UnixDirectRawFileTransport? transport,
+            bool enableOverlappedAsyncReads = true,
+            ILogger? logger = null)
+        {
+            if (TryCreateInternal(filePath, allowBufferedFallback: false, enableOverlappedAsyncReads, logger, out var created) &&
                 created is UnixDirectRawFileTransport direct)
             {
                 transport = direct;
@@ -211,12 +190,21 @@ namespace FlowtideDotNet.Storage.Spill
         /// If the filesystem rejects O_DIRECT (EINVAL/EOPNOTSUPP) or reports invalid alignment, adopts the same exclusively-owned
         /// file descriptor directly into <see cref="BufferedRawFileTransport"/> without reopening the pathname (F54/F62/F68).
         /// </summary>
-        internal static bool TryCreateOrFallback(string filePath, [NotNullWhen(true)] out IRawFileTransport? transport)
+        internal static bool TryCreateOrFallback(
+            string filePath,
+            [NotNullWhen(true)] out IRawFileTransport? transport,
+            bool enableOverlappedAsyncReads = true,
+            ILogger? logger = null)
         {
-            return TryCreateInternal(filePath, allowBufferedFallback: true, out transport);
+            return TryCreateInternal(filePath, allowBufferedFallback: true, enableOverlappedAsyncReads, logger, out transport);
         }
 
-        private static bool TryCreateInternal(string filePath, bool allowBufferedFallback, [NotNullWhen(true)] out IRawFileTransport? transport)
+        private static bool TryCreateInternal(
+            string filePath,
+            bool allowBufferedFallback,
+            bool enableOverlappedAsyncReads,
+            ILogger? logger,
+            [NotNullWhen(true)] out IRawFileTransport? transport)
         {
             transport = null;
             if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
@@ -242,7 +230,7 @@ namespace FlowtideDotNet.Storage.Spill
                         break;
                     }
                     int errno = Marshal.GetLastWin32Error();
-                    if (errno == EINTR)
+                    if (errno == LinuxNativeIo.EINTR)
                     {
                         continue;
                     }
@@ -256,6 +244,7 @@ namespace FlowtideDotNet.Storage.Spill
 
             // Unlink immediately on open so a crash or O_DIRECT probe rejection never leaves an orphan file on disk.
             bool unlinkedOnOpen = TryUnlink(filePath);
+            ILinuxAsyncIoBackend? asyncBackend = null;
             try
             {
                 int curFlags = fcntl(fd, F_GETFL, 0);
@@ -286,20 +275,23 @@ namespace FlowtideDotNet.Storage.Spill
                     int alignment = DiscoverDirectAlignment(fd);
                     if (alignment > 0 && alignment <= SpillLayout.TileSizeBytes && BitOperations.IsPow2((uint)alignment))
                     {
-                        int ownedFd = fd;
+                        asyncBackend = enableOverlappedAsyncReads
+                            ? LinuxAsyncIoFactory.Create(fd, filePath, isDirectIo: true, logger)
+                            : null;
+                        transport = new UnixDirectRawFileTransport(filePath, fd, alignment, unlinkedOnOpen, asyncBackend);
                         fd = -1;
-                        transport = new UnixDirectRawFileTransport(filePath, ownedFd, alignment, unlinkedOnOpen);
+                        asyncBackend = null;
                         return true;
                     }
 
                     // O_DIRECT accepted but reported alignment is unsupported/invalid: restore buffered flags and adopt fd.
                     if (allowBufferedFallback && fcntl(fd, F_SETFL, curFlags) == 0)
                     {
-                        transport = AdoptAsBuffered(filePath, ref fd, unlinkedOnOpen);
+                        transport = AdoptAsBuffered(filePath, ref fd, unlinkedOnOpen, enableOverlappedAsyncReads, logger);
                         return true;
                     }
 
-                    _ = close(fd);
+                    _ = LinuxNativeIo.close(fd);
                     fd = -1;
                     if (!unlinkedOnOpen)
                     {
@@ -308,15 +300,15 @@ namespace FlowtideDotNet.Storage.Spill
                     return false;
                 }
 
-                if (setErrno == EINVAL || setErrno == EOPNOTSUPP)
+                if (setErrno == LinuxNativeIo.EINVAL || setErrno == LinuxNativeIo.EOPNOTSUPP)
                 {
                     if (allowBufferedFallback)
                     {
-                        transport = AdoptAsBuffered(filePath, ref fd, unlinkedOnOpen);
+                        transport = AdoptAsBuffered(filePath, ref fd, unlinkedOnOpen, enableOverlappedAsyncReads, logger);
                         return true;
                     }
 
-                    _ = close(fd);
+                    _ = LinuxNativeIo.close(fd);
                     fd = -1;
                     if (!unlinkedOnOpen)
                     {
@@ -329,9 +321,10 @@ namespace FlowtideDotNet.Storage.Spill
             }
             catch
             {
+                asyncBackend?.Dispose();
                 if (fd >= 0)
                 {
-                    _ = close(fd);
+                    _ = LinuxNativeIo.close(fd);
                 }
                 if (!unlinkedOnOpen)
                 {
@@ -341,13 +334,18 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
-        private static BufferedRawFileTransport AdoptAsBuffered(string filePath, ref int fd, bool unlinkedOnOpen)
+        private static BufferedRawFileTransport AdoptAsBuffered(
+            string filePath,
+            ref int fd,
+            bool unlinkedOnOpen,
+            bool enableOverlappedAsyncReads,
+            ILogger? logger)
         {
             var handle = new SafeFileHandle((nint)fd, ownsHandle: true);
             fd = -1; // SafeFileHandle now owns fd.
             try
             {
-                return new BufferedRawFileTransport(filePath, handle, unlinkedOnOpen);
+                return new BufferedRawFileTransport(filePath, handle, unlinkedOnOpen, enableOverlappedAsyncReads: enableOverlappedAsyncReads, logger: logger);
             }
             catch
             {
@@ -356,7 +354,7 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
-        private static int DiscoverDirectAlignment(int fd)
+        private static unsafe int DiscoverDirectAlignment(int fd)
         {
             bool statxSucceeded = false;
             uint mask = 0;
@@ -391,7 +389,7 @@ namespace FlowtideDotNet.Storage.Spill
             return ResolveDirectAlignment(statxSucceeded, mask, memAlign, offAlign, pageSize);
         }
 
-        public int ReadAt(long offset, Span<byte> destination)
+        public unsafe int ReadAt(long offset, Span<byte> destination)
         {
             if (destination.IsEmpty)
             {
@@ -406,13 +404,13 @@ namespace FlowtideDotNet.Storage.Spill
                     ValidateBufferAlignment(ptr);
                     while (true)
                     {
-                        nint rc = pread(_fd, (IntPtr)ptr, destination.Length, offset);
+                        nint rc = LinuxNativeIo.pread(_fd, (IntPtr)ptr, destination.Length, offset);
                         if (rc >= 0)
                         {
                             return (int)rc;
                         }
                         int errno = Marshal.GetLastWin32Error();
-                        if (errno == EINTR)
+                        if (errno == LinuxNativeIo.EINTR)
                         {
                             continue;
                         }
@@ -426,7 +424,7 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
-        public int WriteAt(long offset, ReadOnlySpan<byte> source)
+        public unsafe int WriteAt(long offset, ReadOnlySpan<byte> source)
         {
             if (source.IsEmpty)
             {
@@ -441,13 +439,13 @@ namespace FlowtideDotNet.Storage.Spill
                     ValidateBufferAlignment(ptr);
                     while (true)
                     {
-                        nint rc = pwrite(_fd, (IntPtr)ptr, source.Length, offset);
+                        nint rc = LinuxNativeIo.pwrite(_fd, (IntPtr)ptr, source.Length, offset);
                         if (rc >= 0)
                         {
                             return (int)rc;
                         }
                         int errno = Marshal.GetLastWin32Error();
-                        if (errno == EINTR)
+                        if (errno == LinuxNativeIo.EINTR)
                         {
                             continue;
                         }
@@ -461,35 +459,59 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
-        public ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken = default)
+        public async ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken = default)
         {
             if (cancellationToken.IsCancellationRequested)
             {
-                return ValueTask.FromCanceled<int>(cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
             }
+            if (destination.IsEmpty)
+            {
+                return 0;
+            }
+            if (_asyncBackend == null)
+            {
+                return ReadAt(offset, destination.Span);
+            }
+            ValidateDirectTransfer(offset, destination.Length);
+            EnterIo();
             try
             {
-                return ValueTask.FromResult(ReadAt(offset, destination.Span));
+                cancellationToken.ThrowIfCancellationRequested();
+                MemoryHandle pin = PinAndValidateAlignment(destination);
+                return await _asyncBackend.ReadAtAsync(offset, pin, destination.Length, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception ex)
+            finally
             {
-                return ValueTask.FromException<int>(ex);
+                ExitIo();
             }
         }
 
-        public ValueTask<int> WriteAtAsync(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default)
+        public async ValueTask<int> WriteAtAsync(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default)
         {
             if (cancellationToken.IsCancellationRequested)
             {
-                return ValueTask.FromCanceled<int>(cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
             }
+            if (source.IsEmpty)
+            {
+                return 0;
+            }
+            if (_asyncBackend == null)
+            {
+                return WriteAt(offset, source.Span);
+            }
+            ValidateDirectTransfer(offset, source.Length);
+            EnterIo();
             try
             {
-                return ValueTask.FromResult(WriteAt(offset, source.Span));
+                cancellationToken.ThrowIfCancellationRequested();
+                MemoryHandle pin = PinAndValidateAlignment(source);
+                return await _asyncBackend.WriteAtAsync(offset, pin, source.Length, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception ex)
+            finally
             {
-                return ValueTask.FromException<int>(ex);
+                ExitIo();
             }
         }
 
@@ -502,6 +524,11 @@ namespace FlowtideDotNet.Storage.Spill
             EnterIo();
             try
             {
+                long currentLen = lseek(_fd, 0, SEEK_END);
+                if (currentLen >= 0 && length > currentLen && TryFallocateGrowth(currentLen, length - currentLen))
+                {
+                    return;
+                }
                 while (true)
                 {
                     int rc = ftruncate(_fd, length);
@@ -510,7 +537,7 @@ namespace FlowtideDotNet.Storage.Spill
                         return;
                     }
                     int errno = Marshal.GetLastWin32Error();
-                    if (errno == EINTR)
+                    if (errno == LinuxNativeIo.EINTR)
                     {
                         continue;
                     }
@@ -523,11 +550,59 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
+        private bool TryFallocateGrowth(long offset, long deltaBytes)
+        {
+            var hook = t_fallocateHookForTests;
+            try
+            {
+                while (true)
+                {
+                    int errno;
+                    if (hook != null)
+                    {
+                        errno = hook(_fd, 0, offset, deltaBytes);
+                        if (errno == 0)
+                        {
+                            return true;
+                        }
+                    }
+                    else
+                    {
+                        int rc = LinuxNativeIo.fallocate(_fd, 0, offset, deltaBytes);
+                        if (rc == 0)
+                        {
+                            return true;
+                        }
+                        errno = Marshal.GetLastWin32Error();
+                    }
+                    if (errno == LinuxNativeIo.EINTR)
+                    {
+                        continue;
+                    }
+                    // Fall back to sparse ftruncate on unsupported filesystems, seccomp EPERM, or speculative-step ENOSPC/EDQUOT.
+                    if (errno == LinuxNativeIo.EOPNOTSUPP ||
+                        errno == LinuxNativeIo.ENOSYS ||
+                        errno == LinuxNativeIo.EINVAL ||
+                        errno == LinuxNativeIo.EPERM ||
+                        errno == LinuxNativeIo.ENOSPC ||
+                        errno == LinuxNativeIo.EDQUOT)
+                    {
+                        return false;
+                    }
+                    ThrowErrno("fallocate", errno);
+                }
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return false;
+            }
+        }
+
         public void EnterTransfer() => EnterIo();
 
         public void ExitTransfer() => ExitIo();
 
-        public int ReadAtInTransfer(long offset, Span<byte> destination)
+        public unsafe int ReadAtInTransfer(long offset, Span<byte> destination)
         {
             if (destination.IsEmpty)
             {
@@ -540,13 +615,13 @@ namespace FlowtideDotNet.Storage.Spill
                 ValidateBufferAlignment(ptr);
                 while (true)
                 {
-                    nint rc = pread(_fd, (IntPtr)ptr, destination.Length, offset);
+                    nint rc = LinuxNativeIo.pread(_fd, (IntPtr)ptr, destination.Length, offset);
                     if (rc >= 0)
                     {
                         return (int)rc;
                     }
                     int errno = Marshal.GetLastWin32Error();
-                    if (errno == EINTR)
+                    if (errno == LinuxNativeIo.EINTR)
                     {
                         continue;
                     }
@@ -555,7 +630,7 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
-        public int WriteAtInTransfer(long offset, ReadOnlySpan<byte> source)
+        public unsafe int WriteAtInTransfer(long offset, ReadOnlySpan<byte> source)
         {
             if (source.IsEmpty)
             {
@@ -568,13 +643,13 @@ namespace FlowtideDotNet.Storage.Spill
                 ValidateBufferAlignment(ptr);
                 while (true)
                 {
-                    nint rc = pwrite(_fd, (IntPtr)ptr, source.Length, offset);
+                    nint rc = LinuxNativeIo.pwrite(_fd, (IntPtr)ptr, source.Length, offset);
                     if (rc >= 0)
                     {
                         return (int)rc;
                     }
                     int errno = Marshal.GetLastWin32Error();
-                    if (errno == EINTR)
+                    if (errno == LinuxNativeIo.EINTR)
                     {
                         continue;
                     }
@@ -589,9 +664,27 @@ namespace FlowtideDotNet.Storage.Spill
             {
                 return ValueTask.FromCanceled<int>(cancellationToken);
             }
+            if (destination.IsEmpty)
+            {
+                return ValueTask.FromResult(0);
+            }
+            if (_asyncBackend == null)
+            {
+                try
+                {
+                    return ValueTask.FromResult(ReadAtInTransfer(offset, destination.Span));
+                }
+                catch (Exception ex)
+                {
+                    return ValueTask.FromException<int>(ex);
+                }
+            }
             try
             {
-                return ValueTask.FromResult(ReadAtInTransfer(offset, destination.Span));
+                ValidateDirectTransfer(offset, destination.Length);
+                AssertInTransfer();
+                MemoryHandle pin = PinAndValidateAlignment(destination);
+                return _asyncBackend.ReadAtAsync(offset, pin, destination.Length, cancellationToken);
             }
             catch (Exception ex)
             {
@@ -605,9 +698,27 @@ namespace FlowtideDotNet.Storage.Spill
             {
                 return ValueTask.FromCanceled<int>(cancellationToken);
             }
+            if (source.IsEmpty)
+            {
+                return ValueTask.FromResult(0);
+            }
+            if (_asyncBackend == null)
+            {
+                try
+                {
+                    return ValueTask.FromResult(WriteAtInTransfer(offset, source.Span));
+                }
+                catch (Exception ex)
+                {
+                    return ValueTask.FromException<int>(ex);
+                }
+            }
             try
             {
-                return ValueTask.FromResult(WriteAtInTransfer(offset, source.Span));
+                ValidateDirectTransfer(offset, source.Length);
+                AssertInTransfer();
+                MemoryHandle pin = PinAndValidateAlignment(source);
+                return _asyncBackend.WriteAtAsync(offset, pin, source.Length, cancellationToken);
             }
             catch (Exception ex)
             {
@@ -662,7 +773,22 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
-        private void ValidateBufferAlignment(byte* ptr)
+        private unsafe MemoryHandle PinAndValidateAlignment(ReadOnlyMemory<byte> memory)
+        {
+            MemoryHandle pin = memory.Pin();
+            try
+            {
+                ValidateBufferAlignment((byte*)pin.Pointer);
+                return pin;
+            }
+            catch
+            {
+                pin.Dispose();
+                throw;
+            }
+        }
+
+        private unsafe void ValidateBufferAlignment(byte* ptr)
         {
             if ((((nuint)ptr) & (nuint)(Alignment - 1)) != 0)
             {
@@ -708,13 +834,20 @@ namespace FlowtideDotNet.Storage.Spill
             }
             try
             {
-                _ = close(_fd);
+                _asyncBackend?.Dispose();
             }
             finally
             {
-                if (!_unlinkedOnOpen)
+                try
                 {
-                    TryUnlink(_filePath);
+                    _ = LinuxNativeIo.close(_fd);
+                }
+                finally
+                {
+                    if (!_unlinkedOnOpen)
+                    {
+                        TryUnlink(_filePath);
+                    }
                 }
             }
         }
@@ -744,31 +877,22 @@ namespace FlowtideDotNet.Storage.Spill
             throw new IOException($"Linux {syscall} failed on '{_filePath}' (errno={errno}): {new Win32Exception(errno).Message}", errno);
         }
 
-        [DllImport(LibcName, SetLastError = true)]
+        [DllImport(LinuxNativeIo.LibcName, SetLastError = true)]
         private static extern int open([MarshalAs(UnmanagedType.LPStr)] string pathname, int flags, uint mode);
 
-        [DllImport(LibcName, SetLastError = true)]
-        private static extern int fcntl(int fd, int cmd, int arg);
+        [DllImport(LinuxNativeIo.LibcName, SetLastError = true)]
+        private static extern int fcntl(int fd, int cmd, nint arg);
 
-        [DllImport(LibcName, SetLastError = true)]
-        private static extern int close(int fd);
-
-        [DllImport(LibcName, SetLastError = true)]
-        private static extern nint pread(int fd, IntPtr buffer, nint count, long offset);
-
-        [DllImport(LibcName, SetLastError = true)]
-        private static extern nint pwrite(int fd, IntPtr buffer, nint count, long offset);
-
-        [DllImport(LibcName, SetLastError = true)]
+        [DllImport(LinuxNativeIo.LibcName, SetLastError = true)]
         private static extern int ftruncate(int fd, long length);
 
-        [DllImport(LibcName, SetLastError = true)]
+        [DllImport(LinuxNativeIo.LibcName, SetLastError = true)]
         private static extern long lseek(int fd, long offset, int whence);
 
-        [DllImport(LibcName, SetLastError = true)]
+        [DllImport(LinuxNativeIo.LibcName, SetLastError = true)]
         private static extern long sysconf(int name);
 
-        [DllImport(LibcName, SetLastError = true)]
+        [DllImport(LinuxNativeIo.LibcName, SetLastError = true)]
         private static extern int statx(int dirfd, [MarshalAs(UnmanagedType.LPStr)] string pathname, int flags, uint mask, IntPtr statxbuf);
     }
 }

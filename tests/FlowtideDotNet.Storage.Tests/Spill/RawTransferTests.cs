@@ -19,6 +19,7 @@ using System.Runtime.InteropServices;
 
 namespace FlowtideDotNet.Storage.Tests.Spill
 {
+    [Collection("LinuxAsyncIoReactorSerial")]
     public sealed class RawTransferTests
     {
         [Fact]
@@ -329,7 +330,9 @@ namespace FlowtideDotNet.Storage.Tests.Spill
         [Fact]
         public async Task BufferedAsyncRead_RetireWhileRealReadIsPinning_CompletesBeforeClose()
         {
-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows) &&
+                !(RuntimeInformation.IsOSPlatform(OSPlatform.Linux) &&
+                  LinuxAsyncIoFactory.IsSupported64BitLinuxProcess(Environment.Is64BitProcess, BitConverter.IsLittleEndian)))
             {
                 return;
             }
@@ -340,6 +343,10 @@ namespace FlowtideDotNet.Storage.Tests.Spill
             try
             {
                 using var real = new BufferedRawFileTransport(filePath);
+                if (!real.SupportsOverlappedAsyncReads)
+                {
+                    return;
+                }
                 byte[] payload = new byte[8192];
                 new Random(31).NextBytes(payload);
                 RawTransferHelper.WriteExact(real, 0, payload);
@@ -432,9 +439,13 @@ namespace FlowtideDotNet.Storage.Tests.Spill
 
                 using (var transport = new BufferedRawFileTransport(filePath, enableOverlappedAsyncReads: true))
                 {
-                    if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                    if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ||
+                        (RuntimeInformation.IsOSPlatform(OSPlatform.Linux) &&
+                         LinuxAsyncIoFactory.IsSupported64BitLinuxProcess(Environment.Is64BitProcess, BitConverter.IsLittleEndian) &&
+                         !LinuxAsyncIoFactory.IsLinuxAsyncIoDisabled))
                     {
                         Assert.True(transport.SupportsOverlappedAsyncReads);
+                        Assert.True(transport.SupportsOverlappedAsyncWrites);
                     }
                     transport.SetLength(SpillLayout.TileSizeBytes * 2L);
                     RawTransferHelper.WriteExact(transport, SpillLayout.TileSizeBytes, tile);
@@ -539,7 +550,8 @@ namespace FlowtideDotNet.Storage.Tests.Spill
                         if (transport is UnixDirectRawFileTransport)
                         {
                             Assert.True(transport.RequiresAlignedTransfers);
-                            Assert.False(transport.SupportsOverlappedAsyncWrites);
+                            Assert.True(transport.SupportsOverlappedAsyncReads);
+                            Assert.True(transport.SupportsOverlappedAsyncWrites);
                             Assert.True(transport.Alignment >= 512 && transport.Alignment <= SpillLayout.TileSizeBytes);
                             Assert.Throws<ArgumentOutOfRangeException>(() => transport.SetLength(transport.Alignment + 1));
                             Assert.Throws<ArgumentException>(() => transport.WriteAt(1, writeBuf.Span));
@@ -891,7 +903,10 @@ namespace FlowtideDotNet.Storage.Tests.Spill
 
                 using (var transport = new BufferedRawFileTransport(filePath, enableOverlappedAsyncReads: true))
                 {
-                    if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                    if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ||
+                        (RuntimeInformation.IsOSPlatform(OSPlatform.Linux) &&
+                         LinuxAsyncIoFactory.IsSupported64BitLinuxProcess(Environment.Is64BitProcess, BitConverter.IsLittleEndian) &&
+                         !LinuxAsyncIoFactory.IsLinuxAsyncIoDisabled))
                     {
                         Assert.True(transport.SupportsOverlappedAsyncWrites);
                     }
@@ -1224,7 +1239,7 @@ namespace FlowtideDotNet.Storage.Tests.Spill
             }
         }
 
-        private static bool IsLinuxTmpfsMount(string path)
+        internal static bool IsLinuxTmpfsMount(string path)
         {
             try
             {

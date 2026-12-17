@@ -12,6 +12,7 @@
 
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32.SafeHandles;
+using System.Buffers;
 using System.Runtime.InteropServices;
 
 namespace FlowtideDotNet.Storage.Spill
@@ -65,10 +66,12 @@ namespace FlowtideDotNet.Storage.Spill
         private readonly bool _unlinkedOnOpen;
         private readonly bool _supportsOverlapped;
         private readonly bool _requiresAlignedTransfers;
+        private readonly ILinuxAsyncIoBackend? _linuxAsyncBackend;
+        private bool _backendHandleRefAdded;
         private int _ioState;
         private int _handlesClosed;
 
-        public BufferedRawFileTransport(string filePath, bool enableOverlappedAsyncReads = true, int alignment = 4096, bool directIo = false)
+        public BufferedRawFileTransport(string filePath, bool enableOverlappedAsyncReads = true, int alignment = 4096, bool directIo = false, ILogger? logger = null)
         {
             RawTransferHelper.ValidateAlignment(alignment);
             if (alignment > SpillLayout.TileSizeBytes || (SpillLayout.TileSizeBytes % alignment) != 0)
@@ -104,13 +107,64 @@ namespace FlowtideDotNet.Storage.Spill
                     _unlinkedOnOpen = false;
                 }
             }
+            if (enableOverlappedAsyncReads && RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            {
+                bool addedRef = false;
+                try
+                {
+                    _handle.DangerousAddRef(ref addedRef);
+                    _linuxAsyncBackend = LinuxAsyncIoFactory.Create((int)_handle.DangerousGetHandle(), filePath, isDirectIo: false, logger);
+                    if (_linuxAsyncBackend != null)
+                    {
+                        _backendHandleRefAdded = addedRef;
+                        addedRef = false;
+                    }
+                }
+                catch
+                {
+                    if (addedRef)
+                    {
+                        addedRef = false;
+                        _handle.DangerousRelease();
+                    }
+                    _handle.Dispose();
+                    if (!_deleteOnClose && !_unlinkedOnOpen)
+                    {
+                        try
+                        {
+                            if (File.Exists(_filePath))
+                            {
+                                File.Delete(_filePath);
+                            }
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            // Best-effort cleanup of temp spill file on POSIX.
+                        }
+                    }
+                    throw;
+                }
+                finally
+                {
+                    if (addedRef)
+                    {
+                        _handle.DangerousRelease();
+                    }
+                }
+            }
         }
 
         /// <summary>
         /// Adopts an already-exclusively-opened POSIX file handle (for example, when Linux O_DIRECT probing falls back
         /// to buffered I/O without recreating the pathname). Takes ownership of <paramref name="preopenedHandle"/>.
         /// </summary>
-        internal BufferedRawFileTransport(string filePath, SafeFileHandle preopenedHandle, bool unlinkedOnOpen, int alignment = 4096)
+        internal BufferedRawFileTransport(
+            string filePath,
+            SafeFileHandle preopenedHandle,
+            bool unlinkedOnOpen,
+            int alignment = 4096,
+            bool enableOverlappedAsyncReads = true,
+            ILogger? logger = null)
         {
             RawTransferHelper.ValidateAlignment(alignment);
             if (alignment > SpillLayout.TileSizeBytes || (SpillLayout.TileSizeBytes % alignment) != 0)
@@ -129,6 +183,27 @@ namespace FlowtideDotNet.Storage.Spill
             _deleteOnClose = false;
             _unlinkedOnOpen = unlinkedOnOpen;
             _handle = preopenedHandle;
+            if (enableOverlappedAsyncReads && RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            {
+                bool addedRef = false;
+                try
+                {
+                    _handle.DangerousAddRef(ref addedRef);
+                    _linuxAsyncBackend = LinuxAsyncIoFactory.Create((int)_handle.DangerousGetHandle(), filePath, isDirectIo: false, logger);
+                    if (_linuxAsyncBackend != null)
+                    {
+                        _backendHandleRefAdded = addedRef;
+                        addedRef = false;
+                    }
+                }
+                finally
+                {
+                    if (addedRef)
+                    {
+                        _handle.DangerousRelease();
+                    }
+                }
+            }
         }
 
         /// <summary>Opens a Windows direct-I/O transport with an aligned probe, falling back cleanly to buffered I/O.</summary>
@@ -255,9 +330,11 @@ namespace FlowtideDotNet.Storage.Spill
 
         public bool RequiresAlignedTransfers => _requiresAlignedTransfers;
 
-        public bool SupportsOverlappedAsyncReads => _supportsOverlapped;
+        public bool SupportsOverlappedAsyncReads => _supportsOverlapped || _linuxAsyncBackend != null;
 
-        public bool SupportsOverlappedAsyncWrites => _supportsOverlapped;
+        public bool SupportsOverlappedAsyncWrites => _supportsOverlapped || _linuxAsyncBackend != null;
+
+        internal LinuxAsyncIoBackendKind LinuxAsyncBackendKind => _linuxAsyncBackend?.Kind ?? LinuxAsyncIoBackendKind.None;
 
         public bool IsRetired => (Volatile.Read(ref _ioState) & RetiringBit) != 0;
 
@@ -326,18 +403,35 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
-        public async ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken = default)
+        public ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken = default)
         {
             if (destination.IsEmpty)
             {
-                return 0;
+                return ValueTask.FromResult(0);
             }
-            if (_requiresAlignedTransfers)
+            try
             {
-                ValidateDirectTransfer(offset, destination.Length);
-                ValidateMemoryAlignment(destination);
+                if (_requiresAlignedTransfers)
+                {
+                    ValidateDirectTransfer(offset, destination.Length);
+                    ValidateMemoryAlignment(destination);
+                }
+                EnterIo();
             }
-            EnterIo();
+            catch (Exception ex)
+            {
+                return ValueTask.FromException<int>(ex);
+            }
+
+            if (_linuxAsyncBackend != null)
+            {
+                return ReadAtLinuxCoreAsync(offset, destination, cancellationToken);
+            }
+            return ReadAtRandomAccessCoreAsync(offset, destination, cancellationToken);
+        }
+
+        private async ValueTask<int> ReadAtRandomAccessCoreAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken)
+        {
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -349,23 +443,76 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
-        public async ValueTask<int> WriteAtAsync(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default)
+        private async ValueTask<int> ReadAtLinuxCoreAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken)
+        {
+            try
+            {
+                if (offset < 0)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(offset));
+                }
+                cancellationToken.ThrowIfCancellationRequested();
+                MemoryHandle pin = destination.Pin();
+                return await _linuxAsyncBackend!.ReadAtAsync(offset, pin, destination.Length, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                ExitIo();
+            }
+        }
+
+        public ValueTask<int> WriteAtAsync(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default)
         {
             if (source.IsEmpty)
             {
-                return 0;
+                return ValueTask.FromResult(0);
             }
-            if (_requiresAlignedTransfers)
+            try
             {
-                ValidateDirectTransfer(offset, source.Length);
-                ValidateMemoryAlignment(source);
+                if (_requiresAlignedTransfers)
+                {
+                    ValidateDirectTransfer(offset, source.Length);
+                    ValidateMemoryAlignment(source);
+                }
+                EnterIo();
             }
-            EnterIo();
+            catch (Exception ex)
+            {
+                return ValueTask.FromException<int>(ex);
+            }
+
+            if (_linuxAsyncBackend != null)
+            {
+                return WriteAtLinuxCoreAsync(offset, source, cancellationToken);
+            }
+            return WriteAtRandomAccessCoreAsync(offset, source, cancellationToken);
+        }
+
+        private async ValueTask<int> WriteAtRandomAccessCoreAsync(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken)
+        {
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 await RandomAccess.WriteAsync(_handle, source, offset, cancellationToken).ConfigureAwait(false);
                 return source.Length;
+            }
+            finally
+            {
+                ExitIo();
+            }
+        }
+
+        private async ValueTask<int> WriteAtLinuxCoreAsync(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken)
+        {
+            try
+            {
+                if (offset < 0)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(offset));
+                }
+                cancellationToken.ThrowIfCancellationRequested();
+                MemoryHandle pin = source.Pin();
+                return await _linuxAsyncBackend!.WriteAtAsync(offset, pin, source.Length, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -429,37 +576,86 @@ namespace FlowtideDotNet.Storage.Spill
             return source.Length;
         }
 
-        public async ValueTask<int> ReadAtAsyncInTransfer(long offset, Memory<byte> destination, CancellationToken cancellationToken = default)
+        public ValueTask<int> ReadAtAsyncInTransfer(long offset, Memory<byte> destination, CancellationToken cancellationToken = default)
         {
             if (destination.IsEmpty)
             {
-                return 0;
+                return ValueTask.FromResult(0);
             }
-            if (_requiresAlignedTransfers)
+            try
             {
-                ValidateDirectTransfer(offset, destination.Length);
-                ValidateMemoryAlignment(destination);
+                if (_requiresAlignedTransfers)
+                {
+                    ValidateDirectTransfer(offset, destination.Length);
+                    ValidateMemoryAlignment(destination);
+                }
+                AssertInTransfer();
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return ValueTask.FromCanceled<int>(cancellationToken);
+                }
+                if (_linuxAsyncBackend != null)
+                {
+                    if (offset < 0)
+                    {
+                        throw new ArgumentOutOfRangeException(nameof(offset));
+                    }
+                    MemoryHandle pin = destination.Pin();
+                    return _linuxAsyncBackend.ReadAtAsync(offset, pin, destination.Length, cancellationToken);
+                }
+                return RandomAccess.ReadAsync(_handle, destination, offset, cancellationToken);
             }
-            AssertInTransfer();
-            cancellationToken.ThrowIfCancellationRequested();
-            return await RandomAccess.ReadAsync(_handle, destination, offset, cancellationToken).ConfigureAwait(false);
+            catch (Exception ex)
+            {
+                return ValueTask.FromException<int>(ex);
+            }
         }
 
-        public async ValueTask<int> WriteAtAsyncInTransfer(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default)
+        public ValueTask<int> WriteAtAsyncInTransfer(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default)
         {
             if (source.IsEmpty)
             {
-                return 0;
+                return ValueTask.FromResult(0);
             }
-            if (_requiresAlignedTransfers)
+            try
             {
-                ValidateDirectTransfer(offset, source.Length);
-                ValidateMemoryAlignment(source);
+                if (_requiresAlignedTransfers)
+                {
+                    ValidateDirectTransfer(offset, source.Length);
+                    ValidateMemoryAlignment(source);
+                }
+                AssertInTransfer();
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return ValueTask.FromCanceled<int>(cancellationToken);
+                }
+                if (_linuxAsyncBackend != null)
+                {
+                    if (offset < 0)
+                    {
+                        throw new ArgumentOutOfRangeException(nameof(offset));
+                    }
+                    MemoryHandle pin = source.Pin();
+                    return _linuxAsyncBackend.WriteAtAsync(offset, pin, source.Length, cancellationToken);
+                }
+                ValueTask writeTask = RandomAccess.WriteAsync(_handle, source, offset, cancellationToken);
+                if (writeTask.IsCompletedSuccessfully)
+                {
+                    writeTask.GetAwaiter().GetResult();
+                    return ValueTask.FromResult(source.Length);
+                }
+                return AwaitWriteLengthAsync(writeTask, source.Length);
             }
-            AssertInTransfer();
-            cancellationToken.ThrowIfCancellationRequested();
-            await RandomAccess.WriteAsync(_handle, source, offset, cancellationToken).ConfigureAwait(false);
-            return source.Length;
+            catch (Exception ex)
+            {
+                return ValueTask.FromException<int>(ex);
+            }
+        }
+
+        private static async ValueTask<int> AwaitWriteLengthAsync(ValueTask writeTask, int length)
+        {
+            await writeTask.ConfigureAwait(false);
+            return length;
         }
 
         private void ValidateDirectTransfer(long offset, int length)
@@ -564,22 +760,34 @@ namespace FlowtideDotNet.Storage.Spill
             }
             try
             {
-                _handle.Dispose();
+                _linuxAsyncBackend?.Dispose();
             }
             finally
             {
-                if (!_deleteOnClose && !_unlinkedOnOpen)
+                if (_backendHandleRefAdded)
                 {
-                    try
+                    _backendHandleRefAdded = false;
+                    _handle.DangerousRelease();
+                }
+                try
+                {
+                    _handle.Dispose();
+                }
+                finally
+                {
+                    if (!_deleteOnClose && !_unlinkedOnOpen)
                     {
-                        if (File.Exists(_filePath))
+                        try
                         {
-                            File.Delete(_filePath);
+                            if (File.Exists(_filePath))
+                            {
+                                File.Delete(_filePath);
+                            }
                         }
-                    }
-                    catch
-                    {
-                        // Best-effort cleanup of temp spill file on POSIX.
+                        catch
+                        {
+                            // Best-effort cleanup of temp spill file on POSIX.
+                        }
                     }
                 }
             }
