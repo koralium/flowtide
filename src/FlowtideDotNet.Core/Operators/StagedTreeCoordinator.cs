@@ -52,6 +52,7 @@ namespace FlowtideDotNet.Core.Operators
         public long WaveMaxBytes = 256L * 1024 * 1024;
         public int OuterJoinWaveMaxMs = 250;
         public long OuterJoinWaveMaxBytes = 64L * 1024 * 1024;
+        public int NullableIdleFlushMs = 500;
         public bool StageEveryBatch;
         public bool DeferEveryBatch;
         public Action? L1LockContendedHookForTests;
@@ -162,7 +163,7 @@ namespace FlowtideDotNet.Core.Operators
     /// <summary>
     /// Coordinates Tier-2 deferred buffering and Tier-3 double-buffered ephemeral B+ tree staging across N inputs of a bulk operator.
     /// </summary>
-    internal sealed class StagedTreeCoordinator : IAsyncDisposable
+    internal sealed partial class StagedTreeCoordinator : IAsyncDisposable
     {
         private const int DrainChannelCapacity = 4;
 
@@ -465,7 +466,7 @@ namespace FlowtideDotNet.Core.Operators
 
         public long RoutingTimeoutPumpedOutputsForTests => Volatile.Read(ref _routingTimeoutPumpedOutputs);
 
-        public long WaveSwitchesForTests => Volatile.Read(ref _waveSwitches);
+        public long WaveSwitchesForTests => _outerWave != null ? _outerWave.WaveSwitches : Volatile.Read(ref _waveSwitches);
 
         public void SetSecondaryActive(bool active)
         {
@@ -481,10 +482,14 @@ namespace FlowtideDotNet.Core.Operators
 
         public bool HasSecondaryExtensionsActive => Volatile.Read(ref _secondaryExtensionFlags) != 0;
 
-        internal int ActiveWaveOwnerForTests => Volatile.Read(ref _activeWaveOwner);
+        internal int ActiveWaveOwnerForTests => _outerWave != null ? _outerWave.VolatileOwner : Volatile.Read(ref _activeWaveOwner);
 
         internal bool IsWaveWaitingForTests(int targetId)
         {
+            if (_outerWave != null)
+            {
+                return _outerWave.IsWaitingForTests(targetId);
+            }
             if (!_waveSchedulingEnabled)
             {
                 return false;
@@ -565,7 +570,13 @@ namespace FlowtideDotNet.Core.Operators
             bool enableWaveScheduling = false,
             int rootFlushL1WaitMs = -1,
             long l1FlushBytesOverride = 0,
-            long maxGroupFlushBytesOverride = 0)
+            long maxGroupFlushBytesOverride = 0,
+            OuterInputPlan? outerInputPlan = null,
+            TimeProvider? timeProvider = null,
+            Func<int, bool>? hasExtraStagedDataForInput = null,
+            Func<int, CancellationToken, Task>? flushExtraStagedDataForInputAsync = null,
+            Action<int>? onInputWatermarkClearExtra = null,
+            Action<int>? throwIfExtraFaultedForInput = null)
         {
             _defaults = defaults;
             _scheduler = scheduler;
@@ -613,6 +624,13 @@ namespace FlowtideDotNet.Core.Operators
                 anyNullable |= spec.IsOuterJoinNullableSide;
             }
             _hasOuterJoinNullableInputs = anyNullable;
+            InitializeOuterFields(
+                outerInputPlan,
+                timeProvider,
+                hasExtraStagedDataForInput,
+                flushExtraStagedDataForInputAsync,
+                onInputWatermarkClearExtra,
+                throwIfExtraFaultedForInput);
         }
 
         internal StagedTreeDefaults Defaults => _defaults;
@@ -648,6 +666,7 @@ namespace FlowtideDotNet.Core.Operators
             Array.Clear(_peerCoalesceStartTicks);
             _peerCoalescedCount = 0;
             ResetWaveState();
+            ResetOuterState();
             if (_pendingIterations != null)
             {
                 Array.Clear(_pendingIterations);
@@ -2078,11 +2097,17 @@ namespace FlowtideDotNet.Core.Operators
                     SingleReader = true,
                     FullMode = BoundedChannelFullMode.Wait
                 });
-                drainTask = Task.Factory.StartNew(
-                    () => DrainBEpsilonAsync(targetId, beps, channel.Writer, l1Lock, drainCts.Token, abandonToken),
-                    CancellationToken.None,
-                    TaskCreationOptions.None,
-                    _scheduler).Unwrap();
+                drainTask = _outerWave != null
+                    ? Task.Factory.StartNew(
+                        () => DrainBEpsilonOuterAsync(targetId, beps, channel.Writer, l1Lock, drainCts.Token, abandonToken),
+                        CancellationToken.None,
+                        TaskCreationOptions.None,
+                        _scheduler).Unwrap()
+                    : Task.Factory.StartNew(
+                        () => DrainBEpsilonAsync(targetId, beps, channel.Writer, l1Lock, drainCts.Token, abandonToken),
+                        CancellationToken.None,
+                        TaskCreationOptions.None,
+                        _scheduler).Unwrap();
             }
             catch
             {
@@ -2962,6 +2987,7 @@ namespace FlowtideDotNet.Core.Operators
                 }
             }
             ResetWaveState();
+            ResetOuterState();
             Array.Clear(_peerCoalesceStartTicks);
             _peerCoalescedCount = 0;
             _stagedActiveCount = 0;

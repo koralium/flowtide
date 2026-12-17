@@ -776,5 +776,625 @@ namespace FlowtideDotNet.Base.Tests
                 }
             }
         }
+
+        private sealed class WatermarkTrackingRoundVertex : MultipleInputRoundVertex<Payload>
+        {
+            private readonly List<Payload>[] _pending = { new List<Payload>(), new List<Payload>() };
+            private readonly List<(string Expected, TaskCompletionSource Tcs)> _waiters = new();
+            public readonly List<string> Events = new List<string>();
+
+            public WatermarkTrackingRoundVertex(int maxDegreeOfParallelism)
+                : base(2, new ExecutionDataflowBlockOptions { BoundedCapacity = 100, MaxDegreeOfParallelism = maxDegreeOfParallelism })
+            {
+            }
+
+            public override string DisplayName => "wm-round";
+            protected override int MaxRoundMessages => 1;
+
+            internal ControlTargetLease LeaseForTests => CurrentControlTargetLease!;
+
+            private void RecordEventLocked(string ev)
+            {
+                Events.Add(ev);
+                for (int i = _waiters.Count - 1; i >= 0; i--)
+                {
+                    if (_waiters[i].Expected == ev)
+                    {
+                        _waiters[i].Tcs.TrySetResult();
+                        _waiters.RemoveAt(i);
+                    }
+                }
+            }
+
+            public Task WaitForEventAsync(string expected)
+            {
+                lock (Events)
+                {
+                    if (Events.Contains(expected))
+                    {
+                        return Task.CompletedTask;
+                    }
+                    var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _waiters.Add((expected, tcs));
+                    return tcs.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+            }
+
+            public override IAsyncEnumerable<Payload> OnRecieve(int targetId, Payload msg, long time)
+            {
+                lock (Events)
+                {
+                    _pending[targetId].Add(msg);
+                    RecordEventLocked($"recv:{targetId}:{msg.Name}");
+                }
+                return EmptyAsyncEnumerable<Payload>.Instance;
+            }
+
+            protected override async IAsyncEnumerable<Payload> OnInputWatermark(int targetId)
+            {
+                List<Payload> toEmit;
+                lock (Events)
+                {
+                    RecordEventLocked($"input_wm:{targetId}");
+                    toEmit = new List<Payload>(_pending[targetId]);
+                    _pending[targetId].Clear();
+                }
+                foreach (var p in toEmit)
+                {
+                    yield return new Payload($"flush-{targetId}-{p.Name}");
+                }
+                await Task.CompletedTask;
+            }
+
+            protected override async IAsyncEnumerable<Payload> OnWatermark(Watermark watermark)
+            {
+                List<(int Id, Payload Payload)> toEmit = new();
+                lock (Events)
+                {
+                    RecordEventLocked("combined_wm");
+                    for (int i = 0; i < _pending.Length; i++)
+                    {
+                        foreach (var p in _pending[i])
+                        {
+                            toEmit.Add((i, p));
+                        }
+                        _pending[i].Clear();
+                    }
+                }
+                foreach (var (id, p) in toEmit)
+                {
+                    yield return new Payload($"wm-{id}-{p.Name}");
+                }
+                await Task.CompletedTask;
+            }
+
+            public override IAsyncEnumerable<Payload> OnTrigger(string name, object? state) => EmptyAsyncEnumerable<Payload>.Instance;
+            public override Task OnCheckpoint() => Task.CompletedTask;
+            protected override Task InitializeOrRestore(IStateManagerClient stateManagerClient) => Task.CompletedTask;
+            public override Task Compact() => Task.CompletedTask;
+            public override Task DeleteAsync() => Task.CompletedTask;
+        }
+
+        private sealed class WatermarkTrackingPlainVertex : MultipleInputVertex<Payload>
+        {
+            private readonly List<Payload>[] _pending = { new List<Payload>(), new List<Payload>() };
+            private readonly List<(string Expected, TaskCompletionSource Tcs)> _waiters = new();
+            public readonly List<string> Events = new List<string>();
+
+            public WatermarkTrackingPlainVertex(int maxDegreeOfParallelism)
+                : base(2, new ExecutionDataflowBlockOptions { BoundedCapacity = 100, MaxDegreeOfParallelism = maxDegreeOfParallelism })
+            {
+            }
+
+            public override string DisplayName => "wm-plain";
+
+            internal ControlTargetLease LeaseForTests => CurrentControlTargetLease!;
+
+            private void RecordEventLocked(string ev)
+            {
+                Events.Add(ev);
+                for (int i = _waiters.Count - 1; i >= 0; i--)
+                {
+                    if (_waiters[i].Expected == ev)
+                    {
+                        _waiters[i].Tcs.TrySetResult();
+                        _waiters.RemoveAt(i);
+                    }
+                }
+            }
+
+            public Task WaitForEventAsync(string expected)
+            {
+                lock (Events)
+                {
+                    if (Events.Contains(expected))
+                    {
+                        return Task.CompletedTask;
+                    }
+                    var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _waiters.Add((expected, tcs));
+                    return tcs.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+            }
+
+            public override IAsyncEnumerable<Payload> OnRecieve(int targetId, Payload msg, long time)
+            {
+                lock (Events)
+                {
+                    _pending[targetId].Add(msg);
+                    RecordEventLocked($"recv:{targetId}:{msg.Name}");
+                }
+                return EmptyAsyncEnumerable<Payload>.Instance;
+            }
+
+            protected override async IAsyncEnumerable<Payload> OnInputWatermark(int targetId)
+            {
+                List<Payload> toEmit;
+                lock (Events)
+                {
+                    RecordEventLocked($"input_wm:{targetId}");
+                    toEmit = new List<Payload>(_pending[targetId]);
+                    _pending[targetId].Clear();
+                }
+                foreach (var p in toEmit)
+                {
+                    yield return new Payload($"flush-{targetId}-{p.Name}");
+                }
+                await Task.CompletedTask;
+            }
+
+            protected override async IAsyncEnumerable<Payload> OnWatermark(Watermark watermark)
+            {
+                List<(int Id, Payload Payload)> toEmit = new();
+                lock (Events)
+                {
+                    RecordEventLocked("combined_wm");
+                    for (int i = 0; i < _pending.Length; i++)
+                    {
+                        foreach (var p in _pending[i])
+                        {
+                            toEmit.Add((i, p));
+                        }
+                        _pending[i].Clear();
+                    }
+                }
+                foreach (var (id, p) in toEmit)
+                {
+                    yield return new Payload($"wm-{id}-{p.Name}");
+                }
+                await Task.CompletedTask;
+            }
+
+            public override IAsyncEnumerable<Payload> OnTrigger(string name, object? state) => EmptyAsyncEnumerable<Payload>.Instance;
+            public override Task OnCheckpoint() => Task.CompletedTask;
+            protected override Task InitializeOrRestore(IStateManagerClient stateManagerClient) => Task.CompletedTask;
+            public override Task Compact() => Task.CompletedTask;
+            public override Task DeleteAsync() => Task.CompletedTask;
+        }
+
+        private async Task<(IStreamVertex Vertex, ITargetBlock<IStreamEvent>[] Targets, List<string> Events, Func<string, Task> WaitForEventAsync, BufferBlock<IStreamEvent> Collector)> SetupWatermarkVertex(bool useRoundVertex, int maxDop)
+        {
+            var collector = new BufferBlock<IStreamEvent>();
+            var handler = new StubVertexHandler();
+            if (useRoundVertex)
+            {
+                var v = new WatermarkTrackingRoundVertex(maxDop);
+                _vertices.Add(v);
+                v.Setup(handler.StreamName, "op");
+                v.LinkTo(collector, new DataflowLinkOptions());
+                v.CreateBlock();
+                v.Link();
+                await v.Initialize("op", 0, 0, handler, null);
+                return (v, v.Targets, v.Events, v.WaitForEventAsync, collector);
+            }
+            else
+            {
+                var v = new WatermarkTrackingPlainVertex(maxDop);
+                _vertices.Add(v);
+                v.Setup(handler.StreamName, "op");
+                v.LinkTo(collector, new DataflowLinkOptions());
+                v.CreateBlock();
+                v.Link();
+                await v.Initialize("op", 0, 0, handler, null);
+                return (v, v.Targets, v.Events, v.WaitForEventAsync, collector);
+            }
+        }
+
+        [Theory]
+        [InlineData(true, 1)]
+        [InlineData(true, 2)]
+        [InlineData(false, 1)]
+        [InlineData(false, 2)]
+        public async Task OnInputWatermark_EarlyInputWatermarkFlushesInputWithoutForwardingWatermark(bool useRoundVertex, int maxDop)
+        {
+            var (vertex, targets, events, waitForEventAsync, collector) = await SetupWatermarkVertex(useRoundVertex, maxDop);
+
+            await targets[0].SendAsync(new InitWatermarksEvent(new HashSet<string> { "s0" }));
+            await targets[1].SendAsync(new InitWatermarksEvent(new HashSet<string> { "s1" }));
+            var initOut = await ReceiveWithTimeout(collector, vertex);
+            Assert.IsType<InitWatermarksEvent>(initOut);
+
+            // Wait for recv before watermark so multi-DOP workers cannot reorder data behind watermark.
+            await targets[1].SendAsync(Message("r1"));
+            await waitForEventAsync("recv:1:r1");
+            await targets[1].SendAsync(new Watermark("s1", LongWatermarkValue.Create(10)));
+
+            var flushedRight = await ReceiveWithTimeout(collector, vertex);
+            var rightMsg = Assert.IsType<StreamMessage<Payload>>(flushedRight);
+            Assert.Equal("flush-1-r1", rightMsg.Data.Name);
+            lock (events)
+            {
+                Assert.Contains("input_wm:1", events);
+                Assert.DoesNotContain("combined_wm", events);
+            }
+
+            // Send Input 0 data + Watermark; verify next downstream event is wm-0-l1 (no premature watermark before it).
+            await targets[0].SendAsync(Message("l1"));
+            await waitForEventAsync("recv:0:l1");
+            await targets[0].SendAsync(new Watermark("s0", LongWatermarkValue.Create(20)));
+
+            var flushedLeft = Assert.IsType<StreamMessage<Payload>>(await ReceiveWithTimeout(collector, vertex));
+            Assert.Equal("wm-0-l1", flushedLeft.Data.Name);
+            var combinedWm = Assert.IsType<Watermark>(await ReceiveWithTimeout(collector, vertex));
+            Assert.Equal(20L, ((LongWatermarkValue)combinedWm.Watermarks["s0"]).Value);
+            Assert.Equal(10L, ((LongWatermarkValue)combinedWm.Watermarks["s1"]).Value);
+
+            lock (events)
+            {
+                Assert.Equal(1, events.Count(e => e == "input_wm:1"));
+                Assert.Equal(0, events.Count(e => e == "input_wm:0"));
+                Assert.Equal(1, events.Count(e => e == "combined_wm"));
+            }
+        }
+
+        [Theory]
+        [InlineData(true, 1)]
+        [InlineData(true, 2)]
+        [InlineData(false, 1)]
+        [InlineData(false, 2)]
+        public async Task OnInputWatermark_AllInitialDataDoneWithoutWatermark_FlushesEveryInputBeforeForwardingMarker(bool useRoundVertex, int maxDop)
+        {
+            var (vertex, targets, events, waitForEventAsync, collector) = await SetupWatermarkVertex(useRoundVertex, maxDop);
+
+            await targets[0].SendAsync(new InitWatermarksEvent(new HashSet<string>()));
+            await targets[1].SendAsync(new InitWatermarksEvent(new HashSet<string>()));
+            Assert.IsType<InitWatermarksEvent>(await ReceiveWithTimeout(collector, vertex));
+
+            await targets[1].SendAsync(Message("r_init"));
+            await waitForEventAsync("recv:1:r_init");
+            await targets[1].SendAsync(new InitialDataDoneEvent());
+
+            var rightOut = Assert.IsType<StreamMessage<Payload>>(await ReceiveWithTimeout(collector, vertex));
+            Assert.Equal("flush-1-r_init", rightOut.Data.Name);
+
+            // Next output after Input 0 must be flush-0-l_init followed by a single InitialDataDoneEvent.
+            await targets[0].SendAsync(Message("l_init"));
+            await waitForEventAsync("recv:0:l_init");
+            await targets[0].SendAsync(new InitialDataDoneEvent());
+
+            var leftOut = Assert.IsType<StreamMessage<Payload>>(await ReceiveWithTimeout(collector, vertex));
+            Assert.Equal("flush-0-l_init", leftOut.Data.Name);
+            Assert.IsType<InitialDataDoneEvent>(await ReceiveWithTimeout(collector, vertex));
+
+            lock (events)
+            {
+                Assert.Contains("input_wm:1", events);
+                Assert.Contains("input_wm:0", events);
+                Assert.DoesNotContain("combined_wm", events);
+            }
+        }
+
+        [Theory]
+        [InlineData(true, 1)]
+        [InlineData(true, 2)]
+        [InlineData(false, 1)]
+        [InlineData(false, 2)]
+        public async Task OnInputWatermark_UnchangedCombinedWatermark_FlushesWithoutDuplicateDownstreamWatermark(bool useRoundVertex, int maxDop)
+        {
+            var (vertex, targets, events, waitForEventAsync, collector) = await SetupWatermarkVertex(useRoundVertex, maxDop);
+
+            await targets[0].SendAsync(new InitWatermarksEvent(new HashSet<string> { "s0" }));
+            await targets[1].SendAsync(new InitWatermarksEvent(new HashSet<string> { "s1" }));
+            Assert.IsType<InitWatermarksEvent>(await ReceiveWithTimeout(collector, vertex));
+
+            // First watermark pair establishes _previousWatermark = { s0: 10, s1: 10 }.
+            await targets[0].SendAsync(new Watermark("s0", LongWatermarkValue.Create(10)));
+            await waitForEventAsync("input_wm:0");
+            await targets[1].SendAsync(new Watermark("s1", LongWatermarkValue.Create(10)));
+            Assert.IsType<Watermark>(await ReceiveWithTimeout(collector, vertex));
+
+            // Second pair sends data with the SAME watermark values -> combined OnWatermark is skipped,
+            // so BOTH inputs still flush via OnInputWatermark without forwarding a duplicate Watermark.
+            await targets[1].SendAsync(Message("r_same"));
+            await waitForEventAsync("recv:1:r_same");
+            await targets[1].SendAsync(new Watermark("s1", LongWatermarkValue.Create(10)));
+            var rOut = Assert.IsType<StreamMessage<Payload>>(await ReceiveWithTimeout(collector, vertex));
+            Assert.Equal("flush-1-r_same", rOut.Data.Name);
+
+            await targets[0].SendAsync(Message("l_same"));
+            await waitForEventAsync("recv:0:l_same");
+            await targets[0].SendAsync(new Watermark("s0", LongWatermarkValue.Create(10)));
+            var lOut = Assert.IsType<StreamMessage<Payload>>(await ReceiveWithTimeout(collector, vertex));
+            Assert.Equal("flush-0-l_same", lOut.Data.Name);
+
+            // Sentinel checkpoint proves no duplicate Watermark arrived after l_same.
+            var cp = new Checkpoint(0, 1, 1);
+            await targets[0].SendAsync(cp);
+            await targets[1].SendAsync(cp);
+            Assert.IsType<Checkpoint>(await ReceiveWithTimeout(collector, vertex));
+
+            lock (events)
+            {
+                Assert.Equal(1, events.Count(e => e == "combined_wm"));
+                Assert.Contains("input_wm:1", events);
+                Assert.Contains("input_wm:0", events);
+            }
+        }
+
+        [Theory]
+        [InlineData(true, 1)]
+        [InlineData(true, 2)]
+        [InlineData(false, 1)]
+        [InlineData(false, 2)]
+        public async Task OnInputWatermark_InitialDataDoneAndUnchangedWatermarkSuppressedDuringIteration(bool useRoundVertex, int maxDop)
+        {
+            var (vertex, targets, events, waitForEventAsync, collector) = await SetupWatermarkVertex(useRoundVertex, maxDop);
+
+            await targets[0].SendAsync(new InitWatermarksEvent(new HashSet<string> { "s0" }));
+            await targets[1].SendAsync(new InitWatermarksEvent(new HashSet<string> { "s1" }));
+            Assert.IsType<InitWatermarksEvent>(await ReceiveWithTimeout(collector, vertex));
+
+            // Establish baseline watermark before entering iteration.
+            await targets[0].SendAsync(new Watermark("s0", LongWatermarkValue.Create(10)));
+            await waitForEventAsync("input_wm:0");
+            await targets[1].SendAsync(new Watermark("s1", LongWatermarkValue.Create(10)));
+            Assert.IsType<Watermark>(await ReceiveWithTimeout(collector, vertex));
+
+            // LockingEventPrepare marks _isInIteration = true.
+            var cp = new Checkpoint(0, 1, 1);
+            await targets[0].SendAsync(new LockingEventPrepare(cp, isInitEvent: true));
+            Assert.IsType<LockingEventPrepare>(await ReceiveWithTimeout(collector, vertex));
+
+            await targets[1].SendAsync(Message("iter_r"));
+            await waitForEventAsync("recv:1:iter_r");
+            await targets[1].SendAsync(new InitialDataDoneEvent());
+            await targets[1].SendAsync(new Watermark("s1", LongWatermarkValue.Create(10)));
+
+            // Checkpoint barrier guarantees both markers were processed without emitting input_wm:1.
+            await targets[0].SendAsync(cp);
+            await targets[1].SendAsync(cp);
+            Assert.IsType<Checkpoint>(await ReceiveWithTimeout(collector, vertex));
+
+            lock (events)
+            {
+                Assert.DoesNotContain("input_wm:1", events);
+            }
+        }
+
+        [Theory]
+        [InlineData(true, 1)]
+        [InlineData(true, 2)]
+        [InlineData(false, 1)]
+        [InlineData(false, 2)]
+        public async Task OnInputWatermark_MixedInitialDataDoneAndWatermark_DuplicateIdd_AndSharedWatermarkName(bool useRoundVertex, int maxDop)
+        {
+            // Case 1 (I4/I5): Mixed InitialDataDoneEvent + Watermark and duplicate InitialDataDoneEvent.
+            var (vertex, targets, events, waitForEventAsync, collector) = await SetupWatermarkVertex(useRoundVertex, maxDop);
+            await targets[0].SendAsync(new InitWatermarksEvent(new HashSet<string> { "s0" }));
+            await targets[1].SendAsync(new InitWatermarksEvent(new HashSet<string>()));
+            Assert.IsType<InitWatermarksEvent>(await ReceiveWithTimeout(collector, vertex));
+
+            await targets[1].SendAsync(Message("r_idd"));
+            await waitForEventAsync("recv:1:r_idd");
+            await targets[1].SendAsync(new InitialDataDoneEvent());
+            Assert.Equal("flush-1-r_idd", Assert.IsType<StreamMessage<Payload>>(await ReceiveWithTimeout(collector, vertex)).Data.Name);
+
+            // Duplicate InitialDataDoneEvent on already-done input 1 flushes without emitting a premature marker.
+            await targets[1].SendAsync(Message("r_dup"));
+            await waitForEventAsync("recv:1:r_dup");
+            await targets[1].SendAsync(new InitialDataDoneEvent());
+            Assert.Equal("flush-1-r_dup", Assert.IsType<StreamMessage<Payload>>(await ReceiveWithTimeout(collector, vertex)).Data.Name);
+
+            await targets[0].SendAsync(Message("l_wm"));
+            await waitForEventAsync("recv:0:l_wm");
+            await targets[0].SendAsync(new Watermark("s0", LongWatermarkValue.Create(5)));
+            Assert.Equal("wm-0-l_wm", Assert.IsType<StreamMessage<Payload>>(await ReceiveWithTimeout(collector, vertex)).Data.Name);
+            var wm = Assert.IsType<Watermark>(await ReceiveWithTimeout(collector, vertex));
+            Assert.Equal(5L, ((LongWatermarkValue)wm.Watermarks["s0"]).Value);
+
+            // Case 2 (W5): Shared watermark name across both inputs advances combined min only once both report.
+            var (sharedV, sharedT, sharedEv, sharedWait, sharedCol) = await SetupWatermarkVertex(useRoundVertex, maxDop);
+            await sharedT[0].SendAsync(new InitWatermarksEvent(new HashSet<string> { "shared" }));
+            await sharedT[1].SendAsync(new InitWatermarksEvent(new HashSet<string> { "shared" }));
+            Assert.IsType<InitWatermarksEvent>(await ReceiveWithTimeout(sharedCol, sharedV));
+
+            await sharedT[1].SendAsync(Message("r_sh"));
+            await sharedWait("recv:1:r_sh");
+            await sharedT[1].SendAsync(new Watermark("shared", LongWatermarkValue.Create(10)));
+            Assert.Equal("flush-1-r_sh", Assert.IsType<StreamMessage<Payload>>(await ReceiveWithTimeout(sharedCol, sharedV)).Data.Name);
+            lock (sharedEv)
+            {
+                Assert.DoesNotContain("combined_wm", sharedEv);
+            }
+
+            await sharedT[0].SendAsync(Message("l_sh"));
+            await sharedWait("recv:0:l_sh");
+            await sharedT[0].SendAsync(new Watermark("shared", LongWatermarkValue.Create(5)));
+            Assert.Equal("wm-0-l_sh", Assert.IsType<StreamMessage<Payload>>(await ReceiveWithTimeout(sharedCol, sharedV)).Data.Name);
+            var minWm = Assert.IsType<Watermark>(await ReceiveWithTimeout(sharedCol, sharedV));
+            Assert.Equal(5L, ((LongWatermarkValue)minWm.Watermarks["shared"]).Value);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ControlTargetLease_FaultCapturedLifetime_FaultsRealBaseActor(bool useRoundVertex)
+        {
+            var (vertex, _, _, _, _) = await SetupWatermarkVertex(useRoundVertex, maxDop: 1);
+            var lease = useRoundVertex
+                ? ((WatermarkTrackingRoundVertex)vertex).LeaseForTests
+                : ((WatermarkTrackingPlainVertex)vertex).LeaseForTests;
+
+            Assert.False(lease.IsStoppingOrTerminal);
+            lease.FaultCapturedLifetime(new InvalidOperationException("real lease fault"));
+
+            var ex = await Assert.ThrowsAnyAsync<Exception>(() => vertex.Completion.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.Contains("real lease fault", ex.ToString());
+            Assert.True(lease.BlockLifetimeToken.IsCancellationRequested);
+            Assert.True(lease.IsStoppingOrTerminal);
+        }
+
+        [Fact]
+        public void CloneForSerialOuter_SetsEffectiveDopOneAndPreservesCallerOptions()
+        {
+            foreach (int dop in new[] { 1, 2, DataflowBlockOptions.Unbounded })
+            {
+                var original = new ExecutionDataflowBlockOptions
+                {
+                    BoundedCapacity = 42,
+                    MaxDegreeOfParallelism = dop,
+                    EnsureOrdered = true,
+                    MaxMessagesPerTask = 7,
+                    SingleProducerConstrained = true,
+                    NameFormat = "custom_{0}"
+                };
+                var cloned = MultipleInputBlockOptionsHelper.CloneForSerialOuter(original);
+                Assert.NotSame(original, cloned);
+                Assert.Equal(dop, original.MaxDegreeOfParallelism);
+                Assert.Equal(1, cloned.MaxDegreeOfParallelism);
+                Assert.Equal(42, cloned.BoundedCapacity);
+                Assert.Equal(7, cloned.MaxMessagesPerTask);
+                Assert.True(cloned.EnsureOrdered);
+                Assert.True(cloned.SingleProducerConstrained);
+                Assert.Equal("custom_{0}", cloned.NameFormat);
+                Assert.Same(original.TaskScheduler, cloned.TaskScheduler);
+            }
+        }
+
+        private sealed class ParallelSuspensionVertex : MultipleInputVertex<Payload>
+        {
+            public readonly TaskCompletionSource Target0Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public readonly TaskCompletionSource ReleaseTarget0 = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public readonly TaskCompletionSource Target1EnteredWhileTarget0Suspended = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private int _target0Active;
+
+            public ParallelSuspensionVertex()
+                : base(2, new ExecutionDataflowBlockOptions { BoundedCapacity = 100, MaxDegreeOfParallelism = 2 })
+            {
+            }
+
+            public override string DisplayName => "parallel-suspend";
+
+            public override async IAsyncEnumerable<Payload> OnRecieve(int targetId, Payload msg, long time)
+            {
+                if (targetId == 0)
+                {
+                    Volatile.Write(ref _target0Active, 1);
+                    Target0Entered.TrySetResult();
+                    await ReleaseTarget0.Task;
+                    Volatile.Write(ref _target0Active, 0);
+                }
+                else if (Volatile.Read(ref _target0Active) == 1)
+                {
+                    Target1EnteredWhileTarget0Suspended.TrySetResult();
+                }
+                yield return new Payload($"out-{targetId}-{msg.Name}");
+            }
+
+            public override Task OnCheckpoint() => Task.CompletedTask;
+            protected override Task InitializeOrRestore(IStateManagerClient stateManagerClient) => Task.CompletedTask;
+            public override Task Compact() => Task.CompletedTask;
+            public override Task DeleteAsync() => Task.CompletedTask;
+        }
+
+        [Fact]
+        public async Task ParallelBaseVertex_ExecutesConcurrentReceiveCallbacksAtDop2()
+        {
+            var collector = new BufferBlock<IStreamEvent>();
+            var handler = new StubVertexHandler();
+            var v = new ParallelSuspensionVertex();
+            _vertices.Add(v);
+            v.Setup(handler.StreamName, "op");
+            v.LinkTo(collector, new DataflowLinkOptions());
+            v.CreateBlock();
+            v.Link();
+            await v.Initialize("op", 0, 0, handler, null);
+
+            await v.Targets[0].SendAsync(Message("a"));
+            await v.Target0Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await v.Targets[1].SendAsync(Message("b"));
+            await v.Target1EnteredWhileTarget0Suspended.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            v.ReleaseTarget0.TrySetResult();
+
+            var first = Assert.IsType<StreamMessage<Payload>>(await ReceiveWithTimeout(collector, v));
+            var second = Assert.IsType<StreamMessage<Payload>>(await ReceiveWithTimeout(collector, v));
+            var names = new[] { first.Data.Name, second.Data.Name }.OrderBy(x => x).ToArray();
+            Assert.Equal(new[] { "out-0-a", "out-1-b" }, names);
+        }
+
+        private sealed class ParallelModeRoundVertex : MultipleInputRoundVertex<Payload>
+        {
+            public readonly List<string> Calls = new();
+
+            public ParallelModeRoundVertex()
+                : base(2, new ExecutionDataflowBlockOptions { BoundedCapacity = 100, MaxDegreeOfParallelism = 2 })
+            {
+            }
+
+            public override string DisplayName => "parallel-round-mode";
+            protected override int MaxRoundMessages => 10;
+
+            public override async IAsyncEnumerable<Payload> OnRecieve(int targetId, Payload msg, long time)
+            {
+                lock (Calls) { Calls.Add($"single:{targetId}:{msg.Name}"); }
+                yield return new Payload($"out-{targetId}-{msg.Name}");
+                await Task.CompletedTask;
+            }
+
+            public override async IAsyncEnumerable<Payload> OnRecieveRound(IReadOnlyList<RoundMessage<Payload>> messages, long time)
+            {
+                lock (Calls) { Calls.Add("round"); }
+                foreach (var m in messages)
+                {
+                    yield return new Payload($"out-{m.TargetId}-{m.Message.Name}");
+                }
+                await Task.CompletedTask;
+            }
+
+            public override Task OnCheckpoint() => Task.CompletedTask;
+            protected override Task InitializeOrRestore(IStateManagerClient stateManagerClient) => Task.CompletedTask;
+            public override Task Compact() => Task.CompletedTask;
+            public override Task DeleteAsync() => Task.CompletedTask;
+        }
+
+        [Fact]
+        public async Task ParallelBaseRoundVertex_UsesParallelTransformPipelineAtDop2()
+        {
+            var collector = new BufferBlock<IStreamEvent>();
+            var handler = new StubVertexHandler();
+            var v = new ParallelModeRoundVertex();
+            _vertices.Add(v);
+            v.Setup(handler.StreamName, "op");
+            v.LinkTo(collector, new DataflowLinkOptions());
+            v.CreateBlock();
+            v.Link();
+            await v.Initialize("op", 0, 0, handler, null);
+
+            var parallelField = typeof(MultipleInputRoundVertex<Payload>)
+                .GetField("_parallelTransformBlock", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            Assert.NotNull(parallelField.GetValue(v));
+
+            await v.Targets[0].SendAsync(Message("a"));
+            await v.Targets[1].SendAsync(Message("b"));
+
+            var first = Assert.IsType<StreamMessage<Payload>>(await ReceiveWithTimeout(collector, v));
+            var second = Assert.IsType<StreamMessage<Payload>>(await ReceiveWithTimeout(collector, v));
+            var names = new[] { first.Data.Name, second.Data.Name }.OrderBy(x => x).ToArray();
+            Assert.Equal(new[] { "out-0-a", "out-1-b" }, names);
+            lock (v.Calls)
+            {
+                Assert.DoesNotContain("round", v.Calls);
+            }
+        }
     }
 }

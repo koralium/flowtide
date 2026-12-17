@@ -151,7 +151,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
         public async Task AMergeJoinCarriesRowReferences(JoinType type)
         {
             var output = new BufferBlock<IStreamEvent>();
-            var op = new ColumnBulkMergeJoin(new MergeJoinRelation()
+            var op = ColumnBulkMergeJoin.Create(new MergeJoinRelation()
             {
                 Type = type,
                 Left = Read("a"),

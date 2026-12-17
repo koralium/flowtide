@@ -421,7 +421,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             {
                 options.TaskScheduler = scheduler;
             }
-            var op = new MultiJoinOperator(plan, FunctionsRegister, options);
+            var op = MultiJoinOperator.Create(plan, FunctionsRegister, options);
             _operators.Add(op);
             op.LinkTo(_outputBlock, new DataflowLinkOptions());
             await InitializeOperator(op);
@@ -1653,6 +1653,22 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             Assert.False(op.HasDeferredRows);
         }
 
+        private static void MergeWeights(Dictionary<string, long> src, Dictionary<string, long> dst)
+        {
+            foreach (var kv in src)
+            {
+                long next = (dst.TryGetValue(kv.Key, out long cur) ? cur : 0) + kv.Value;
+                if (next == 0)
+                {
+                    dst.Remove(kv.Key);
+                }
+                else
+                {
+                    dst[kv.Key] = next;
+                }
+            }
+        }
+
         [Fact]
         public async Task WaveSchedulerOuterJoinNullablePrioritySwitchesWavesDeterministically()
         {
@@ -1702,42 +1718,42 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 }
             };
 
+            var actual = new Dictionary<string, long>();
             try
             {
-                // 1. Start drainer 1 (non-nullable B) alone and pause on chunk 0 (_activeWaveOwner == -1)
+                // 1. Start drainer 1 (non-nullable B) alone and pause on chunk 0 (holds single-drainer reservation ActiveWaveOwner == 1)
                 var bRows = Enumerable.Range(0, 64)
                     .Select(i => (new object?[] { (long)i, $"b_{i}_" + new string('y', 80) }, 1))
                     .ToList();
-                await ReceiveDirect(op, 1, bRows, 2);
+                MergeWeights(await ReceiveDirect(op, 1, bRows, 2), actual);
                 await drainer1Chunk0Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal(1, op.CoordinatorForTests.ActiveWaveOwnerForTests);
 
-                // 2. Start drainer 0 (preserved A) -> claims _activeWaveOwner == 0 while waiting on _l1Lock
+                // 2. Start drainer 0 (preserved A) -> waits while drainer 1 holds its chunk-0 group reservation
                 var aRows = Enumerable.Range(0, 128)
                     .Select(i => (new object?[] { (long)i, (long)i, $"a_{i}_" + new string('x', 80) }, 1))
                     .ToList();
-                await ReceiveDirect(op, 0, aRows, 3);
-                Assert.True(SpinWait.SpinUntil(() => op.CoordinatorForTests.ActiveWaveOwnerForTests == 0, TimeSpan.FromSeconds(10)));
+                MergeWeights(await ReceiveDirect(op, 0, aRows, 3), actual);
+                await WaitUntilAsync(() => op.CoordinatorForTests.IsWaveWaitingForTests(0));
 
-                // 3. Start drainer 2 (nullable C) -> enters _waveWaiting[2] while drainer 0 owns the wave
+                // 3. Release drainer 1 chunk 0 -> hands off to drainer 0 (pauses on chunk 0), drainer 1 enters waiting
+                releaseDrainer1Chunk0.Set();
+                await drainer0Chunk0Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                await WaitUntilAsync(() => op.CoordinatorForTests.IsWaveWaitingForTests(1));
+
+                // 4. Start drainer 2 (nullable C) -> enters waiting while preserved input 0 holds chunk 0
                 var cRows = Enumerable.Range(0, 64)
                     .Select(i => (new object?[] { (long)i, $"c_{i}_" + new string('z', 80) }, 1))
                     .ToList();
-                await ReceiveDirect(op, 2, cRows, 2);
-                Assert.True(SpinWait.SpinUntil(() => op.CoordinatorForTests.IsWaveWaitingForTests(2), TimeSpan.FromSeconds(10)));
-
-                // 4. Release drainer 1 chunk 0 -> drainer 0 enters chunk 0 (and pauses), drainer 1 enters _waveWaiting[1]
-                releaseDrainer1Chunk0.Set();
-                await drainer0Chunk0Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
-                Assert.True(SpinWait.SpinUntil(() =>
-                    op.CoordinatorForTests.IsWaveWaitingForTests(1) && op.CoordinatorForTests.IsWaveWaitingForTests(2),
-                    TimeSpan.FromSeconds(10)),
-                    "Expected BOTH non-nullable input 1 and nullable input 2 to be waiting while preserved input 0 runs chunk 0");
+                MergeWeights(await ReceiveDirect(op, 2, cRows, 2), actual);
+                await WaitUntilAsync(() =>
+                    op.CoordinatorForTests.IsWaveWaitingForTests(1) && op.CoordinatorForTests.IsWaveWaitingForTests(2));
 
                 // Stage additional rows on input 0 so it definitely has remaining chunks after chunk 0 yields
                 var aRows2 = Enumerable.Range(128, 64)
                     .Select(i => (new object?[] { (long)i, (long)i, $"a_{i}_" + new string('x', 80) }, 1))
                     .ToList();
-                await ReceiveDirect(op, 0, aRows2, 3);
+                MergeWeights(await ReceiveDirect(op, 0, aRows2, 3), actual);
             }
             finally
             {
@@ -1745,7 +1761,6 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 releaseDrainer0Chunk0.Set();
             }
 
-            var actual = new Dictionary<string, long>();
             await DrainUntilCheckpoint(op, actual, 1);
 
             Assert.True(op.WaveSwitchesForTests > 0);
@@ -1837,7 +1852,9 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         public async Task WaveSchedulerWithTwoNullableInputsDoesNotStarvePreservedInput()
         {
             // Star3(Left, Left): input 0 = preserved, inputs 1 and 2 = BOTH nullable.
-            // With small wave byte caps on all inputs, inputs 1 and 2 must NOT ping-pong exclusively and starve input 0!
+            // Use 1 KiB B+ tree pages and seed b/c so their trees are depth >= 2 and route into multiple distinct B-epsilon
+            // sibling buckets (wave groups), guaranteeing > OverdueQuantum (4) nullable groups before checkpoint.
+            _pageSizeBytes = 1024;
             var op = await Start(Star3(JoinType.Left, JoinType.Left), new OperatorConfig
             {
                 Buffering = true,
@@ -1856,6 +1873,12 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 SecondaryEmitChunkRows = 32
             });
 
+            var actual = new Dictionary<string, long>();
+            // Seed b & c with 120 keys so both primary B+ trees split into multiple leaf pages (multiple B-epsilon buckets).
+            MergeWeights(await ReceiveDirect(op, 1, Enumerable.Range(1000, 120).Select(i => (new object?[] { (long)i, $"sb_{i}_" + new string('y', 64) }, 1)).ToList(), 2), actual);
+            MergeWeights(await ReceiveDirect(op, 2, Enumerable.Range(1000, 120).Select(i => (new object?[] { (long)i, $"sc_{i}_" + new string('z', 64) }, 1)).ToList(), 2), actual);
+            await DrainUntilCheckpoint(op, actual, 1);
+
             var chunkOrder = new List<int>();
             var drainer0Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var drainer1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1863,16 +1886,21 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             using var release1 = new ManualResetEventSlim(false);
             int held0 = 0;
             int held1 = 0;
+            int chunks0 = 0;
             op.CoordinatorForTests.StagedDrainChunkHookForTests = targetId =>
             {
                 lock (chunkOrder)
                 {
                     chunkOrder.Add(targetId);
                 }
-                if (targetId == 0 && Interlocked.Exchange(ref held0, 1) == 0)
+                if (targetId == 0)
                 {
-                    drainer0Entered.TrySetResult();
-                    release0.Wait(TimeSpan.FromSeconds(10));
+                    Interlocked.Increment(ref chunks0);
+                    if (Interlocked.Exchange(ref held0, 1) == 0)
+                    {
+                        drainer0Entered.TrySetResult();
+                        release0.Wait(TimeSpan.FromSeconds(10));
+                    }
                 }
                 else if (targetId == 1 && Interlocked.Exchange(ref held1, 1) == 0)
                 {
@@ -1883,24 +1911,24 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
 
             try
             {
-                // Start drainer 0 (preserved) and pause on chunk 0
-                await ReceiveDirect(op, 0, Enumerable.Range(0, 160).Select(i => (new object?[] { (long)i, (long)i, $"a_{i}_" + new string('x', 80) }, 1)).ToList(), 3);
+                // Start drainer 0 (preserved) and pause on chunk 0 (holds single-drainer reservation ActiveWaveOwner == 0)
+                MergeWeights(await ReceiveDirect(op, 0, Enumerable.Range(0, 160).Select(i => (new object?[] { (long)i, (long)i, $"a_{i}_" + new string('x', 80) }, 1)).ToList(), 3), actual);
                 await drainer0Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal(0, op.CoordinatorForTests.ActiveWaveOwnerForTests);
 
-                // Start drainer 1 (nullable) -> claims ActiveWaveOwner == 1
-                await ReceiveDirect(op, 1, Enumerable.Range(0, 160).Select(i => (new object?[] { (long)i, $"b_{i}_" + new string('y', 80) }, 1)).ToList(), 2);
-                Assert.True(SpinWait.SpinUntil(() => op.CoordinatorForTests.ActiveWaveOwnerForTests == 1, TimeSpan.FromSeconds(10)));
+                // Start drainer 1 (nullable) -> waits while drainer 0 holds chunk 0
+                MergeWeights(await ReceiveDirect(op, 1, Enumerable.Range(0, 160).Select(i => (new object?[] { (long)i, $"b_{i}_" + new string('y', 80) }, 1)).ToList(), 2), actual);
+                await WaitUntilAsync(() => op.CoordinatorForTests.IsWaveWaitingForTests(1));
 
-                // Start drainer 2 (nullable) -> enters _waveWaiting[2]
-                await ReceiveDirect(op, 2, Enumerable.Range(0, 160).Select(i => (new object?[] { (long)i, $"c_{i}_" + new string('z', 80) }, 1)).ToList(), 2);
-                Assert.True(SpinWait.SpinUntil(() => op.CoordinatorForTests.IsWaveWaitingForTests(2), TimeSpan.FromSeconds(10)));
-
-                // Release drainer 0 -> drainer 1 enters chunk 0 (and pauses), drainer 0 enters _waveWaiting[0]
+                // Release drainer 0 -> hands off to nullable drainer 1 (pauses on chunk 0), drainer 0 enters waiting
                 release0.Set();
                 await drainer1Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
-                Assert.True(SpinWait.SpinUntil(() =>
-                    op.CoordinatorForTests.IsWaveWaitingForTests(0) && op.CoordinatorForTests.IsWaveWaitingForTests(2),
-                    TimeSpan.FromSeconds(10)));
+                await WaitUntilAsync(() => op.CoordinatorForTests.IsWaveWaitingForTests(0));
+
+                // Start drainer 2 (nullable) -> enters waiting while nullable 1 holds chunk 0
+                MergeWeights(await ReceiveDirect(op, 2, Enumerable.Range(0, 160).Select(i => (new object?[] { (long)i, $"c_{i}_" + new string('z', 80) }, 1)).ToList(), 2), actual);
+                await WaitUntilAsync(() =>
+                    op.CoordinatorForTests.IsWaveWaitingForTests(0) && op.CoordinatorForTests.IsWaveWaitingForTests(2));
             }
             finally
             {
@@ -1908,18 +1936,109 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 release1.Set();
             }
 
-            var actual = new Dictionary<string, long>();
-            await DrainUntilCheckpoint(op, actual, 1);
+            // Wait for preserved input 0 to receive its overdue fairness turn BEFORE checkpoint injects Urgent scopes.
+            await WaitUntilAsync(() => Volatile.Read(ref chunks0) >= 2);
+            await DrainUntilCheckpoint(op, actual, 2);
 
-            // Verify input 0 ran immediately after nullable input 1 yielded (no starvation by 2 nullable peers!)
+            // Under bounded-fairness outer wave scheduling (OverdueQuantum = 4), nullable inputs 1 & 2 get initial priority
+            // while preserved input 0 is NOT IsHalfFull, and preserved input 0 receives bounded overdue turns BEFORE
+            // nullable inputs 1 & 2 finish rather than starving indefinitely.
             int first1 = chunkOrder.IndexOf(1);
             int last1 = chunkOrder.LastIndexOf(1);
             int last2 = chunkOrder.LastIndexOf(2);
-            Assert.True(first1 >= 0 && first1 + 1 < chunkOrder.Count);
-            Assert.Equal(0, chunkOrder[first1 + 1]);
-            Assert.True(first1 + 1 < Math.Max(last1, last2),
-                $"Expected preserved input 0 to get turns while nullable inputs 1 & 2 still had chunks; order: [{string.Join(",", chunkOrder)}]");
+            int lastNullable = Math.Max(last1, last2);
+            Assert.True(first1 >= 0 && lastNullable > first1);
+            int next0 = chunkOrder.IndexOf(0, first1 + 1);
+            Assert.True(next0 > first1 && next0 < lastNullable,
+                $"Expected preserved input 0 to receive an overdue fairness turn before nullable inputs 1 & 2 finished; order: [{string.Join(",", chunkOrder)}]");
             Assert.Equal(160, actual.Count);
+
+            // Part 2: When preserved input 0 IS under >= 50% backpressure (IsHalfFull), two nullable peers
+            // must STILL hand off relief turns so preserved input 0 is never starved.
+            var opBp = await Start(Star3(JoinType.Left, JoinType.Left), new OperatorConfig
+            {
+                Buffering = true,
+                StageEvery = true,
+                MinSwapBytes = 1024,
+                MaxBytes = 4096, // small cap so preserved input 0 stays IsHalfFull
+                DrainPages = 1,
+                MaxPeerCoalesceMs = 0,
+                WaveMinMs = 60_000,
+                WaveMaxMs = 60_000,
+                WaveMaxBytes = 512,
+                OuterWaveMaxMs = 60_000,
+                OuterWaveMaxBytes = 512,
+                ForceStageSecondaries = true,
+                SecondaryRootFlushBytes = 4096,
+                SecondaryL1FlushBytes = 2048,
+                SecondaryEmitChunkRows = 32
+            });
+            try
+            {
+                var bpOrder = new List<int>();
+                var bp0Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var bp1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var bpRel0 = new ManualResetEventSlim(false);
+                using var bpRel1 = new ManualResetEventSlim(false);
+                int bpH0 = 0;
+                int bpH1 = 0;
+                int bp0Chunks = 0;
+                opBp.CoordinatorForTests.StagedDrainChunkHookForTests = targetId =>
+                {
+                    lock (bpOrder)
+                    {
+                        bpOrder.Add(targetId);
+                    }
+                    if (targetId == 0)
+                    {
+                        Interlocked.Increment(ref bp0Chunks);
+                        if (Interlocked.Exchange(ref bpH0, 1) == 0)
+                        {
+                            bp0Entered.TrySetResult();
+                            bpRel0.Wait(TimeSpan.FromSeconds(10));
+                        }
+                    }
+                    else if (targetId == 1 && Interlocked.Exchange(ref bpH1, 1) == 0)
+                    {
+                        bp1Entered.TrySetResult();
+                        bpRel1.Wait(TimeSpan.FromSeconds(10));
+                    }
+                };
+                var bpActual = new Dictionary<string, long>();
+                try
+                {
+                    MergeWeights(await ReceiveDirect(opBp, 0, Enumerable.Range(0, 160).Select(i => (new object?[] { (long)i, (long)i, $"a_{i}_" + new string('x', 80) }, 1)).ToList(), 3), bpActual);
+                    await bp0Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    MergeWeights(await ReceiveDirect(opBp, 1, Enumerable.Range(0, 160).Select(i => (new object?[] { (long)i, $"b_{i}_" + new string('y', 80) }, 1)).ToList(), 2), bpActual);
+                    await WaitUntilAsync(() => opBp.CoordinatorForTests.IsWaveWaitingForTests(1));
+                    bpRel0.Set();
+                    await bp1Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    await WaitUntilAsync(() => opBp.CoordinatorForTests.IsWaveWaitingForTests(0));
+                    MergeWeights(await ReceiveDirect(opBp, 2, Enumerable.Range(0, 160).Select(i => (new object?[] { (long)i, $"c_{i}_" + new string('z', 80) }, 1)).ToList(), 2), bpActual);
+                    await WaitUntilAsync(() =>
+                        opBp.CoordinatorForTests.IsWaveWaitingForTests(0) && opBp.CoordinatorForTests.IsWaveWaitingForTests(2));
+                }
+                finally
+                {
+                    bpRel0.Set();
+                    bpRel1.Set();
+                }
+
+                // Wait for IsHalfFull preserved input 0 to get a relief turn before checkpoint starts.
+                await WaitUntilAsync(() => Volatile.Read(ref bp0Chunks) >= 2);
+                await DrainUntilCheckpoint(opBp, bpActual, 1);
+
+                int bpFirst1 = bpOrder.IndexOf(1);
+                int bpLastNullable = Math.Max(bpOrder.LastIndexOf(1), bpOrder.LastIndexOf(2));
+                int bpRelief0 = bpOrder.IndexOf(0, bpFirst1 + 1);
+                Assert.True(bpRelief0 > bpFirst1 && bpRelief0 < bpLastNullable,
+                    $"Expected IsHalfFull preserved input 0 to get relief turn before nullable inputs finished; order: [{string.Join(",", bpOrder)}]");
+                Assert.Equal(160, bpActual.Count);
+            }
+            finally
+            {
+                await CleanupOperatorRunAsync(opBp);
+            }
         }
 
         [Fact]
@@ -1970,19 +2089,19 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 }
             };
 
+            var actual = new Dictionary<string, long>();
             try
             {
-                await ReceiveDirect(op, 1, Enumerable.Range(0, 128).Select(i => (new object?[] { (long)i, $"b_{i}_" + new string('y', 80) }, 1)).ToList(), 2);
+                MergeWeights(await ReceiveDirect(op, 1, Enumerable.Range(0, 128).Select(i => (new object?[] { (long)i, $"b_{i}_" + new string('y', 80) }, 1)).ToList(), 2), actual);
                 await drainer1Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
-                await ReceiveDirect(op, 0, Enumerable.Range(0, 128).Select(i => (new object?[] { (long)i, (long)i, $"a_{i}_" + new string('x', 80) }, 1)).ToList(), 3);
-                Assert.True(SpinWait.SpinUntil(() => op.CoordinatorForTests.ActiveWaveOwnerForTests == 0, TimeSpan.FromSeconds(10)));
-                await ReceiveDirect(op, 2, Enumerable.Range(0, 128).Select(i => (new object?[] { (long)i, $"c_{i}_" + new string('z', 80) }, 1)).ToList(), 2);
-                Assert.True(SpinWait.SpinUntil(() => op.CoordinatorForTests.IsWaveWaitingForTests(2), TimeSpan.FromSeconds(10)));
+                MergeWeights(await ReceiveDirect(op, 0, Enumerable.Range(0, 128).Select(i => (new object?[] { (long)i, (long)i, $"a_{i}_" + new string('x', 80) }, 1)).ToList(), 3), actual);
+                await WaitUntilAsync(() => op.CoordinatorForTests.IsWaveWaitingForTests(0));
                 rel1.Set();
                 await drainer0Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
-                Assert.True(SpinWait.SpinUntil(() =>
-                    op.CoordinatorForTests.IsWaveWaitingForTests(1) && op.CoordinatorForTests.IsWaveWaitingForTests(2),
-                    TimeSpan.FromSeconds(10)));
+                await WaitUntilAsync(() => op.CoordinatorForTests.IsWaveWaitingForTests(1));
+                MergeWeights(await ReceiveDirect(op, 2, Enumerable.Range(0, 128).Select(i => (new object?[] { (long)i, $"c_{i}_" + new string('z', 80) }, 1)).ToList(), 2), actual);
+                await WaitUntilAsync(() =>
+                    op.CoordinatorForTests.IsWaveWaitingForTests(1) && op.CoordinatorForTests.IsWaveWaitingForTests(2));
             }
             finally
             {
@@ -1990,14 +2109,25 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 rel0.Set();
             }
 
-            var actual = new Dictionary<string, long>();
             await DrainUntilCheckpoint(op, actual, 1);
 
-            // Exact fair alternation: 0 yields to nullable 2, and 2 yields to inner 1 (NOT back to 0!)
+            // Bounded outer-join priority + oldest-waiter fairness:
+            // 0 yields immediately to nullable 2, and when a non-nullable peer runs next (either on overdue aging
+            // or once nullable 2 finishes), inner input 1 (oldest waiter) runs BEFORE 0 resumes.
             int first0 = chunkOrder.IndexOf(0);
-            Assert.True(first0 >= 0 && first0 + 2 < chunkOrder.Count);
+            Assert.True(first0 >= 0 && first0 + 1 < chunkOrder.Count,
+                $"Expected nullable input 2 to run immediately after 0; order: [{string.Join(",", chunkOrder)}]");
             Assert.Equal(2, chunkOrder[first0 + 1]);
-            Assert.Equal(1, chunkOrder[first0 + 2]);
+            int firstNonNullableAfter2 = -1;
+            for (int idx = first0 + 1; idx < chunkOrder.Count; idx++)
+            {
+                if (chunkOrder[idx] != 2)
+                {
+                    firstNonNullableAfter2 = chunkOrder[idx];
+                    break;
+                }
+            }
+            Assert.Equal(1, firstNonNullableAfter2);
             Assert.Equal(128, actual.Count);
         }
 
@@ -4783,6 +4913,116 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             finally
             {
                 await CleanupOperatorRunAsync(op);
+            }
+        }
+
+        [Fact]
+        public async Task OuterMultiJoin_OnInputWatermark_WithForceStageSecondaries_FlushesTargetSecondaryOnly()
+        {
+            // Chain(Left, Left): a(k1,v) LEFT b(k1,k2,v) LEFT c(k2,v) where input 1 (b) has a secondary index on k2.
+            var chainLeftLeft = Join(JoinType.Left, Join(JoinType.Left, Read("a", 2), Read("b", 3), (0, 2)), Read("c", 2), (3, 5));
+            var op = await Start(chainLeftLeft, new OperatorConfig
+            {
+                Buffering = true,
+                StageEvery = false,
+                MinSwapBytes = 64 * 1024,
+                MaxPeerCoalesceMs = 0,
+                ForceStageSecondaries = true,
+                SecondaryRootFlushBytes = 64 * 1024,
+                SecondaryL1FlushBytes = 64 * 1024
+            });
+            try
+            {
+                await op.Targets[0].SendAsync(new InitWatermarksEvent(new HashSet<string> { "sa" }));
+                await op.Targets[1].SendAsync(new InitWatermarksEvent(new HashSet<string> { "sb" }));
+                await op.Targets[2].SendAsync(new InitWatermarksEvent(new HashSet<string> { "sc" }));
+                Assert.IsType<InitWatermarksEvent>(await ReceiveOrFail(op));
+
+                // Prevent wall-clock idle expiry from racing with explicit watermark assertions.
+                op.CoordinatorForTests.NullableIdleFlushMsOverride = 60_000;
+
+                var bSecStage = op.GetSecondaryStageForTests(1, 0);
+                const int rowCount = 24;
+                var bRows = Enumerable.Range(0, rowCount).Select(i => (new object?[] { (long)i, (long)i, $"b{i}" }, 1)).ToList();
+                await op.Targets[1].SendAsync(CreateMessage(bRows, 3));
+                await WaitUntilAsync(() => bSecStage.HasStagedData);
+
+                // Stage primary rows on input 2 (c) so we also verify target-scoped watermark drain does not flush peer input 2.
+                op.CoordinatorForTests.StageEveryBatchOverride = true;
+                var cRows = Enumerable.Range(0, rowCount).Select(i => (new object?[] { (long)i, $"c{i}" }, 1)).ToList();
+                await op.Targets[2].SendAsync(CreateMessage(cRows, 2));
+                await WaitUntilAsync(() => op.CoordinatorForTests.HasPrimaryStagedOrBufferedDataForTests(2));
+
+                // Watermark on input 1 must flush input 1's staged secondary without forwarding watermark or flushing input 2.
+                await op.Targets[1].SendAsync(new Watermark("sb", LongWatermarkValue.Create(10)));
+                await WaitUntilAsync(() => !bSecStage.HasStagedData);
+                Assert.True(op.CoordinatorForTests.HasPrimaryStagedOrBufferedDataForTests(2),
+                    "Input 1 watermark must not flush peer input 2's staged primary rows.");
+                Assert.False(_outputBlock.TryReceive(out _), "Watermark must not be forwarded downstream early.");
+
+                // Now flush input 2 via its watermark, send preserved input 0, and checkpoint with zero NULL retractions.
+                await op.Targets[2].SendAsync(new Watermark("sc", LongWatermarkValue.Create(10)));
+                await WaitUntilAsync(() => !op.HasDeferredRows);
+
+                op.CoordinatorForTests.StageEveryBatchOverride = false;
+                var aRows = Enumerable.Range(0, rowCount).Select(i => (new object?[] { (long)i, $"a{i}" }, 1)).ToList();
+                await op.Targets[0].SendAsync(CreateMessage(aRows, 2));
+
+                var cp = new Checkpoint(0, 1, 1);
+                for (int i = 0; i < op.Targets.Length; i++)
+                {
+                    await op.Targets[i].SendAsync(cp);
+                }
+
+                var actual = new Dictionary<string, long>();
+                long negativeWeights = 0;
+                while (true)
+                {
+                    var ev = await ReceiveOrFail(op);
+                    if (ev is StreamMessage<StreamEventBatch> msg)
+                    {
+                        for (int r = 0; r < msg.Data.Data.Count; r++)
+                        {
+                            if (msg.Data.Data.Weights[r] < 0) negativeWeights++;
+                        }
+                        Accumulate(msg.Data, actual);
+                        msg.Data.Return();
+                    }
+                    else if (ev is Checkpoint)
+                    {
+                        break;
+                    }
+                    else
+                    {
+                        Assert.Fail($"Unexpected control event before checkpoint: {ev.GetType().Name}");
+                    }
+                }
+
+                Assert.Equal(0L, negativeWeights);
+                Assert.Equal(rowCount, actual.Count);
+                for (int i = 0; i < rowCount; i++)
+                {
+                    string expectedKey = $"{i}|a{i}|{i}|{i}|b{i}|{i}|c{i}";
+                    Assert.True(actual.TryGetValue(expectedKey, out long w) && w == 1,
+                        $"Missing expected matched row after secondary-only watermark drain: {expectedKey}");
+                }
+            }
+            finally
+            {
+                await CleanupOperatorRunAsync(op);
+            }
+        }
+
+        private static async Task WaitUntilAsync(Func<bool> predicate, string? failureMessage = null, int timeoutMs = 10_000)
+        {
+            var deadline = System.Diagnostics.Stopwatch.GetTimestamp() + (long)(timeoutMs * (System.Diagnostics.Stopwatch.Frequency / 1000.0));
+            while (!predicate())
+            {
+                if (System.Diagnostics.Stopwatch.GetTimestamp() >= deadline)
+                {
+                    Assert.Fail(failureMessage ?? $"Condition was not satisfied within {timeoutMs} ms.");
+                }
+                await Task.Delay(1);
             }
         }
     }

@@ -147,7 +147,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         {
             var host = new MultiJoinAllocationTests.Host();
             hosts.Add(host);
-            var op = new ColumnBulkMergeJoin(join, host.FunctionsRegister, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
+            var op = ColumnBulkMergeJoin.Create(join, host.FunctionsRegister, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
             operators.Add(op);
             op.LinkTo(output);
             await host.InitializeOperator(op);
@@ -234,7 +234,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 var multiHost = new MultiJoinAllocationTests.Host();
                 hosts.Add(multiHost);
                 var multiOutput = new BufferBlock<IStreamEvent>();
-                var multi = new MultiJoinOperator(plan, multiHost.FunctionsRegister, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
+                var multi = MultiJoinOperator.Create(plan, multiHost.FunctionsRegister, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
                 operators.Add(multi);
                 multi.LinkTo(multiOutput);
                 await multiHost.InitializeOperator(multi);

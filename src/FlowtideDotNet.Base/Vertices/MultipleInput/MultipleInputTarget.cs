@@ -104,7 +104,10 @@ namespace FlowtideDotNet.Base.Vertices
             lock (IncomingLock)
             {
                 _inCheckpoint = false;
-                ConsumeAsyncIfNecessary();
+                if (_boundingState != null)
+                {
+                    ConsumeAsyncIfNecessary();
+                }
             }
         }
 

@@ -93,6 +93,15 @@ namespace FlowtideDotNet.Core.Operators
 
         public bool IsDrainingToWatermark => _drainingToWatermark;
 
+        public bool IsOuterProducerParkedIdle
+        {
+            get
+            {
+                var wake = Volatile.Read(ref _drainWakeTcs);
+                return wake != null && !wake.Task.IsCompleted;
+            }
+        }
+
         public void RecordDrainedLeafBytes(long bytes)
         {
             // Dynamic cap scales strictly from live bucket topology (updated incrementally on bucket changes),
@@ -1182,6 +1191,167 @@ namespace FlowtideDotNet.Core.Operators
                 }
                 await wakeTask.WaitAsync(ct).ConfigureAwait(false);
             }
+        }
+
+        public BEpsilonWorkItem? TryTakeNextBucketForLookaheadOuterNullable()
+        {
+            BeforeLookaheadLockForTests?.Invoke();
+            lock (_bufLock)
+            {
+                if (_drainingToWatermark)
+                {
+                    return null;
+                }
+                return TryStealNextBucketLocked(isWatermark: false) ?? TryStealSubThresholdOuterNullableLocked();
+            }
+        }
+
+        public ValueTask<BEpsilonWorkItem?> TakeNextBucketOuterPreservedAsync(Action? onParkedIdle, CancellationToken ct)
+        {
+            return TakeNextBucketOuterCoreAsync(drainIdleSubThreshold: false, onParkedIdle, ct);
+        }
+
+        public ValueTask<BEpsilonWorkItem?> TakeNextBucketOuterNullableAsync(Action? onParkedIdle, CancellationToken ct)
+        {
+            return TakeNextBucketOuterCoreAsync(drainIdleSubThreshold: true, onParkedIdle, ct);
+        }
+
+        private async ValueTask<BEpsilonWorkItem?> TakeNextBucketOuterCoreAsync(bool drainIdleSubThreshold, Action? onParkedIdle, CancellationToken ct)
+        {
+            while (true)
+            {
+                TaskCompletionSource<bool> wakeTcs;
+                lock (_bufLock)
+                {
+                    var item = TryStealNextBucketLocked(_drainingToWatermark);
+                    if (item == null && drainIdleSubThreshold && !_drainingToWatermark)
+                    {
+                        item = TryStealSubThresholdOuterNullableLocked();
+                    }
+                    if (item != null)
+                    {
+                        return item;
+                    }
+                    if (_drainingToWatermark)
+                    {
+                        return null;
+                    }
+                    wakeTcs = _drainWakeTcs ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    Volatile.Write(ref _drainWakeTcs, wakeTcs);
+                }
+                try
+                {
+                    onParkedIdle?.Invoke();
+                    await wakeTcs.Task.WaitAsync(ct).ConfigureAwait(false);
+                }
+                catch
+                {
+                    lock (_bufLock)
+                    {
+                        if (ReferenceEquals(_drainWakeTcs, wakeTcs))
+                        {
+                            Volatile.Write(ref _drainWakeTcs, null);
+                        }
+                    }
+                    throw;
+                }
+            }
+        }
+
+        private BEpsilonWorkItem? TryStealSubThresholdOuterNullableLocked()
+        {
+            if (_buckets.Count == 0 || _inFlightDoneTcs != null)
+            {
+                return null;
+            }
+            int count = _orderedGroupIds.Count;
+            if (count > 0 && (_elevatorCursor >= count || _elevatorCursor < 0))
+            {
+                _elevatorCursor = 0;
+            }
+
+            BEpsilonBucket? bestIdleL1 = null;
+            int bestIdleL1Idx = -1;
+            if (count > 0)
+            {
+                for (int k = 0; k < count; k++)
+                {
+                    int idx = (_elevatorCursor + k) % count;
+                    long gid = _orderedGroupIds[idx];
+                    if (_buckets.TryGetValue(gid, out var nb) &&
+                        nb.HeightAboveLeaves == 1 &&
+                        nb.Pages.Count > 0 &&
+                        nb.DiskBytes > 0)
+                    {
+                        if (bestIdleL1 == null || nb.LastTouchedTicks < bestIdleL1.LastTouchedTicks)
+                        {
+                            bestIdleL1 = nb;
+                            bestIdleL1Idx = idx;
+                        }
+                    }
+                }
+            }
+
+            BEpsilonBucket? idleInternal = null;
+            int idleIntHeight = int.MaxValue;
+            BEpsilonBucket? pinnedIdle = null;
+            if (_pinnedInternalCascadeBucketId != 0 &&
+                _buckets.TryGetValue(_pinnedInternalCascadeBucketId, out var pinned) &&
+                pinned.HeightAboveLeaves >= 2 &&
+                pinned.Pages.Count > 0 &&
+                pinned.DiskBytes > 0)
+            {
+                pinnedIdle = pinned;
+            }
+
+            foreach (var nb in _buckets.Values)
+            {
+                if (nb.Pages.Count == 0 || nb.DiskBytes <= 0)
+                {
+                    continue;
+                }
+                if (nb.HeightAboveLeaves == 1)
+                {
+                    if (bestIdleL1 == null || nb.LastTouchedTicks < bestIdleL1.LastTouchedTicks)
+                    {
+                        bestIdleL1 = nb;
+                        bestIdleL1Idx = -1;
+                    }
+                }
+                else if (nb.HeightAboveLeaves >= 2)
+                {
+                    if (nb.HeightAboveLeaves < idleIntHeight ||
+                        (nb.HeightAboveLeaves == idleIntHeight &&
+                         (idleInternal == null ||
+                          nb.LastTouchedTicks < idleInternal.LastTouchedTicks ||
+                          (nb.LastTouchedTicks == idleInternal.LastTouchedTicks && nb.DiskBytes > idleInternal.DiskBytes))))
+                    {
+                        idleIntHeight = nb.HeightAboveLeaves;
+                        idleInternal = nb;
+                    }
+                }
+            }
+
+            if (bestIdleL1 != null)
+            {
+                if (bestIdleL1Idx >= 0 && count > 0)
+                {
+                    _elevatorCursor = (bestIdleL1Idx + 1) % count;
+                }
+                return StealBucketPagesLocked(bestIdleL1);
+            }
+            if (pinnedIdle != null && idleInternal != null && pinnedIdle.HeightAboveLeaves == idleIntHeight)
+            {
+                idleInternal = pinnedIdle;
+            }
+            if (idleInternal != null)
+            {
+                long maxInternalCascadeBytes = _l1FlushBytes >= 1L * 1024 * 1024
+                    ? Math.Max(_internalFlushBytes * 2, 64L * 1024 * 1024)
+                    : _internalFlushBytes * 2;
+                return StealBucketPagesLocked(idleInternal, maxInternalCascadeBytes);
+            }
+            return null;
         }
 
         public BEpsilonTelemetrySnapshot GetTelemetrySnapshot()

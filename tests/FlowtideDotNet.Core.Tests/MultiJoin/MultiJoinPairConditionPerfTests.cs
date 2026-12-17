@@ -314,8 +314,8 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                     using var firstHost = new Host();
                     using var secondHost = new Host();
                     var chainOutput = new BufferBlock<IStreamEvent>();
-                    var first = new ColumnBulkMergeJoin(ab, firstHost.FunctionsRegister, options);
-                    var second = new ColumnBulkMergeJoin(root, secondHost.FunctionsRegister, options);
+                    var first = ColumnBulkMergeJoin.Create(ab, firstHost.FunctionsRegister, options);
+                    var second = ColumnBulkMergeJoin.Create(root, secondHost.FunctionsRegister, options);
                     second.LinkTo(chainOutput);
                     await secondHost.InitializeOperator(second);
                     first.LinkTo(second.Targets[0]);
@@ -334,7 +334,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                     }
                 }
                 var output = new BufferBlock<IStreamEvent>();
-                var op = new MultiJoinOperator(plan, host.FunctionsRegister, options);
+                var op = MultiJoinOperator.Create(plan, host.FunctionsRegister, options);
                 op.LinkTo(output);
                 await host.InitializeOperator(op);
                 try
@@ -378,8 +378,8 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 using var secondHost = new Host();
                 var (periodsJoin, root) = Plan();
                 var output = new BufferBlock<IStreamEvent>();
-                var first = new ColumnBulkMergeJoin(periodsJoin, firstHost.FunctionsRegister, options);
-                var second = new ColumnBulkMergeJoin(root, secondHost.FunctionsRegister, options);
+                var first = ColumnBulkMergeJoin.Create(periodsJoin, firstHost.FunctionsRegister, options);
+                var second = ColumnBulkMergeJoin.Create(root, secondHost.FunctionsRegister, options);
                 second.LinkTo(output);
                 await secondHost.InitializeOperator(second);
                 first.LinkTo(second.Targets[0]);
@@ -402,7 +402,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 Assert.NotNull(plan);
                 PrintLayout(plan);
                 var output = new BufferBlock<IStreamEvent>();
-                var op = new MultiJoinOperator(plan, host.FunctionsRegister, options);
+                var op = MultiJoinOperator.Create(plan, host.FunctionsRegister, options);
                 op.LinkTo(output);
                 await host.InitializeOperator(op);
                 try

@@ -109,7 +109,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
 
         // Metrics
         private ICounter<long>? _eventsCounter;
-        private ICounter<long>? _eventsProcessed;
+        protected ICounter<long>? _eventsProcessed;
 
         internal const string DisableStagedTreeSwitchName = "FlowtideDotNet.DisableMergeJoinStagedTree";
 
@@ -151,7 +151,13 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             set => StagedDefaults.DrainPages = value;
         }
 
-        private readonly StagedTreeCoordinator _stagedCoordinator;
+        protected readonly StagedTreeCoordinator _stagedCoordinator;
+
+        internal virtual OuterIdleNotifier? IdleNotifierForTests => null;
+
+        internal OuterInputPlan? OuterPlanForTests => _stagedCoordinator.OuterPlan;
+
+        internal StagedTreeCoordinator CoordinatorForTests => _stagedCoordinator;
 
         // Per-instance test overrides (null falls back to the static defaults above)
         internal bool? StagedTreeBufferingOverride
@@ -315,7 +321,41 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
         private bool _debugFileOpened;
 #endif
 
-        public ColumnBulkMergeJoin(MergeJoinRelation mergeJoinRelation, FunctionsRegister functionsRegister, ExecutionDataflowBlockOptions executionDataflowBlockOptions) : base(2, executionDataflowBlockOptions)
+        internal static ColumnBulkMergeJoin Create(
+            MergeJoinRelation mergeJoinRelation,
+            FunctionsRegister functionsRegister,
+            ExecutionDataflowBlockOptions executionDataflowBlockOptions,
+            TimeProvider? timeProvider = null,
+            Func<ControlTargetLease, TriggerEvent, CancellationToken, Task<bool>>? idleSendFunc = null)
+        {
+            if (OuterInputPlan.IsOuterJoinType(mergeJoinRelation.Type))
+            {
+                return new OuterColumnBulkMergeJoin(
+                    mergeJoinRelation,
+                    functionsRegister,
+                    executionDataflowBlockOptions,
+                    OuterInputPlan.ForMergeJoin(mergeJoinRelation.Type),
+                    timeProvider,
+                    idleSendFunc);
+            }
+            return new InnerColumnBulkMergeJoin(mergeJoinRelation, functionsRegister, executionDataflowBlockOptions);
+        }
+
+        protected ColumnBulkMergeJoin(
+            MergeJoinRelation mergeJoinRelation,
+            FunctionsRegister functionsRegister,
+            ExecutionDataflowBlockOptions executionDataflowBlockOptions)
+            : this(mergeJoinRelation, functionsRegister, executionDataflowBlockOptions, outerInputPlan: null, timeProvider: null)
+        {
+        }
+
+        protected ColumnBulkMergeJoin(
+            MergeJoinRelation mergeJoinRelation,
+            FunctionsRegister functionsRegister,
+            ExecutionDataflowBlockOptions executionDataflowBlockOptions,
+            OuterInputPlan? outerInputPlan,
+            TimeProvider? timeProvider)
+            : base(2, executionDataflowBlockOptions)
         {
             this._mergeJoinRelation = mergeJoinRelation;
             _leftInputColumnCount = mergeJoinRelation.Left.OutputLength;
@@ -325,18 +365,21 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             var rightColumns = GetCompareColumns(mergeJoinRelation.RightKeys, mergeJoinRelation.Left.OutputLength);
             _leftInsertComparer = new MergeJoinInsertComparer(leftColumns, mergeJoinRelation.Left.OutputLength);
             _rightInsertComparer = new MergeJoinInsertComparer(rightColumns, mergeJoinRelation.Right.OutputLength);
+            bool isOuter = outerInputPlan != null && outerInputPlan.HasNullableInputs;
             _stagedCoordinator = new StagedTreeCoordinator(
                 new[]
                 {
-                    new StagedTreeInputSpec(leftColumns, _leftInputColumnCount, "left_stg"),
-                    new StagedTreeInputSpec(rightColumns, _rightInputColumnCount, "right_stg")
+                    new StagedTreeInputSpec(leftColumns, _leftInputColumnCount, "left_stg", isOuterJoinNullableSide: isOuter && outerInputPlan!.IsNullable(0)),
+                    new StagedTreeInputSpec(rightColumns, _rightInputColumnCount, "right_stg", isOuterJoinNullableSide: isOuter && outerInputPlan!.IsNullable(1))
                 },
                 StagedDefaults,
                 executionDataflowBlockOptions.TaskScheduler,
                 (targetId, msg, time) => targetId == 0 ? OnRecieveLeft(msg, time) : OnRecieveRight(msg, time),
                 ProcessPreSortedChunkToChannel,
                 AbandonLookups,
-                count => _eventsCounter!.Add(count));
+                count => _eventsCounter!.Add(count),
+                outerInputPlan: outerInputPlan,
+                timeProvider: timeProvider);
 
             List<JoinComparisonType>? flippedComparisonTypes = null;
             if (mergeJoinRelation.ComparisonTypes != null)
@@ -462,11 +505,9 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
 #endif
         }
 
-        public override IAsyncEnumerable<StreamEventBatch> OnRecieve(int targetId, StreamEventBatch msg, long time)
-        {
-            Debug.Assert(_eventsProcessed != null, nameof(_eventsProcessed));
-
 #if DEBUG_WRITE
+        protected void WriteDebugReceiveInput(int targetId, StreamEventBatch msg)
+        {
             allInput!.WriteLine("New batch");
             var debugEvents = msg.DebugEvents;
             foreach (var e in debugEvents)
@@ -490,8 +531,16 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                 rightInput!.Flush();
             }
             allInput.WriteLine("End batch");
-
             allInput!.Flush();
+        }
+#endif
+
+        public override IAsyncEnumerable<StreamEventBatch> OnRecieve(int targetId, StreamEventBatch msg, long time)
+        {
+            Debug.Assert(_eventsProcessed != null, nameof(_eventsProcessed));
+
+#if DEBUG_WRITE
+            WriteDebugReceiveInput(targetId, msg);
 #endif
 
             _eventsProcessed.Add(msg.Data.Weights.Count);
@@ -619,11 +668,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             _rightColumnScratch.Clear();
         }
 
-        public override async ValueTask DisposeAsync()
+        protected async ValueTask DisposeMergeJoinStateOnlyAsync()
         {
             await _stagedCoordinator.DisposeAsync();
             ReleaseNativeScratch();
-            await base.DisposeAsync();
 #if DEBUG_WRITE
             allInput?.Dispose();
             allInput = null;
@@ -634,6 +682,12 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             allOutput?.Dispose();
             allOutput = null;
 #endif
+        }
+
+        public override async ValueTask DisposeAsync()
+        {
+            await DisposeMergeJoinStateOnlyAsync();
+            await base.DisposeAsync();
         }
 
         // Frees the native scratch, the next batch recreates it
@@ -685,7 +739,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             leafIndicesToCopy.Clear();
         }
 
-        private async IAsyncEnumerable<StreamEventBatch> OnRecieveLeft(StreamEventBatch msg, long time)
+        protected async IAsyncEnumerable<StreamEventBatch> OnRecieveLeft(StreamEventBatch msg, long time)
         {
             Debug.Assert(_leftTree != null);
             Debug.Assert(_rightTree != null);
@@ -947,7 +1001,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             EndPrimaryBatch(0, keyLength, _leftInserter.LeafHitCount);
         }
 
-        private async IAsyncEnumerable<StreamEventBatch> OnRecieveRight(StreamEventBatch msg, long time)
+        protected async IAsyncEnumerable<StreamEventBatch> OnRecieveRight(StreamEventBatch msg, long time)
         {
             Debug.Assert(_leftTree != null);
             Debug.Assert(_rightTree != null);
@@ -1449,6 +1503,135 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                 _duplicatesTagBuffer[i] = i;
             }
             return _sortedIndicesBuffer;
+        }
+    }
+
+    /// <summary>Baseline inner-only ColumnBulkMergeJoin leaf preserving untouched inner routing.</summary>
+    internal sealed class InnerColumnBulkMergeJoin : ColumnBulkMergeJoin
+    {
+        public InnerColumnBulkMergeJoin(
+            MergeJoinRelation mergeJoinRelation,
+            FunctionsRegister functionsRegister,
+            ExecutionDataflowBlockOptions executionDataflowBlockOptions)
+            : base(mergeJoinRelation, functionsRegister, executionDataflowBlockOptions, outerInputPlan: null, timeProvider: null)
+        {
+        }
+    }
+
+    /// <summary>Serial outer-join ColumnBulkMergeJoin leaf with scoped drains and idle notification.</summary>
+    internal sealed class OuterColumnBulkMergeJoin : ColumnBulkMergeJoin
+    {
+        private readonly OuterOperatorLifecycle _lifecycle;
+
+        internal OuterOperatorLifecycle LifecycleForTests => _lifecycle;
+
+        public OuterColumnBulkMergeJoin(
+            MergeJoinRelation mergeJoinRelation,
+            FunctionsRegister functionsRegister,
+            ExecutionDataflowBlockOptions executionDataflowBlockOptions,
+            OuterInputPlan outerPlan,
+            TimeProvider? timeProvider = null,
+            Func<ControlTargetLease, TriggerEvent, CancellationToken, Task<bool>>? idleSendFunc = null)
+            : base(
+                mergeJoinRelation,
+                functionsRegister,
+                MultipleInputBlockOptionsHelper.CloneForSerialOuter(executionDataflowBlockOptions),
+                outerPlan,
+                timeProvider)
+        {
+            _lifecycle = new OuterOperatorLifecycle(_stagedCoordinator, "ColumnBulkMergeJoin", timeProvider, idleSendFunc);
+        }
+
+        internal override OuterIdleNotifier? IdleNotifierForTests => _lifecycle.IdleNotifier;
+
+        internal override void OnBlockReplacing(ForegroundLifetime previousLifetime)
+        {
+            _lifecycle.OnBlockReplacing(previousLifetime);
+        }
+
+        protected override Task InitializeOrRestore(IStateManagerClient stateManagerClient)
+        {
+            return _lifecycle.InitializeOrRestoreAsync(
+                stateManagerClient,
+                base.InitializeOrRestore,
+                QuiesceCurrentForegroundAsync,
+                DisposeMergeJoinStateOnlyAsync,
+                () => CurrentControlTargetLease);
+        }
+
+        public override ValueTask DisposeAsync()
+        {
+            return _lifecycle.DisposeAsync(
+                () => QuiesceCurrentForegroundAsync(),
+                () => base.DisposeAsync());
+        }
+
+        public override IAsyncEnumerable<StreamEventBatch> OnRecieve(int targetId, StreamEventBatch msg, long time)
+        {
+            Debug.Assert(_eventsProcessed != null, nameof(_eventsProcessed));
+#if DEBUG_WRITE
+            WriteDebugReceiveInput(targetId, msg);
+#endif
+            _eventsProcessed.Add(msg.Data.Weights.Count);
+            bool routedHit = _stagedCoordinator.TryRouteOuterSingle(targetId, msg, time, useSecondaries: false, out var routed);
+            if (!routedHit && !_lifecycle.HasPendingIdleWork && _lifecycle.ForegroundBoundaryHookForTests == null)
+            {
+                return targetId == 0 ? OnRecieveLeft(msg, time) : OnRecieveRight(msg, time);
+            }
+            var stream = routedHit ? routed! : (targetId == 0 ? OnRecieveLeft(msg, time) : OnRecieveRight(msg, time));
+            return _lifecycle.DrainAndRearm(stream, "recv");
+        }
+
+        protected override IAsyncEnumerable<StreamEventBatch> OnInputWatermark(int targetId)
+        {
+            return _lifecycle.DrainAndRearm(_stagedCoordinator.OnOuterInputWatermark(targetId), "input_wm");
+        }
+
+        protected override IAsyncEnumerable<StreamEventBatch> OnWatermark(Watermark watermark)
+        {
+            return _lifecycle.DrainAndRearm(_stagedCoordinator.FlushAllOuterAsync(OuterDrainReason.CombinedWatermark), "wm");
+        }
+
+        protected override IAsyncEnumerable<StreamEventBatch> OnCheckpointFlush()
+        {
+            return _lifecycle.DrainAndRearm(_stagedCoordinator.FlushAllOuterAsync(OuterDrainReason.CheckpointOrLocking), "cp_flush");
+        }
+
+        protected override IAsyncEnumerable<StreamEventBatch> OnLockingEventPrepare()
+        {
+            return _lifecycle.DrainAndRearm(_stagedCoordinator.FlushAllOuterAsync(OuterDrainReason.CheckpointOrLocking), "prepare");
+        }
+
+        public override Task OnCheckpoint()
+        {
+            var hook = _lifecycle.ForegroundBoundaryHookForTests;
+            if (hook == null)
+            {
+                return base.OnCheckpoint();
+            }
+            return OnCheckpointHookedAsync(hook);
+        }
+
+        private async Task OnCheckpointHookedAsync(Func<string, Task> hook)
+        {
+            await hook("cp:enter").ConfigureAwait(false);
+            try
+            {
+                await base.OnCheckpoint().ConfigureAwait(false);
+            }
+            finally
+            {
+                await hook("cp:dispose").ConfigureAwait(false);
+            }
+        }
+
+        public override IAsyncEnumerable<StreamEventBatch> OnTrigger(string name, object? state)
+        {
+            if (name == OuterIdleNotifier.IdleTriggerName)
+            {
+                return _lifecycle.HandleOuterIdleTriggerAsync(state);
+            }
+            return base.OnTrigger(name, state);
         }
     }
 }

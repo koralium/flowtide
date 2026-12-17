@@ -441,7 +441,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             var plan = MultiJoinPlanBuilder.Discover(abc, 9);
             Assert.NotNull(plan);
             var output = new BufferBlock<IStreamEvent>();
-            var op = new MultiJoinOperator(plan, host.FunctionsRegister, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
+            var op = MultiJoinOperator.Create(plan, host.FunctionsRegister, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
             op.LinkTo(output);
             await host.InitializeOperator(op);
             try
@@ -466,8 +466,8 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             var (ab, abc) = Chain();
             var options = new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 };
             var output = new BufferBlock<IStreamEvent>();
-            var first = new ColumnBulkMergeJoin(ab, firstHost.FunctionsRegister, options);
-            var second = new ColumnBulkMergeJoin(abc, secondHost.FunctionsRegister, options);
+            var first = ColumnBulkMergeJoin.Create(ab, firstHost.FunctionsRegister, options);
+            var second = ColumnBulkMergeJoin.Create(abc, secondHost.FunctionsRegister, options);
             second.LinkTo(output);
             await secondHost.InitializeOperator(second);
             // The targets of the second join exist once it is initialized
@@ -655,7 +655,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                     {
                         var host = new Host();
                         hosts.Add(host);
-                        operators[j] = new ColumnBulkMergeJoin(joins[j], host.FunctionsRegister, options);
+                        operators[j] = ColumnBulkMergeJoin.Create(joins[j], host.FunctionsRegister, options);
                         if (j == joins.Count - 1)
                         {
                             operators[j].LinkTo(output);
@@ -703,7 +703,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                     var plan = MultiJoinPlanBuilder.Discover(ChainOf(inputs)[inputs - 2], 9);
                     Assert.NotNull(plan);
                     var output = new BufferBlock<IStreamEvent>();
-                    await using var op = new MultiJoinOperator(plan, host.FunctionsRegister, options);
+                    await using var op = MultiJoinOperator.Create(plan, host.FunctionsRegister, options);
                     op.LinkTo(output);
                     await host.InitializeOperator(op);
                     return await Throughput(op.Targets, output, keysPerMessage, generations);
@@ -838,7 +838,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             if (plan == null)
             {
                 // Fewer than three inputs are left: an ordinary join
-                var join = new ColumnBulkMergeJoin(root, host.FunctionsRegister, options);
+                var join = ColumnBulkMergeJoin.Create(root, host.FunctionsRegister, options);
                 source = join;
                 await InitializeLinked(host, join, source, output);
                 own = join.Targets;
@@ -846,7 +846,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             }
             else
             {
-                var op = new MultiJoinOperator(plan, host.FunctionsRegister, options);
+                var op = MultiJoinOperator.Create(plan, host.FunctionsRegister, options);
                 source = op;
                 await InitializeLinked(host, op, source, output);
                 own = op.Targets;

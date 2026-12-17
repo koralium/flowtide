@@ -5713,5 +5713,186 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 buckets.InternalFlushBytes >= actualMaxGroupFlush,
                 $"Expected InternalFlushBytes ({buckets.InternalFlushBytes} B) >= _maxGroupFlushBytes ({actualMaxGroupFlush} B).");
         }
+
+        [Fact]
+        public void SiblingBuckets_DrainIdleSubThreshold_EnabledDrainsSubThresholdL1AndL2OldestFirstWhilePreservingFullBucketPriority()
+        {
+            long clock = 1000;
+            // Production-scale thresholds: l1Flush=16 MiB (normal idle floor = 8 MiB), internalFlush=48 MiB (normal idle floor = 12 MiB).
+            var buckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: 16L * 1024 * 1024,
+                globalMaxBufferedBytes: 512L * 1024 * 1024,
+                bufferPageTargetBytes: 240 * 1024,
+                maxGroupFlushBytes: 48L * 1024 * 1024,
+                internalFlushBytes: 48L * 1024 * 1024)
+            {
+                TimestampProviderForTests = () => clock
+            };
+
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1), (3L, "c", 1), (4L, "d", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, 4000);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 4) };
+
+                // Bucket 10 (L1): 2 MiB (< 8 MiB normal idle floor), touched at t=1000 (oldest).
+                // Bucket 11 (L1): 3 MiB (< 8 MiB normal idle floor), touched at t=2000 (newer).
+                // Bucket 12 (L1): 16 MiB (full >= l1Flush), touched at t=3000 (newest).
+                // Bucket 200 (L2): 4 MiB (< 12 MiB normal internal idle floor), touched at t=500.
+                void CommitL1(long childId, int sliceOffset, long diskBytes, long ts)
+                {
+                    clock = ts;
+                    var order = new List<long>();
+                    buckets.AttachRoutedToL1Buckets(
+                        slices,
+                        new List<(int, long, long, int, int)> { (0, childId, -1, sliceOffset, 1) },
+                        new List<long> { 10, 11, 12 },
+                        parentId: 200,
+                        groupSize: 1,
+                        order);
+                    var spill = new List<BEpsilonSpillWorkItem>();
+                    buckets.RefreshOrderAndDetachSpillWork(order, spill, out _);
+                    buckets.CommitSpilledPages(
+                        spill,
+                        new[] { new List<BEpsilonBufferPageRef> { new(childId * 10, 0, byteSize: diskBytes, rowCount: 100) } },
+                        new long[1],
+                        new[] { diskBytes },
+                        isFinalWatermarkFlush: false);
+                }
+
+                CommitL1(10, 0, 2L * 1024 * 1024, 1000);
+                CommitL1(11, 1, 3L * 1024 * 1024, 2000);
+                CommitL1(12, 2, 16L * 1024 * 1024, 3000);
+
+                clock = 500;
+                var touched = new List<BEpsilonBucket>();
+                var touchedSet = new HashSet<long>();
+                buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 200, -1, 3, 1) }, parentId: 1, childHeight: 2, touched, touchedSet);
+                var l2Spill = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(new List<long>(), l2Spill, out _);
+                buckets.CommitSpilledPages(
+                    l2Spill,
+                    new[] { new List<BEpsilonBufferPageRef> { new(2000, 0, byteSize: 4L * 1024 * 1024, rowCount: 100) } },
+                    new long[1],
+                    new[] { 4L * 1024 * 1024 },
+                    isFinalWatermarkFlush: false);
+
+                // Pick 1: Full L1 bucket 12 (16 MiB) STILL drains first via Step 3.
+                var p1 = buckets.TryTakeNextBucketForLookaheadOuterNullable();
+                Assert.NotNull(p1);
+                Assert.Equal(16L * 1024 * 1024, p1!.ByteSize);
+                buckets.ReleaseInFlightBytes(p1.ByteSize, p1);
+
+                // Pick 2: Outer nullable drains oldest sub-threshold L1 bucket 10 (2 MiB, t=1000) instead of parking.
+                var p2 = buckets.TryTakeNextBucketForLookaheadOuterNullable();
+                Assert.NotNull(p2);
+                Assert.Equal(2L * 1024 * 1024, p2!.ByteSize);
+                buckets.ReleaseInFlightBytes(p2.ByteSize, p2);
+
+                // Pick 3: Outer nullable drains remaining sub-threshold L1 bucket 11 (3 MiB, t=2000).
+                var p3 = buckets.TryTakeNextBucketForLookaheadOuterNullable();
+                Assert.NotNull(p3);
+                Assert.Equal(3L * 1024 * 1024, p3!.ByteSize);
+                buckets.ReleaseInFlightBytes(p3.ByteSize, p3);
+
+                // Pick 4: Outer nullable drains sub-threshold L2 bucket 200 (4 MiB < 12 MiB) instead of parking.
+                var p4 = buckets.TryTakeNextBucketForLookaheadOuterNullable();
+                Assert.NotNull(p4);
+                Assert.Equal(2, p4!.HeightAboveLeaves);
+                Assert.Equal(4L * 1024 * 1024, p4.ByteSize);
+                buckets.ReleaseInFlightBytes(p4.ByteSize, p4);
+
+                Assert.Equal(0L, buckets.TotalBufferedBytes);
+                Assert.Null(buckets.TryTakeNextBucketForLookaheadOuterNullable());
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void SiblingBuckets_BaselineTake_ParksSubThresholdL1AndL2Buckets()
+        {
+            var buckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: 16L * 1024 * 1024,
+                globalMaxBufferedBytes: 512L * 1024 * 1024,
+                bufferPageTargetBytes: 240 * 1024,
+                maxGroupFlushBytes: 48L * 1024 * 1024,
+                internalFlushBytes: 48L * 1024 * 1024);
+
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, 2000);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 2) };
+
+                // Sub-threshold L1 (4 MiB < 8 MiB) + sub-threshold L2 (4 MiB < 12 MiB) must stay parked on baseline take.
+                var order = new List<long>();
+                buckets.AttachRoutedToL1Buckets(slices, new List<(int, long, long, int, int)> { (0, 10, -1, 0, 1) }, new List<long> { 10 }, parentId: 200, groupSize: 1, order);
+                var touched = new List<BEpsilonBucket>();
+                var touchedSet = new HashSet<long>();
+                buckets.AttachRoutedInternalSlices(slices, new List<(int, long, long, int, int)> { (0, 200, -1, 1, 1) }, parentId: 1, childHeight: 2, touched, touchedSet);
+
+                var spill = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(order, spill, out _);
+                var pages = new List<BEpsilonBufferPageRef>[spill.Count];
+                var bytes = new long[spill.Count];
+                for (int i = 0; i < spill.Count; i++)
+                {
+                    pages[i] = new List<BEpsilonBufferPageRef> { new(100 + i, 0, byteSize: 4L * 1024 * 1024, rowCount: 100) };
+                    bytes[i] = 4L * 1024 * 1024;
+                }
+                buckets.CommitSpilledPages(spill, pages, new long[spill.Count], bytes, isFinalWatermarkFlush: false);
+
+                Assert.Null(buckets.TryTakeNextBucketImmediate());
+                Assert.Equal(8L * 1024 * 1024, buckets.TotalBufferedBytes);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task SiblingBuckets_OuterTakeParkingState_ClearsOnSignalCancelAndCallbackFailure()
+        {
+            var buckets = new BEpsilonSiblingBuckets(
+                l1FlushBytes: 16L * 1024 * 1024,
+                globalMaxBufferedBytes: 512L * 1024 * 1024,
+                bufferPageTargetBytes: 240 * 1024);
+
+            // 1. Cancellation clears parked classification.
+            using (var cts = new CancellationTokenSource())
+            {
+                var parked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var takeTask = buckets.TakeNextBucketOuterPreservedAsync(() =>
+                {
+                    Assert.True(buckets.IsOuterProducerParkedIdle);
+                    parked.TrySetResult();
+                }, cts.Token).AsTask();
+                await parked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                cts.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => takeTask);
+                Assert.False(buckets.IsOuterProducerParkedIdle);
+            }
+
+            // 2. Callback failure clears parked classification.
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await buckets.TakeNextBucketOuterNullableAsync(() => throw new InvalidOperationException("callback boom"), CancellationToken.None));
+            Assert.False(buckets.IsOuterProducerParkedIdle);
+
+            // 3. SignalDrainWakeLocked (via MarkDrainingToWatermark) clears parked classification before waking.
+            var parked2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var takeTask2 = buckets.TakeNextBucketOuterNullableAsync(() => parked2.TrySetResult(), CancellationToken.None).AsTask();
+            await parked2.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.True(buckets.IsOuterProducerParkedIdle);
+            buckets.MarkDrainingToWatermark();
+            Assert.False(buckets.IsOuterProducerParkedIdle);
+            Assert.Null(await takeTask2.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
     }
 }

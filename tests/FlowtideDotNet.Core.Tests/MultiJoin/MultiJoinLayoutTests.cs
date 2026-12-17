@@ -132,7 +132,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             var ab = Join(JoinType.Left, Read("a", 2), Read("b", 3), 0, 2);
             var plan = MultiJoinPlanBuilder.Discover(Join(JoinType.Left, ab, Read("c", 2), 3, 5), 9);
             Assert.NotNull(plan);
-            var op = new MultiJoinOperator(plan, host.FunctionsRegister, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
+            var op = MultiJoinOperator.Create(plan, host.FunctionsRegister, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
             op.LinkTo(new BufferBlock<IStreamEvent>());
             await host.InitializeOperator(op);
             var table = op.PadTables[0];
@@ -181,7 +181,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             var ab = Join(JoinType.Left, Read("a", 2), Read("b", 3), 0, 2);
             var plan = MultiJoinPlanBuilder.Discover(Join(JoinType.Left, ab, Read("c", 2), 3, 5), 9);
             Assert.NotNull(plan);
-            var op = new MultiJoinOperator(plan, host.FunctionsRegister, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
+            var op = MultiJoinOperator.Create(plan, host.FunctionsRegister, new ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
             try
             {
                 op.LinkTo(new BufferBlock<IStreamEvent>());
