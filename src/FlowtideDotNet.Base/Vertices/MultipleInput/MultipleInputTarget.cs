@@ -104,7 +104,10 @@ namespace FlowtideDotNet.Base.Vertices
             lock (IncomingLock)
             {
                 _inCheckpoint = false;
-                ConsumeAsyncIfNecessary();
+                if (_boundingState != null)
+                {
+                    ConsumeAsyncIfNecessary();
+                }
             }
         }
 
@@ -276,6 +279,7 @@ namespace FlowtideDotNet.Base.Vertices
             Debug.Assert(_boundingState != null, "Must be in bounded mode.");
 
             if (!_targetDecliningPermanently &&
+                !_inCheckpoint &&
                 _boundingState.TaskForInputProcessing == null &&
                 _boundingState.PostponedMessages.Count > 0 &&
                 _boundingState.CountIsLessThanBound)
