@@ -978,7 +978,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
         public void TreeScaledDiskBudget_ScalesFromLiveTopology_ResetsAndIgnoresLifetimeChurn()
         {
             const long sixGb = 6144L * 1024 * 1024;
-            const long sixteenGb = 16L * 1024 * 1024 * 1024;
+            const long twentyFourGb = 24L * 1024 * 1024 * 1024;
             var autoBuckets = new BEpsilonSiblingBuckets(
                 l1FlushBytes: 4L * 1024 * 1024,
                 globalMaxBufferedBytes: 0,
@@ -989,7 +989,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
             autoBuckets.RecordDrainedLeafBytes(80L * 1024 * 1024 * 1024);
             Assert.Equal(sixGb, autoBuckets.EffectiveMaxBufferedBytes);
 
-            // Live internal topology scales the cap up to the hard 16 GB ceiling, then resets on watermark reset.
+            // Live internal topology scales past 16 GiB (128 live L2 -> 24 GiB) up to the 256 GiB dynamic ceiling.
             var alloc = GlobalMemoryManager.Instance;
             var wb = CreateWeightedKeyBatch(alloc, Enumerable.Range(0, 128).Select(i => ((long)i, $"p_{i}", 1)).ToList());
             wb.Rent(1);
@@ -1009,7 +1009,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 totalRoutedBytes: 128 * 64,
                 spillWork,
                 out _);
-            Assert.Equal(sixteenGb, autoBuckets.EffectiveMaxBufferedBytes);
+            Assert.Equal(twentyFourGb, autoBuckets.EffectiveMaxBufferedBytes);
 
             autoBuckets.ResetForNextWatermark();
             Assert.Equal(sixGb, autoBuckets.EffectiveMaxBufferedBytes);
