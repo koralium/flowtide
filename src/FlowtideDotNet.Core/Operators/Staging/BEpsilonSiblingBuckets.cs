@@ -18,6 +18,90 @@ using System.Diagnostics;
 namespace FlowtideDotNet.Core.Operators
 {
     /// <summary>
+    /// Evaluates whether a candidate bucket should be stolen for lookahead preparation without mutating scheduler state.
+    /// </summary>
+    internal readonly struct BEpsilonLookaheadFilter
+    {
+        public readonly long BaseDirectBytes;
+        public readonly long MinEstimatedDirectPageBytes;
+        public readonly int MaxDirectMergePages;
+        public readonly long MaxDirectMergeBytes;
+        public readonly int MinHybridPages;
+        public readonly long AvailableNowBytes;
+        public readonly long AvailableAfterCurrentBytes;
+        public readonly long HybridAvailableNowBytes;
+        public readonly long HybridAvailableAfterCurrentBytes;
+        public readonly bool CheckMergeBudget;
+        public readonly bool RejectInternalCascades;
+
+        public BEpsilonLookaheadFilter(
+            bool rejectInternalCascades,
+            bool checkMergeBudget = false,
+            long baseDirectBytes = 0,
+            long minEstimatedDirectPageBytes = 0,
+            int maxDirectMergePages = 1024,
+            long maxDirectMergeBytes = 128L * 1024 * 1024,
+            int minHybridPages = 34,
+            long availableNowBytes = 0,
+            long availableAfterCurrentBytes = 0,
+            long hybridAvailableNowBytes = -1,
+            long hybridAvailableAfterCurrentBytes = -1)
+        {
+            RejectInternalCascades = rejectInternalCascades;
+            CheckMergeBudget = checkMergeBudget;
+            BaseDirectBytes = baseDirectBytes;
+            MinEstimatedDirectPageBytes = minEstimatedDirectPageBytes;
+            MaxDirectMergePages = maxDirectMergePages;
+            MaxDirectMergeBytes = maxDirectMergeBytes;
+            MinHybridPages = minHybridPages;
+            AvailableNowBytes = availableNowBytes;
+            AvailableAfterCurrentBytes = availableAfterCurrentBytes;
+            HybridAvailableNowBytes = hybridAvailableNowBytes >= 0 ? hybridAvailableNowBytes : availableNowBytes;
+            HybridAvailableAfterCurrentBytes = hybridAvailableAfterCurrentBytes >= 0 ? hybridAvailableAfterCurrentBytes : availableAfterCurrentBytes;
+        }
+
+        public bool CanAccept(int heightAboveLeaves, int pageCount, long byteSize)
+        {
+            if (RejectInternalCascades && heightAboveLeaves >= 2)
+            {
+                return false;
+            }
+            if (!CheckMergeBudget || pageCount <= 1)
+            {
+                return true;
+            }
+            long estimatedDirectBytes = Math.Max(byteSize, (long)pageCount * MinEstimatedDirectPageBytes);
+            if (estimatedDirectBytes <= BaseDirectBytes)
+            {
+                return true;
+            }
+            // Defer when releasing current unblocks a full direct merge that is currently blocked.
+            bool fullDirectEligible = pageCount <= MaxDirectMergePages && estimatedDirectBytes <= MaxDirectMergeBytes;
+            if (fullDirectEligible)
+            {
+                long directExtra = estimatedDirectBytes - BaseDirectBytes;
+                if (directExtra <= AvailableNowBytes)
+                {
+                    return true;
+                }
+                if (directExtra <= AvailableAfterCurrentBytes)
+                {
+                    return false;
+                }
+            }
+            // When full direct cannot succeed even after current releases, defer if releasing current enables Hybrid Partial Pass-1.
+            if (pageCount > MinHybridPages &&
+                HybridAvailableNowBytes < BaseDirectBytes &&
+                HybridAvailableAfterCurrentBytes >= BaseDirectBytes &&
+                MaxDirectMergeBytes - BaseDirectBytes >= BaseDirectBytes)
+            {
+                return false;
+            }
+            return true;
+        }
+    }
+
+    /// <summary>
     /// Thread-safe sibling-group bucket manager and continuous elevator-sweep scheduler for B-epsilon Tier-3 staging.
     ///
     /// Lock ordering invariant: whenever both locks are needed, callers ALWAYS acquire the coordinator's l1Lock
@@ -92,6 +176,17 @@ namespace FlowtideDotNet.Core.Operators
         public long InternalFlushBytes => _internalFlushBytes;
 
         public bool IsDrainingToWatermark => _drainingToWatermark;
+
+        internal int ElevatorCursorForTests
+        {
+            get
+            {
+                lock (_bufLock)
+                {
+                    return _elevatorCursor;
+                }
+            }
+        }
 
         public bool IsOuterProducerParkedIdle
         {
@@ -1158,6 +1253,9 @@ namespace FlowtideDotNet.Core.Operators
         internal Action? BeforeLookaheadLockForTests;
 
         public BEpsilonWorkItem? TryTakeNextBucketForLookahead()
+            => TryTakeNextBucketForLookahead(default);
+
+        public BEpsilonWorkItem? TryTakeNextBucketForLookahead(in BEpsilonLookaheadFilter filter)
         {
             BeforeLookaheadLockForTests?.Invoke();
             lock (_bufLock)
@@ -1166,7 +1264,7 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     return null;
                 }
-                return TryStealNextBucketLocked(isWatermark: false);
+                return TryStealNextBucketLocked(isWatermark: false, in filter, useFilter: true, out _);
             }
         }
 
@@ -1194,6 +1292,9 @@ namespace FlowtideDotNet.Core.Operators
         }
 
         public BEpsilonWorkItem? TryTakeNextBucketForLookaheadOuterNullable()
+            => TryTakeNextBucketForLookaheadOuterNullable(default);
+
+        public BEpsilonWorkItem? TryTakeNextBucketForLookaheadOuterNullable(in BEpsilonLookaheadFilter filter)
         {
             BeforeLookaheadLockForTests?.Invoke();
             lock (_bufLock)
@@ -1202,7 +1303,12 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     return null;
                 }
-                return TryStealNextBucketLocked(isWatermark: false) ?? TryStealSubThresholdOuterNullableLocked();
+                var item = TryStealNextBucketLocked(isWatermark: false, in filter, useFilter: true, out bool deferredByFilter);
+                if (item != null || deferredByFilter)
+                {
+                    return item;
+                }
+                return TryStealSubThresholdOuterNullableLocked(in filter, useFilter: true);
             }
         }
 
@@ -1259,6 +1365,9 @@ namespace FlowtideDotNet.Core.Operators
         }
 
         private BEpsilonWorkItem? TryStealSubThresholdOuterNullableLocked()
+            => TryStealSubThresholdOuterNullableLocked(default, useFilter: false);
+
+        private BEpsilonWorkItem? TryStealSubThresholdOuterNullableLocked(in BEpsilonLookaheadFilter filter, bool useFilter)
         {
             if (_buckets.Count == 0 || _inFlightDoneTcs != null)
             {
@@ -1334,11 +1443,7 @@ namespace FlowtideDotNet.Core.Operators
 
             if (bestIdleL1 != null)
             {
-                if (bestIdleL1Idx >= 0 && count > 0)
-                {
-                    _elevatorCursor = (bestIdleL1Idx + 1) % count;
-                }
-                return StealBucketPagesLocked(bestIdleL1);
+                return TryStealIfAcceptedLocked(bestIdleL1, 0, in filter, useFilter, out _, bestIdleL1Idx >= 0 ? bestIdleL1Idx + 1 : -1, count);
             }
             if (pinnedIdle != null && idleInternal != null && pinnedIdle.HeightAboveLeaves == idleIntHeight)
             {
@@ -1349,7 +1454,7 @@ namespace FlowtideDotNet.Core.Operators
                 long maxInternalCascadeBytes = _l1FlushBytes >= 1L * 1024 * 1024
                     ? Math.Max(_internalFlushBytes * 2, 64L * 1024 * 1024)
                     : _internalFlushBytes * 2;
-                return StealBucketPagesLocked(idleInternal, maxInternalCascadeBytes);
+                return TryStealIfAcceptedLocked(idleInternal, maxInternalCascadeBytes, in filter, useFilter, out _);
             }
             return null;
         }
@@ -1837,10 +1942,49 @@ namespace FlowtideDotNet.Core.Operators
             UpdateDynamicCapLocked();
         }
 
-        private BEpsilonWorkItem? TryStealNextBucketLocked(bool isWatermark)
+        private BEpsilonWorkItem? TryStealIfAcceptedLocked(
+            BEpsilonBucket nb,
+            long maxStealBytes,
+            in BEpsilonLookaheadFilter filter,
+            bool useFilter,
+            out bool deferredByFilter,
+            int nextCursorIdx = -1,
+            int orderedCount = 0)
         {
+            if (useFilter && !filter.CanAccept(nb.HeightAboveLeaves, nb.Pages.Count, nb.DiskBytes))
+            {
+                deferredByFilter = true;
+                return null;
+            }
+            deferredByFilter = false;
+            if (nextCursorIdx >= 0 && orderedCount > 0)
+            {
+                _elevatorCursor = nextCursorIdx % orderedCount;
+            }
+            return StealBucketPagesLocked(nb, maxStealBytes);
+        }
+
+        private BEpsilonWorkItem? TryStealNextBucketLocked(bool isWatermark)
+            => TryStealNextBucketLocked(isWatermark, default, useFilter: false, out _);
+
+        private BEpsilonWorkItem? TryStealNextBucketLocked(
+            bool isWatermark,
+            in BEpsilonLookaheadFilter filter,
+            bool useFilter,
+            out bool deferredByFilter)
+        {
+            deferredByFilter = false;
             if (_directQueue.Count > 0)
             {
+                if (useFilter)
+                {
+                    var peek = _directQueue.Peek();
+                    if (!filter.CanAccept(peek.HeightAboveLeaves, peek.Pages.Count, peek.ByteSize))
+                    {
+                        deferredByFilter = true;
+                        return null;
+                    }
+                }
                 var item = _directQueue.Dequeue();
                 _totalBufferedBytes = Math.Max(0, _totalBufferedBytes - item.ByteSize);
                 _inFlightBytes += item.ByteSize;
@@ -1906,7 +2050,7 @@ namespace FlowtideDotNet.Core.Operators
                 }
                 if (hotBest != null)
                 {
-                    return StealBucketPagesLocked(hotBest);
+                    return TryStealIfAcceptedLocked(hotBest, 0, in filter, useFilter, out deferredByFilter);
                 }
 
                 // 1b. Keep L2+ buckets from ballooning while not backpressured: cascade any internal bucket >= 2x threshold
@@ -1945,7 +2089,7 @@ namespace FlowtideDotNet.Core.Operators
                                 hotInternal = pinnedHot;
                             }
                         }
-                        return StealBucketPagesLocked(hotInternal, maxInternalCascadeBytes);
+                        return TryStealIfAcceptedLocked(hotInternal, maxInternalCascadeBytes, in filter, useFilter, out deferredByFilter);
                     }
                 }
             }
@@ -1993,8 +2137,7 @@ namespace FlowtideDotNet.Core.Operators
                             continue;
                         }
                     }
-                    _elevatorCursor = (idx + 1) % count;
-                    return StealBucketPagesLocked(nb);
+                    return TryStealIfAcceptedLocked(nb, 0, in filter, useFilter, out deferredByFilter, idx + 1, count);
                 }
             }
 
@@ -2039,7 +2182,7 @@ namespace FlowtideDotNet.Core.Operators
                             readyInternal = pinnedReady;
                         }
                     }
-                    return StealBucketPagesLocked(readyInternal, maxInternalCascadeBytes);
+                    return TryStealIfAcceptedLocked(readyInternal, maxInternalCascadeBytes, in filter, useFilter, out deferredByFilter);
                 }
             }
 
@@ -2129,11 +2272,7 @@ namespace FlowtideDotNet.Core.Operators
                 }
                 if (bestIdleL1 != null)
                 {
-                    if (bestIdleL1Idx >= 0 && count > 0)
-                    {
-                        _elevatorCursor = (bestIdleL1Idx + 1) % count;
-                    }
-                    return StealBucketPagesLocked(bestIdleL1);
+                    return TryStealIfAcceptedLocked(bestIdleL1, 0, in filter, useFilter, out deferredByFilter, bestIdleL1Idx >= 0 ? bestIdleL1Idx + 1 : -1, count);
                 }
                 long subL1DrainFloor = _l1FlushBytes >= 1L * 1024 * 1024
                     ? Math.Max(l1BackpressureBatch, effectiveCap / 2)
@@ -2166,15 +2305,11 @@ namespace FlowtideDotNet.Core.Operators
                     }
                     if (bestSubL1 != null)
                     {
-                        if (bestSubL1Idx >= 0 && count > 0)
-                        {
-                            _elevatorCursor = (bestSubL1Idx + 1) % count;
-                        }
-                        return StealBucketPagesLocked(bestSubL1);
+                        return TryStealIfAcceptedLocked(bestSubL1, 0, in filter, useFilter, out deferredByFilter, bestSubL1Idx >= 0 ? bestSubL1Idx + 1 : -1, count);
                     }
                     if (heaviestL1 != null)
                     {
-                        return StealBucketPagesLocked(heaviestL1);
+                        return TryStealIfAcceptedLocked(heaviestL1, 0, in filter, useFilter, out deferredByFilter);
                     }
                 }
                 if (pinnedIdle != null && idleInternal != null && pinnedIdle.HeightAboveLeaves == idleIntHeight)
@@ -2183,7 +2318,7 @@ namespace FlowtideDotNet.Core.Operators
                 }
                 if (idleInternal != null)
                 {
-                    return StealBucketPagesLocked(idleInternal, maxInternalCascadeBytes);
+                    return TryStealIfAcceptedLocked(idleInternal, maxInternalCascadeBytes, in filter, useFilter, out deferredByFilter);
                 }
             }
 
@@ -2274,19 +2409,18 @@ namespace FlowtideDotNet.Core.Operators
                                 nb.Pages.Count > 0 &&
                                 nb.DiskBytes >= bpFloor)
                             {
-                                _elevatorCursor = (idx + 1) % count;
-                                return StealBucketPagesLocked(nb);
+                                return TryStealIfAcceptedLocked(nb, 0, in filter, useFilter, out deferredByFilter, idx + 1, count);
                             }
                         }
                     }
                     if (heaviest != null)
                     {
-                        return StealBucketPagesLocked(heaviest);
+                        return TryStealIfAcceptedLocked(heaviest, 0, in filter, useFilter, out deferredByFilter);
                     }
                 }
                 if (heaviestInternal != null)
                 {
-                    return StealBucketPagesLocked(heaviestInternal, maxInternalCascadeBytes);
+                    return TryStealIfAcceptedLocked(heaviestInternal, maxInternalCascadeBytes, in filter, useFilter, out deferredByFilter);
                 }
             }
 
