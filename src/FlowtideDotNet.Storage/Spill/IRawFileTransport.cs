@@ -413,7 +413,7 @@ namespace FlowtideDotNet.Storage.Spill
 
             if (preferDirectIoOnLinux && RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
             {
-                if (UnixDirectRawFileTransport.TryCreateOrFallback(filePath, out var linuxTransport))
+                if (UnixDirectRawFileTransport.TryCreateOrFallback(filePath, out var linuxTransport, enableOverlappedAsyncReads, logger))
                 {
                     return linuxTransport;
                 }
@@ -427,7 +427,7 @@ namespace FlowtideDotNet.Storage.Spill
                 return BufferedRawFileTransport.CreateWindowsDirectOrBuffered(filePath, enableOverlappedAsyncReads, logger: logger);
             }
 
-            return new BufferedRawFileTransport(filePath, enableOverlappedAsyncReads);
+            return new BufferedRawFileTransport(filePath, enableOverlappedAsyncReads, logger: logger);
         }
     }
 }
