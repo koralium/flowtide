@@ -10,6 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using FlowtideDotNet.Storage.StateManager.Internal;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
@@ -237,7 +238,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         private int[]? _prefetchSlots;
         private IBPlusTreeNode?[]? _prefetchResults;
 
-        private const int PrefetchWaveSize = 32;
+        private const int PrefetchWaveSize = 16;
 
         /// <summary>
         /// Every leaf the routing mapped will be read before this batch ends, so the ones already
@@ -320,6 +321,101 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             }
         }
 
+        private LeafNode<K, V, TKeyContainer, TValueContainer>? ExtractLeafOrReturn(IBPlusTreeNode? node)
+        {
+            if (node == null)
+            {
+                return null;
+            }
+            if (node is LeafNode<K, V, TKeyContainer, TValueContainer> leaf)
+            {
+                return leaf;
+            }
+            node.Return();
+            return null;
+        }
+
+        private int ScanWaveMisses(int scanFrom, int chunkStart, int chunkEnd, out int firstIdx, out int lastIdx)
+        {
+            _prefetchKeys ??= new long[PrefetchWaveSize];
+            _prefetchSlots ??= new int[PrefetchWaveSize];
+            int count = 0;
+            firstIdx = -1;
+            lastIdx = scanFrom;
+            for (int j = scanFrom; j < chunkEnd && count < PrefetchWaveSize; j++)
+            {
+                int jSlot = j - chunkStart;
+                if (_heldLeaves[jSlot] == null)
+                {
+                    if (firstIdx < 0)
+                    {
+                        firstIdx = j;
+                    }
+                    _prefetchKeys[count] = _mappings[j].LeafId;
+                    _prefetchSlots[count] = jSlot;
+                    lastIdx = j;
+                    count++;
+                }
+            }
+            return count;
+        }
+
+        private bool TryStartNextWavePrefetch(
+            int scanFrom,
+            int chunkStart,
+            int chunkEnd,
+            ref IStateBatchPrefetchHandle<IBPlusTreeNode>? pendingPrefetch,
+            out int firstIdx,
+            out int lastIdx,
+            out int missCount)
+        {
+            firstIdx = -1;
+            lastIdx = -1;
+            missCount = 0;
+            if (pendingPrefetch != null || scanFrom >= chunkEnd || !_tree.m_stateClient.HasSpilledPages)
+            {
+                return false;
+            }
+            int count = ScanWaveMisses(scanFrom, chunkStart, chunkEnd, out int foundFirst, out int foundLast);
+            if (count < 2)
+            {
+                return false;
+            }
+            var handle = _tree.m_stateClient.StartPrefetchUncachedBatch(_prefetchKeys!.AsMemory(0, count));
+            if (handle == null)
+            {
+                return false;
+            }
+            pendingPrefetch = handle;
+            firstIdx = foundFirst;
+            lastIdx = foundLast;
+            missCount = count;
+            return true;
+        }
+
+        private void DrainPrefetchResults(int count)
+        {
+            var results = _prefetchResults!;
+            var slots = _prefetchSlots!;
+            for (int m = 0; m < count; m++)
+            {
+                var fetchedLeaf = ExtractLeafOrReturn(results[m]);
+                results[m] = null;
+                if (fetchedLeaf != null)
+                {
+                    int targetSlot = slots[m];
+                    if (_heldLeaves[targetSlot] == null)
+                    {
+                        _heldLeaves[targetSlot] = fetchedLeaf;
+                    }
+                    else
+                    {
+                        fetchedLeaf.Return();
+                    }
+                }
+            }
+        }
+
         private async ValueTask MutateBatchWithLeafPrefetch<TMutator>(TMutator mutator)
             where TMutator : IRowMutator<K, V>
         {
@@ -334,6 +430,12 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             }
 
             var chunkStart = 0;
+            IStateBatchPrefetchHandle<IBPlusTreeNode>? pendingPrefetch = null;
+            int nextWaveFirstIdx = -1;
+            int nextWaveLastIdx = -1;
+            int nextMissCount = 0;
+            bool faulted = true;
+
             try
             {
                 while (chunkStart < _mappings.Count)
@@ -342,8 +444,13 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                     for (int i = chunkStart; i < chunkEnd; i++)
                     {
                         _heldLeaves[i - chunkStart] = _tree.m_stateClient.TryGetCachedValue(_mappings[i].LeafId, out var cached)
-                                    ? cached as LeafNode<K, V, TKeyContainer, TValueContainer>
+                                    ? ExtractLeafOrReturn(cached)
                                     : null;
+                    }
+                    // Start the first spilled wave eagerly when the chunk begins with cached hits.
+                    if (_heldLeaves[0] != null && _tree.m_stateClient.HasSpilledPages)
+                    {
+                        TryStartNextWavePrefetch(chunkStart + 1, chunkStart, chunkEnd, ref pendingPrefetch, out nextWaveFirstIdx, out nextWaveLastIdx, out nextMissCount);
                     }
 
                     for (int i = chunkStart; i < chunkEnd; i++)
@@ -353,57 +460,57 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                         var leaf = _heldLeaves[slot];
                         if (leaf == null)
                         {
-                            if (_tree.m_stateClient.HasSpilledPages)
+                            if (pendingPrefetch != null && i == nextWaveFirstIdx)
                             {
-                                _prefetchKeys ??= new long[PrefetchWaveSize];
-                                _prefetchSlots ??= new int[PrefetchWaveSize];
                                 _prefetchResults ??= new IBPlusTreeNode?[PrefetchWaveSize];
-
-                                int missCount = 0;
-                                int scanLimit = Math.Min(chunkEnd, i + 64);
-                                for (int j = i; j < scanLimit && missCount < PrefetchWaveSize; j++)
+                                var handle = pendingPrefetch;
+                                int count = nextMissCount;
+                                int completedLastIdx = nextWaveLastIdx;
+                                pendingPrefetch = null;
+                                nextWaveFirstIdx = -1;
+                                nextWaveLastIdx = -1;
+                                nextMissCount = 0;
+                                try
                                 {
-                                    int jSlot = j - chunkStart;
-                                    if (_heldLeaves[jSlot] == null)
-                                    {
-                                        _prefetchKeys[missCount] = _mappings[j].LeafId;
-                                        _prefetchSlots[missCount] = jSlot;
-                                        missCount++;
-                                    }
+                                    await handle.CompleteAsync(_prefetchResults);
                                 }
-
+                                finally
+                                {
+                                    DrainPrefetchResults(count);
+                                }
+                                // Launch the next spilled wave before mutating the current wave.
+                                TryStartNextWavePrefetch(completedLastIdx + 1, chunkStart, chunkEnd, ref pendingPrefetch, out nextWaveFirstIdx, out nextWaveLastIdx, out nextMissCount);
+                                leaf = _heldLeaves[slot];
+                            }
+                            else if (pendingPrefetch == null && _tree.m_stateClient.HasSpilledPages)
+                            {
+                                _prefetchResults ??= new IBPlusTreeNode?[PrefetchWaveSize];
+                                int missCount = ScanWaveMisses(i, chunkStart, chunkEnd, out _, out int waveLastIdx);
                                 if (missCount >= 2)
                                 {
                                     try
                                     {
-                                        await _tree.m_stateClient.FetchUncachedBatchAsync(_prefetchKeys.AsMemory(0, missCount), _prefetchResults);
+                                        await _tree.m_stateClient.FetchUncachedBatchAsync(_prefetchKeys!.AsMemory(0, missCount), _prefetchResults);
                                     }
                                     finally
                                     {
-                                        for (int m = 0; m < missCount; m++)
-                                        {
-                                            if (_prefetchResults[m] != null)
-                                            {
-                                                _heldLeaves[_prefetchSlots[m]] = _prefetchResults[m] as LeafNode<K, V, TKeyContainer, TValueContainer>;
-                                                _prefetchResults[m] = null;
-                                            }
-                                        }
+                                        DrainPrefetchResults(missCount);
                                     }
+                                    // Launch the following spilled wave before mutating this wave.
+                                    TryStartNextWavePrefetch(waveLastIdx + 1, chunkStart, chunkEnd, ref pendingPrefetch, out nextWaveFirstIdx, out nextWaveLastIdx, out nextMissCount);
                                     leaf = _heldLeaves[slot];
                                 }
-                                else
-                                {
-                                    var leafTask = _tree.m_stateClient.GetValue(mapping.LeafId);
-                                    leaf = (leafTask.IsCompletedSuccessfully ? leafTask.Result : await leafTask)
-                                                as LeafNode<K, V, TKeyContainer, TValueContainer>;
-                                    _heldLeaves[slot] = leaf;
-                                }
                             }
-                            else
+
+                            if (leaf == null)
                             {
                                 var leafTask = _tree.m_stateClient.GetValue(mapping.LeafId);
-                                leaf = (leafTask.IsCompletedSuccessfully ? leafTask.Result : await leafTask)
-                                            as LeafNode<K, V, TKeyContainer, TValueContainer>;
+                                var rawNode = leafTask.IsCompletedSuccessfully ? leafTask.Result : await leafTask;
+                                leaf = ExtractLeafOrReturn(rawNode);
+                                if (leaf == null)
+                                {
+                                    throw new InvalidOperationException($"Expected leaf node for page id {mapping.LeafId}.");
+                                }
                                 _heldLeaves[slot] = leaf;
                             }
                         }
@@ -420,15 +527,45 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                         leaf.Return();
                         _heldLeaves[slot] = null;
                     }
+                    if (pendingPrefetch != null)
+                    {
+                        var staleHandle = pendingPrefetch;
+                        pendingPrefetch = null;
+                        nextWaveFirstIdx = -1;
+                        nextWaveLastIdx = -1;
+                        nextMissCount = 0;
+                        await staleHandle.DisposeAsync();
+                    }
                     chunkStart = chunkEnd;
                 }
+                faulted = false;
             }
             finally
             {
-                for (int slot = 0; slot < chunkSize; slot++)
+                try
                 {
-                    _heldLeaves[slot]?.Return();
-                    _heldLeaves[slot] = null;
+                    if (pendingPrefetch != null)
+                    {
+                        Debug.Assert(faulted, "Chunk-end cleanup disposes pendingPrefetch on normal completion.");
+                        var handle = pendingPrefetch;
+                        pendingPrefetch = null;
+                        try
+                        {
+                            await handle.DisposeAsync();
+                        }
+                        catch
+                        {
+                            // Preserve the primary exception when unwinding after a batch fault.
+                        }
+                    }
+                }
+                finally
+                {
+                    for (int slot = 0; slot < chunkSize; slot++)
+                    {
+                        _heldLeaves[slot]?.Return();
+                        _heldLeaves[slot] = null;
+                    }
                 }
             }
         }
@@ -1015,180 +1152,293 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             Debug.Assert(numNodes >= 2, "N-way split shrank below two nodes");
 
             InternalNode<K, V, TKeyContainer>? parent = null;
+            bool parentIsNewRoot = false;
+            bool parentRegistered = false;
+            bool parentReturned = false;
             int indexInParent = 0;
-
-            if (mapping.ParentId == -1)
-            {
-                var newRootId = _tree.m_stateClient.GetNewPageId();
-                var emptyKeys = _tree.m_options.KeySerializer.CreateEmpty();
-                parent = new InternalNode<K, V, TKeyContainer>(newRootId, emptyKeys, _tree.m_options.MemoryAllocator);
-                parent.children.InsertAt(0, leaf.Id);
-                _tree.PublishMetadata(_tree.m_stateClient.Metadata!.UpdateRootAndDepth(
-                    newRootId, _tree.m_stateClient.Metadata.Depth + 1));
-                indexInParent = 0;
-            }
-            else
-            {
-                var parentTask = _tree.m_stateClient.GetValue(mapping.ParentId);
-                parent = (parentTask.IsCompletedSuccessfully ? parentTask.Result : await parentTask)
-                         as InternalNode<K, V, TKeyContainer>;
-                Debug.Assert(parent != null, "Expected internal node as parent");
-
-                for (int c = 0; c < parent.children.Count; c++)
-                {
-                    if (parent.children[c] == leaf.Id)
-                    {
-                        indexInParent = c;
-                        break;
-                    }
-                }
-            }
-
-            var allLeaves = new LeafNode<K, V, TKeyContainer, TValueContainer>[numNodes];
-            allLeaves[0] = leaf;
-
-            var originalNext = leaf.next;
-
-            // The next leaf must be fetched before the write locks are taken, the node write lock is a monitor
-            // which is thread affine. Awaiting while holding it can resume the continuation on another thread
-            // which would then fail to release the lock.
             LeafNode<K, V, TKeyContainer, TValueContainer>? nextNode = null;
-            if (_tree.m_usePreviousPointer && originalNext != 0)
+            bool nextNodeReturned = false;
+            bool parentWriteLocked = false;
+            bool leafWriteLocked = false;
+            LeafNode<K, V, TKeyContainer, TValueContainer>?[]? allLeaves = null;
+            int createdSiblings = 0;
+            int registeredSiblings = 0;
+
+            try
             {
-                var nextNodeTask = _tree.m_stateClient.GetValue(originalNext);
-                nextNode = (nextNodeTask.IsCompletedSuccessfully ? nextNodeTask.Result : await nextNodeTask)
-                    as LeafNode<K, V, TKeyContainer, TValueContainer>;
-            }
-
-            parent.EnterWriteLock();
-            leaf.EnterWriteLock();
-
-            for (int s = 0; s < numNodes - 1; s++)
-            {
-                var newNodeId = _tree.m_stateClient.GetNewPageId();
-                var emptyKeys = _tree.m_options.KeySerializer.CreateEmpty();
-                var emptyValues = _tree.m_options.ValueSerializer.CreateEmpty();
-                var newLeaf = new LeafNode<K, V, TKeyContainer, TValueContainer>(newNodeId, emptyKeys, emptyValues);
-                newLeaf.EnterWriteLock();
-
-                // Slice the old leaf using the calculated boundaries
-                var rangeStart = _splitPointsBuffer[s].LeafIndex;
-                var rangeEnd = (s < numNodes - 2) ? _splitPointsBuffer[s + 1].LeafIndex : leafCount;
-                var rangeLen = rangeEnd - rangeStart;
-
-                newLeaf.keys.AddRangeFrom(leaf.keys, rangeStart, rangeLen);
-                newLeaf.values.AddRangeFrom(leaf.values, rangeStart, rangeLen);
-
-                newLeaf.next = (s < numNodes - 2) ? 0 : originalNext;
-
-                if (_tree.m_usePreviousPointer)
+                if (mapping.ParentId == -1)
                 {
-                    newLeaf.previous = (s == 0) ? leaf.Id : allLeaves[s].Id;
-                }
-
-                newLeaf.ExitWriteLock();
-                allLeaves[s + 1] = newLeaf;
-
-                int leafCut = _splitPointsBuffer[s].LeafIndex;
-                int batchCut = _splitPointsBuffer[s].BatchIndex;
-                K splitKey;
-
-                if (leafCut == 0)
-                {
-                    int keyIndex = _insertSortedIndices[batchCut - 1];
-                    splitKey = _keys[keyIndex];
-                }
-                else if (batchCut == 0)
-                {
-                    splitKey = leaf.keys.Get(leafCut - 1);
-                }
-                else if (_splitPointsBuffer[s].IsBatchMax)
-                {
-                    int keyIndex = _insertSortedIndices[batchCut - 1];
-                    splitKey = _keys[keyIndex];
+                    var newRootId = _tree.m_stateClient.GetNewPageId();
+                    var emptyKeys = _tree.m_options.KeySerializer.CreateEmpty();
+                    bool rootCreated = false;
+                    try
+                    {
+                        parent = new InternalNode<K, V, TKeyContainer>(newRootId, emptyKeys, _tree.m_options.MemoryAllocator);
+                        rootCreated = true;
+                        parentIsNewRoot = true;
+                    }
+                    finally
+                    {
+                        if (!rootCreated)
+                        {
+                            emptyKeys.Dispose();
+                        }
+                    }
+                    parent.children.InsertAt(0, leaf.Id);
+                    indexInParent = 0;
                 }
                 else
                 {
-                    splitKey = leaf.keys.Get(leafCut - 1);
+                    var parentTask = _tree.m_stateClient.GetValue(mapping.ParentId);
+                    var rawParent = parentTask.IsCompletedSuccessfully ? parentTask.Result : await parentTask;
+                    if (rawParent is not InternalNode<K, V, TKeyContainer> internalParent)
+                    {
+                        rawParent?.Return();
+                        throw new InvalidOperationException($"Expected internal node as parent for page id {mapping.ParentId}.");
+                    }
+                    parent = internalParent;
+
+                    for (int c = 0; c < parent.children.Count; c++)
+                    {
+                        if (parent.children[c] == leaf.Id)
+                        {
+                            indexInParent = c;
+                            break;
+                        }
+                    }
                 }
 
-                parent.keys.Insert_Internal(indexInParent + s, splitKey);
-                parent.children.InsertAt(indexInParent + s + 1, newNodeId);
-            }
+                allLeaves = new LeafNode<K, V, TKeyContainer, TValueContainer>?[numNodes];
+                allLeaves[0] = leaf;
 
-            for (int s = 0; s < numNodes - 1; s++)
-            {
-                allLeaves[s].next = allLeaves[s + 1].Id;
-            }
+                var originalNext = leaf.next;
 
-            var keepCount = _splitPointsBuffer[0].LeafIndex;
-            var toRemoveCount = leafCount - keepCount;
-            if (toRemoveCount > 0)
-            {
-                leaf.keys.RemoveRange(keepCount, toRemoveCount);
-                leaf.values.RemoveRange(keepCount, toRemoveCount);
-            }
-            
-            parent.ExitWriteLock();
-
-            if (nextNode != null)
-            {
-                // The write lock must be held while mutating, the eviction thread can serialize the node concurrently.
-                nextNode.EnterWriteLock();
-                nextNode.previous = allLeaves[numNodes - 1].Id;
-                nextNode.ExitWriteLock();
-                _tree.m_stateClient.AddOrUpdate(nextNode.Id, nextNode);
-                nextNode.Return();
-            }
-
-            _tree.m_stateClient.AddOrUpdate(parent.Id, parent);
-
-            var parentByteSize = parent.GetByteSize();
-            if (parentByteSize > maxPageSize &&
-                parent.keys.Count > BPlusTree<K, V, TKeyContainer, TValueContainer>.minPageSizeBeforeSplit)
-            {
-                _requireSplitMappings.Add(mapping);
-            }
-
-            if (mapping.ParentId != -1)
-            {
-                parent.Return();
-            }
-
-            var batchStart = 0;
-
-            currentLeafLo = 0;
-
-            for (int s = 0; s < numNodes; s++)
-            {
-                int batchEnd = (s < numNodes - 1) ? _splitPointsBuffer[s].BatchIndex : insertCount; // mapping.Length here is insertCounter
-                var subLength = batchEnd - batchStart;
-
-                if (subLength > 0)
+                // Fetch the next leaf before acquiring write locks.
+                if (_tree.m_usePreviousPointer && originalNext != 0)
                 {
-                    int offset = batchStart;
-
-                    if (currentLeafLo > 0 || batchStart > 0)
+                    var nextNodeTask = _tree.m_stateClient.GetValue(originalNext);
+                    var rawNext = nextNodeTask.IsCompletedSuccessfully ? nextNodeTask.Result : await nextNodeTask;
+                    nextNode = ExtractLeafOrReturn(rawNext);
+                    if (nextNode == null)
                     {
-                        for (int i = 0; i < subLength; i++)
+                        throw new InvalidOperationException($"Expected leaf node as next sibling for page id {originalNext}.");
+                    }
+                }
+
+                leaf.EnterWriteLock();
+                leafWriteLocked = true;
+
+                // Phase 1: Allocate and slice all new siblings while private.
+                for (int s = 0; s < numNodes - 1; s++)
+                {
+                    var newNodeId = _tree.m_stateClient.GetNewPageId();
+                    var emptyKeys = _tree.m_options.KeySerializer.CreateEmpty();
+                    bool transferredKeys = false;
+                    LeafNode<K, V, TKeyContainer, TValueContainer> newLeaf;
+                    try
+                    {
+                        var emptyValues = _tree.m_options.ValueSerializer.CreateEmpty();
+                        bool transferredValues = false;
+                        try
                         {
-                            _insertTargetPositions[offset + i] -= (currentLeafLo);
+                            newLeaf = new LeafNode<K, V, TKeyContainer, TValueContainer>(newNodeId, emptyKeys, emptyValues);
+                            transferredKeys = true;
+                            transferredValues = true;
+                        }
+                        finally
+                        {
+                            if (!transferredValues)
+                            {
+                                emptyValues.Dispose();
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (!transferredKeys)
+                        {
+                            emptyKeys.Dispose();
                         }
                     }
 
-                    ApplyInserts(allLeaves[s], offset, subLength);
+                    allLeaves[s + 1] = newLeaf;
+                    createdSiblings = s + 1;
+
+                    newLeaf.EnterWriteLock();
+                    try
+                    {
+                        var rangeStart = _splitPointsBuffer[s].LeafIndex;
+                        var rangeEnd = (s < numNodes - 2) ? _splitPointsBuffer[s + 1].LeafIndex : leafCount;
+                        var rangeLen = rangeEnd - rangeStart;
+
+                        newLeaf.keys.AddRangeFrom(leaf.keys, rangeStart, rangeLen);
+                        newLeaf.values.AddRangeFrom(leaf.values, rangeStart, rangeLen);
+
+                        newLeaf.next = (s < numNodes - 2) ? 0 : originalNext;
+
+                        if (_tree.m_usePreviousPointer)
+                        {
+                            newLeaf.previous = (s == 0) ? leaf.Id : allLeaves[s]!.Id;
+                        }
+                    }
+                    finally
+                    {
+                        newLeaf.ExitWriteLock();
+                    }
                 }
 
-                _tree.m_stateClient.AddOrUpdate(allLeaves[s].Id, allLeaves[s]);
-
-                batchStart = batchEnd;
-                if (s < numNodes - 1)
+                // Wire sibling-to-sibling next pointers and apply incoming inserts to new siblings while private.
+                for (int s = 1; s < numNodes - 1; s++)
                 {
-                    currentLeafLo = _splitPointsBuffer[s].LeafIndex;
+                    allLeaves[s]!.next = allLeaves[s + 1]!.Id;
+                }
+
+                for (int s = 1; s < numNodes; s++)
+                {
+                    int batchStart = _splitPointsBuffer[s - 1].BatchIndex;
+                    int batchEnd = (s < numNodes - 1) ? _splitPointsBuffer[s].BatchIndex : insertCount;
+                    int subLength = batchEnd - batchStart;
+                    if (subLength > 0)
+                    {
+                        int siblingLeafLo = _splitPointsBuffer[s - 1].LeafIndex;
+                        if (siblingLeafLo > 0)
+                        {
+                            for (int i = 0; i < subLength; i++)
+                            {
+                                _insertTargetPositions[batchStart + i] -= siblingLeafLo;
+                            }
+                        }
+                        ApplyInserts(allLeaves[s]!, batchStart, subLength);
+                    }
+                }
+
+                // Phase 2: Register all new siblings before mutating the live parent.
+                for (int s = 1; s < numNodes; s++)
+                {
+                    _tree.m_stateClient.AddOrUpdate(allLeaves[s]!.Id, allLeaves[s]!);
+                    registeredSiblings = s;
+                }
+
+                // Phase 3: Lock parent, insert split keys and sibling IDs, capture size/count, and update leaf 0.
+                parent.EnterWriteLock();
+                parentWriteLocked = true;
+
+                for (int s = 0; s < numNodes - 1; s++)
+                {
+                    parent.keys.Insert_Internal(indexInParent + s, GetSplitKey(leaf, s));
+                    parent.children.InsertAt(indexInParent + s + 1, allLeaves[s + 1]!.Id);
+                }
+
+                int parentByteSize = parent.GetByteSize();
+                int parentKeyCount = parent.keys.Count;
+                long parentId = parent.Id;
+
+                allLeaves[0]!.next = allLeaves[1]!.Id;
+
+                var keepCount = _splitPointsBuffer[0].LeafIndex;
+                var toRemoveCount = leafCount - keepCount;
+                if (toRemoveCount > 0)
+                {
+                    leaf.keys.RemoveRange(keepCount, toRemoveCount);
+                    leaf.values.RemoveRange(keepCount, toRemoveCount);
+                }
+
+                int firstBatchEnd = _splitPointsBuffer[0].BatchIndex;
+                if (firstBatchEnd > 0)
+                {
+                    ApplyInserts(leaf, 0, firstBatchEnd);
+                }
+
+                parent.ExitWriteLock();
+                parentWriteLocked = false;
+
+                if (nextNode != null)
+                {
+                    // Update nextNode.previous under its write lock.
+                    nextNode.EnterWriteLock();
+                    try
+                    {
+                        nextNode.previous = allLeaves[numNodes - 1]!.Id;
+                    }
+                    finally
+                    {
+                        nextNode.ExitWriteLock();
+                    }
+                    _tree.m_stateClient.AddOrUpdate(nextNode.Id, nextNode);
+                    nextNode.Return();
+                    nextNodeReturned = true;
+                }
+
+                _tree.m_stateClient.AddOrUpdate(leaf.Id, leaf);
+                leaf.ExitWriteLock();
+                leafWriteLocked = false;
+
+                _tree.m_stateClient.AddOrUpdate(parentId, parent);
+                parentRegistered = true;
+
+                if (parentByteSize > maxPageSize &&
+                    parentKeyCount > BPlusTree<K, V, TKeyContainer, TValueContainer>.minPageSizeBeforeSplit)
+                {
+                    _requireSplitMappings.Add(mapping);
+                }
+
+                if (!parentIsNewRoot)
+                {
+                    parent.Return();
+                    parentReturned = true;
+                }
+                else
+                {
+                    _tree.PublishMetadata(_tree.m_stateClient.Metadata!.UpdateRootAndDepth(
+                        parentId, _tree.m_stateClient.Metadata.Depth + 1));
                 }
             }
+            finally
+            {
+                if (parentWriteLocked)
+                {
+                    parent!.ExitWriteLock();
+                }
+                if (leafWriteLocked)
+                {
+                    leaf.ExitWriteLock();
+                }
+                if (allLeaves != null)
+                {
+                    for (int u = registeredSiblings + 1; u <= createdSiblings; u++)
+                    {
+                        allLeaves[u]?.Return();
+                    }
+                }
+                if (nextNode != null && !nextNodeReturned)
+                {
+                    nextNode.Return();
+                }
+                if (parent != null && !parentReturned && (!parentIsNewRoot || !parentRegistered))
+                {
+                    parent.Return();
+                }
+            }
+        }
 
-            leaf.ExitWriteLock();
+        private K GetSplitKey(LeafNode<K, V, TKeyContainer, TValueContainer> leaf, int boundaryIndex)
+        {
+            Debug.Assert(_keys != null);
+            int leafCut = _splitPointsBuffer[boundaryIndex].LeafIndex;
+            int batchCut = _splitPointsBuffer[boundaryIndex].BatchIndex;
+            if (leafCut == 0)
+            {
+                return _keys[_insertSortedIndices[batchCut - 1]];
+            }
+            if (batchCut == 0)
+            {
+                return leaf.keys.Get(leafCut - 1);
+            }
+            if (_splitPointsBuffer[boundaryIndex].IsBatchMax)
+            {
+                return _keys[_insertSortedIndices[batchCut - 1]];
+            }
+            return leaf.keys.Get(leafCut - 1);
         }
     }
 }
