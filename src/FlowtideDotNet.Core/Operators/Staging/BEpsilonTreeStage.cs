@@ -47,10 +47,11 @@ namespace FlowtideDotNet.Core.Operators
         private const int MaxCascadeChunkBytes = 32 * 1024 * 1024;
         private const int BufferStoreCount = 2;
         private const int ContinuousChunkChannelCapacity = 2;
-        private const int MaxMergeRamPages = 32;
-        private const int ProductionMaxMergeRamPages = 1024;
-        private const long ProductionMaxDirectMergeBytes = 128L * 1024 * 1024;
-        private const long MinEstimatedDirectPageBytes = 16L * 1024;
+        internal const int MaxMergeRamPages = 32;
+        internal const int ProductionMaxMergeRamPages = 1024;
+        internal const long ProductionMaxDirectMergeBytes = 128L * 1024 * 1024;
+        internal const int MinProductionDirectMergePageTargetBytes = 128 * 1024;
+        internal const long MinEstimatedDirectPageBytes = 16L * 1024;
         private static readonly SpillWorkerBudget s_globalSpillWorkerBudget = new(Math.Clamp(Environment.ProcessorCount, 2, 8));
 
         internal int? EmitChunkMaxBytesOverrideForTests;
@@ -207,7 +208,15 @@ namespace FlowtideDotNet.Core.Operators
                 ? (maxGroupFlushBytes > 0 ? Math.Max(effectiveL1, maxGroupFlushBytes) : Math.Max(effectiveL1, 12L * 1024 * 1024))
                 : Math.Min(effectiveL1 * 3, maxGroupFlushBytes > 0 ? Math.Max(effectiveL1, maxGroupFlushBytes) : effectiveL1 * 3);
             long internalFlushBytes = Math.Max(Math.Max(_rootFlushBytes, effectiveMaxGroupFlush), effectiveL1 >= 4L * 1024 * 1024 ? 32L * 1024 * 1024 : effectiveL1 * 8);
-            _buckets = new BEpsilonSiblingBuckets(effectiveL1, globalMaxBufferedBytes, _bufferPageTargetBytes, trackKeyBounds: _keyBoundPrefixLength > 0, maxGroupFlushBytes: effectiveMaxGroupFlush, internalFlushBytes: internalFlushBytes);
+            var mergeBudgetClient = client as IStreamMergeMemoryBudget;
+            _buckets = new BEpsilonSiblingBuckets(
+                effectiveL1,
+                globalMaxBufferedBytes,
+                _bufferPageTargetBytes,
+                trackKeyBounds: _keyBoundPrefixLength > 0,
+                maxGroupFlushBytes: effectiveMaxGroupFlush,
+                internalFlushBytes: internalFlushBytes,
+                mergeBudgetProvider: mergeBudgetClient != null ? () => mergeBudgetClient.MergeMemoryBudgetBytes : null);
         }
 
         public long TotalStagedRows => Volatile.Read(ref _totalStagedRows);
@@ -385,7 +394,10 @@ namespace FlowtideDotNet.Core.Operators
                     int gs = _buckets.ComputeGroupSize(plan.RootBytes, rootChildCount);
                     _buckets.AttachRoutedToL1Buckets(rootSlices, outSlices, orderedChildren, parentId: rootId, groupSize: gs, newOrderedGroupIds);
                 }
-                else if (IsMultiLevelBufferingActive && (_multiLevelOverrideForTests || rootChildCount >= MinRootChildrenForMultiLevelBuffering))
+                else if (IsMultiLevelBufferingActive &&
+                         (_multiLevelOverrideForTests ||
+                          rootChildCount >= MinRootChildrenForMultiLevelBuffering ||
+                          _buckets.ShouldBufferAtInternalLevel(routedDepth - 1)))
                 {
                     int currentHeight = routedDepth - 1;
                     var frontier = new List<BEpsilonBucket>();
@@ -404,7 +416,9 @@ namespace FlowtideDotNet.Core.Operators
 
                     while (currentHeight > 1 && frontier.Count > 0)
                     {
-                        if (IsMultiLevelBufferingActive && frontier.Count >= MinRootChildrenForMultiLevelBuffering)
+                        if (IsMultiLevelBufferingActive &&
+                            (frontier.Count >= MinRootChildrenForMultiLevelBuffering ||
+                             (currentHeight < routedDepth - 1 && _buckets.ShouldBufferAtInternalLevel(currentHeight))))
                         {
                             break;
                         }
@@ -673,11 +687,12 @@ namespace FlowtideDotNet.Core.Operators
                     int gs = _buckets.ComputeGroupSize(rootBytes, rootChildCount);
                     _buckets.AttachRoutedToL1Buckets(rootSlices, outSlices, orderedChildren, parentId: rootId, groupSize: gs, newOrderedGroupIds);
                 }
-                else if (IsMultiLevelBufferingActive && (_multiLevelOverrideForTests || rootChildCount >= MinRootChildrenForMultiLevelBuffering))
+                else if (IsMultiLevelBufferingActive &&
+                         (_multiLevelOverrideForTests ||
+                          rootChildCount >= MinRootChildrenForMultiLevelBuffering ||
+                          _buckets.ShouldBufferAtInternalLevel(routedDepth - 1)))
                 {
-                    // True multi-level B-epsilon: once the root has enough height >= 2 children that flat routing
-                    // would shatter a root flush into small L1 slices, buffer at height (routedDepth - 1) on disk.
-                    // Stage 2 cascades height >= 2 buckets one level at a time under the upper read lock (serially in the producer loop).
+                    // Buffer at height (routedDepth - 1) on disk when root fanout or L1 saturation requires multi-level staging.
                     int currentHeight = routedDepth - 1;
                     var frontier = new List<BEpsilonBucket>();
                     var frontierSet = new HashSet<long>();
@@ -695,10 +710,11 @@ namespace FlowtideDotNet.Core.Operators
 
                     while (currentHeight > 1 && frontier.Count > 0)
                     {
-                        if (IsMultiLevelBufferingActive && frontier.Count >= MinRootChildrenForMultiLevelBuffering)
+                        if (IsMultiLevelBufferingActive &&
+                            (frontier.Count >= MinRootChildrenForMultiLevelBuffering ||
+                             (currentHeight < routedDepth - 1 && _buckets.ShouldBufferAtInternalLevel(currentHeight))))
                         {
-                            // At Depth 4+ where Root had few L3 children but L2 already has >= 16 nodes,
-                            // stop descending here and buffer at height currentHeight on disk.
+                            // Stop descending at currentHeight >= 2 once fanout or L1 saturation triggers multi-level buffering.
                             break;
                         }
                         ct.ThrowIfCancellationRequested();
@@ -1287,7 +1303,7 @@ namespace FlowtideDotNet.Core.Operators
                 filter = default;
                 return false;
             }
-            if (currentLeasedBytes <= 0 || _bufferPageTargetBytes < 128 * 1024)
+            if (currentLeasedBytes <= 0 || _bufferPageTargetBytes < MinProductionDirectMergePageTargetBytes)
             {
                 filter = new BEpsilonLookaheadFilter(rejectInternalCascades: true);
                 return true;
@@ -1356,7 +1372,7 @@ namespace FlowtideDotNet.Core.Operators
 
             // Gate >32-page direct merge by byte size (with per-page overhead floor) and merge budget.
             long estimatedDirectBytes = Math.Max(item.ByteSize, (long)item.Pages.Count * MinEstimatedDirectPageBytes);
-            if (_bufferPageTargetBytes >= 128 * 1024 &&
+            if (_bufferPageTargetBytes >= MinProductionDirectMergePageTargetBytes &&
                 item.Pages.Count <= ProductionMaxMergeRamPages &&
                 estimatedDirectBytes <= ProductionMaxDirectMergeBytes)
             {
@@ -1389,7 +1405,7 @@ namespace FlowtideDotNet.Core.Operators
             int maxRowsPerPage = ComputeMaxRowsPerPage(item.ByteSize, item.RowCount);
 
             // Hybrid Partial Pass-1: keep pages within the hybrid budget ceiling (<50% when budget > 2*base, <= base otherwise) as 1-page direct runs and compact only the excess tail.
-            if (_bufferPageTargetBytes >= 128 * 1024 &&
+            if (_bufferPageTargetBytes >= MinProductionDirectMergePageTargetBytes &&
                 item.Pages.Count > MaxMergeRamPages + 2 &&
                 _client is IStreamMergeMemoryBudget hybridBudget)
             {
@@ -1786,7 +1802,7 @@ namespace FlowtideDotNet.Core.Operators
                             {
                                 var toRoute = surviving;
                                 surviving = null;
-                                long spillCanceled = await RouteAndSpillCascadedChunkAsync(stores, toRoute, targetHeight, avgRowBytes, item.SourceLastTouchedTicks, allocator, ct);
+                                long spillCanceled = await RouteAndSpillCascadedChunkAsync(stores, toRoute, targetHeight, avgRowBytes, item.SourceLastTouchedTicks, item.SourceBucketTotalBytes, allocator, ct);
                                 if (spillCanceled != 0)
                                 {
                                     await chunkWriter.WriteAsync(new BEpsilonChunkResult(null, spillCanceled, false), ct);
@@ -1844,7 +1860,7 @@ namespace FlowtideDotNet.Core.Operators
                             {
                                 var toRoute = surviving;
                                 surviving = null;
-                                long spillCanceled = await RouteAndSpillCascadedChunkAsync(stores, toRoute, targetHeight, avgRowBytes, item.SourceLastTouchedTicks, allocator, ct);
+                                long spillCanceled = await RouteAndSpillCascadedChunkAsync(stores, toRoute, targetHeight, avgRowBytes, item.SourceLastTouchedTicks, item.SourceBucketTotalBytes, allocator, ct);
                                 if (spillCanceled != 0)
                                 {
                                     await chunkWriter.WriteAsync(new BEpsilonChunkResult(null, spillCanceled, false), ct);
@@ -1944,6 +1960,7 @@ namespace FlowtideDotNet.Core.Operators
             int targetHeight,
             long avgRowBytes,
             long sourceLastTouchedTicks,
+            long sourceBucketTotalBytes,
             IMemoryAllocator allocator,
             CancellationToken ct)
         {
@@ -2024,7 +2041,8 @@ namespace FlowtideDotNet.Core.Operators
                                         entry.EstimatedBytes,
                                         spillWork,
                                         out pendingSpillBytes,
-                                        sourceLastTouchedTicks);
+                                        sourceLastTouchedTicks,
+                                        sourceBucketTotalBytes);
                                     routedFullDescent = true;
                                 }
                                 else
@@ -2106,9 +2124,24 @@ namespace FlowtideDotNet.Core.Operators
 
                                     if (allHit && preparedTargetGroups.Count > 0)
                                     {
+                                        long totalGroupBytes = 0;
+                                        if (sourceBucketTotalBytes > 0 && preparedTargetGroups.Count > 1)
+                                        {
+                                            for (int t = 0; t < preparedTargetGroups.Count; t++)
+                                            {
+                                                totalGroupBytes += preparedTargetGroups[t].Bytes;
+                                            }
+                                        }
                                         for (int t = 0; t < preparedTargetGroups.Count; t++)
                                         {
                                             var tg = preparedTargetGroups[t];
+                                            long groupSourceBytes = sourceBucketTotalBytes;
+                                            if (sourceBucketTotalBytes > 0 && totalGroupBytes > 0)
+                                            {
+                                                double rounded = Math.Round(sourceBucketTotalBytes * ((double)tg.Bytes / totalGroupBytes));
+                                                long est = rounded >= long.MaxValue ? long.MaxValue : (long)rounded;
+                                                groupSourceBytes = Math.Max(tg.Bytes, est);
+                                            }
                                             _buckets.PrepareChildSpillWorkForCascade(
                                                 tg.Slices,
                                                 tg.Routed,
@@ -2118,7 +2151,8 @@ namespace FlowtideDotNet.Core.Operators
                                                 tg.Bytes,
                                                 spillWork,
                                                 out long pb,
-                                                sourceLastTouchedTicks);
+                                                sourceLastTouchedTicks,
+                                                groupSourceBytes);
                                             pendingSpillBytes += pb;
                                         }
                                         routedFullDescent = true;

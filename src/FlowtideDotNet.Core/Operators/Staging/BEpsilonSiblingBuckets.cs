@@ -112,7 +112,9 @@ namespace FlowtideDotNet.Core.Operators
     {
         private const long DefaultMaxGroupFlushBytes = 12L * 1024 * 1024;
         private const long DefaultMaxTotalBufferedBytes = 6144L * 1024 * 1024;
-        private const long MaxDynamicTotalBufferedBytes = 16L * 1024 * 1024 * 1024;
+        private const long MaxDynamicTotalBufferedBytes = 256L * 1024 * 1024 * 1024;
+        private const int MaxConsecutiveUpperPinnedSlicesUnderBackpressure = 8;
+        private const int SmallCapMaxL2PinnedSlicesUnderBackpressure = 4;
 
         internal Func<long>? TimestampProviderForTests;
 
@@ -126,9 +128,41 @@ namespace FlowtideDotNet.Core.Operators
             }
             return Math.Max(1, _l1FlushBytes / 4);
         }
-        private long MinIdleInternalBytes => _internalFlushBytes >= 1L * 1024 * 1024
-            ? Math.Max(_bufferPageTargetBytes * 4L, _internalFlushBytes / 4)
-            : Math.Max(1, Math.Min(_internalFlushBytes / 4, _l1FlushBytes));
+        private void GetInternalCascadeThresholds(
+            long effectiveCap,
+            long maxDirectBytes,
+            long safeDirectL1Bytes,
+            out bool hasDirectHeadroom,
+            out long minIdleInternalBytes,
+            out long productionL2ReadyBytes)
+        {
+            long baseDirectBytes = (long)BEpsilonTreeStage.MaxMergeRamPages * _bufferPageTargetBytes;
+            bool productionScale = _l1FlushBytes >= 1L * 1024 * 1024;
+            hasDirectHeadroom = productionScale &&
+                                maxDirectBytes >= baseDirectBytes * 2 &&
+                                safeDirectL1Bytes < maxDirectBytes;
+            if (_internalFlushBytes >= 1L * 1024 * 1024)
+            {
+                long baseIdle = Math.Max(_bufferPageTargetBytes * 4L, _internalFlushBytes / 4);
+                if (hasDirectHeadroom)
+                {
+                    long halfCap = effectiveCap / 2;
+                    long largeIdle = Math.Max(_internalFlushBytes * 16L, safeDirectL1Bytes * 8L);
+                    if (largeIdle <= halfCap)
+                    {
+                        long largeReady = Math.Max(_internalFlushBytes * 24L, safeDirectL1Bytes * 12L);
+                        minIdleInternalBytes = largeIdle;
+                        productionL2ReadyBytes = Math.Min(largeReady, halfCap);
+                        return;
+                    }
+                }
+                minIdleInternalBytes = baseIdle;
+                productionL2ReadyBytes = 0;
+                return;
+            }
+            minIdleInternalBytes = Math.Max(1, Math.Min(_internalFlushBytes / 4, _l1FlushBytes));
+            productionL2ReadyBytes = 0;
+        }
 
         private readonly long _l1FlushBytes;
         private readonly long _internalFlushBytes;
@@ -136,6 +170,7 @@ namespace FlowtideDotNet.Core.Operators
         private readonly long _globalMaxBufferedBytes;
         private readonly int _bufferPageTargetBytes;
         private readonly bool _trackKeyBounds;
+        private readonly Func<long>? _mergeBudgetProvider;
 
         private readonly object _bufLock = new();
         private readonly Dictionary<long, BEpsilonBucket> _buckets = new();
@@ -153,13 +188,15 @@ namespace FlowtideDotNet.Core.Operators
         private int _liveInternalBucketCount;
         private int _elevatorCursor;
         private long _pinnedInternalCascadeBucketId;
+        private long _pinnedInternalCascadeInitialBytes;
+        private int _pinnedInternalBackpressureSlices;
         private volatile bool _drainingToWatermark;
         private TaskCompletionSource<bool>? _drainWakeTcs;
         private TaskCompletionSource<bool>? _spaceWakeTcs;
         private TaskCompletionSource<bool>? _inFlightDoneTcs;
         private Queue<BEpsilonWorkItem>? _pendingCompletedItems;
 
-        public BEpsilonSiblingBuckets(long l1FlushBytes, long globalMaxBufferedBytes, int bufferPageTargetBytes, bool trackKeyBounds = false, long maxGroupFlushBytes = 0, long internalFlushBytes = 0)
+        public BEpsilonSiblingBuckets(long l1FlushBytes, long globalMaxBufferedBytes, int bufferPageTargetBytes, bool trackKeyBounds = false, long maxGroupFlushBytes = 0, long internalFlushBytes = 0, Func<long>? mergeBudgetProvider = null)
         {
             _l1FlushBytes = Math.Max(1, l1FlushBytes);
             _maxGroupFlushBytes = maxGroupFlushBytes > 0 ? Math.Max(_l1FlushBytes, maxGroupFlushBytes) : Math.Max(_l1FlushBytes, DefaultMaxGroupFlushBytes);
@@ -169,6 +206,83 @@ namespace FlowtideDotNet.Core.Operators
             _globalMaxBufferedBytes = globalMaxBufferedBytes;
             _bufferPageTargetBytes = Math.Max(1024, bufferPageTargetBytes);
             _trackKeyBounds = trackKeyBounds;
+            _mergeBudgetProvider = mergeBudgetProvider;
+        }
+
+        private long GetMaxDirectMergeBytes(long mergeBudget)
+        {
+            long baseDirectBytes = (long)BEpsilonTreeStage.MaxMergeRamPages * _bufferPageTargetBytes;
+            if (_bufferPageTargetBytes < BEpsilonTreeStage.MinProductionDirectMergePageTargetBytes)
+            {
+                return Math.Min(BEpsilonTreeStage.ProductionMaxDirectMergeBytes, baseDirectBytes);
+            }
+            long pageCapped = (long)BEpsilonTreeStage.ProductionMaxMergeRamPages * _bufferPageTargetBytes;
+            long budgetCapped = mergeBudget > long.MaxValue - baseDirectBytes ? long.MaxValue : baseDirectBytes + mergeBudget;
+            return Math.Min(BEpsilonTreeStage.ProductionMaxDirectMergeBytes, Math.Min(pageCapped, budgetCapped));
+        }
+
+        private long GetSafeDirectL1Bytes(long maxDirectBytes)
+        {
+            if (_l1FlushBytes >= 1L * 1024 * 1024)
+            {
+                long target = (maxDirectBytes * 3L) / 4L;
+                return Math.Max(_l1FlushBytes * 2L, target);
+            }
+            return Math.Max(_l1FlushBytes * 2L, _maxGroupFlushBytes * 2L);
+        }
+
+        internal long GetSafeDirectL1Bytes()
+        {
+            long mergeBudget = Math.Max(0, _mergeBudgetProvider?.Invoke() ?? 0);
+            return GetSafeDirectL1Bytes(GetMaxDirectMergeBytes(mergeBudget));
+        }
+
+        /// <summary>Returns true when Stage 1 should buffer at <paramref name="heightAboveLeaves"/> due to live internal buckets or L1 direct-merge saturation.</summary>
+        public bool ShouldBufferAtInternalLevel(int heightAboveLeaves)
+        {
+            if (heightAboveLeaves < 2)
+            {
+                return false;
+            }
+            bool productionScale = _l1FlushBytes >= 1L * 1024 * 1024;
+            long overflowPerL1 = 0;
+            if (productionScale && heightAboveLeaves == 2)
+            {
+                long mergeBudget = Math.Max(0, _mergeBudgetProvider?.Invoke() ?? 0);
+                long maxDirectBytes = GetMaxDirectMergeBytes(mergeBudget);
+                overflowPerL1 = Math.Max(_l1FlushBytes * 4L, (maxDirectBytes * 5L) / 4L);
+            }
+            lock (_bufLock)
+            {
+                // O(1) fast-out on the common 1-level path when no internal buckets are live and L1 cannot reach 16x overflowPerL1.
+                if (_liveInternalBucketCount == 0 && (heightAboveLeaves > 2 || !productionScale || _totalBufferedBytes < 16L * overflowPerL1))
+                {
+                    return false;
+                }
+                int activeL1Count = 0;
+                long totalL1DiskBytes = 0;
+                foreach (var nb in _buckets.Values)
+                {
+                    // Check Pages/PendingSpillCount (not MemSlices) so Stage 1's own frontier doesn't self-trigger.
+                    if (nb.Pages.Count == 0 && nb.PendingSpillCount == 0)
+                    {
+                        continue;
+                    }
+                    if (nb.HeightAboveLeaves == heightAboveLeaves)
+                    {
+                        return true;
+                    }
+                    if (productionScale && heightAboveLeaves == 2 && nb.HeightAboveLeaves == 1 && nb.Pages.Count > 0)
+                    {
+                        activeL1Count++;
+                        totalL1DiskBytes += nb.DiskBytes;
+                    }
+                }
+                return productionScale &&
+                       heightAboveLeaves == 2 &&
+                       activeL1Count >= 16 &&
+                       totalL1DiskBytes >= (long)activeL1Count * overflowPerL1;
+            }
         }
 
         public long EffectiveMaxBufferedBytes => _globalMaxBufferedBytes > 0 ? _globalMaxBufferedBytes : Volatile.Read(ref _dynamicMaxBufferedBytes);
@@ -329,6 +443,46 @@ namespace FlowtideDotNet.Core.Operators
             }
             int raw = (int)Math.Ceiling(((double)childCount * minBucketBytes) / Math.Max(1d, (double)parentBytes));
             return Math.Clamp(raw, 2, maxGroup);
+        }
+
+        private int ComputeCascadeL1GroupSize(long routedBytes, int childCount, long sourceBucketTotalBytes = 0)
+        {
+            if (childCount <= 1)
+            {
+                return 1;
+            }
+            bool productionScale = _l1FlushBytes >= 1L * 1024 * 1024;
+            if (!productionScale)
+            {
+                return ComputeGroupSize(routedBytes, childCount);
+            }
+            // Pack normal L2->L1 cascades to >= l1Flush/2 per group, scaling down when sourceBucketTotalBytes would exceed ~75% safeDirectL1Bytes.
+            long minBucketBytes = Math.Max((_bufferPageTargetBytes * 3L) / 4, _l1FlushBytes / 2);
+            int maxGroup = Math.Min(32, childCount);
+            int baseGs;
+            if (minBucketBytes <= 0 || routedBytes / childCount >= minBucketBytes)
+            {
+                baseGs = 1;
+            }
+            else
+            {
+                double raw = Math.Ceiling(((double)childCount * minBucketBytes) / Math.Max(1d, (double)routedBytes));
+                baseGs = (int)Math.Clamp(raw, 2d, (double)maxGroup);
+            }
+            if (sourceBucketTotalBytes > 0 && baseGs > 1)
+            {
+                long targetL1GroupBytes = Math.Max(_l1FlushBytes * 4L, (GetSafeDirectL1Bytes() * 3L) / 4L);
+                long minGroupsForSinglePass = (sourceBucketTotalBytes - 1) / targetL1GroupBytes + 1;
+                if (minGroupsForSinglePass > 1)
+                {
+                    int maxGsForSinglePass = (int)Math.Max(1L, childCount / minGroupsForSinglePass);
+                    if (maxGsForSinglePass < baseGs)
+                    {
+                        return maxGsForSinglePass;
+                    }
+                }
+            }
+            return baseGs;
         }
 
         public void AttachRoutedToL1Buckets(
@@ -493,7 +647,8 @@ namespace FlowtideDotNet.Core.Operators
             long totalRoutedBytes,
             List<BEpsilonSpillWorkItem> spillWorkOut,
             out long pendingSpillBytes,
-            long sourceLastTouchedTicks = 0)
+            long sourceLastTouchedTicks = 0,
+            long sourceBucketTotalBytes = 0)
         {
             pendingSpillBytes = 0;
             if (routed.Count == 0)
@@ -504,7 +659,7 @@ namespace FlowtideDotNet.Core.Operators
             {
                 if (childHeight == 1)
                 {
-                    int gs = ComputeGroupSize(totalRoutedBytes, orderedChildren.Count);
+                    int gs = ComputeCascadeL1GroupSize(totalRoutedBytes, orderedChildren.Count, sourceBucketTotalBytes);
                     long threshold = gs <= 1
                         ? _l1FlushBytes
                         : Math.Min(_maxGroupFlushBytes, _l1FlushBytes * gs);
@@ -1513,7 +1668,7 @@ namespace FlowtideDotNet.Core.Operators
             {
                 _drainingToWatermark = false;
                 _elevatorCursor = 0;
-                _pinnedInternalCascadeBucketId = 0;
+                ClearPinStateLocked();
                 _orderedGroupIds.Clear();
                 _buckets.Clear();
                 _childToGroup.Clear();
@@ -1577,7 +1732,7 @@ namespace FlowtideDotNet.Core.Operators
                 _directQueue.Clear();
                 _drainingToWatermark = false;
                 _elevatorCursor = 0;
-                _pinnedInternalCascadeBucketId = 0;
+                ClearPinStateLocked();
                 _totalBufferedBytes = 0;
                 _inFlightBytes = 0;
                 _spaceWakeLiveBytes = 0;
@@ -1910,6 +2065,128 @@ namespace FlowtideDotNet.Core.Operators
             UpdateDynamicCapLocked();
         }
 
+        private void ClearPinStateLocked()
+        {
+            _pinnedInternalCascadeBucketId = 0;
+            _pinnedInternalCascadeInitialBytes = 0;
+            _pinnedInternalBackpressureSlices = 0;
+        }
+
+        private long ComputeCascadeValveOrSliceCapLocked(
+            BEpsilonBucket cascadeBucket,
+            long maxInternalCascadeBytes,
+            long maxDirectBytes,
+            long safeDirectL1Bytes,
+            out BEpsilonBucket? fullL1ToDrain)
+        {
+            const int chunkTailPageReserve = 16;
+            int maxDirectPages = BEpsilonTreeStage.ProductionMaxMergeRamPages;
+            long maxNoL1Slice = Math.Min(maxInternalCascadeBytes, Math.Max(1L, (maxDirectBytes * 4L) / 5L));
+            int slicePagesEstimate = (int)((maxNoL1Slice + _bufferPageTargetBytes - 1) / _bufferPageTargetBytes);
+            int safeDirectPages = Math.Clamp(
+                maxDirectPages - chunkTailPageReserve - slicePagesEstimate,
+                BEpsilonTreeStage.MaxMergeRamPages * 2,
+                (maxDirectPages * 3) / 4);
+
+            BEpsilonBucket? heaviestGlobalL1 = null;
+            long heaviestGlobalEffBytes = 0;
+            BEpsilonBucket? pageFullL1 = null;
+            BEpsilonBucket? tightestChildL1 = null;
+            long tightestChildHeadroom = long.MaxValue;
+            foreach (var nb in _buckets.Values)
+            {
+                if (nb.HeightAboveLeaves != 1 || nb.Pages.Count == 0)
+                {
+                    continue;
+                }
+                long effBytes = Math.Max(nb.DiskBytes, (long)nb.Pages.Count * BEpsilonTreeStage.MinEstimatedDirectPageBytes);
+                if (heaviestGlobalL1 == null || effBytes > heaviestGlobalEffBytes)
+                {
+                    heaviestGlobalL1 = nb;
+                    heaviestGlobalEffBytes = effBytes;
+                }
+                if (nb.Pages.Count >= safeDirectPages && (pageFullL1 == null || nb.Pages.Count > pageFullL1.Pages.Count))
+                {
+                    pageFullL1 = nb;
+                }
+                if (cascadeBucket.HeightAboveLeaves == 2 && nb.ParentId == cascadeBucket.BucketId)
+                {
+                    long byteHeadroom = maxDirectBytes - effBytes;
+                    long pageHeadroomBytes = (long)Math.Max(0, maxDirectPages - nb.Pages.Count - chunkTailPageReserve) * _bufferPageTargetBytes;
+                    long childHeadroom = Math.Min(byteHeadroom, pageHeadroomBytes);
+                    if (tightestChildL1 == null || childHeadroom < tightestChildHeadroom)
+                    {
+                        tightestChildL1 = nb;
+                        tightestChildHeadroom = childHeadroom;
+                    }
+                }
+            }
+            if (heaviestGlobalL1 != null && heaviestGlobalEffBytes >= safeDirectL1Bytes)
+            {
+                fullL1ToDrain = heaviestGlobalL1;
+                return 0;
+            }
+            if (pageFullL1 != null)
+            {
+                fullL1ToDrain = pageFullL1;
+                return 0;
+            }
+            if (cascadeBucket.HeightAboveLeaves == 2)
+            {
+                long emptyHeadroom = Math.Min(
+                    maxDirectBytes,
+                    (long)Math.Max(0, maxDirectPages - chunkTailPageReserve) * _bufferPageTargetBytes);
+                long headroom = tightestChildL1 != null ? tightestChildHeadroom : emptyHeadroom;
+                long firstPageBytes = Math.Max(0, cascadeBucket.Pages[0].ByteSize);
+                long minSliceFloor = Math.Min(
+                    Math.Min(maxInternalCascadeBytes, maxDirectBytes / 4L),
+                    Math.Max(_bufferPageTargetBytes * 8L, maxInternalCascadeBytes / 8L));
+                if (tightestChildL1 != null &&
+                    (firstPageBytes > headroom || (cascadeBucket.DiskBytes > headroom && (headroom * 4L) / 5L < minSliceFloor)))
+                {
+                    fullL1ToDrain = tightestChildL1;
+                    return 0;
+                }
+                if (cascadeBucket.DiskBytes > headroom)
+                {
+                    // Account for StealBucketPagesLocked's 1.25x tail tolerance so child L1 stays within direct-merge byte and page ceilings.
+                    long capped = (headroom * 4L) / 5L;
+                    fullL1ToDrain = null;
+                    return Math.Min(maxInternalCascadeBytes, Math.Max(1L, capped));
+                }
+            }
+            fullL1ToDrain = null;
+            return maxInternalCascadeBytes;
+        }
+
+        private BEpsilonBucket? FindLowerHeightYieldTargetLocked(int yieldedHeight)
+        {
+            BEpsilonBucket? heaviestL1 = null;
+            BEpsilonBucket? lowerInternal = null;
+            int bestInternalHeight = int.MaxValue;
+            foreach (var nb in _buckets.Values)
+            {
+                if (nb.Pages.Count == 0 || nb.HeightAboveLeaves >= yieldedHeight)
+                {
+                    continue;
+                }
+                if (nb.HeightAboveLeaves == 1)
+                {
+                    if (heaviestL1 == null || nb.DiskBytes > heaviestL1.DiskBytes)
+                    {
+                        heaviestL1 = nb;
+                    }
+                }
+                else if (nb.HeightAboveLeaves < bestInternalHeight ||
+                         (nb.HeightAboveLeaves == bestInternalHeight && (lowerInternal == null || nb.DiskBytes > lowerInternal.DiskBytes)))
+                {
+                    bestInternalHeight = nb.HeightAboveLeaves;
+                    lowerInternal = nb;
+                }
+            }
+            return heaviestL1 ?? lowerInternal;
+        }
+
         private void RemoveBucketLocked(BEpsilonBucket nb)
         {
             if (!_buckets.TryGetValue(nb.BucketId, out var existing) || !ReferenceEquals(existing, nb))
@@ -1917,6 +2194,10 @@ namespace FlowtideDotNet.Core.Operators
                 return;
             }
             _buckets.Remove(nb.BucketId);
+            if (_pinnedInternalCascadeBucketId == nb.BucketId)
+            {
+                ClearPinStateLocked();
+            }
             SyncLiveInternalCountLocked(nb);
             for (int i = 0; i < nb.MemberChildIds.Count; i++)
             {
@@ -1949,7 +2230,8 @@ namespace FlowtideDotNet.Core.Operators
             bool useFilter,
             out bool deferredByFilter,
             int nextCursorIdx = -1,
-            int orderedCount = 0)
+            int orderedCount = 0,
+            bool underBackpressure = false)
         {
             if (useFilter && !filter.CanAccept(nb.HeightAboveLeaves, nb.Pages.Count, nb.DiskBytes))
             {
@@ -1961,7 +2243,7 @@ namespace FlowtideDotNet.Core.Operators
             {
                 _elevatorCursor = nextCursorIdx % orderedCount;
             }
-            return StealBucketPagesLocked(nb, maxStealBytes);
+            return StealBucketPagesLocked(nb, maxStealBytes, underBackpressure);
         }
 
         private BEpsilonWorkItem? TryStealNextBucketLocked(bool isWatermark)
@@ -2000,14 +2282,18 @@ namespace FlowtideDotNet.Core.Operators
                 return null;
             }
 
-            long maxInternalCascadeBytes = _l1FlushBytes >= 1L * 1024 * 1024
+            bool productionScale = _l1FlushBytes >= 1L * 1024 * 1024;
+            long effectiveCap = EffectiveMaxBufferedBytes;
+            long mergeBudget = Math.Max(0, _mergeBudgetProvider?.Invoke() ?? 0);
+            long maxDirectBytes = GetMaxDirectMergeBytes(mergeBudget);
+            long safeDirectL1Bytes = GetSafeDirectL1Bytes(maxDirectBytes);
+            GetInternalCascadeThresholds(effectiveCap, maxDirectBytes, safeDirectL1Bytes, out bool hasDirectHeadroom, out long minIdleInt, out long productionL2ReadyBytes);
+            long maxInternalCascadeBytes = productionScale
                 ? Math.Max(_internalFlushBytes * 2, 64L * 1024 * 1024)
                 : _internalFlushBytes * 2;
+            bool hardBackpressure = _spaceWakeTcs != null || _totalBufferedBytes >= (effectiveCap * 85) / 100;
 
-            // 0. Multi-level internal cascades (HeightAboveLeaves >= 2) during watermark flush:
-            //    ALWAYS cascade highest-height internal buckets first (top-down H-1 -> ... -> 1)
-            //    so every buffered row reaches L1 before L1 buckets drain to leaves.
-            //    Cap each steal to maxInternalCascadeBytes so large internal buckets cascade in bounded RAM slices.
+            // 0. Watermark internal cascades: top-down by height, draining full L1s and capping L2 slices within direct-merge headroom.
             if (isWatermark)
             {
                 BEpsilonBucket? cascadeCandidate = null;
@@ -2028,11 +2314,76 @@ namespace FlowtideDotNet.Core.Operators
                 }
                 if (cascadeCandidate != null)
                 {
-                    return StealBucketPagesLocked(cascadeCandidate, maxInternalCascadeBytes);
+                    if (_pinnedInternalCascadeBucketId != 0 &&
+                        _buckets.TryGetValue(_pinnedInternalCascadeBucketId, out var pinnedWm) &&
+                        pinnedWm.HeightAboveLeaves == bestHeight &&
+                        pinnedWm.Pages.Count > 0)
+                    {
+                        cascadeCandidate = pinnedWm;
+                    }
+                    long wmSliceCap = maxInternalCascadeBytes;
+                    if (hasDirectHeadroom)
+                    {
+                        wmSliceCap = ComputeCascadeValveOrSliceCapLocked(cascadeCandidate, maxInternalCascadeBytes, maxDirectBytes, safeDirectL1Bytes, out var fullL1Wm);
+                        if (fullL1Wm != null)
+                        {
+                            return StealBucketPagesLocked(fullL1Wm);
+                        }
+                    }
+                    return StealBucketPagesLocked(cascadeCandidate, wmSliceCap);
                 }
             }
 
-            // 1. Hot-bucket preempt (normal mode): if any skewed L1 bucket exceeds 2x threshold, drain immediately.
+            // 0.5. Pinned internal cascade completion (!isWatermark, production scale): keep cascading the active subtree while preserving direct-merge L1 headroom and yielding under hard backpressure.
+            if (!isWatermark &&
+                productionScale &&
+                _pinnedInternalCascadeBucketId != 0 &&
+                _buckets.TryGetValue(_pinnedInternalCascadeBucketId, out var pinnedActive) &&
+                pinnedActive.HeightAboveLeaves >= 2 &&
+                pinnedActive.Pages.Count > 0)
+            {
+                long pinnedSliceCap = maxInternalCascadeBytes;
+                if (hasDirectHeadroom)
+                {
+                    pinnedSliceCap = ComputeCascadeValveOrSliceCapLocked(pinnedActive, maxInternalCascadeBytes, maxDirectBytes, safeDirectL1Bytes, out var fullL1);
+                    if (fullL1 != null)
+                    {
+                        return TryStealIfAcceptedLocked(fullL1, 0, in filter, useFilter, out deferredByFilter);
+                    }
+                }
+                bool shouldYieldPin = hardBackpressure &&
+                    ((pinnedActive.HeightAboveLeaves >= 3 && _pinnedInternalBackpressureSlices >= MaxConsecutiveUpperPinnedSlicesUnderBackpressure) ||
+                     (pinnedActive.HeightAboveLeaves == 2 && productionL2ReadyBytes == 0 && _pinnedInternalBackpressureSlices >= SmallCapMaxL2PinnedSlicesUnderBackpressure));
+                if (shouldYieldPin)
+                {
+                    var yieldTarget = FindLowerHeightYieldTargetLocked(pinnedActive.HeightAboveLeaves);
+                    if (yieldTarget != null)
+                    {
+                        long oldPinnedId = pinnedActive.BucketId;
+                        long yieldCap = yieldTarget.HeightAboveLeaves >= 2 ? maxInternalCascadeBytes : 0;
+                        if (yieldTarget.HeightAboveLeaves == 2 && hasDirectHeadroom)
+                        {
+                            yieldCap = ComputeCascadeValveOrSliceCapLocked(yieldTarget, maxInternalCascadeBytes, maxDirectBytes, safeDirectL1Bytes, out _);
+                        }
+                        var stolenYield = TryStealIfAcceptedLocked(yieldTarget, yieldCap, in filter, useFilter, out deferredByFilter, underBackpressure: hardBackpressure);
+                        if (stolenYield != null && !useFilter && _pinnedInternalCascadeBucketId == oldPinnedId)
+                        {
+                            ClearPinStateLocked();
+                        }
+                        return stolenYield;
+                    }
+                    if (!useFilter)
+                    {
+                        ClearPinStateLocked();
+                    }
+                }
+                else
+                {
+                    return TryStealIfAcceptedLocked(pinnedActive, pinnedSliceCap, in filter, useFilter, out deferredByFilter, underBackpressure: hardBackpressure);
+                }
+            }
+
+            // 1. Hot-bucket preempt (normal mode): drain skewed L1 >= 2x threshold; preserve Step 1b hot internal preempt when large L2 accumulation is inactive.
             if (!isWatermark)
             {
                 BEpsilonBucket? hotBest = null;
@@ -2053,10 +2404,7 @@ namespace FlowtideDotNet.Core.Operators
                     return TryStealIfAcceptedLocked(hotBest, 0, in filter, useFilter, out deferredByFilter);
                 }
 
-                // 1b. Keep L2+ buckets from ballooning while not backpressured: cascade any internal bucket >= 2x threshold
-                //     once no hot L1 bucket is waiting and total buffer has headroom. Prefer closest-to-leaves (lowest
-                //     HeightAboveLeaves >= 2) so hot L2 buckets feed L1 before cascading higher levels.
-                if (_spaceWakeTcs == null && _totalBufferedBytes < (EffectiveMaxBufferedBytes * 80) / 100)
+                if (productionL2ReadyBytes == 0 && _spaceWakeTcs == null && _totalBufferedBytes < (effectiveCap * 80) / 100)
                 {
                     BEpsilonBucket? hotInternal = null;
                     int bestHeight = int.MaxValue;
@@ -2089,7 +2437,16 @@ namespace FlowtideDotNet.Core.Operators
                                 hotInternal = pinnedHot;
                             }
                         }
-                        return TryStealIfAcceptedLocked(hotInternal, maxInternalCascadeBytes, in filter, useFilter, out deferredByFilter);
+                        long sliceCap = maxInternalCascadeBytes;
+                        if (hasDirectHeadroom && hotInternal.HeightAboveLeaves == 2)
+                        {
+                            sliceCap = ComputeCascadeValveOrSliceCapLocked(hotInternal, maxInternalCascadeBytes, maxDirectBytes, safeDirectL1Bytes, out var hotFullL1);
+                            if (hotFullL1 != null)
+                            {
+                                return TryStealIfAcceptedLocked(hotFullL1, 0, in filter, useFilter, out deferredByFilter);
+                            }
+                        }
+                        return TryStealIfAcceptedLocked(hotInternal, sliceCap, in filter, useFilter, out deferredByFilter, underBackpressure: false);
                     }
                 }
             }
@@ -2141,31 +2498,30 @@ namespace FlowtideDotNet.Core.Operators
                 }
             }
 
-            // 3b. Normal-mode internal cascade: once no ready L1 bucket needs draining (and we are NOT under
-            //     backpressure), cascade any height >= 2 bucket that has reached its FlushThresholdBytes,
-            //     preferring lowest height >= 2 (closest to leaves) so L1 buckets stay fed.
-            //     Under backpressure (_spaceWakeTcs != null or >= 85%), skip straight to Step 4 so we drill
-            //     closest-to-leaves (L1 -> L2 -> L3) instead of draining all >= 32 MB L3 buckets while L2 < 32 MB.
-            if (!isWatermark && _spaceWakeTcs == null && _totalBufferedBytes < (EffectiveMaxBufferedBytes * 85) / 100)
+            // 3b. Normal-mode internal cascade: closest-to-leaves once ready (oldest-touch on large budgeted reservoirs, heaviest otherwise).
+            if (!isWatermark && _spaceWakeTcs == null && _totalBufferedBytes < (effectiveCap * 85) / 100)
             {
                 BEpsilonBucket? readyInternal = null;
                 int bestHeight = int.MaxValue;
-                long bestBytes = -1;
                 foreach (var nb in _buckets.Values)
                 {
                     if (nb.HeightAboveLeaves < 2 || nb.Pages.Count == 0)
                     {
                         continue;
                     }
-                    long thresh = nb.FlushThresholdBytes > 0 ? nb.FlushThresholdBytes : _internalFlushBytes;
+                    long baseThresh = nb.FlushThresholdBytes > 0 ? nb.FlushThresholdBytes : _internalFlushBytes;
+                    long thresh = productionL2ReadyBytes > 0 ? Math.Max(baseThresh, productionL2ReadyBytes) : baseThresh;
                     if (nb.DiskBytes < thresh)
                     {
                         continue;
                     }
-                    if (nb.HeightAboveLeaves < bestHeight || (nb.HeightAboveLeaves == bestHeight && nb.DiskBytes > bestBytes))
+                    bool betterSameHeight = readyInternal == null || (productionL2ReadyBytes > 0
+                        ? (nb.LastTouchedTicks < readyInternal.LastTouchedTicks ||
+                           (nb.LastTouchedTicks == readyInternal.LastTouchedTicks && nb.DiskBytes > readyInternal.DiskBytes))
+                        : nb.DiskBytes > readyInternal.DiskBytes);
+                    if (nb.HeightAboveLeaves < bestHeight || (nb.HeightAboveLeaves == bestHeight && betterSameHeight))
                     {
                         bestHeight = nb.HeightAboveLeaves;
-                        bestBytes = nb.DiskBytes;
                         readyInternal = nb;
                     }
                 }
@@ -2176,26 +2532,30 @@ namespace FlowtideDotNet.Core.Operators
                         pinnedReady.HeightAboveLeaves == bestHeight &&
                         pinnedReady.Pages.Count > 0)
                     {
-                        long pThresh = pinnedReady.FlushThresholdBytes > 0 ? pinnedReady.FlushThresholdBytes : _internalFlushBytes;
+                        long pBase = pinnedReady.FlushThresholdBytes > 0 ? pinnedReady.FlushThresholdBytes : _internalFlushBytes;
+                        long pThresh = productionL2ReadyBytes > 0 ? Math.Max(pBase, productionL2ReadyBytes) : pBase;
                         if (pinnedReady.DiskBytes >= pThresh)
                         {
                             readyInternal = pinnedReady;
                         }
                     }
-                    return TryStealIfAcceptedLocked(readyInternal, maxInternalCascadeBytes, in filter, useFilter, out deferredByFilter);
+                    long readyCap = maxInternalCascadeBytes;
+                    if (hasDirectHeadroom && readyInternal.HeightAboveLeaves == 2)
+                    {
+                        readyCap = ComputeCascadeValveOrSliceCapLocked(readyInternal, maxInternalCascadeBytes, maxDirectBytes, safeDirectL1Bytes, out var readyFullL1);
+                        if (readyFullL1 != null)
+                        {
+                            return TryStealIfAcceptedLocked(readyFullL1, 0, in filter, useFilter, out deferredByFilter);
+                        }
+                    }
+                    return TryStealIfAcceptedLocked(readyInternal, readyCap, in filter, useFilter, out deferredByFilter, underBackpressure: false);
                 }
             }
 
-            // 4a. Continuous idle LRU sweep (non-backpressure): when Steps 1-3b found no full bucket and no
-            //     foreground MultiJoin probe is waiting on in-flight drains, keep Stage 2 draining instead of
-            //     idling. Prefers oldest LastTouchedTicks on L1 (>= GetMinIdleL1Bytes, elevator cursor order on
-            //     ties), then closest-to-leaves L2+ (>= MinIdleInternalBytes, oldest LastTouchedTicks then
-            //     heaviest DiskBytes).
-            long effectiveCap = EffectiveMaxBufferedBytes;
+            // 4a. Continuous idle LRU sweep (non-backpressure): drain oldest L1 >= GetMinIdleL1Bytes, then closest-to-leaves L2+ >= minIdleInt.
             long l1BackpressureBatch = Math.Min(
                 Math.Max(_l1FlushBytes * 2, _maxGroupFlushBytes),
                 Math.Max(_l1FlushBytes, effectiveCap / 8));
-            bool hardBackpressure = _spaceWakeTcs != null || _totalBufferedBytes >= (effectiveCap * 85) / 100;
             if (!isWatermark && !hardBackpressure && _inFlightDoneTcs == null)
             {
                 BEpsilonBucket? bestIdleL1 = null;
@@ -2225,7 +2585,6 @@ namespace FlowtideDotNet.Core.Operators
                 long totalL1Disk = 0;
                 BEpsilonBucket? idleInternal = null;
                 int idleIntHeight = int.MaxValue;
-                long minIdleInt = MinIdleInternalBytes;
                 BEpsilonBucket? pinnedIdle = null;
                 if (_pinnedInternalCascadeBucketId != 0 &&
                     _buckets.TryGetValue(_pinnedInternalCascadeBucketId, out var pinned) &&
@@ -2318,7 +2677,16 @@ namespace FlowtideDotNet.Core.Operators
                 }
                 if (idleInternal != null)
                 {
-                    return TryStealIfAcceptedLocked(idleInternal, maxInternalCascadeBytes, in filter, useFilter, out deferredByFilter);
+                    long idleCap = maxInternalCascadeBytes;
+                    if (hasDirectHeadroom && idleInternal.HeightAboveLeaves == 2)
+                    {
+                        idleCap = ComputeCascadeValveOrSliceCapLocked(idleInternal, maxInternalCascadeBytes, maxDirectBytes, safeDirectL1Bytes, out var idleFullL1);
+                        if (idleFullL1 != null)
+                        {
+                            return TryStealIfAcceptedLocked(idleFullL1, 0, in filter, useFilter, out deferredByFilter);
+                        }
+                    }
+                    return TryStealIfAcceptedLocked(idleInternal, idleCap, in filter, useFilter, out deferredByFilter, underBackpressure: false);
                 }
             }
 
@@ -2420,7 +2788,16 @@ namespace FlowtideDotNet.Core.Operators
                 }
                 if (heaviestInternal != null)
                 {
-                    return TryStealIfAcceptedLocked(heaviestInternal, maxInternalCascadeBytes, in filter, useFilter, out deferredByFilter);
+                    long bpCap = maxInternalCascadeBytes;
+                    if (hasDirectHeadroom && heaviestInternal.HeightAboveLeaves == 2)
+                    {
+                        bpCap = ComputeCascadeValveOrSliceCapLocked(heaviestInternal, maxInternalCascadeBytes, maxDirectBytes, safeDirectL1Bytes, out var bpFullL1);
+                        if (bpFullL1 != null)
+                        {
+                            return TryStealIfAcceptedLocked(bpFullL1, 0, in filter, useFilter, out deferredByFilter);
+                        }
+                    }
+                    return TryStealIfAcceptedLocked(heaviestInternal, bpCap, in filter, useFilter, out deferredByFilter, underBackpressure: true);
                 }
             }
 
@@ -2439,7 +2816,7 @@ namespace FlowtideDotNet.Core.Operators
             return null;
         }
 
-        private BEpsilonWorkItem StealBucketPagesLocked(BEpsilonBucket nb, long maxStealBytes = 0)
+        private BEpsilonWorkItem StealBucketPagesLocked(BEpsilonBucket nb, long maxStealBytes = 0, bool underBackpressure = false)
         {
             int totalPages = nb.Pages.Count;
             bool partialSteal = maxStealBytes > 0 &&
@@ -2454,6 +2831,12 @@ namespace FlowtideDotNet.Core.Operators
             var minKey = nb.MinKey;
             var maxKey = nb.MaxKey;
             bool unbounded = nb.HasUnboundedKeys;
+
+            long sourceBucketTotalBytes = heightAboveLeaves >= 2
+                ? (_pinnedInternalCascadeBucketId == nb.BucketId && _pinnedInternalCascadeInitialBytes > nb.DiskBytes
+                    ? _pinnedInternalCascadeInitialBytes
+                    : nb.DiskBytes)
+                : nb.DiskBytes;
 
             if (partialSteal)
             {
@@ -2484,7 +2867,17 @@ namespace FlowtideDotNet.Core.Operators
                 nb.DiskRows -= stolenRows;
                 nb.TotalRows = nb.DiskRows + nb.MemRows;
                 nb.BytesSinceTouch = 0;
-                _pinnedInternalCascadeBucketId = nb.BucketId;
+                if (_pinnedInternalCascadeBucketId == nb.BucketId)
+                {
+                    _pinnedInternalCascadeInitialBytes = sourceBucketTotalBytes;
+                    _pinnedInternalBackpressureSlices = underBackpressure ? _pinnedInternalBackpressureSlices + 1 : 0;
+                }
+                else
+                {
+                    _pinnedInternalCascadeBucketId = nb.BucketId;
+                    _pinnedInternalCascadeInitialBytes = sourceBucketTotalBytes;
+                    _pinnedInternalBackpressureSlices = underBackpressure ? 1 : 0;
+                }
                 // Keep nb's conservative key bounds since pages remain in nb.
             }
             else
@@ -2501,7 +2894,7 @@ namespace FlowtideDotNet.Core.Operators
                 nb.ClearKeyRange();
                 if (_pinnedInternalCascadeBucketId == nb.BucketId)
                 {
-                    _pinnedInternalCascadeBucketId = 0;
+                    ClearPinStateLocked();
                 }
             }
 
@@ -2517,9 +2910,9 @@ namespace FlowtideDotNet.Core.Operators
                 UpdateDynamicCapLocked();
             }
             BEpsilonWorkItem item = _trackKeyBounds
-                ? new BEpsilonBoundedWorkItem(stolen, stolenRows, stolenBytes, minKey, maxKey, unbounded, heightAboveLeaves, lastTouchedTicks)
+                ? new BEpsilonBoundedWorkItem(stolen, stolenRows, stolenBytes, minKey, maxKey, unbounded, heightAboveLeaves, lastTouchedTicks, sourceBucketTotalBytes)
                 : heightAboveLeaves >= 2
-                    ? new BEpsilonInternalWorkItem(stolen, stolenRows, stolenBytes, heightAboveLeaves, lastTouchedTicks)
+                    ? new BEpsilonInternalWorkItem(stolen, stolenRows, stolenBytes, heightAboveLeaves, lastTouchedTicks, sourceBucketTotalBytes)
                     : new BEpsilonWorkItem(stolen, stolenRows, stolenBytes);
             if (_trackKeyBounds)
             {

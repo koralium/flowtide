@@ -320,6 +320,8 @@ namespace FlowtideDotNet.Core.Operators
 
         public virtual long SourceLastTouchedTicks => 0;
 
+        public virtual long SourceBucketTotalBytes => ByteSize;
+
         public BEpsilonWorkItem(
             List<BEpsilonBufferPageRef> pages,
             long rowCount,
@@ -335,21 +337,26 @@ namespace FlowtideDotNet.Core.Operators
     {
         private readonly int _heightAboveLeaves;
         private readonly long _sourceLastTouchedTicks;
+        private readonly long _sourceBucketTotalBytes;
 
         public override int HeightAboveLeaves => _heightAboveLeaves;
 
         public override long SourceLastTouchedTicks => _sourceLastTouchedTicks;
+
+        public override long SourceBucketTotalBytes => _sourceBucketTotalBytes;
 
         public BEpsilonInternalWorkItem(
             List<BEpsilonBufferPageRef> pages,
             long rowCount,
             long byteSize,
             int heightAboveLeaves,
-            long sourceLastTouchedTicks = 0)
+            long sourceLastTouchedTicks = 0,
+            long sourceBucketTotalBytes = 0)
             : base(pages, rowCount, byteSize)
         {
             _heightAboveLeaves = heightAboveLeaves;
             _sourceLastTouchedTicks = sourceLastTouchedTicks;
+            _sourceBucketTotalBytes = sourceBucketTotalBytes > 0 ? sourceBucketTotalBytes : byteSize;
         }
     }
 
@@ -360,10 +367,13 @@ namespace FlowtideDotNet.Core.Operators
         public readonly bool HasUnboundedKeys;
         private readonly int _heightAboveLeaves;
         private readonly long _sourceLastTouchedTicks;
+        private readonly long _sourceBucketTotalBytes;
 
         public override int HeightAboveLeaves => _heightAboveLeaves;
 
         public override long SourceLastTouchedTicks => _sourceLastTouchedTicks;
+
+        public override long SourceBucketTotalBytes => _sourceBucketTotalBytes;
 
         public BEpsilonBoundedWorkItem(
             List<BEpsilonBufferPageRef> pages,
@@ -373,7 +383,8 @@ namespace FlowtideDotNet.Core.Operators
             IDataValue[]? maxKey,
             bool hasUnboundedKeys,
             int heightAboveLeaves = 1,
-            long sourceLastTouchedTicks = 0)
+            long sourceLastTouchedTicks = 0,
+            long sourceBucketTotalBytes = 0)
             : base(pages, rowCount, byteSize)
         {
             MinKey = minKey;
@@ -381,6 +392,7 @@ namespace FlowtideDotNet.Core.Operators
             HasUnboundedKeys = hasUnboundedKeys;
             _heightAboveLeaves = heightAboveLeaves;
             _sourceLastTouchedTicks = sourceLastTouchedTicks;
+            _sourceBucketTotalBytes = sourceBucketTotalBytes > 0 ? sourceBucketTotalBytes : byteSize;
         }
     }
 
