@@ -82,6 +82,45 @@ namespace FlowtideDotNet.Core.Tests.OptionsMonitorTests
         }
 
         [Fact]
+        public async Task StopCompletesWithoutOptionsChange()
+        {
+            Dictionary<string, string?> optionsDict = new Dictionary<string, string?>();
+            optionsDict["config:name"] = "hello";
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(optionsDict)
+                .Build();
+            ServiceCollection services = new ServiceCollection();
+            services.AddOptions<TestOptions>()
+                .Bind(config.GetSection("config"));
+            var provider = services.BuildServiceProvider();
+            var options = provider.GetRequiredService<IOptionsMonitor<TestOptions>>();
+
+            var stream = new OptionsDataTestStream(options, nameof(StopCompletesWithoutOptionsChange));
+
+            await stream.StartStream(@"
+                INSERT INTO output
+                SELECT name FROM testtable
+            ");
+
+            await stream.WaitForUpdate();
+            stream.AssertCurrentDataEqual(new[] { new { name = "hello" } });
+
+            // Delta task parked on the change wait
+            await stream.StopStream().WaitAsync(TimeSpan.FromSeconds(30));
+
+            await stream.StartStream();
+
+            // Restarted run still picks up changes
+            config["config:name"] = "hello2";
+            config.Reload();
+
+            await stream.WaitForUpdate();
+            stream.AssertCurrentDataEqual(new[] { new { name = "hello2" } });
+
+            await stream.DisposeAsync();
+        }
+
+        [Fact]
         public async Task FilteredSelectOfSecondColumnSurvivesLateMaterializationAnalysisAndLineage()
         {
             Dictionary<string, string?> optionsDict = new Dictionary<string, string?>()
