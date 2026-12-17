@@ -12,6 +12,7 @@
 
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Spill;
+using Microsoft.Extensions.Logging;
 using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -510,7 +511,7 @@ namespace FlowtideDotNet.Storage.Tests.Spill
         }
 
         [Fact]
-        public void RawFileTransportFactory_CreatesWorkingTransportAndValidatesAlignmentOnLinux()
+        public async Task RawFileTransportFactory_CreatesWorkingTransportAndValidatesAlignmentOnLinux()
         {
             string dir = Path.Combine(Path.GetTempPath(), $"spill_raw_factory_{Guid.NewGuid():N}");
             Directory.CreateDirectory(dir);
@@ -538,6 +539,7 @@ namespace FlowtideDotNet.Storage.Tests.Spill
                         if (transport is UnixDirectRawFileTransport)
                         {
                             Assert.True(transport.RequiresAlignedTransfers);
+                            Assert.False(transport.SupportsOverlappedAsyncWrites);
                             Assert.True(transport.Alignment >= 512 && transport.Alignment <= SpillLayout.TileSizeBytes);
                             Assert.Throws<ArgumentOutOfRangeException>(() => transport.SetLength(transport.Alignment + 1));
                             Assert.Throws<ArgumentException>(() => transport.WriteAt(1, writeBuf.Span));
@@ -553,6 +555,18 @@ namespace FlowtideDotNet.Storage.Tests.Spill
                         transport.SetLength(SpillLayout.TileSizeBytes);
                         RawTransferHelper.WriteExact(transport, 0, writeBuf.Span);
                         RawTransferHelper.ReadExact(transport, 0, readBuf.Span);
+                        Assert.True(writeBuf.Span.SequenceEqual(readBuf.Span));
+
+                        // Also exercise WriteAtAsync and WriteAtAsyncInTransfer (via WriteExactAsync) on the active OS transport.
+                        new Random(315).NextBytes(writeBuf.Span);
+                        int asyncWritten = await transport.WriteAtAsync(0, writeBuf.Memory);
+                        Assert.Equal(writeBuf.Memory.Length, asyncWritten);
+                        await RawTransferHelper.ReadExactAsync(transport, 0, readBuf.Memory);
+                        Assert.True(writeBuf.Span.SequenceEqual(readBuf.Span));
+
+                        new Random(316).NextBytes(writeBuf.Span);
+                        await RawTransferHelper.WriteExactAsync(transport, 0, writeBuf.Memory);
+                        await RawTransferHelper.ReadExactAsync(transport, 0, readBuf.Memory);
                         Assert.True(writeBuf.Span.SequenceEqual(readBuf.Span));
                     }
 
@@ -712,6 +726,504 @@ namespace FlowtideDotNet.Storage.Tests.Spill
             Assert.Equal(payload, verify);
         }
 
+        [Fact]
+        public async Task WriteExactAsync_RetriesShortTransfersAndRejectsZeroByteWrite()
+        {
+            using var transport = new InMemoryFaultRawFileTransport(alignment: 4096)
+            {
+                MaxBytesPerTransfer = 250
+            };
+
+            byte[] payload = new byte[1000];
+            new Random(88).NextBytes(payload);
+            await RawTransferHelper.WriteExactAsync(transport, 128, payload);
+            Assert.True(transport.WriteCalls >= 4);
+            Assert.Equal(payload.Length, transport.WriteBytes);
+            Assert.Equal(0, transport.ActiveOperations);
+
+            byte[] readBack = new byte[1000];
+            await RawTransferHelper.ReadExactAsync(transport, 128, readBack);
+            Assert.Equal(payload, readBack);
+
+            transport.SimulateZeroWrite = true;
+            await Assert.ThrowsAsync<IOException>(async () =>
+                await RawTransferHelper.WriteExactAsync(transport, 0, new byte[64]));
+            Assert.Equal(0, transport.ActiveOperations);
+        }
+
+        [Fact]
+        public async Task WriteExactAsync_AlignedShortWrite_ContinuesFromAlignedBoundaryAndFailsOnNoProgress()
+        {
+            using var transport = new InMemoryFaultRawFileTransport(alignment: 4096, enforceAlignment: true)
+            {
+                MaxBytesPerTransfer = 6144
+            };
+
+            byte[] payload = new byte[16384];
+            new Random(89).NextBytes(payload);
+            await RawTransferHelper.WriteExactAsync(transport, 0, payload);
+            Assert.Equal(0, transport.ActiveOperations);
+
+            transport.MaxBytesPerTransfer = 0;
+            byte[] readBack = new byte[payload.Length];
+            await RawTransferHelper.ReadExactAsync(transport, 0, readBack);
+            Assert.Equal(payload, readBack);
+
+            int calls = 0;
+            transport.MaxBytesPerTransfer = 512;
+            transport.BeforeAsyncWriteHook = (_, _, _) =>
+            {
+                if (++calls == 2)
+                {
+                    transport.MaxBytesPerTransfer = 0;
+                }
+                return ValueTask.CompletedTask;
+            };
+            await RawTransferHelper.WriteExactAsync(transport, 0, payload);
+            Assert.Equal(0, transport.ActiveOperations);
+
+            transport.BeforeAsyncWriteHook = null;
+            transport.MaxBytesPerTransfer = 512;
+            await Assert.ThrowsAsync<IOException>(async () =>
+                await RawTransferHelper.WriteExactAsync(transport, 0, new byte[8192]));
+            Assert.Equal(0, transport.ActiveOperations);
+        }
+
+        [Fact]
+        public async Task WriteExactAsync_RetireAfterFirstCompletion_CompletesAlreadyAcquiredTransferThenCloses()
+        {
+            using (var transport = new InMemoryFaultRawFileTransport(alignment: 4096))
+            {
+                byte[] payload = new byte[8192];
+                new Random(91).NextBytes(payload);
+
+                transport.MaxBytesPerTransfer = 4096;
+                int calls = 0;
+                transport.BeforeAsyncWriteHook = (_, _, _) =>
+                {
+                    if (++calls == 1)
+                    {
+                        transport.BeginRetire();
+                        Assert.False(transport.IsClosed);
+                    }
+                    return ValueTask.CompletedTask;
+                };
+
+                await RawTransferHelper.WriteExactAsync(transport, 0, payload);
+                Assert.Equal(2, calls);
+                Assert.Equal(0, transport.ActiveOperations);
+                Assert.True(transport.IsClosed);
+            }
+
+            string dir = Path.Combine(Path.GetTempPath(), $"spill_buf_async_write_retire_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            string filePath = Path.Combine(dir, "spill.dat");
+            try
+            {
+                using var real = new BufferedRawFileTransport(filePath);
+                byte[] payload = new byte[8192];
+                new Random(92).NextBytes(payload);
+
+                using var wrapped = new RetireAfterShortWriteTransport(real);
+                await RawTransferHelper.WriteExactAsync(wrapped, 0, payload);
+                Assert.True(real.IsClosedForTests);
+                Assert.Equal(0, real.ActiveOperationsForTests);
+            }
+            finally
+            {
+                try { Directory.Delete(dir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task WriteExactAsync_MidRetryCancellationWithRetire_ClosesTransportWithZeroActiveOps()
+        {
+            using var transport = new InMemoryFaultRawFileTransport(alignment: 4096)
+            {
+                MaxBytesPerTransfer = 4096
+            };
+            using var cts = new CancellationTokenSource();
+            int calls = 0;
+            transport.BeforeAsyncWriteHook = (_, _, ct) =>
+            {
+                int seq = Interlocked.Increment(ref calls);
+                if (seq == 1)
+                {
+                    transport.BeginRetire();
+                    Assert.False(transport.IsClosed);
+                }
+                else if (seq == 2)
+                {
+                    cts.Cancel();
+                    ct.ThrowIfCancellationRequested();
+                }
+                return ValueTask.CompletedTask;
+            };
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                await RawTransferHelper.WriteExactAsync(transport, 0, new byte[8192], cts.Token));
+            Assert.Equal(2, calls);
+            Assert.Equal(0, transport.ActiveOperations);
+            Assert.True(transport.IsClosed);
+        }
+
+        [Theory]
+        [InlineData(-1)]
+        [InlineData(9000)]
+        public async Task WriteExactAsync_InvalidWriteReturnCount_ThrowsIOExceptionAndReleasesTransfer(int invalidCount)
+        {
+            using var transport = new CorruptCountWriteTransport(invalidCount);
+            await Assert.ThrowsAsync<IOException>(async () =>
+                await RawTransferHelper.WriteExactAsync(transport, 0, new byte[4096]));
+            Assert.Equal(0, transport.ActiveTransfers);
+        }
+
+        [Fact]
+        public async Task BufferedRawFileTransport_WriteAtAsync_RoundTripsSupportsCancellationAndRetire()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), $"spill_raw_buf_wasync_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            string filePath = Path.Combine(dir, "spill.dat");
+            try
+            {
+                byte[] tile = new byte[SpillLayout.TileSizeBytes];
+                new Random(1235).NextBytes(tile);
+
+                using (var transport = new BufferedRawFileTransport(filePath, enableOverlappedAsyncReads: true))
+                {
+                    if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                    {
+                        Assert.True(transport.SupportsOverlappedAsyncWrites);
+                    }
+
+                    transport.SetLength(SpillLayout.TileSizeBytes * 2L);
+                    await RawTransferHelper.WriteExactAsync(transport, SpillLayout.TileSizeBytes, tile);
+
+                    byte[] readBack = new byte[SpillLayout.TileSizeBytes];
+                    await RawTransferHelper.ReadExactAsync(transport, SpillLayout.TileSizeBytes, readBack);
+                    Assert.Equal(tile, readBack);
+
+                    using var cts = new CancellationTokenSource();
+                    cts.Cancel();
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                        await transport.WriteAtAsync(0, new byte[4096], cts.Token));
+                    Assert.Equal(0, transport.ActiveOperationsForTests);
+
+                    transport.BeginRetire();
+                    Assert.True(transport.IsRetired);
+                    Assert.True(transport.IsClosedForTests);
+                    await Assert.ThrowsAsync<ObjectDisposedException>(async () =>
+                        await transport.WriteAtAsync(0, new byte[4096]));
+                }
+
+                Assert.False(File.Exists(filePath));
+            }
+            finally
+            {
+                try { Directory.Delete(dir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task WindowsDirectIo_FactoryCreatesOverlappedTransport_AndValidatesAllAlignmentPathsWhenDirect()
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                return;
+            }
+
+            string dir = Path.Combine(Path.GetTempPath(), $"spill_win_direct_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                using var streamMem = new StreamMemoryManager("win_direct");
+                var mem = streamMem.CreateOperatorMemoryManager("spill");
+
+                string directPath = Path.Combine(dir, "direct.dat");
+                using (var transport = RawFileTransportFactory.Create(directPath))
+                using (var pool = new SpillBufferPool(mem, budgetBytes: 4 * 1024 * 1024, alignment: transport.Alignment))
+                {
+                    Assert.IsType<BufferedRawFileTransport>(transport);
+                    Assert.True(transport.SupportsOverlappedAsyncReads);
+                    Assert.True(transport.SupportsOverlappedAsyncWrites);
+                    Assert.Equal(0L, transport.Length);
+
+                    Assert.True(pool.TryRent(SpillLayout.TileSizeBytes, allowOutOfBudget: false, out var writeBuf));
+                    Assert.True(pool.TryRent(SpillLayout.TileSizeBytes, allowOutOfBudget: false, out var readBuf));
+                    using (writeBuf)
+                    using (readBuf)
+                    {
+                        if (transport.RequiresAlignedTransfers)
+                        {
+                            // Sync & SetLength alignment enforcement
+                            Assert.Throws<ArgumentOutOfRangeException>(() => transport.SetLength(transport.Alignment + 1));
+                            Assert.Throws<ArgumentException>(() => transport.WriteAt(1, writeBuf.Span));
+                            Assert.Throws<ArgumentException>(() => transport.WriteAt(0, writeBuf.Span.Slice(0, transport.Alignment + 1)));
+                            Assert.Throws<ArgumentException>(() => transport.WriteAt(0, writeBuf.Span.Slice(1, transport.Alignment)));
+                            Assert.Throws<ArgumentException>(() => transport.ReadAt(1, readBuf.Span));
+                            Assert.Throws<ArgumentException>(() => transport.ReadAt(0, readBuf.Span.Slice(0, transport.Alignment + 1)));
+                            Assert.Throws<ArgumentException>(() => transport.ReadAt(0, readBuf.Span.Slice(1, transport.Alignment)));
+
+                            // Async alignment enforcement (offset, length, and buffer pointer)
+                            await Assert.ThrowsAsync<ArgumentException>(async () => await transport.WriteAtAsync(1, writeBuf.Memory));
+                            await Assert.ThrowsAsync<ArgumentException>(async () => await transport.WriteAtAsync(0, writeBuf.Memory.Slice(0, transport.Alignment + 1)));
+                            await Assert.ThrowsAsync<ArgumentException>(async () => await transport.WriteAtAsync(0, writeBuf.Memory.Slice(1, transport.Alignment)));
+                            await Assert.ThrowsAsync<ArgumentException>(async () => await transport.ReadAtAsync(1, readBuf.Memory));
+                            await Assert.ThrowsAsync<ArgumentException>(async () => await transport.ReadAtAsync(0, readBuf.Memory.Slice(0, transport.Alignment + 1)));
+                            await Assert.ThrowsAsync<ArgumentException>(async () => await transport.ReadAtAsync(0, readBuf.Memory.Slice(1, transport.Alignment)));
+
+                            // InTransfer sync & async alignment enforcement
+                            transport.EnterTransfer();
+                            try
+                            {
+                                Assert.Throws<ArgumentException>(() => transport.WriteAtInTransfer(1, writeBuf.Span));
+                                Assert.Throws<ArgumentException>(() => transport.WriteAtInTransfer(0, writeBuf.Span.Slice(0, transport.Alignment + 1)));
+                                Assert.Throws<ArgumentException>(() => transport.WriteAtInTransfer(0, writeBuf.Span.Slice(1, transport.Alignment)));
+                                Assert.Throws<ArgumentException>(() => transport.ReadAtInTransfer(1, readBuf.Span));
+                                Assert.Throws<ArgumentException>(() => transport.ReadAtInTransfer(0, readBuf.Span.Slice(0, transport.Alignment + 1)));
+                                Assert.Throws<ArgumentException>(() => transport.ReadAtInTransfer(0, readBuf.Span.Slice(1, transport.Alignment)));
+                                await Assert.ThrowsAsync<ArgumentException>(async () => await transport.WriteAtAsyncInTransfer(1, writeBuf.Memory));
+                                await Assert.ThrowsAsync<ArgumentException>(async () => await transport.WriteAtAsyncInTransfer(0, writeBuf.Memory.Slice(0, transport.Alignment + 1)));
+                                await Assert.ThrowsAsync<ArgumentException>(async () => await transport.WriteAtAsyncInTransfer(0, writeBuf.Memory.Slice(1, transport.Alignment)));
+                                await Assert.ThrowsAsync<ArgumentException>(async () => await transport.ReadAtAsyncInTransfer(1, readBuf.Memory));
+                                await Assert.ThrowsAsync<ArgumentException>(async () => await transport.ReadAtAsyncInTransfer(0, readBuf.Memory.Slice(0, transport.Alignment + 1)));
+                                await Assert.ThrowsAsync<ArgumentException>(async () => await transport.ReadAtAsyncInTransfer(0, readBuf.Memory.Slice(1, transport.Alignment)));
+                            }
+                            finally
+                            {
+                                transport.ExitTransfer();
+                            }
+                        }
+
+                        new Random(315).NextBytes(writeBuf.Span);
+                        transport.SetLength(SpillLayout.TileSizeBytes);
+                        await RawTransferHelper.WriteExactAsync(transport, 0, writeBuf.Memory);
+                        await RawTransferHelper.ReadExactAsync(transport, 0, readBuf.Memory);
+                        Assert.True(writeBuf.Span.SequenceEqual(readBuf.Span));
+                    }
+                }
+                Assert.False(File.Exists(directPath), "Windows DeleteOnClose spill file must be deleted on dispose.");
+                Assert.Equal(0L, streamMem.GetAllocatedMemory());
+            }
+            finally
+            {
+                try { Directory.Delete(dir, recursive: true); } catch { }
+            }
+        }
+
+        private static bool TryProbeVolumeSupportsWindowsDirectIo(string dir)
+        {
+            string probePath = Path.Combine(dir, $"direct_probe_{Guid.NewGuid():N}.dat");
+            try
+            {
+                using var direct = new BufferedRawFileTransport(probePath, enableOverlappedAsyncReads: true, alignment: 4096, directIo: true);
+                return direct.RequiresAlignedTransfers;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                try { if (File.Exists(probePath)) File.Delete(probePath); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task WindowsDirectIo_PreExistingFileAndFallbackPaths_PreserveSentinelsCloseHandlesAndRespectKillSwitch()
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                return;
+            }
+
+            string dir = Path.Combine(Path.GetTempPath(), $"spill_win_fallback_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                // 1. Real pre-existing file rejection WITHOUT any test hook: ERROR_FILE_EXISTS must not fall back or clobber sentinel.
+                string existingPath = Path.Combine(dir, "existing_real.dat");
+                byte[] sentinel = { 10, 20, 30, 40, 50, 60, 70, 80 };
+                File.WriteAllBytes(existingPath, sentinel);
+                Assert.Throws<IOException>(() => RawFileTransportFactory.Create(existingPath));
+                Assert.Equal(sentinel, File.ReadAllBytes(existingPath));
+
+                // Post-open probe sub-tests require the test volume to accept FILE_FLAG_NO_BUFFERING on initial open;
+                // volumes that legitimately reject unbuffered handles fall back pre-probe and must not fail this fixture.
+                bool volumeSupportsDirectIo = TryProbeVolumeSupportsWindowsDirectIo(dir);
+                if (volumeSupportsDirectIo)
+                {
+                    // 2. Post-open probe failure: direct handle opens, ProbeDirectIoSupport fails, direct handle is closed,
+                    //    warning is logged, buffered overlapped transport opens on same path, and no orphan remains on dispose.
+                    string postOpenFallbackPath = Path.Combine(dir, "post_open_fallback.dat");
+                    BufferedRawFileTransport? capturedDirect = null;
+                    var logger = new RecordingWarningLogger();
+                    IRawFileTransport postOpenFallback;
+                    BufferedRawFileTransport.ProbeDirectIoHookForTests = direct =>
+                    {
+                        capturedDirect = direct;
+                        throw new IOException("Simulated post-open alignment probe rejection");
+                    };
+                    try
+                    {
+                        postOpenFallback = RawFileTransportFactory.Create(postOpenFallbackPath, logger: logger);
+                    }
+                    finally
+                    {
+                        BufferedRawFileTransport.ProbeDirectIoHookForTests = null;
+                    }
+
+                    Assert.NotNull(capturedDirect);
+                    Assert.True(capturedDirect!.RequiresAlignedTransfers);
+                    Assert.True(capturedDirect.IsClosedForTests, "Failed direct handle must be closed before buffered fallback.");
+                    Assert.True(logger.WarningCount >= 1, "Direct-I/O fallback must emit a warning log when logger is supplied.");
+
+                    using (postOpenFallback)
+                    {
+                        Assert.IsType<BufferedRawFileTransport>(postOpenFallback);
+                        Assert.False(postOpenFallback.RequiresAlignedTransfers);
+                        Assert.True(postOpenFallback.SupportsOverlappedAsyncReads);
+                        Assert.True(postOpenFallback.SupportsOverlappedAsyncWrites);
+
+                        byte[] payload = new byte[1234];
+                        new Random(316).NextBytes(payload);
+                        await RawTransferHelper.WriteExactAsync(postOpenFallback, 77, payload);
+                        byte[] dst = new byte[payload.Length];
+                        await RawTransferHelper.ReadExactAsync(postOpenFallback, 77, dst);
+                        Assert.Equal(payload, dst);
+                    }
+                    Assert.False(File.Exists(postOpenFallbackPath));
+
+                    // 3. Deterministic post-open STATUS_DELETE_PENDING retry: simulates ERROR_ACCESS_DENIED (attempt 0)
+                    //    and ERROR_SHARING_VIOLATION (attempt 1) before succeeding on attempt 2, plus non-transient escape.
+                    string deletePendingPath = Path.Combine(dir, "delete_pending_fallback.dat");
+                    BufferedRawFileTransport? retryCapturedDirect = null;
+                    int fallbackAttempts = 0;
+                    IRawFileTransport retryFallback;
+                    BufferedRawFileTransport.ProbeDirectIoHookForTests = direct =>
+                    {
+                        retryCapturedDirect = direct;
+                        throw new IOException("Simulated probe rejection triggering post-open fallback retry");
+                    };
+                    BufferedRawFileTransport.FallbackOpenHookForTests = (_, attempt) =>
+                    {
+                        fallbackAttempts++;
+                        if (attempt == 0)
+                        {
+                            return new UnauthorizedAccessException("Simulated STATUS_DELETE_PENDING (ERROR_ACCESS_DENIED)");
+                        }
+                        if (attempt == 1)
+                        {
+                            return new IOException("Simulated transient sharing violation", unchecked((int)0x80070020));
+                        }
+                        return null;
+                    };
+                    try
+                    {
+                        retryFallback = RawFileTransportFactory.Create(deletePendingPath);
+                    }
+                    finally
+                    {
+                        BufferedRawFileTransport.ProbeDirectIoHookForTests = null;
+                        BufferedRawFileTransport.FallbackOpenHookForTests = null;
+                    }
+                    Assert.NotNull(retryCapturedDirect);
+                    Assert.True(retryCapturedDirect!.IsClosedForTests);
+                    Assert.Equal(3, fallbackAttempts);
+                    using (retryFallback)
+                    {
+                        Assert.False(retryFallback.RequiresAlignedTransfers);
+                        Assert.True(retryFallback.SupportsOverlappedAsyncWrites);
+                    }
+                    Assert.False(File.Exists(deletePendingPath));
+
+                    // Non-transient fallback error (ERROR_FILE_EXISTS) must fail immediately on attempt 0 without retrying.
+                    string nonTransientPath = Path.Combine(dir, "non_transient_fallback.dat");
+                    int nonTransientAttempts = 0;
+                    BufferedRawFileTransport.ProbeDirectIoHookForTests = _ => throw new IOException("Simulated probe rejection");
+                    BufferedRawFileTransport.FallbackOpenHookForTests = (_, _) =>
+                    {
+                        nonTransientAttempts++;
+                        return new IOException("Simulated file already exists", unchecked((int)0x80070050));
+                    };
+                    try
+                    {
+                        var ex = Assert.Throws<IOException>(() => RawFileTransportFactory.Create(nonTransientPath));
+                        Assert.Equal(unchecked((int)0x80070050), ex.HResult);
+                    }
+                    finally
+                    {
+                        BufferedRawFileTransport.ProbeDirectIoHookForTests = null;
+                        BufferedRawFileTransport.FallbackOpenHookForTests = null;
+                    }
+                    Assert.Equal(1, nonTransientAttempts);
+                    Assert.False(File.Exists(nonTransientPath));
+
+                    // 4. ERROR_DISK_FULL (0x80070070) during probe must NOT silently fall back to buffered I/O.
+                    string diskFullPath = Path.Combine(dir, "disk_full.dat");
+                    BufferedRawFileTransport? diskFullDirect = null;
+                    BufferedRawFileTransport.ProbeDirectIoHookForTests = direct =>
+                    {
+                        diskFullDirect = direct;
+                        throw new IOException("Simulated disk full", unchecked((int)0x80070070));
+                    };
+                    try
+                    {
+                        var ex = Assert.Throws<IOException>(() => RawFileTransportFactory.Create(diskFullPath));
+                        Assert.Equal(unchecked((int)0x80070070), ex.HResult);
+                    }
+                    finally
+                    {
+                        BufferedRawFileTransport.ProbeDirectIoHookForTests = null;
+                    }
+                    Assert.NotNull(diskFullDirect);
+                    Assert.True(diskFullDirect!.IsClosedForTests);
+                    Assert.False(File.Exists(diskFullPath));
+                }
+
+                // 5. Pre-open OpenDirectIoHookForTests fallback + isolated AppContext kill switch (no process-wide race).
+                string preOpenPath = Path.Combine(dir, "pre_open_fallback.dat");
+                BufferedRawFileTransport.OpenDirectIoHookForTests = (_, _) => new IOException("Simulated pre-open rejection");
+                try
+                {
+                    using var preOpenFallback = RawFileTransportFactory.Create(preOpenPath);
+                    Assert.False(preOpenFallback.RequiresAlignedTransfers);
+                    Assert.True(preOpenFallback.SupportsOverlappedAsyncWrites);
+                }
+                finally
+                {
+                    BufferedRawFileTransport.OpenDirectIoHookForTests = null;
+                }
+                Assert.False(File.Exists(preOpenPath));
+
+                Assert.Equal("Flowtide.DisableWindowsDirectIo", RawFileTransportFactory.DisableWindowsDirectIoSwitchName);
+                string uniqueSwitch = $"Flowtide.DisableWindowsDirectIo.Test.{Guid.NewGuid():N}";
+                string killSwitchPath = Path.Combine(dir, "kill_switch.dat");
+                bool probeInvoked = false;
+                AppContext.SetSwitch(uniqueSwitch, true);
+                RawFileTransportFactory.DisableWindowsDirectIoSwitchNameOverrideForTests = uniqueSwitch;
+                BufferedRawFileTransport.ProbeDirectIoHookForTests = _ => probeInvoked = true;
+                try
+                {
+                    using var buffered = RawFileTransportFactory.Create(killSwitchPath);
+                    Assert.False(probeInvoked);
+                    Assert.False(buffered.RequiresAlignedTransfers);
+                    Assert.True(buffered.SupportsOverlappedAsyncWrites);
+                }
+                finally
+                {
+                    BufferedRawFileTransport.ProbeDirectIoHookForTests = null;
+                    RawFileTransportFactory.DisableWindowsDirectIoSwitchNameOverrideForTests = null;
+                    AppContext.SetSwitch(uniqueSwitch, false);
+                }
+                Assert.False(File.Exists(killSwitchPath));
+            }
+            finally
+            {
+                try { Directory.Delete(dir, recursive: true); } catch { }
+            }
+        }
+
         private static bool IsLinuxTmpfsMount(string path)
         {
             try
@@ -776,10 +1288,12 @@ namespace FlowtideDotNet.Storage.Tests.Spill
             public long Length => inner.Length;
             public bool RequiresAlignedTransfers => inner.RequiresAlignedTransfers;
             public bool SupportsOverlappedAsyncReads => inner.SupportsOverlappedAsyncReads;
+            public bool SupportsOverlappedAsyncWrites => inner.SupportsOverlappedAsyncWrites;
             public bool IsRetired => inner.IsRetired;
             public int ReadAt(long offset, Span<byte> destination) => inner.ReadAt(offset, destination);
             public int WriteAt(long offset, ReadOnlySpan<byte> source) => inner.WriteAt(offset, source);
             public ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken = default) => inner.ReadAtAsync(offset, destination, cancellationToken);
+            public ValueTask<int> WriteAtAsync(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default) => inner.WriteAtAsync(offset, source, cancellationToken);
             public void SetLength(long length) => inner.SetLength(length);
             public void EnterTransfer() => inner.EnterTransfer();
             public void ExitTransfer() => inner.ExitTransfer();
@@ -795,6 +1309,7 @@ namespace FlowtideDotNet.Storage.Tests.Spill
             }
             public int WriteAtInTransfer(long offset, ReadOnlySpan<byte> source) => inner.WriteAtInTransfer(offset, source);
             public ValueTask<int> ReadAtAsyncInTransfer(long offset, Memory<byte> destination, CancellationToken cancellationToken = default) => inner.ReadAtAsyncInTransfer(offset, destination, cancellationToken);
+            public ValueTask<int> WriteAtAsyncInTransfer(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default) => inner.WriteAtAsyncInTransfer(offset, source, cancellationToken);
             public void BeginRetire() => inner.BeginRetire();
             public void Dispose() => inner.Dispose();
         }
@@ -806,10 +1321,12 @@ namespace FlowtideDotNet.Storage.Tests.Spill
             public long Length => inner.Length;
             public bool RequiresAlignedTransfers => inner.RequiresAlignedTransfers;
             public bool SupportsOverlappedAsyncReads => inner.SupportsOverlappedAsyncReads;
+            public bool SupportsOverlappedAsyncWrites => inner.SupportsOverlappedAsyncWrites;
             public bool IsRetired => inner.IsRetired;
             public int ReadAt(long offset, Span<byte> destination) => inner.ReadAt(offset, destination);
             public int WriteAt(long offset, ReadOnlySpan<byte> source) => inner.WriteAt(offset, source);
             public ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken = default) => inner.ReadAtAsync(offset, destination, cancellationToken);
+            public ValueTask<int> WriteAtAsync(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default) => inner.WriteAtAsync(offset, source, cancellationToken);
             public void SetLength(long length) => inner.SetLength(length);
             public void EnterTransfer() => inner.EnterTransfer();
             public void ExitTransfer() => inner.ExitTransfer();
@@ -825,8 +1342,58 @@ namespace FlowtideDotNet.Storage.Tests.Spill
                 return inner.WriteAtInTransfer(offset, source);
             }
             public ValueTask<int> ReadAtAsyncInTransfer(long offset, Memory<byte> destination, CancellationToken cancellationToken = default) => inner.ReadAtAsyncInTransfer(offset, destination, cancellationToken);
+            public async ValueTask<int> WriteAtAsyncInTransfer(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default)
+            {
+                if (++_calls == 1)
+                {
+                    int count = await inner.WriteAtAsyncInTransfer(offset, source[..4096], cancellationToken).ConfigureAwait(false);
+                    inner.BeginRetire();
+                    return count;
+                }
+                return await inner.WriteAtAsyncInTransfer(offset, source, cancellationToken).ConfigureAwait(false);
+            }
             public void BeginRetire() => inner.BeginRetire();
             public void Dispose() => inner.Dispose();
+        }
+
+        private sealed class CorruptCountWriteTransport(int returnCount) : IRawFileTransport
+        {
+            private int _activeTransfers;
+            public int ActiveTransfers => Volatile.Read(ref _activeTransfers);
+            public int Alignment => 4096;
+            public long Length => 0;
+            public bool RequiresAlignedTransfers => false;
+            public bool SupportsOverlappedAsyncReads => true;
+            public bool SupportsOverlappedAsyncWrites => true;
+            public bool IsRetired => false;
+            public int ReadAt(long offset, Span<byte> destination) => 0;
+            public int WriteAt(long offset, ReadOnlySpan<byte> source) => returnCount;
+            public ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken = default) => ValueTask.FromResult(0);
+            public ValueTask<int> WriteAtAsync(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default) => ValueTask.FromResult(returnCount);
+            public void SetLength(long length) { }
+            public void EnterTransfer() => Interlocked.Increment(ref _activeTransfers);
+            public void ExitTransfer() => Interlocked.Decrement(ref _activeTransfers);
+            public int ReadAtInTransfer(long offset, Span<byte> destination) => 0;
+            public int WriteAtInTransfer(long offset, ReadOnlySpan<byte> source) => returnCount;
+            public ValueTask<int> ReadAtAsyncInTransfer(long offset, Memory<byte> destination, CancellationToken cancellationToken = default) => ValueTask.FromResult(0);
+            public ValueTask<int> WriteAtAsyncInTransfer(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default) => ValueTask.FromResult(returnCount);
+            public void BeginRetire() { }
+            public void Dispose() { }
+        }
+
+        private sealed class RecordingWarningLogger : ILogger
+        {
+            private int _warningCount;
+            public int WarningCount => Volatile.Read(ref _warningCount);
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(LogLevel logLevel) => true;
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            {
+                if (logLevel >= LogLevel.Warning)
+                {
+                    Interlocked.Increment(ref _warningCount);
+                }
+            }
         }
     }
 }

@@ -33,7 +33,7 @@ namespace FlowtideDotNet.Storage.Spill
     /// 2. <c>_recoveryLock</c> (serializes <c>ResetAfterRecovery</c> across store, collector, and file length locks).
     /// 3. <c>_storeLock</c> (open/sealed chunk queues, flusher/lifecycle state — never held across disk I/O, codec work, or <c>_collectorLock</c>)
     ///    and <c>_collectorLock</c> (serializes packed-tile collector passes and final zero-gain capacity checks; sibling of <c>_storeLock</c>, never nested with it).
-    /// 4. <c>_fileLengthLock</c> (serializing file growth vs. trailing-extent truncation — never held across table locks).
+    /// 4. <c>_fileLengthLock</c> (serializing file growth, trailing-extent truncation, and teardown; never acquired while holding table or leaf locks).
     /// 5. <c>SpillTreeRegistry._lock</c> (lease acquisition/release).
     /// 6. <c>SpillTable.SyncRoot</c> (per-tree innermost table lock).
     /// 7. Leaf locks: <c>_chunkPinLock</c>, <c>SpillTileAllocator._lock</c>, <c>SpillScatterRegistry._lock</c>,
@@ -180,6 +180,7 @@ namespace FlowtideDotNet.Storage.Spill
         // Sealed chunks queued for background flush (FIFO for live flushes; dead chunks reclaimed from any position first).
         private readonly List<SpillChunk> _flushQueue = new List<SpillChunk>(64);
         private int _flushingCount;
+        private long _flushCompletionSequence;
         private List<TaskCompletionSource>? _flushIdleWaiters;
 
         // Active chunk lookup table (slot allocation/recycling guarded by _chunkPinLock; lock-free reads via _chunkSlotSnapshot).
@@ -217,6 +218,25 @@ namespace FlowtideDotNet.Storage.Spill
         internal Action<SpillChunk>? OnAfterPackedReserveForTests { get; set; }
         internal Action? OnAfterFlushQueueEmptyBeforeNotifyForTests { get; set; }
         internal Action? OnBeforeRecoveryDrainForTests { get; set; }
+        internal Action? OnAfterRecoveryEnterWaitForFlushesForTests { get; set; }
+        internal Action? OnBeforeDisposeWaitForFlusherForTests { get; set; }
+        internal Action<uint>? OnBeforeAbortReservedTileForTests { get; set; }
+        internal Action? OnDeferredCapacityForTests { get; set; }
+        internal Action? OnBeforeRentChunkBufferWaitForTests { get; set; }
+        internal Action? OnAfterFlushingCountZeroForTests { get; set; }
+        internal Action? OnAfterRecoveryEnteredCriticalSectionForTests { get; set; }
+        internal Action? OnAfterDisposeFlusherJoinedForTests { get; set; }
+        internal Action? OnForegroundScatterWaitingForFlushesForTests { get; set; }
+        internal Action<SpillTileReservationOutcome>? OnAfterForegroundScatterReservationAttemptForTests { get; set; }
+        internal Action? OnAfterForegroundScatterReservationCapacityExceptionForTests { get; set; }
+
+        internal bool HasOpenChunkForTests(SpillPlacementClass placementClass)
+        {
+            lock (_storeLock)
+            {
+                return _openChunks[(int)placementClass] != null;
+            }
+        }
 
         public SpillStore(
             IMemoryAllocator allocator,
@@ -251,7 +271,7 @@ namespace FlowtideDotNet.Storage.Spill
                 {
                     throw new ArgumentException("Spill file path is required when no raw transport override is supplied.", nameof(spillFilePath));
                 }
-                _transport = RawFileTransportFactory.Create(spillFilePath);
+                _transport = RawFileTransportFactory.Create(spillFilePath, logger: _logger);
                 _ownsFile = true;
             }
 
@@ -290,12 +310,14 @@ namespace FlowtideDotNet.Storage.Spill
                     _storeMetricsNode = _storeMetricsRegistration.Register(this, streamName);
                 }
 
-                _flusherTask = Task.Factory.StartNew(
-                    static state => ((SpillStore)state!).FlusherLoop(),
-                    this,
-                    CancellationToken.None,
-                    TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach,
-                    TaskScheduler.Default);
+                _flusherTask = _transport.SupportsOverlappedAsyncWrites
+                    ? Task.Run(FlusherLoopAsync)
+                    : Task.Factory.StartNew(
+                        static state => ((SpillStore)state!).FlusherLoop(),
+                        this,
+                        CancellationToken.None,
+                        TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach,
+                        TaskScheduler.Default);
             }
             catch
             {
@@ -1211,15 +1233,38 @@ namespace FlowtideDotNet.Storage.Spill
                 return buf;
             }
 
-            // Pressure release: force-drain sealed/open chunks and wake the flusher.
-            SealAnyOpenChunksAndWakeFlusher(forceFlushAll: true);
-
             if (declinable)
             {
+                // Pressure release: force-drain sealed/open chunks and wake the flusher.
+                SealAnyOpenChunksAndWakeFlusher(forceFlushAll: true);
                 throw new SpillAdmissionDeclinedException("BufferBytes", bytes);
             }
 
-            // Non-declinable path (e.g. B-epsilon WriteDirect outside storage locks): wait briefly for flusher to free a chunk.
+            // Non-declinable path (e.g. B-epsilon WriteDirect outside storage locks): avoid sealing unrelated
+            // placement classes' half-empty open chunks when the flusher already has queued/in-flight work.
+            bool sealedOpenChunks = false;
+            bool hasPendingWork;
+            lock (_storeLock)
+            {
+                hasPendingWork = _flushQueue.Count > 0 || _flushingCount > 0;
+            }
+            if (hasPendingWork)
+            {
+                SignalFlusher();
+            }
+            else
+            {
+                SealAnyOpenChunksAndWakeFlusher(forceFlushAll: true);
+                sealedOpenChunks = true;
+            }
+
+            // Drain stale return permits accumulated during normal retirements before entering the bounded wait loop.
+            while (_chunkReturnedSignal.Wait(0))
+            {
+            }
+            OnBeforeRentChunkBufferWaitForTests?.Invoke();
+
+            // Wait briefly for flusher to free a chunk.
             for (int attempt = 0; attempt < 40; attempt++)
             {
                 ThrowIfDisposedOrFaulted();
@@ -1234,6 +1279,12 @@ namespace FlowtideDotNet.Storage.Spill
                 }
                 if (!flusherBusy)
                 {
+                    if (!sealedOpenChunks)
+                    {
+                        SealAnyOpenChunksAndWakeFlusher(forceFlushAll: true);
+                        sealedOpenChunks = true;
+                        continue;
+                    }
                     // Flusher is idle with no queued chunks; avoid stalling on tiny configured BufferBytes.
                     break;
                 }
@@ -2514,8 +2565,8 @@ namespace FlowtideDotNet.Storage.Spill
                     return;
                 }
 
-                // Grow in smooth increments (up to 16 MiB steps) to avoid per-chunk OS SetLength metadata overhead,
-                // while keeping small files compact and strictly respecting aligned MaxDiskTiles.
+                // Grow in smooth increments (up to 16 MiB steps) to avoid per-chunk OS SetLength metadata overhead.
+                // On Windows NTFS, SetLength extends EOF without advancing valid-data length; steady-state tile reuse stays overlapped.
                 const long MaxGrowthStepBytes = 16L * 1024 * 1024;
                 long targetBytes;
                 if (requiredBytes <= SpillLayout.ChunkSizeBytes)
@@ -2647,8 +2698,14 @@ namespace FlowtideDotNet.Storage.Spill
                     OnBeforeRecoveryDrainForTests?.Invoke();
                     lock (_storeLock)
                     {
+                        bool signaledRecoveryWait = false;
                         while (_flushingCount > 0 && Volatile.Read(ref _disposed) == 0)
                         {
+                            if (!signaledRecoveryWait)
+                            {
+                                signaledRecoveryWait = true;
+                                OnAfterRecoveryEnterWaitForFlushesForTests?.Invoke();
+                            }
                             Monitor.Wait(_storeLock, 50);
                         }
                     }
@@ -2666,6 +2723,7 @@ namespace FlowtideDotNet.Storage.Spill
 
                             // Drop _knownFileLength with full fence BEFORE truncating extents so no fast-path growth races (F39).
                             Interlocked.Exchange(ref _knownFileLength, 0);
+                            OnAfterRecoveryEnteredCriticalSectionForTests?.Invoke();
 
                             if (_ownsFile && !string.IsNullOrEmpty(_spillFilePath) && _tileAllocator.InUseTiles == 0)
                             {
@@ -2676,7 +2734,7 @@ namespace FlowtideDotNet.Storage.Spill
                                 string freshPath = Path.Combine(dir, $"spill_rec_{Guid.NewGuid():N}.bin");
 
                                 // Fail recovery and preserve terminal failure if fresh transport creation fails (F32).
-                                var freshTransport = RawFileTransportFactory.Create(freshPath);
+                                var freshTransport = RawFileTransportFactory.Create(freshPath, logger: _logger);
                                 if (Volatile.Read(ref _disposed) != 0)
                                 {
                                     freshTransport.BeginRetire();
@@ -2698,6 +2756,11 @@ namespace FlowtideDotNet.Storage.Spill
                                 Volatile.Write(ref _knownFileLength, Volatile.Read(ref _transport).Length);
                             }
                         }
+                    }
+
+                    if (_flusherTask.IsCompleted && Volatile.Read(ref _disposed) == 0)
+                    {
+                        throw new InvalidOperationException("SpillStore background flusher task terminated unexpectedly.");
                     }
 
                     restartSucceeded = true;
@@ -2757,6 +2820,7 @@ namespace FlowtideDotNet.Storage.Spill
                 }
                 catch (ObjectDisposedException)
                 {
+                    // Expected when SpillStore disposes the flusher signal during teardown
                 }
             }
         }
@@ -2765,16 +2829,18 @@ namespace FlowtideDotNet.Storage.Spill
         {
             try
             {
-                if (_chunkReturnedSignal.CurrentCount < 4)
+                if (_chunkReturnedSignal.CurrentCount < 8)
                 {
                     _chunkReturnedSignal.Release();
                 }
             }
             catch (ObjectDisposedException)
             {
+                // Expected when SpillStore disposes the chunk-returned signal during teardown
             }
             catch (SemaphoreFullException)
             {
+                // Bounded wake signal is already saturated
             }
         }
 
@@ -2823,6 +2889,7 @@ namespace FlowtideDotNet.Storage.Spill
             }
             catch
             {
+                // Best-effort cleanup of temporary spill file
             }
         }
 
@@ -2856,6 +2923,7 @@ namespace FlowtideDotNet.Storage.Spill
             SignalChunkReturned();
             NotifyFlushIdleWaiters();
 
+            OnBeforeDisposeWaitForFlusherForTests?.Invoke();
             try
             {
                 _flusherTask.GetAwaiter().GetResult();
@@ -2900,20 +2968,28 @@ namespace FlowtideDotNet.Storage.Spill
             // Wait for any detached batch-read start-failure drains to complete before disposing pools,
             // transport, or deleting the spill file so no in-flight DMA/worker leaks native buffers or OS handles.
             WaitForDetachedBatchDrains();
+            OnAfterDisposeFlusherJoinedForTests?.Invoke();
 
-            _treeRegistry.Dispose();
-            _scatterRegistry.Dispose();
-            _tileAllocator.Dispose();
-            _chunkPool.Dispose();
-            _scratchPool.Dispose();
-            // Serialize transport retirement/disposal with ResetAfterRecovery's transport swap (F39).
+            // Serialize teardown of allocator, registries, pools, and transport with ResetAfterRecovery and collector passes
+            // using strict lock order: _recoveryLock -> _collectorLock -> _fileLengthLock -> leaf locks.
             string? pathToDelete;
-            lock (_fileLengthLock)
+            lock (_recoveryLock)
             {
-                var transport = Volatile.Read(ref _transport);
-                transport.BeginRetire();
-                transport.Dispose();
-                pathToDelete = _spillFilePath;
+                lock (_collectorLock)
+                {
+                    lock (_fileLengthLock)
+                    {
+                        _treeRegistry.Dispose();
+                        _scatterRegistry.Dispose();
+                        _tileAllocator.Dispose();
+                        _chunkPool.Dispose();
+                        _scratchPool.Dispose();
+                        var transport = Volatile.Read(ref _transport);
+                        transport.BeginRetire();
+                        transport.Dispose();
+                        pathToDelete = _spillFilePath;
+                    }
+                }
             }
 
             _flusherSignal.Dispose();

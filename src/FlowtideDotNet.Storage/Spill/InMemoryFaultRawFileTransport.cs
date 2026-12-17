@@ -28,17 +28,23 @@ namespace FlowtideDotNet.Storage.Spill
         private int _ioState;
         private int _closed;
 
-        public InMemoryFaultRawFileTransport(int alignment = 4096, bool enforceAlignment = false, bool supportsOverlappedAsyncReads = true)
+        public InMemoryFaultRawFileTransport(
+            int alignment = 4096,
+            bool enforceAlignment = false,
+            bool supportsOverlappedAsyncReads = true,
+            bool supportsOverlappedAsyncWrites = false)
         {
             RawTransferHelper.ValidateAlignment(alignment);
             Alignment = alignment;
             _enforceAlignment = enforceAlignment;
             SupportsOverlappedAsyncReads = supportsOverlappedAsyncReads;
+            SupportsOverlappedAsyncWrites = supportsOverlappedAsyncWrites;
         }
 
         public int Alignment { get; }
         public bool RequiresAlignedTransfers => _enforceAlignment;
         public bool SupportsOverlappedAsyncReads { get; }
+        public bool SupportsOverlappedAsyncWrites { get; }
         public bool IsRetired => (Volatile.Read(ref _ioState) & RetiringBit) != 0;
         public bool IsClosed => Volatile.Read(ref _closed) != 0;
         public int ActiveOperations => Volatile.Read(ref _ioState) & ActiveMask;
@@ -57,6 +63,7 @@ namespace FlowtideDotNet.Storage.Spill
         public Action<long, int>? BeforeReadHook { get; set; }
         public Action<long, int>? BeforeWriteHook { get; set; }
         public Func<long, int, CancellationToken, ValueTask>? BeforeAsyncReadHook { get; set; }
+        public Func<long, int, CancellationToken, ValueTask>? BeforeAsyncWriteHook { get; set; }
 
         private long _readCalls;
         private long _writeCalls;
@@ -97,23 +104,7 @@ namespace FlowtideDotNet.Storage.Spill
             EnterIo();
             try
             {
-                BeforeReadHook?.Invoke(offset, destination.Length);
-                Interlocked.Increment(ref _readCalls);
-                lock (_lock)
-                {
-                    if (offset >= _length)
-                    {
-                        return 0;
-                    }
-                    int available = (int)Math.Min(destination.Length, _length - offset);
-                    if (MaxBytesPerTransfer > 0 && available > MaxBytesPerTransfer)
-                    {
-                        available = MaxBytesPerTransfer;
-                    }
-                    _data.AsSpan((int)offset, available).CopyTo(destination);
-                    Interlocked.Add(ref _readBytes, available);
-                    return available;
-                }
+                return ReadCore(offset, destination);
             }
             finally
             {
@@ -131,34 +122,7 @@ namespace FlowtideDotNet.Storage.Spill
             EnterIo();
             try
             {
-                BeforeWriteHook?.Invoke(offset, source.Length);
-                Interlocked.Increment(ref _writeCalls);
-                if (SimulateZeroWrite)
-                {
-                    return 0;
-                }
-                int count = source.Length;
-                if (MaxBytesPerTransfer > 0 && count > MaxBytesPerTransfer)
-                {
-                    count = MaxBytesPerTransfer;
-                }
-                lock (_lock)
-                {
-                    long end = checked(offset + count);
-                    EnsureCapacity_Locked(end);
-                    // Zero newly exposed sparse gap after truncation so old bytes are never visible.
-                    if (offset > _length)
-                    {
-                        _data.AsSpan((int)_length, (int)(offset - _length)).Clear();
-                    }
-                    source.Slice(0, count).CopyTo(_data.AsSpan((int)offset, count));
-                    if (end > _length)
-                    {
-                        _length = end;
-                    }
-                    Interlocked.Add(ref _writeBytes, count);
-                    return count;
-                }
+                return WriteCore(offset, source);
             }
             finally
             {
@@ -181,23 +145,30 @@ namespace FlowtideDotNet.Storage.Spill
                 {
                     await BeforeAsyncReadHook(offset, destination.Length, cancellationToken).ConfigureAwait(false);
                 }
-                BeforeReadHook?.Invoke(offset, destination.Length);
-                Interlocked.Increment(ref _readCalls);
-                lock (_lock)
+                return ReadCore(offset, destination.Span);
+            }
+            finally
+            {
+                ExitIo();
+            }
+        }
+
+        public async ValueTask<int> WriteAtAsync(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default)
+        {
+            if (source.IsEmpty)
+            {
+                return 0;
+            }
+            ValidateTransfer(offset, source.Length);
+            EnterIo();
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (BeforeAsyncWriteHook != null)
                 {
-                    if (offset >= _length)
-                    {
-                        return 0;
-                    }
-                    int available = (int)Math.Min(destination.Length, _length - offset);
-                    if (MaxBytesPerTransfer > 0 && available > MaxBytesPerTransfer)
-                    {
-                        available = MaxBytesPerTransfer;
-                    }
-                    _data.AsSpan((int)offset, available).CopyTo(destination.Span);
-                    Interlocked.Add(ref _readBytes, available);
-                    return available;
+                    await BeforeAsyncWriteHook(offset, source.Length, cancellationToken).ConfigureAwait(false);
                 }
+                return WriteCore(offset, source.Span);
             }
             finally
             {
@@ -246,6 +217,54 @@ namespace FlowtideDotNet.Storage.Spill
             }
             ValidateTransfer(offset, destination.Length);
             AssertInTransfer();
+            return ReadCore(offset, destination);
+        }
+
+        public int WriteAtInTransfer(long offset, ReadOnlySpan<byte> source)
+        {
+            if (source.IsEmpty)
+            {
+                return 0;
+            }
+            ValidateTransfer(offset, source.Length);
+            AssertInTransfer();
+            return WriteCore(offset, source);
+        }
+
+        public async ValueTask<int> ReadAtAsyncInTransfer(long offset, Memory<byte> destination, CancellationToken cancellationToken = default)
+        {
+            if (destination.IsEmpty)
+            {
+                return 0;
+            }
+            ValidateTransfer(offset, destination.Length);
+            AssertInTransfer();
+            cancellationToken.ThrowIfCancellationRequested();
+            if (BeforeAsyncReadHook != null)
+            {
+                await BeforeAsyncReadHook(offset, destination.Length, cancellationToken).ConfigureAwait(false);
+            }
+            return ReadCore(offset, destination.Span);
+        }
+
+        public async ValueTask<int> WriteAtAsyncInTransfer(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default)
+        {
+            if (source.IsEmpty)
+            {
+                return 0;
+            }
+            ValidateTransfer(offset, source.Length);
+            AssertInTransfer();
+            cancellationToken.ThrowIfCancellationRequested();
+            if (BeforeAsyncWriteHook != null)
+            {
+                await BeforeAsyncWriteHook(offset, source.Length, cancellationToken).ConfigureAwait(false);
+            }
+            return WriteCore(offset, source.Span);
+        }
+
+        private int ReadCore(long offset, Span<byte> destination)
+        {
             BeforeReadHook?.Invoke(offset, destination.Length);
             Interlocked.Increment(ref _readCalls);
             lock (_lock)
@@ -265,14 +284,8 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
-        public int WriteAtInTransfer(long offset, ReadOnlySpan<byte> source)
+        private int WriteCore(long offset, ReadOnlySpan<byte> source)
         {
-            if (source.IsEmpty)
-            {
-                return 0;
-            }
-            ValidateTransfer(offset, source.Length);
-            AssertInTransfer();
             BeforeWriteHook?.Invoke(offset, source.Length);
             Interlocked.Increment(ref _writeCalls);
             if (SimulateZeroWrite)
@@ -288,6 +301,7 @@ namespace FlowtideDotNet.Storage.Spill
             {
                 long end = checked(offset + count);
                 EnsureCapacity_Locked(end);
+                // Zero newly exposed sparse gap after truncation so old bytes are never visible.
                 if (offset > _length)
                 {
                     _data.AsSpan((int)_length, (int)(offset - _length)).Clear();
@@ -299,38 +313,6 @@ namespace FlowtideDotNet.Storage.Spill
                 }
                 Interlocked.Add(ref _writeBytes, count);
                 return count;
-            }
-        }
-
-        public async ValueTask<int> ReadAtAsyncInTransfer(long offset, Memory<byte> destination, CancellationToken cancellationToken = default)
-        {
-            if (destination.IsEmpty)
-            {
-                return 0;
-            }
-            ValidateTransfer(offset, destination.Length);
-            AssertInTransfer();
-            cancellationToken.ThrowIfCancellationRequested();
-            if (BeforeAsyncReadHook != null)
-            {
-                await BeforeAsyncReadHook(offset, destination.Length, cancellationToken).ConfigureAwait(false);
-            }
-            BeforeReadHook?.Invoke(offset, destination.Length);
-            Interlocked.Increment(ref _readCalls);
-            lock (_lock)
-            {
-                if (offset >= _length)
-                {
-                    return 0;
-                }
-                int available = (int)Math.Min(destination.Length, _length - offset);
-                if (MaxBytesPerTransfer > 0 && available > MaxBytesPerTransfer)
-                {
-                    available = MaxBytesPerTransfer;
-                }
-                _data.AsSpan((int)offset, available).CopyTo(destination.Span);
-                Interlocked.Add(ref _readBytes, available);
-                return available;
             }
         }
 

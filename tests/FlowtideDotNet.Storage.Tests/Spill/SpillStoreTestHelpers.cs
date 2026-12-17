@@ -115,10 +115,12 @@ namespace FlowtideDotNet.Storage.Tests.Spill
         public long Length => _inner.Length;
         public bool RequiresAlignedTransfers => _inner.RequiresAlignedTransfers;
         public bool SupportsOverlappedAsyncReads => _inner.SupportsOverlappedAsyncReads;
+        public bool SupportsOverlappedAsyncWrites => _inner.SupportsOverlappedAsyncWrites;
         public bool IsRetired => _inner.IsRetired;
         public int ReadAt(long offset, Span<byte> destination) => _inner.ReadAt(offset, destination);
         public int WriteAt(long offset, ReadOnlySpan<byte> source) => _inner.WriteAt(offset, source);
         public ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken = default) => _inner.ReadAtAsync(offset, destination, cancellationToken);
+        public ValueTask<int> WriteAtAsync(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default) => _inner.WriteAtAsync(offset, source, cancellationToken);
         public void SetLength(long length)
         {
             BeforeSetLengthHook?.Invoke(length);
@@ -129,6 +131,7 @@ namespace FlowtideDotNet.Storage.Tests.Spill
         public int ReadAtInTransfer(long offset, Span<byte> destination) => _inner.ReadAtInTransfer(offset, destination);
         public int WriteAtInTransfer(long offset, ReadOnlySpan<byte> source) => _inner.WriteAtInTransfer(offset, source);
         public ValueTask<int> ReadAtAsyncInTransfer(long offset, Memory<byte> destination, CancellationToken cancellationToken = default) => _inner.ReadAtAsyncInTransfer(offset, destination, cancellationToken);
+        public ValueTask<int> WriteAtAsyncInTransfer(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default) => _inner.WriteAtAsyncInTransfer(offset, source, cancellationToken);
         public void BeginRetire() => _inner.BeginRetire();
         public void Dispose() => _inner.Dispose();
     }
