@@ -142,6 +142,7 @@ namespace FlowtideDotNet.Core.Operators
                 }
                 catch (ObjectDisposedException)
                 {
+                    // Expected if prior generation CTS was already disposed during teardown
                 }
             }
         }
@@ -173,6 +174,7 @@ namespace FlowtideDotNet.Core.Operators
                 }
                 catch (ObjectDisposedException)
                 {
+                    // Expected if generation CTS was already disposed during teardown
                 }
             }
         }
@@ -213,6 +215,7 @@ namespace FlowtideDotNet.Core.Operators
                 }
                 catch (ObjectDisposedException)
                 {
+                    // Expected if generation CTS was already disposed during teardown
                 }
                 if (gen.Timer != null)
                 {

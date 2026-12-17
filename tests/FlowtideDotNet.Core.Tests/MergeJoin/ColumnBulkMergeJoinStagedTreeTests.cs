@@ -2831,7 +2831,8 @@ namespace FlowtideDotNet.Core.Tests.MergeJoin
             var realClient = GetStateClient($"merge_fail_partial_{Guid.NewGuid():N}");
             var metrics = new FlowtideDotNet.Base.Metrics.StreamMetrics("test-merge-fail");
             using var streamMem = new StreamMemoryManager("test-merge-fail");
-            var opMem = new OperatorMemoryManager("test-merge-fail", "merge-fail-init", new System.Diagnostics.Metrics.Meter("test-merge-fail"), streamMem);
+            using var opMeter = new System.Diagnostics.Metrics.Meter("test-merge-fail");
+            var opMem = new OperatorMemoryManager("test-merge-fail", "merge-fail-init", opMeter, streamMem);
             await using var failOp = ColumnBulkMergeJoin.Create(
                 Join(JoinType.Left),
                 FunctionsRegister,

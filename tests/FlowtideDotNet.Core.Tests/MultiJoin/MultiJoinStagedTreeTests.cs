@@ -2719,7 +2719,8 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             // 3a. Failed restore with staged native memory (before base.InitializeOrRestore runs) returns streamMem to 0 BEFORE DisposeAsync.
             var metrics = new FlowtideDotNet.Base.Metrics.StreamMetrics("test");
             using var stagedMem = new StreamMemoryManager("test-staged-fail");
-            var stagedOpMem = new OperatorMemoryManager("test", "fail-staged", new System.Diagnostics.Metrics.Meter("test"), stagedMem);
+            using var stagedMeter = new System.Diagnostics.Metrics.Meter("test");
+            var stagedOpMem = new OperatorMemoryManager("test", "fail-staged", stagedMeter, stagedMem);
             var stagedClient = GetStateClient($"fail_staged_{Guid.NewGuid():N}");
             var stagedCleanupGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             await using var stagedFailOp = MultiJoinOperator.Create(plan, FunctionsRegister, new ExecutionDataflowBlockOptions { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 }, clock);
@@ -2777,6 +2778,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
 
             // 3b. Mid-tree partial initialization failure actively frees operator-owned cursor/scratch memory BEFORE DisposeAsync.
             using var streamMem = new StreamMemoryManager("test");
+            using var opMeter = new System.Diagnostics.Metrics.Meter("test");
             await using var failOp = MultiJoinOperator.Create(plan, FunctionsRegister, new ExecutionDataflowBlockOptions { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 }, clock);
             var failOut = new BufferBlock<IStreamEvent>();
             failOp.Setup("test", "fail-init");
@@ -2784,7 +2786,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             failOp.CreateBlock();
             failOp.Link();
             var realClient = GetStateClient($"fail_partial_{Guid.NewGuid():N}");
-            var opMem = new OperatorMemoryManager("test", "fail-init", new System.Diagnostics.Metrics.Meter("test"), streamMem);
+            var opMem = new OperatorMemoryManager("test", "fail-init", opMeter, streamMem);
             var warmHandler = new FlowtideDotNet.Base.Engine.Internal.VertexHandler(
                 "test",
                 "fail-init",
@@ -2939,6 +2941,8 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             cleanupGate.TrySetException(new InvalidOperationException("Predecessor cleanup boom"));
 
             var metrics = new FlowtideDotNet.Base.Metrics.StreamMetrics("test-pred-fail");
+            using var predFailMem = new StreamMemoryManager("test-pred-fail");
+            using var predFailMeter = new System.Diagnostics.Metrics.Meter("test-pred-fail");
             var handler = new FlowtideDotNet.Base.Engine.Internal.VertexHandler(
                 "test-pred-fail",
                 "pred-fail",
@@ -2947,7 +2951,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 metrics.GetOrCreateVertexMeter("pred-fail", () => ""),
                 GetStateClient($"pred_fail_{Guid.NewGuid():N}"),
                 Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance,
-                new OperatorMemoryManager("test-pred-fail", "pred-fail", new System.Diagnostics.Metrics.Meter("test-pred-fail"), new StreamMemoryManager("test-pred-fail")),
+                new OperatorMemoryManager("test-pred-fail", "pred-fail", predFailMeter, predFailMem),
                 (_, _) => Task.CompletedTask);
 
             var predEx = await Assert.ThrowsAsync<InvalidOperationException>(() => failOp.Initialize("pred-fail", 0, 0, handler, null));

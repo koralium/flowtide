@@ -1112,6 +1112,7 @@ namespace FlowtideDotNet.Core.Operators
                     }
                     catch
                     {
+                        // Preserve primary cancellation error while ensuring producer task completes
                     }
                 }
                 if (chunkChannel != null)
@@ -1156,6 +1157,7 @@ namespace FlowtideDotNet.Core.Operators
                     }
                     catch
                     {
+                        // Preserve primary drain failure while ensuring producer task completes
                     }
                 }
                 if (chunkChannel != null)
