@@ -6704,6 +6704,24 @@ references:
   fullName.vb: FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex(Of T).OnFailure
   nameWithType: MultipleInputRoundVertex<T>.OnFailure
   nameWithType.vb: MultipleInputRoundVertex(Of T).OnFailure
+- uid: FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex`1.OnInputWatermark(System.Int32)
+  name: OnInputWatermark(int)
+  href: api/FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex-1.html#FlowtideDotNet_Base_Vertices_MultipleInputRoundVertex_1_OnInputWatermark_System_Int32_
+  commentId: M:FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex`1.OnInputWatermark(System.Int32)
+  name.vb: OnInputWatermark(Integer)
+  fullName: FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex<T>.OnInputWatermark(int)
+  fullName.vb: FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex(Of T).OnInputWatermark(Integer)
+  nameWithType: MultipleInputRoundVertex<T>.OnInputWatermark(int)
+  nameWithType.vb: MultipleInputRoundVertex(Of T).OnInputWatermark(Integer)
+- uid: FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex`1.OnInputWatermark*
+  name: OnInputWatermark
+  href: api/FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex-1.html#FlowtideDotNet_Base_Vertices_MultipleInputRoundVertex_1_OnInputWatermark_
+  commentId: Overload:FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex`1.OnInputWatermark
+  isSpec: "True"
+  fullName: FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex<T>.OnInputWatermark
+  fullName.vb: FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex(Of T).OnInputWatermark
+  nameWithType: MultipleInputRoundVertex<T>.OnInputWatermark
+  nameWithType.vb: MultipleInputRoundVertex(Of T).OnInputWatermark
 - uid: FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex`1.OnLockingEventPrepare
   name: OnLockingEventPrepare()
   href: api/FlowtideDotNet.Base.Vertices.MultipleInputRoundVertex-1.html#FlowtideDotNet_Base_Vertices_MultipleInputRoundVertex_1_OnLockingEventPrepare
@@ -7533,6 +7551,24 @@ references:
   fullName.vb: FlowtideDotNet.Base.Vertices.MultipleInputVertex(Of T).OnFailure
   nameWithType: MultipleInputVertex<T>.OnFailure
   nameWithType.vb: MultipleInputVertex(Of T).OnFailure
+- uid: FlowtideDotNet.Base.Vertices.MultipleInputVertex`1.OnInputWatermark(System.Int32)
+  name: OnInputWatermark(int)
+  href: api/FlowtideDotNet.Base.Vertices.MultipleInputVertex-1.html#FlowtideDotNet_Base_Vertices_MultipleInputVertex_1_OnInputWatermark_System_Int32_
+  commentId: M:FlowtideDotNet.Base.Vertices.MultipleInputVertex`1.OnInputWatermark(System.Int32)
+  name.vb: OnInputWatermark(Integer)
+  fullName: FlowtideDotNet.Base.Vertices.MultipleInputVertex<T>.OnInputWatermark(int)
+  fullName.vb: FlowtideDotNet.Base.Vertices.MultipleInputVertex(Of T).OnInputWatermark(Integer)
+  nameWithType: MultipleInputVertex<T>.OnInputWatermark(int)
+  nameWithType.vb: MultipleInputVertex(Of T).OnInputWatermark(Integer)
+- uid: FlowtideDotNet.Base.Vertices.MultipleInputVertex`1.OnInputWatermark*
+  name: OnInputWatermark
+  href: api/FlowtideDotNet.Base.Vertices.MultipleInputVertex-1.html#FlowtideDotNet_Base_Vertices_MultipleInputVertex_1_OnInputWatermark_
+  commentId: Overload:FlowtideDotNet.Base.Vertices.MultipleInputVertex`1.OnInputWatermark
+  isSpec: "True"
+  fullName: FlowtideDotNet.Base.Vertices.MultipleInputVertex<T>.OnInputWatermark
+  fullName.vb: FlowtideDotNet.Base.Vertices.MultipleInputVertex(Of T).OnInputWatermark
+  nameWithType: MultipleInputVertex<T>.OnInputWatermark
+  nameWithType.vb: MultipleInputVertex(Of T).OnInputWatermark
 - uid: FlowtideDotNet.Base.Vertices.MultipleInputVertex`1.OnLockingEventPrepare
   name: OnLockingEventPrepare()
   href: api/FlowtideDotNet.Base.Vertices.MultipleInputVertex-1.html#FlowtideDotNet_Base_Vertices_MultipleInputVertex_1_OnLockingEventPrepare
