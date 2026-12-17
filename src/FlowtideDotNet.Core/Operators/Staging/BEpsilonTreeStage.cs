@@ -117,6 +117,8 @@ namespace FlowtideDotNet.Core.Operators
         private readonly BatchSorter _sorter;
         private readonly BEpsilonSiblingBuckets _buckets;
         private int _pass1Compactions;
+        private long _pass1PagesWritten;
+        private int _hybridPass1Compactions;
         private long _internalCascades;
         private long _parallelSpillCount;
         private int _lastSpillWorkCount;
@@ -124,6 +126,8 @@ namespace FlowtideDotNet.Core.Operators
         private long _spillRollbackFreedPages;
         private SpillWorkerBudget _spillWorkerBudget = s_globalSpillWorkerBudget;
         internal int Pass1CompactionCountForTests => Volatile.Read(ref _pass1Compactions);
+        internal long Pass1PagesWrittenForTests => Volatile.Read(ref _pass1PagesWritten);
+        internal int HybridPass1CompactionCountForTests => Volatile.Read(ref _hybridPass1Compactions);
         internal long InternalCascadesForTests => Volatile.Read(ref _internalCascades);
 
         internal int MaxCascadeChunkRowsForTests => Volatile.Read(ref _maxCascadeChunkRowsForTests);
@@ -1256,6 +1260,87 @@ namespace FlowtideDotNet.Core.Operators
                 _scheduler).Unwrap();
         }
 
+        private static long ComputeHybridBudgetCeiling(long budgetLimit, long baseDirectBytes)
+            => budgetLimit > baseDirectBytes * 2 ? (budgetLimit - 1) / 2 : budgetLimit;
+
+        private bool TryBuildLookaheadFilter(long currentLeasedBytes, out BEpsilonLookaheadFilter filter)
+        {
+            if (_buckets.IsDrainingToWatermark)
+            {
+                filter = default;
+                return false;
+            }
+            if (_client is not IStreamMergeMemoryBudget mergeBudget)
+            {
+                filter = new BEpsilonLookaheadFilter(rejectInternalCascades: true);
+                return true;
+            }
+            long budgetLimit = mergeBudget.MergeMemoryBudgetBytes;
+            if (budgetLimit <= 0)
+            {
+                filter = new BEpsilonLookaheadFilter(rejectInternalCascades: true);
+                return true;
+            }
+            long inUseNow = mergeBudget.MergeMemoryInUseBytes;
+            if (inUseNow >= budgetLimit - inUseNow)
+            {
+                filter = default;
+                return false;
+            }
+            if (currentLeasedBytes <= 0 || _bufferPageTargetBytes < 128 * 1024)
+            {
+                filter = new BEpsilonLookaheadFilter(rejectInternalCascades: true);
+                return true;
+            }
+            long baseDirectBytes = (long)MaxMergeRamPages * _bufferPageTargetBytes;
+            long availableNow = Math.Max(0, budgetLimit - inUseNow);
+            long availableAfterCurrent = Math.Min(budgetLimit, Math.Max(0, budgetLimit - Math.Max(0, inUseNow - currentLeasedBytes)));
+            long hybridCeiling = ComputeHybridBudgetCeiling(budgetLimit, baseDirectBytes);
+            long hybridAvailNow = Math.Max(0, hybridCeiling - inUseNow);
+            long hybridAvailAfterCurrent = Math.Min(hybridCeiling, Math.Max(0, hybridCeiling - Math.Max(0, inUseNow - currentLeasedBytes)));
+            filter = new BEpsilonLookaheadFilter(
+                rejectInternalCascades: true,
+                checkMergeBudget: true,
+                baseDirectBytes: baseDirectBytes,
+                minEstimatedDirectPageBytes: MinEstimatedDirectPageBytes,
+                maxDirectMergePages: ProductionMaxMergeRamPages,
+                maxDirectMergeBytes: ProductionMaxDirectMergeBytes,
+                minHybridPages: MaxMergeRamPages + 2,
+                availableNowBytes: availableNow,
+                availableAfterCurrentBytes: availableAfterCurrent,
+                hybridAvailableNowBytes: hybridAvailNow,
+                hybridAvailableAfterCurrentBytes: hybridAvailAfterCurrent);
+            return true;
+        }
+
+        private Task<PreparedBucket> StartLookaheadPrepareOrCleanup(
+            MultiJoinTreeWriter[] stores,
+            BEpsilonWorkItem nextImmediate,
+            IMemoryAllocator allocator,
+            CancellationToken ct,
+            out BEpsilonWorkItem? preparedItem)
+        {
+            Debug.Assert(nextImmediate.HeightAboveLeaves < 2);
+            try
+            {
+                preparedItem = nextImmediate;
+                return StartPrepareBucketOnScheduler(stores, nextImmediate, allocator, ct);
+            }
+            catch
+            {
+                preparedItem = null;
+                try
+                {
+                    FreeRunPages(stores, nextImmediate.Pages);
+                }
+                finally
+                {
+                    _buckets.ReleaseInFlightBytes(nextImmediate.ByteSize, nextImmediate);
+                }
+                throw;
+            }
+        }
+
         private async Task<PreparedBucket> PrepareBucketAsync(
             MultiJoinTreeWriter[] stores,
             BEpsilonWorkItem item,
@@ -1302,6 +1387,115 @@ namespace FlowtideDotNet.Core.Operators
             }
 
             int maxRowsPerPage = ComputeMaxRowsPerPage(item.ByteSize, item.RowCount);
+
+            // Hybrid Partial Pass-1: keep pages within the hybrid budget ceiling (<50% when budget > 2*base, <= base otherwise) as 1-page direct runs and compact only the excess tail.
+            if (_bufferPageTargetBytes >= 128 * 1024 &&
+                item.Pages.Count > MaxMergeRamPages + 2 &&
+                _client is IStreamMergeMemoryBudget hybridBudget)
+            {
+                long budgetLimit = hybridBudget.MergeMemoryBudgetBytes;
+                long hybridCeiling = ComputeHybridBudgetCeiling(budgetLimit, baseDirectBytes);
+                long hybridPerOpCap = Math.Min(
+                    ProductionMaxDirectMergeBytes - baseDirectBytes,
+                    Math.Max(baseDirectBytes, (budgetLimit - 1) / 2));
+                long availBudget = Math.Min(
+                    hybridPerOpCap,
+                    hybridCeiling - hybridBudget.MergeMemoryInUseBytes);
+                int maxKeepPages = Math.Min(item.Pages.Count - 2, ProductionMaxMergeRamPages - MaxMergeRamPages);
+                if (availBudget >= baseDirectBytes && maxKeepPages >= MaxMergeRamPages)
+                {
+                    int keepCount = 0;
+                    long keepBytes = 0;
+                    long minKeepPageBytes = Math.Max(_bufferPageTargetBytes / 4, MinEstimatedDirectPageBytes);
+                    for (int i = 0; i < maxKeepPages; i++)
+                    {
+                        long pb = Math.Max(minKeepPageBytes, Math.Max(0, item.Pages[i].ByteSize));
+                        if (keepBytes + pb > availBudget)
+                        {
+                            break;
+                        }
+                        keepBytes += pb;
+                        keepCount++;
+                    }
+
+                    if (keepCount >= MaxMergeRamPages && keepBytes > 0 && hybridBudget.TryAcquireMergeMemory(keepBytes))
+                    {
+                        // Revalidate <50% hybrid ceiling after acquisition so concurrent snapshots cannot combine above the limit.
+                        if (budgetLimit > baseDirectBytes * 2 && hybridBudget.MergeMemoryInUseBytes > hybridCeiling)
+                        {
+                            hybridBudget.ReleaseMergeMemory(keepBytes);
+                        }
+                        else
+                        {
+                            List<List<BEpsilonBufferPageRef>>? compactedRuns = null;
+                            try
+                            {
+                                var excessPages = item.Pages.GetRange(keepCount, item.Pages.Count - keepCount);
+                                long excessBytes = 0;
+                                for (int i = 0; i < excessPages.Count; i++)
+                                {
+                                    excessBytes += Math.Max(0, excessPages[i].ByteSize);
+                                }
+                                long hybridCanceled;
+                                (compactedRuns, hybridCanceled) = await CompactPagesToRunsAsync(
+                                    stores,
+                                    excessPages,
+                                    excessBytes,
+                                    maxRowsPerPage,
+                                    allocator,
+                                    ct,
+                                    maxPass1BatchBytes: keepBytes);
+                                Interlocked.Increment(ref _hybridPass1Compactions);
+                                var hybridRuns = new List<List<BEpsilonBufferPageRef>>(keepCount + compactedRuns.Count);
+                                for (int i = 0; i < keepCount; i++)
+                                {
+                                    hybridRuns.Add(new List<BEpsilonBufferPageRef>(1) { item.Pages[i] });
+                                }
+                                hybridRuns.AddRange(compactedRuns);
+                                return new PreparedBucket(null, hybridRuns, hybridCanceled, item.ByteSize, item, leasedMergeBytes: keepBytes);
+                            }
+                            catch
+                            {
+                                try
+                                {
+                                    if (compactedRuns != null)
+                                    {
+                                        for (int r = 0; r < compactedRuns.Count; r++)
+                                        {
+                                            try
+                                            {
+                                                FreeRunPages(stores, compactedRuns[r]);
+                                            }
+                                            catch
+                                            {
+                                                // Continue freeing remaining compacted runs; primary exception is rethrown.
+                                            }
+                                        }
+                                    }
+                                    for (int i = 0; i < keepCount; i++)
+                                    {
+                                        var pr = item.Pages[i];
+                                        try
+                                        {
+                                            stores[pr.StoreIdx].Staging.FreeBufferPageDirect(pr.PageId);
+                                        }
+                                        catch
+                                        {
+                                            // Continue freeing remaining kept pages; primary exception is rethrown.
+                                        }
+                                    }
+                                }
+                                finally
+                                {
+                                    hybridBudget.ReleaseMergeMemory(keepBytes);
+                                }
+                                throw;
+                            }
+                        }
+                    }
+                }
+            }
+
             var (runs, pass1Canceled) = await CompactPagesToRunsAsync(stores, item.Pages, item.ByteSize, maxRowsPerPage, allocator, ct);
             return new PreparedBucket(null, runs, pass1Canceled, item.ByteSize, item, leasedMergeBytes: 0);
         }
@@ -2102,10 +2296,7 @@ namespace FlowtideDotNet.Core.Operators
         }
 
         /// <summary>
-        /// Stage 2: Continuous elevator producer with bounded-RAM streaming merge.
-        /// Overlaps Pass-1 compaction (at most <see cref="MaxMergeRamPages"/> pages = ~8 MB RAM) of the next
-        /// bucket on Flowtide's scheduler while Pass-2 streams 1 page per run (~2 MB RAM) of the current
-        /// bucket into Stage 3, achieving both ~10-16 MB Stage 2 RAM and zero between-bucket stalls.
+        /// Stage 2: Continuous elevator producer with budget-bounded direct, hybrid partial Pass-1, and streaming merge.
         /// </summary>
         public async Task RunContinuousElevatorProducerAsync(
             ChannelWriter<BEpsilonChunkResult> chunkWriter,
@@ -2116,7 +2307,6 @@ namespace FlowtideDotNet.Core.Operators
             Exception? prodErr = null;
             Task<PreparedBucket>? preparedTask = null;
             BEpsilonWorkItem? preparedItem = null;
-            BEpsilonWorkItem? pendingCascadeItem = null;
             MultiJoinTreeWriter[]? stores = null;
             using var prepareCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             try
@@ -2168,39 +2358,13 @@ namespace FlowtideDotNet.Core.Operators
                     long remainingReleaseBytes = current.ReleaseBytes;
                     try
                     {
-                        // Skip lookahead double-buffering during watermark drains or above 50% merge-budget utilization.
-                        bool allowLookahead = !_buckets.IsDrainingToWatermark &&
-                            (_client is not IStreamMergeMemoryBudget mb ||
-                             mb.MergeMemoryBudgetBytes <= 0 ||
-                             mb.MergeMemoryInUseBytes < mb.MergeMemoryBudgetBytes - mb.MergeMemoryInUseBytes);
-                        var nextImmediate = allowLookahead ? _buckets.TryTakeNextBucketForLookahead() : null;
+                        // Skip lookahead double-buffering during watermark drains, above 50% budget, or when current's lease blocks next.
+                        BEpsilonWorkItem? nextImmediate = TryBuildLookaheadFilter(current.LeasedMergeBytes, out var lookaheadFilter)
+                            ? _buckets.TryTakeNextBucketForLookahead(in lookaheadFilter)
+                            : null;
                         if (nextImmediate != null)
                         {
-                            if (nextImmediate.HeightAboveLeaves >= 2)
-                            {
-                                pendingCascadeItem = nextImmediate;
-                            }
-                            else
-                            {
-                                try
-                                {
-                                    preparedItem = nextImmediate;
-                                    preparedTask = StartPrepareBucketOnScheduler(stores, nextImmediate, allocator, prepareCts.Token);
-                                }
-                                catch
-                                {
-                                    preparedItem = null;
-                                    try
-                                    {
-                                        FreeRunPages(stores, nextImmediate.Pages);
-                                    }
-                                    finally
-                                    {
-                                        _buckets.ReleaseInFlightBytes(nextImmediate.ByteSize, nextImmediate);
-                                    }
-                                    throw;
-                                }
-                            }
+                            preparedTask = StartLookaheadPrepareOrCleanup(stores, nextImmediate, allocator, prepareCts.Token, out preparedItem);
                         }
 
                         bool emittedAny = false;
@@ -2371,16 +2535,7 @@ namespace FlowtideDotNet.Core.Operators
                     {
                         while (true)
                         {
-                            BEpsilonWorkItem? nextItem;
-                            if (pendingCascadeItem != null)
-                            {
-                                nextItem = pendingCascadeItem;
-                                pendingCascadeItem = null;
-                            }
-                            else
-                            {
-                                nextItem = await _buckets.TakeNextBucketAsync(ct);
-                            }
+                            var nextItem = await _buckets.TakeNextBucketAsync(ct);
                             if (nextItem == null)
                             {
                                 goto ProducerDone;
@@ -2422,21 +2577,6 @@ namespace FlowtideDotNet.Core.Operators
             finally
             {
                 prepareCts.Cancel();
-                if (pendingCascadeItem != null)
-                {
-                    try
-                    {
-                        if (stores != null)
-                        {
-                            FreeRunPages(stores, pendingCascadeItem.Pages);
-                        }
-                    }
-                    finally
-                    {
-                        _buckets.ReleaseInFlightBytes(pendingCascadeItem.ByteSize, pendingCascadeItem);
-                        pendingCascadeItem = null;
-                    }
-                }
                 if (preparedTask != null)
                 {
                     long leftoverLease = 0;
@@ -2482,7 +2622,7 @@ namespace FlowtideDotNet.Core.Operators
         private interface IOuterProducerBucketPolicy
         {
             ValueTask<BEpsilonWorkItem?> TakeNextAsync(BEpsilonSiblingBuckets buckets, Action? onParkedIdle, CancellationToken ct);
-            BEpsilonWorkItem? TryTakeLookahead(BEpsilonSiblingBuckets buckets);
+            BEpsilonWorkItem? TryTakeLookahead(BEpsilonSiblingBuckets buckets, in BEpsilonLookaheadFilter filter);
         }
 
         private readonly struct OuterPreservedBucketPolicy : IOuterProducerBucketPolicy
@@ -2490,8 +2630,8 @@ namespace FlowtideDotNet.Core.Operators
             public ValueTask<BEpsilonWorkItem?> TakeNextAsync(BEpsilonSiblingBuckets buckets, Action? onParkedIdle, CancellationToken ct)
                 => buckets.TakeNextBucketOuterPreservedAsync(onParkedIdle, ct);
 
-            public BEpsilonWorkItem? TryTakeLookahead(BEpsilonSiblingBuckets buckets)
-                => buckets.TryTakeNextBucketForLookahead();
+            public BEpsilonWorkItem? TryTakeLookahead(BEpsilonSiblingBuckets buckets, in BEpsilonLookaheadFilter filter)
+                => buckets.TryTakeNextBucketForLookahead(in filter);
         }
 
         private readonly struct OuterNullableBucketPolicy : IOuterProducerBucketPolicy
@@ -2499,8 +2639,8 @@ namespace FlowtideDotNet.Core.Operators
             public ValueTask<BEpsilonWorkItem?> TakeNextAsync(BEpsilonSiblingBuckets buckets, Action? onParkedIdle, CancellationToken ct)
                 => buckets.TakeNextBucketOuterNullableAsync(onParkedIdle, ct);
 
-            public BEpsilonWorkItem? TryTakeLookahead(BEpsilonSiblingBuckets buckets)
-                => buckets.TryTakeNextBucketForLookaheadOuterNullable();
+            public BEpsilonWorkItem? TryTakeLookahead(BEpsilonSiblingBuckets buckets, in BEpsilonLookaheadFilter filter)
+                => buckets.TryTakeNextBucketForLookaheadOuterNullable(in filter);
         }
 
         public Task RunContinuousElevatorProducerOuterAsync(
@@ -2528,7 +2668,6 @@ namespace FlowtideDotNet.Core.Operators
             Exception? prodErr = null;
             Task<PreparedBucket>? preparedTask = null;
             BEpsilonWorkItem? preparedItem = null;
-            BEpsilonWorkItem? pendingCascadeItem = null;
             MultiJoinTreeWriter[]? stores = null;
             using var prepareCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             try
@@ -2580,38 +2719,12 @@ namespace FlowtideDotNet.Core.Operators
                     long remainingReleaseBytes = current.ReleaseBytes;
                     try
                     {
-                        bool allowLookahead = !_buckets.IsDrainingToWatermark &&
-                            (_client is not IStreamMergeMemoryBudget mb ||
-                             mb.MergeMemoryBudgetBytes <= 0 ||
-                             mb.MergeMemoryInUseBytes < mb.MergeMemoryBudgetBytes - mb.MergeMemoryInUseBytes);
-                        var nextImmediate = allowLookahead ? policy.TryTakeLookahead(_buckets) : null;
+                        BEpsilonWorkItem? nextImmediate = TryBuildLookaheadFilter(current.LeasedMergeBytes, out var lookaheadFilter)
+                            ? policy.TryTakeLookahead(_buckets, in lookaheadFilter)
+                            : null;
                         if (nextImmediate != null)
                         {
-                            if (nextImmediate.HeightAboveLeaves >= 2)
-                            {
-                                pendingCascadeItem = nextImmediate;
-                            }
-                            else
-                            {
-                                try
-                                {
-                                    preparedItem = nextImmediate;
-                                    preparedTask = StartPrepareBucketOnScheduler(stores, nextImmediate, allocator, prepareCts.Token);
-                                }
-                                catch
-                                {
-                                    preparedItem = null;
-                                    try
-                                    {
-                                        FreeRunPages(stores, nextImmediate.Pages);
-                                    }
-                                    finally
-                                    {
-                                        _buckets.ReleaseInFlightBytes(nextImmediate.ByteSize, nextImmediate);
-                                    }
-                                    throw;
-                                }
-                            }
+                            preparedTask = StartLookaheadPrepareOrCleanup(stores, nextImmediate, allocator, prepareCts.Token, out preparedItem);
                         }
 
                         bool emittedAny = false;
@@ -2782,16 +2895,7 @@ namespace FlowtideDotNet.Core.Operators
                     {
                         while (true)
                         {
-                            BEpsilonWorkItem? nextItem;
-                            if (pendingCascadeItem != null)
-                            {
-                                nextItem = pendingCascadeItem;
-                                pendingCascadeItem = null;
-                            }
-                            else
-                            {
-                                nextItem = await policy.TakeNextAsync(_buckets, onProducerParkedIdle, ct);
-                            }
+                            var nextItem = await policy.TakeNextAsync(_buckets, onProducerParkedIdle, ct);
                             if (nextItem == null)
                             {
                                 goto ProducerDone;
@@ -2833,21 +2937,6 @@ namespace FlowtideDotNet.Core.Operators
             finally
             {
                 prepareCts.Cancel();
-                if (pendingCascadeItem != null)
-                {
-                    try
-                    {
-                        if (stores != null)
-                        {
-                            FreeRunPages(stores, pendingCascadeItem.Pages);
-                        }
-                    }
-                    finally
-                    {
-                        _buckets.ReleaseInFlightBytes(pendingCascadeItem.ByteSize, pendingCascadeItem);
-                        pendingCascadeItem = null;
-                    }
-                }
                 if (preparedTask != null)
                 {
                     long leftoverLease = 0;
@@ -2896,19 +2985,27 @@ namespace FlowtideDotNet.Core.Operators
             long itemByteSize,
             int maxRowsPerPage,
             IMemoryAllocator allocator,
-            CancellationToken ct)
+            CancellationToken ct,
+            long maxPass1BatchBytes = 0)
         {
             Interlocked.Increment(ref _pass1Compactions);
             BEpsilonStats.Increment(ref BEpsilonStats.Pass1Compactions);
             int mergeRamPages = MaxMergeRamPages;
-            long maxDirectBytes = (long)MaxMergeRamPages * _bufferPageTargetBytes;
-            int maxBatchPages = mergeRamPages;
-            if (itemByteSize > maxDirectBytes && inputPages.Count > 2)
+            long baseDirectBytes = (long)MaxMergeRamPages * _bufferPageTargetBytes;
+            bool useDynamicByteSlicing = maxPass1BatchBytes > baseDirectBytes;
+            long effectiveBatchBytes = useDynamicByteSlicing
+                ? Math.Min(ProductionMaxDirectMergeBytes, maxPass1BatchBytes)
+                : baseDirectBytes;
+            int maxBatchPagesLimit = useDynamicByteSlicing
+                ? Math.Min(ProductionMaxMergeRamPages, (int)Math.Max(mergeRamPages, effectiveBatchBytes / MinEstimatedDirectPageBytes))
+                : mergeRamPages;
+            int maxBatchPages = maxBatchPagesLimit;
+            if (!useDynamicByteSlicing && itemByteSize > baseDirectBytes && inputPages.Count > 2)
             {
                 long avgPageBytes = Math.Max(1, itemByteSize / inputPages.Count);
-                maxBatchPages = (int)Math.Clamp(maxDirectBytes / avgPageBytes, 2, mergeRamPages);
+                maxBatchPages = (int)Math.Clamp(baseDirectBytes / avgPageBytes, 2, mergeRamPages);
             }
-            var runs = new List<List<BEpsilonBufferPageRef>>((inputPages.Count + maxBatchPages - 1) / maxBatchPages);
+            var runs = new List<List<BEpsilonBufferPageRef>>((inputPages.Count + Math.Max(1, maxBatchPages) - 1) / Math.Max(1, maxBatchPages));
             long totalCanceled = 0;
             int consumed = 0;
             try
@@ -2917,7 +3014,26 @@ namespace FlowtideDotNet.Core.Operators
                 while (consumed < inputPages.Count)
                 {
                     ct.ThrowIfCancellationRequested();
-                    int take = Math.Min(maxBatchPages, inputPages.Count - consumed);
+                    int take;
+                    if (useDynamicByteSlicing)
+                    {
+                        take = 0;
+                        long sliceBytes = 0;
+                        while (consumed + take < inputPages.Count && take < maxBatchPagesLimit)
+                        {
+                            long pb = Math.Max(MinEstimatedDirectPageBytes, Math.Max(0, inputPages[consumed + take].ByteSize));
+                            if (take >= 2 && sliceBytes + pb > effectiveBatchBytes)
+                            {
+                                break;
+                            }
+                            sliceBytes += pb;
+                            take++;
+                        }
+                    }
+                    else
+                    {
+                        take = Math.Min(maxBatchPages, inputPages.Count - consumed);
+                    }
                     var slice = inputPages.GetRange(consumed, take);
                     consumed += take;
 
@@ -2946,6 +3062,7 @@ namespace FlowtideDotNet.Core.Operators
                         FreeRunPages(stores, outRun);
                         throw;
                     }
+                    Interlocked.Add(ref _pass1PagesWritten, written);
                     BEpsilonStats.Add(ref BEpsilonStats.BufferPagesWritten, written);
                     BEpsilonStats.Add(ref BEpsilonStats.BufferWriteTicks, Stopwatch.GetTimestamp() - tWrite);
                     totalCanceled += canceled;
@@ -2996,6 +3113,7 @@ namespace FlowtideDotNet.Core.Operators
                                         outRun,
                                         ct);
                                     totalCanceled += canceledCount;
+                                    Interlocked.Add(ref _pass1PagesWritten, writtenCount);
                                     BEpsilonStats.Add(ref BEpsilonStats.BufferPagesWritten, writtenCount);
                                 }
                             }
@@ -3477,6 +3595,245 @@ namespace FlowtideDotNet.Core.Operators
             return totalCanceled;
         }
 
+        internal static bool AllStoresSupportBatchBufferPageRead(MultiJoinTreeWriter[] stores)
+        {
+            if (stores.Length == 0)
+            {
+                return false;
+            }
+            for (int s = 0; s < stores.Length; s++)
+            {
+                if (!stores[s].Staging.SupportsBatchBufferPageRead)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        internal static async ValueTask ReadBufferPagesDirectBatchAsync(
+            MultiJoinTreeWriter[] stores,
+            List<BEpsilonBufferPageRef> pageRefs,
+            BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>?[] loaded,
+            CancellationToken ct)
+        {
+            ArgumentNullException.ThrowIfNull(loaded);
+            int n = pageRefs.Count;
+            if (loaded.Length < n)
+            {
+                throw new ArgumentException("Results array is smaller than pageRefs count.", nameof(loaded));
+            }
+            if (n == 0)
+            {
+                return;
+            }
+            Array.Clear(loaded, 0, n);
+            ct.ThrowIfCancellationRequested();
+
+            byte firstStoreIdx = pageRefs[0].StoreIdx;
+            bool isSingleStore = true;
+            for (int i = 1; i < n; i++)
+            {
+                if (pageRefs[i].StoreIdx != firstStoreIdx)
+                {
+                    isSingleStore = false;
+                    break;
+                }
+            }
+
+            if (isSingleStore)
+            {
+                // Single-store fast path: direct batch read without multi-store fan-out arrays.
+                var pageIds = ArrayPool<long>.Shared.Rent(n);
+                try
+                {
+                    for (int i = 0; i < n; i++)
+                    {
+                        pageIds[i] = pageRefs[i].PageId;
+                    }
+                    await stores[firstStoreIdx].Staging.ReadAndFreeBufferPagesDirectBatchAsync(
+                        pageIds.AsMemory(0, n),
+                        loaded,
+                        ct).ConfigureAwait(false);
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (!loaded[i].HasValue)
+                        {
+                            throw new InvalidOperationException($"Batch buffer read returned null for page id {pageIds[i]}.");
+                        }
+                    }
+                }
+                catch
+                {
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (loaded[i].HasValue)
+                        {
+                            loaded[i]!.Value.Dispose();
+                            loaded[i] = null;
+                        }
+                    }
+                    throw;
+                }
+                finally
+                {
+                    ArrayPool<long>.Shared.Return(pageIds);
+                }
+                return;
+            }
+
+            // Multi-store path: submit per-store batch reads concurrently and enforce all-or-nothing cleanup on fault.
+            int storeCount = stores.Length;
+            var counts = new int[storeCount];
+            for (int i = 0; i < n; i++)
+            {
+                counts[pageRefs[i].StoreIdx]++;
+            }
+            var pageIdArrays = new long[]?[storeCount];
+            var slotArrays = new int[]?[storeCount];
+            var resultArrays = new BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>?[]?[storeCount];
+            var cursors = new int[storeCount];
+            var tasks = new Task?[storeCount];
+            Exception? firstFault = null;
+
+            try
+            {
+                for (int s = 0; s < storeCount; s++)
+                {
+                    int c = counts[s];
+                    if (c > 0)
+                    {
+                        pageIdArrays[s] = ArrayPool<long>.Shared.Rent(c);
+                        slotArrays[s] = ArrayPool<int>.Shared.Rent(c);
+                        var resArr = ArrayPool<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>?>.Shared.Rent(c);
+                        Array.Clear(resArr, 0, c);
+                        resultArrays[s] = resArr;
+                    }
+                }
+
+                for (int i = 0; i < n; i++)
+                {
+                    var pr = pageRefs[i];
+                    int s = pr.StoreIdx;
+                    int pos = cursors[s]++;
+                    pageIdArrays[s]![pos] = pr.PageId;
+                    slotArrays[s]![pos] = i;
+                }
+
+                for (int s = 0; s < storeCount; s++)
+                {
+                    int c = counts[s];
+                    if (c == 0)
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        var vt = stores[s].Staging.ReadAndFreeBufferPagesDirectBatchAsync(
+                            pageIdArrays[s]!.AsMemory(0, c),
+                            resultArrays[s]!,
+                            ct);
+                        if (vt.IsCompletedSuccessfully)
+                        {
+                            vt.GetAwaiter().GetResult();
+                        }
+                        else
+                        {
+                            tasks[s] = vt.AsTask();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        firstFault ??= ex;
+                        break;
+                    }
+                }
+
+                for (int s = 0; s < storeCount; s++)
+                {
+                    var t = tasks[s];
+                    if (t != null)
+                    {
+                        try
+                        {
+                            await t.ConfigureAwait(false);
+                        }
+                        catch (Exception ex)
+                        {
+                            firstFault ??= ex;
+                        }
+                    }
+                }
+
+                if (firstFault != null)
+                {
+                    ExceptionDispatchInfo.Throw(firstFault);
+                }
+                ct.ThrowIfCancellationRequested();
+
+                for (int s = 0; s < storeCount; s++)
+                {
+                    int c = counts[s];
+                    if (c == 0)
+                    {
+                        continue;
+                    }
+                    var resArr = resultArrays[s]!;
+                    for (int k = 0; k < c; k++)
+                    {
+                        if (!resArr[k].HasValue)
+                        {
+                            throw new InvalidOperationException($"Batch buffer read returned null for page id {pageIdArrays[s]![k]}.");
+                        }
+                    }
+                }
+
+                for (int s = 0; s < storeCount; s++)
+                {
+                    int c = counts[s];
+                    if (c == 0)
+                    {
+                        continue;
+                    }
+                    var resArr = resultArrays[s]!;
+                    var slotArr = slotArrays[s]!;
+                    for (int k = 0; k < c; k++)
+                    {
+                        loaded[slotArr[k]] = resArr[k];
+                        resArr[k] = null;
+                    }
+                }
+            }
+            finally
+            {
+                for (int s = 0; s < storeCount; s++)
+                {
+                    int c = counts[s];
+                    var resArr = resultArrays[s];
+                    if (resArr != null)
+                    {
+                        for (int k = 0; k < c; k++)
+                        {
+                            if (resArr[k].HasValue)
+                            {
+                                resArr[k]!.Value.Dispose();
+                                resArr[k] = null;
+                            }
+                        }
+                        ArrayPool<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>?>.Shared.Return(resArr);
+                    }
+                    if (pageIdArrays[s] != null)
+                    {
+                        ArrayPool<long>.Shared.Return(pageIdArrays[s]!);
+                    }
+                    if (slotArrays[s] != null)
+                    {
+                        ArrayPool<int>.Shared.Return(slotArrays[s]!);
+                    }
+                }
+            }
+        }
+
         private async Task<List<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>>> ReadPagesAsync(
             MultiJoinTreeWriter[] stores,
             List<BEpsilonBufferPageRef> pageRefs,
@@ -3489,104 +3846,109 @@ namespace FlowtideDotNet.Core.Operators
                 return new List<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>>(0);
             }
 
-            int maxDesired = n >= 4
-                ? Math.Min(n, Math.Clamp(Environment.ProcessorCount, 1, 4))
-                : 1;
-            int schedMax = _scheduler.MaximumConcurrencyLevel;
-            if (schedMax > 0 && schedMax < maxDesired)
-            {
-                maxDesired = schedMax;
-            }
-            var budget = _spillWorkerBudget;
-            int extraAcquired = maxDesired > 1 ? budget.TryAcquire(maxDesired - 1) : 0;
-            int workerCount = 1 + extraAcquired;
-
             var loaded = new BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>?[n];
-            var claimed = new int[n];
             try
             {
-                try
+                if (n >= 2 && AllStoresSupportBatchBufferPageRead(stores))
                 {
-                    if (workerCount <= 1)
-                    {
-                        for (int i = 0; i < n; i++)
-                        {
-                            ct.ThrowIfCancellationRequested();
-                            var pr = pageRefs[i];
-                            claimed[i] = 1;
-                            loaded[i] = await stores[pr.StoreIdx].Staging.ReadAndFreeBufferPageDirectAsync(pr.PageId);
-                        }
-                    }
-                    else
-                    {
-                        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                        Exception? firstFault = null;
-                        int nextIdx = -1;
-                        var workers = new List<Task>(workerCount);
-                        try
-                        {
-                            for (int w = 0; w < workerCount; w++)
-                            {
-                                workers.Add(Task.Factory.StartNew(async () =>
-                                {
-                                    try
-                                    {
-                                        while (!readCts.IsCancellationRequested)
-                                        {
-                                            int idx = Interlocked.Increment(ref nextIdx);
-                                            if (idx >= n)
-                                            {
-                                                break;
-                                            }
-                                            var pr = pageRefs[idx];
-                                            Volatile.Write(ref claimed[idx], 1);
-                                            loaded[idx] = await stores[pr.StoreIdx].Staging.ReadAndFreeBufferPageDirectAsync(pr.PageId).ConfigureAwait(false);
-                                        }
-                                    }
-                                    catch (OperationCanceledException) when (readCts.IsCancellationRequested && !ct.IsCancellationRequested)
-                                    {
-                                    }
-                                    catch (Exception ex)
-                                    {
-                                        if (ex is not OperationCanceledException || !ct.IsCancellationRequested)
-                                        {
-                                            Interlocked.CompareExchange(ref firstFault, ex, null);
-                                        }
-                                        try { readCts.Cancel(); } catch (ObjectDisposedException) { }
-                                        throw;
-                                    }
-                                }, CancellationToken.None, TaskCreationOptions.None, _scheduler).Unwrap());
-                            }
-                        }
-                        catch
-                        {
-                            try { readCts.Cancel(); } catch (ObjectDisposedException) { }
-                            if (workers.Count > 0)
-                            {
-                                try { await Task.WhenAll(workers); } catch { }
-                            }
-                            throw;
-                        }
-
-                        try
-                        {
-                            await Task.WhenAll(workers);
-                        }
-                        catch
-                        {
-                            var fault = Volatile.Read(ref firstFault);
-                            if (fault != null)
-                            {
-                                ExceptionDispatchInfo.Throw(fault);
-                            }
-                            throw;
-                        }
-                        ct.ThrowIfCancellationRequested();
-                    }
+                    // Native kernel-async batch read with global LBA sort and sliding window.
+                    await ReadBufferPagesDirectBatchAsync(stores, pageRefs, loaded, ct).ConfigureAwait(false);
                 }
-                finally
+                else
                 {
-                    budget.Release(extraAcquired);
+                    int maxDesired = n >= 4
+                        ? Math.Min(n, Math.Clamp(Environment.ProcessorCount, 1, 4))
+                        : 1;
+                    int schedMax = _scheduler.MaximumConcurrencyLevel;
+                    if (schedMax > 0 && schedMax < maxDesired)
+                    {
+                        maxDesired = schedMax;
+                    }
+                    var budget = _spillWorkerBudget;
+                    int extraAcquired = maxDesired > 1 ? budget.TryAcquire(maxDesired - 1) : 0;
+                    int workerCount = 1 + extraAcquired;
+
+                    try
+                    {
+                        if (workerCount <= 1)
+                        {
+                            for (int i = 0; i < n; i++)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                var pr = pageRefs[i];
+                                loaded[i] = await stores[pr.StoreIdx].Staging.ReadAndFreeBufferPageDirectAsync(pr.PageId);
+                            }
+                        }
+                        else
+                        {
+                            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            Exception? firstFault = null;
+                            int nextIdx = -1;
+                            var workers = new List<Task>(workerCount);
+                            try
+                            {
+                                for (int w = 0; w < workerCount; w++)
+                                {
+                                    workers.Add(Task.Factory.StartNew(async () =>
+                                    {
+                                        try
+                                        {
+                                            while (!readCts.IsCancellationRequested)
+                                            {
+                                                int idx = Interlocked.Increment(ref nextIdx);
+                                                if (idx >= n)
+                                                {
+                                                    break;
+                                                }
+                                                var pr = pageRefs[idx];
+                                                loaded[idx] = await stores[pr.StoreIdx].Staging.ReadAndFreeBufferPageDirectAsync(pr.PageId).ConfigureAwait(false);
+                                            }
+                                        }
+                                        catch (OperationCanceledException) when (readCts.IsCancellationRequested && !ct.IsCancellationRequested)
+                                        {
+                                        }
+                                        catch (Exception ex)
+                                        {
+                                            if (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                                            {
+                                                Interlocked.CompareExchange(ref firstFault, ex, null);
+                                            }
+                                            try { readCts.Cancel(); } catch (ObjectDisposedException) { }
+                                            throw;
+                                        }
+                                    }, CancellationToken.None, TaskCreationOptions.None, _scheduler).Unwrap());
+                                }
+                            }
+                            catch
+                            {
+                                try { readCts.Cancel(); } catch (ObjectDisposedException) { }
+                                if (workers.Count > 0)
+                                {
+                                    try { await Task.WhenAll(workers); } catch { }
+                                }
+                                throw;
+                            }
+
+                            try
+                            {
+                                await Task.WhenAll(workers);
+                            }
+                            catch
+                            {
+                                var fault = Volatile.Read(ref firstFault);
+                                if (fault != null)
+                                {
+                                    ExceptionDispatchInfo.Throw(fault);
+                                }
+                                throw;
+                            }
+                            ct.ThrowIfCancellationRequested();
+                        }
+                    }
+                    finally
+                    {
+                        budget.Release(extraAcquired);
+                    }
                 }
 
                 var results = new List<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>>(n);
@@ -3608,10 +3970,17 @@ namespace FlowtideDotNet.Core.Operators
                         loaded[i]!.Value.Dispose();
                         loaded[i] = null;
                     }
-                    else if (Volatile.Read(ref claimed[i]) == 0)
+                    else
                     {
                         var pr = pageRefs[i];
-                        stores[pr.StoreIdx].Staging.FreeBufferPageDirect(pr.PageId);
+                        try
+                        {
+                            stores[pr.StoreIdx].Staging.FreeBufferPageDirect(pr.PageId);
+                        }
+                        catch
+                        {
+                            // Continue cleaning up remaining pages; primary exception is rethrown.
+                        }
                     }
                 }
                 throw;
