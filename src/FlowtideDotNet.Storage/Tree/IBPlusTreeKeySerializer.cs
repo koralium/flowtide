@@ -29,6 +29,15 @@ namespace FlowtideDotNet.Storage.Tree
         /// </summary>
         TKeyContainer CreateEmpty();
 
+        /// <summary>Creates an empty key container pre-sized for a sibling leaf produced during an N-way bulk split using the sibling's key byte budget.</summary>
+        TKeyContainer CreateForSplit(
+            TKeyContainer sourceLeaf,
+            int sourceStart,
+            int sourceLength,
+            K[] incomingKeys,
+            ReadOnlySpan<int> incomingKeyIndices,
+            int maxPageSize) => CreateEmpty();
+
         /// <summary>
         /// Reads a key container from its serialized bytes.
         /// </summary>

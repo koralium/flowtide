@@ -1228,11 +1228,35 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 leaf.EnterWriteLock();
                 leafWriteLocked = true;
 
+                // Scale the key slab budget by the leaf's key byte share so value-heavy trees do not size key slabs to the full page.
+                int keyPageBudget = maxPageSize;
+                if (leafByteSize > 0)
+                {
+                    int leafKeyBytes = leaf.keys.GetByteSize();
+                    if (leafKeyBytes > 0 && leafKeyBytes < leafByteSize)
+                    {
+                        long scaled = ((long)maxPageSize * leafKeyBytes + leafByteSize - 1) / leafByteSize;
+                        keyPageBudget = (int)Math.Clamp(scaled, 1L, maxPageSize);
+                    }
+                }
+
                 // Phase 1: Allocate and slice all new siblings while private.
                 for (int s = 0; s < numNodes - 1; s++)
                 {
                     var newNodeId = _tree.m_stateClient.GetNewPageId();
-                    var emptyKeys = _tree.m_options.KeySerializer.CreateEmpty();
+                    var rangeStart = _splitPointsBuffer[s].LeafIndex;
+                    var rangeEnd = (s < numNodes - 2) ? _splitPointsBuffer[s + 1].LeafIndex : leafCount;
+                    var rangeLen = rangeEnd - rangeStart;
+                    var incStart = _splitPointsBuffer[s].BatchIndex;
+                    var incEnd = (s < numNodes - 2) ? _splitPointsBuffer[s + 1].BatchIndex : insertCount;
+
+                    var emptyKeys = _tree.m_options.KeySerializer.CreateForSplit(
+                        leaf.keys,
+                        rangeStart,
+                        rangeLen,
+                        _keys,
+                        _insertSortedIndices.AsSpan(incStart, incEnd - incStart),
+                        keyPageBudget);
                     bool transferredKeys = false;
                     LeafNode<K, V, TKeyContainer, TValueContainer> newLeaf;
                     try
@@ -1267,10 +1291,6 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                     newLeaf.EnterWriteLock();
                     try
                     {
-                        var rangeStart = _splitPointsBuffer[s].LeafIndex;
-                        var rangeEnd = (s < numNodes - 2) ? _splitPointsBuffer[s + 1].LeafIndex : leafCount;
-                        var rangeLen = rangeEnd - rangeStart;
-
                         newLeaf.keys.AddRangeFrom(leaf.keys, rangeStart, rangeLen);
                         newLeaf.values.AddRangeFrom(leaf.values, rangeStart, rangeLen);
 

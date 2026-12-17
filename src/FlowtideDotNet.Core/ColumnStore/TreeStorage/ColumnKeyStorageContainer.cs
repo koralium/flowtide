@@ -204,26 +204,42 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
             return _data.GetByteSize(start, end);
         }
 
+        /// <summary>Bulk-inserts rows referenced by <paramref name="sortedLookup"/> (requires single-batch keys with <c>keys[slot].RowIndex == slot</c>).</summary>
         public void InsertFrom(ColumnRowReference[] keys, ReadOnlySpan<int> sortedLookup, ReadOnlySpan<int> targetPositions, Span<int> lookupBuffer)
         {
-            // All columnrowref should come from the same batch, so we can optimize by only looking at the first one to get the batch reference.
+            int count = sortedLookup.Length;
+            if (count == 0)
+            {
+                return;
+            }
 
-            var batchReference = keys[0].referenceBatch;
+            var batchReference = keys[sortedLookup[0]].referenceBatch;
+#if DEBUG
+            for (int j = 0; j < count; j++)
+            {
+                int keyIdx = sortedLookup[j];
+                System.Diagnostics.Debug.Assert(
+                    ReferenceEquals(keys[keyIdx].referenceBatch, batchReference),
+                    "ColumnKeyStorageContainer.InsertFrom requires all referenced keys to share a single EventBatchData.");
+                System.Diagnostics.Debug.Assert(
+                    keys[keyIdx].RowIndex == keyIdx,
+                    "ColumnKeyStorageContainer.InsertFrom requires keys[slot].RowIndex == slot.");
+            }
+#endif
 
             for (int i = 0; i < _data.Columns.Count; i++)
             {
                 var column = _data.Columns[i];
                 var sourceColumn = batchReference.Columns[i];
 
-                if ( sourceColumn is ColumnWithOffset columnWithOffset)
+                if (sourceColumn is ColumnWithOffset columnWithOffset)
                 {
                     var offsets = columnWithOffset.Offsets;
-                    for (int j = 0; j < sortedLookup.Length; j++)
+                    for (int j = 0; j < count; j++)
                     {
-                        var key = keys[sortedLookup[j]];
-                        lookupBuffer[j] = offsets[key.RowIndex];
+                        lookupBuffer[j] = offsets[sortedLookup[j]];
                     }
-                    ReadOnlySpan<int> lb = lookupBuffer; 
+                    ReadOnlySpan<int> lb = lookupBuffer.Slice(0, count);
                     column.InsertFrom(columnWithOffset.InnerColumn, in lb, in targetPositions, ColumnWithOffset.NullValueIndex);
                 }
                 else
@@ -231,7 +247,7 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
                     column.InsertFrom(sourceColumn, in sortedLookup, in targetPositions, ColumnWithOffset.NullValueIndex);
                 }
             }
-            _count += sortedLookup.Length;
+            _count += count;
         }
 
         public void DeleteBatch(ReadOnlySpan<int> positions)
