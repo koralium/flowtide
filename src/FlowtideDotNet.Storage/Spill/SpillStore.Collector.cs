@@ -64,6 +64,8 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
+        private long _lastBackgroundCollectFlushedCount;
+
         private void MaybeTriggerBackgroundCollection()
         {
             long livePackedTiles = _tileAllocator.LivePackedTiles;
@@ -74,11 +76,12 @@ namespace FlowtideDotNet.Storage.Spill
 
             long maxDiskTiles = _tileAllocator.MaxDiskTiles;
             bool diskTight = maxDiskTiles > 0 && (_tileAllocator.InUseTiles * 100 >= maxDiskTiles * 75);
+            long flushed = Volatile.Read(ref _flushedChunksTotal);
 
             // Never starve chunk flushing under write-back ring pressure unless local disk budget is tight.
             if (!diskTight)
             {
-                if ((Volatile.Read(ref _flushedChunksTotal) & (BackgroundCollectChunkInterval - 1)) != 0)
+                if (flushed - Volatile.Read(ref _lastBackgroundCollectFlushedCount) < BackgroundCollectChunkInterval)
                 {
                     return;
                 }
@@ -87,6 +90,7 @@ namespace FlowtideDotNet.Storage.Spill
                     return;
                 }
             }
+            Volatile.Write(ref _lastBackgroundCollectFlushedCount, flushed);
 
             int maxLivePercent = diskTight ? DefaultCollectMaxLivePercent : OpportunisticCollectMaxLivePercent;
             long capacityBytes = livePackedTiles * SpillTileAllocator.MaxPackedTileUsableBytes;
@@ -1058,6 +1062,7 @@ namespace FlowtideDotNet.Storage.Spill
             }
             catch (ObjectDisposedException)
             {
+                // Expected when SpillStore is disposed concurrently with IdleDeepClean
             }
             catch (Exception ex)
             {

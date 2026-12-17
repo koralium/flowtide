@@ -10,30 +10,65 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using Microsoft.Extensions.Logging;
 using Microsoft.Win32.SafeHandles;
 using System.Runtime.InteropServices;
 
 namespace FlowtideDotNet.Storage.Spill
 {
-    /// <summary>
-    /// Positional buffered file transport for Windows, macOS, and Linux filesystems without O_DIRECT support.
-    /// Opens with <see cref="FileOptions.Asynchronous"/> on Windows so synchronous and asynchronous reads execute
-    /// concurrently with in-flight flusher writes instead of serializing on a synchronous OS file object.
-    /// </summary>
+    /// <summary>Positional buffered or Windows direct-I/O file transport with overlapped async support on Windows.</summary>
     internal sealed class BufferedRawFileTransport : IRawFileTransport
     {
         private const int RetiringBit = unchecked((int)0x8000_0000);
         private const int ActiveMask = 0x7FFF_FFFF;
+        private const FileOptions FileFlagNoBuffering = (FileOptions)0x20000000;
+        private const int HResultErrorAccessDenied = unchecked((int)0x80070005);
+        private const int HResultErrorSharingViolation = unchecked((int)0x80070020);
+        private const int HResultErrorHandleDiskFull = unchecked((int)0x80070027);
+        private const int HResultErrorFileExists = unchecked((int)0x80070050);
+        private const int HResultErrorDiskFull = unchecked((int)0x80070070);
+        private const int HResultErrorAlreadyExists = unchecked((int)0x800700B7);
+
+        [ThreadStatic]
+        private static Func<string, int, Exception?>? t_openDirectIoHookForTests;
+
+        [ThreadStatic]
+        private static Action<BufferedRawFileTransport>? t_probeDirectIoHookForTests;
+
+        [ThreadStatic]
+        private static Func<string, int, Exception?>? t_fallbackOpenHookForTests;
+
+        /// <summary>Optional thread-local test seam simulating pre-open Windows direct-I/O rejection.</summary>
+        internal static Func<string, int, Exception?>? OpenDirectIoHookForTests
+        {
+            get => t_openDirectIoHookForTests;
+            set => t_openDirectIoHookForTests = value;
+        }
+
+        /// <summary>Optional thread-local test seam invoked after direct open inside the alignment probe.</summary>
+        internal static Action<BufferedRawFileTransport>? ProbeDirectIoHookForTests
+        {
+            get => t_probeDirectIoHookForTests;
+            set => t_probeDirectIoHookForTests = value;
+        }
+
+        /// <summary>Optional thread-local test seam simulating transient post-open fallback open failures.</summary>
+        internal static Func<string, int, Exception?>? FallbackOpenHookForTests
+        {
+            get => t_fallbackOpenHookForTests;
+            set => t_fallbackOpenHookForTests = value;
+        }
 
         private readonly string _filePath;
         private readonly SafeFileHandle _handle;
         private readonly bool _deleteOnClose;
         private readonly bool _unlinkedOnOpen;
         private readonly bool _supportsOverlapped;
+        private readonly bool _requiresAlignedTransfers;
         private int _ioState;
         private int _handlesClosed;
 
-        public BufferedRawFileTransport(string filePath, bool enableOverlappedAsyncReads = true, int alignment = 4096)
+        public BufferedRawFileTransport(string filePath, bool enableOverlappedAsyncReads = true, int alignment = 4096, bool directIo = false)
         {
             RawTransferHelper.ValidateAlignment(alignment);
             if (alignment > SpillLayout.TileSizeBytes || (SpillLayout.TileSizeBytes % alignment) != 0)
@@ -48,9 +83,12 @@ namespace FlowtideDotNet.Storage.Spill
             _supportsOverlapped = enableOverlappedAsyncReads && isWindows;
             // On Windows, DeleteOnClose keeps the file removed on last handle close without leaking orphans.
             _deleteOnClose = isWindows;
+            bool noBuffering = isWindows && directIo;
+            _requiresAlignedTransfers = noBuffering;
             var options = FileOptions.RandomAccess
                 | (_supportsOverlapped ? FileOptions.Asynchronous : FileOptions.None)
-                | (_deleteOnClose ? FileOptions.DeleteOnClose : FileOptions.None);
+                | (_deleteOnClose ? FileOptions.DeleteOnClose : FileOptions.None)
+                | (noBuffering ? FileFlagNoBuffering : FileOptions.None);
 
             _handle = File.OpenHandle(filePath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Delete, options);
             if (!_deleteOnClose)
@@ -87,16 +125,139 @@ namespace FlowtideDotNet.Storage.Spill
             _filePath = filePath;
             Alignment = alignment;
             _supportsOverlapped = false;
+            _requiresAlignedTransfers = false;
             _deleteOnClose = false;
             _unlinkedOnOpen = unlinkedOnOpen;
             _handle = preopenedHandle;
         }
 
+        /// <summary>Opens a Windows direct-I/O transport with an aligned probe, falling back cleanly to buffered I/O.</summary>
+        internal static BufferedRawFileTransport CreateWindowsDirectOrBuffered(
+            string filePath,
+            bool enableOverlappedAsyncReads = true,
+            int alignment = 4096,
+            ILogger? logger = null)
+        {
+            bool directOpened = false;
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                BufferedRawFileTransport? direct = null;
+                try
+                {
+                    var hook = OpenDirectIoHookForTests;
+                    if (hook != null)
+                    {
+                        var injected = hook(filePath, alignment);
+                        if (injected != null)
+                        {
+                            throw injected;
+                        }
+                    }
+
+                    direct = new BufferedRawFileTransport(filePath, enableOverlappedAsyncReads, alignment, directIo: true);
+                    directOpened = true;
+                    direct.ProbeDirectIoSupport();
+                    return direct;
+                }
+                catch (Exception ex) when (IsWindowsDirectFallbackException(ex))
+                {
+                    direct?.Dispose();
+                    logger?.LogWarning(ex, "Windows FILE_FLAG_NO_BUFFERING unavailable for spill file '{Path}'; falling back to buffered overlapped I/O.", filePath);
+                }
+                catch
+                {
+                    direct?.Dispose();
+                    throw;
+                }
+            }
+
+            if (!directOpened)
+            {
+                return new BufferedRawFileTransport(filePath, enableOverlappedAsyncReads, alignment, directIo: false);
+            }
+
+            // After closing a DeleteOnClose handle, a Windows filter driver can briefly leave the path delete-pending.
+            ReadOnlySpan<int> retryDelaysMs = stackalloc int[] { 5, 10, 20, 40, 80, 100, 100, 100 };
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    var fallbackHook = FallbackOpenHookForTests;
+                    if (fallbackHook != null)
+                    {
+                        var injected = fallbackHook(filePath, attempt);
+                        if (injected != null)
+                        {
+                            throw injected;
+                        }
+                    }
+                    return new BufferedRawFileTransport(filePath, enableOverlappedAsyncReads, alignment, directIo: false);
+                }
+                catch (Exception ex) when (attempt < retryDelaysMs.Length && IsTransientDeletePendingException(ex))
+                {
+                    Thread.Sleep(retryDelaysMs[attempt]);
+                }
+            }
+        }
+
+        private static bool IsWindowsDirectFallbackException(Exception ex)
+        {
+            if (ex is IOException ioEx)
+            {
+                if (ioEx.HResult == HResultErrorFileExists ||
+                    ioEx.HResult == HResultErrorAlreadyExists ||
+                    ioEx.HResult == HResultErrorDiskFull ||
+                    ioEx.HResult == HResultErrorHandleDiskFull)
+                {
+                    return false;
+                }
+                return true;
+            }
+            return ex is UnauthorizedAccessException or ArgumentException or NotSupportedException;
+        }
+
+        private static bool IsTransientDeletePendingException(Exception ex)
+        {
+            if (ex is UnauthorizedAccessException)
+            {
+                return true;
+            }
+            if (ex is IOException ioEx)
+            {
+                return ioEx.HResult == HResultErrorAccessDenied || ioEx.HResult == HResultErrorSharingViolation;
+            }
+            return false;
+        }
+
+        private unsafe void ProbeDirectIoSupport()
+        {
+            ProbeDirectIoHookForTests?.Invoke(this);
+            void* probePtr = NativeMemory.AlignedAlloc((nuint)Alignment, (nuint)Alignment);
+            try
+            {
+                NativeMemory.Clear(probePtr, (nuint)Alignment);
+                var probeSpan = new Span<byte>(probePtr, Alignment);
+                WriteAt(0, probeSpan);
+                int read = ReadAt(0, probeSpan);
+                if (read != Alignment)
+                {
+                    throw new IOException($"Direct I/O alignment probe read {read} bytes instead of {Alignment}.");
+                }
+                SetLength(0);
+            }
+            finally
+            {
+                NativeMemory.AlignedFree(probePtr);
+            }
+        }
+
         public int Alignment { get; }
 
-        public bool RequiresAlignedTransfers => false;
+        public bool RequiresAlignedTransfers => _requiresAlignedTransfers;
 
         public bool SupportsOverlappedAsyncReads => _supportsOverlapped;
+
+        public bool SupportsOverlappedAsyncWrites => _supportsOverlapped;
 
         public bool IsRetired => (Volatile.Read(ref _ioState) & RetiringBit) != 0;
 
@@ -126,6 +287,11 @@ namespace FlowtideDotNet.Storage.Spill
             {
                 return 0;
             }
+            if (_requiresAlignedTransfers)
+            {
+                ValidateDirectTransfer(offset, destination.Length);
+                ValidateSpanAlignment(destination);
+            }
             EnterIo();
             try
             {
@@ -142,6 +308,11 @@ namespace FlowtideDotNet.Storage.Spill
             if (source.IsEmpty)
             {
                 return 0;
+            }
+            if (_requiresAlignedTransfers)
+            {
+                ValidateDirectTransfer(offset, source.Length);
+                ValidateSpanAlignment(source);
             }
             EnterIo();
             try
@@ -161,6 +332,11 @@ namespace FlowtideDotNet.Storage.Spill
             {
                 return 0;
             }
+            if (_requiresAlignedTransfers)
+            {
+                ValidateDirectTransfer(offset, destination.Length);
+                ValidateMemoryAlignment(destination);
+            }
             EnterIo();
             try
             {
@@ -173,11 +349,39 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
+        public async ValueTask<int> WriteAtAsync(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default)
+        {
+            if (source.IsEmpty)
+            {
+                return 0;
+            }
+            if (_requiresAlignedTransfers)
+            {
+                ValidateDirectTransfer(offset, source.Length);
+                ValidateMemoryAlignment(source);
+            }
+            EnterIo();
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await RandomAccess.WriteAsync(_handle, source, offset, cancellationToken).ConfigureAwait(false);
+                return source.Length;
+            }
+            finally
+            {
+                ExitIo();
+            }
+        }
+
         public void SetLength(long length)
         {
             if (length < 0)
             {
                 throw new ArgumentOutOfRangeException(nameof(length));
+            }
+            if (_requiresAlignedTransfers && (length & (Alignment - 1L)) != 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(length), length, $"Direct I/O length must be non-negative and aligned to {Alignment} bytes.");
             }
             EnterIo();
             try
@@ -200,6 +404,11 @@ namespace FlowtideDotNet.Storage.Spill
             {
                 return 0;
             }
+            if (_requiresAlignedTransfers)
+            {
+                ValidateDirectTransfer(offset, destination.Length);
+                ValidateSpanAlignment(destination);
+            }
             AssertInTransfer();
             return RandomAccess.Read(_handle, destination, offset);
         }
@@ -209,6 +418,11 @@ namespace FlowtideDotNet.Storage.Spill
             if (source.IsEmpty)
             {
                 return 0;
+            }
+            if (_requiresAlignedTransfers)
+            {
+                ValidateDirectTransfer(offset, source.Length);
+                ValidateSpanAlignment(source);
             }
             AssertInTransfer();
             RandomAccess.Write(_handle, source, offset);
@@ -221,9 +435,61 @@ namespace FlowtideDotNet.Storage.Spill
             {
                 return 0;
             }
+            if (_requiresAlignedTransfers)
+            {
+                ValidateDirectTransfer(offset, destination.Length);
+                ValidateMemoryAlignment(destination);
+            }
             AssertInTransfer();
             cancellationToken.ThrowIfCancellationRequested();
             return await RandomAccess.ReadAsync(_handle, destination, offset, cancellationToken).ConfigureAwait(false);
+        }
+
+        public async ValueTask<int> WriteAtAsyncInTransfer(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default)
+        {
+            if (source.IsEmpty)
+            {
+                return 0;
+            }
+            if (_requiresAlignedTransfers)
+            {
+                ValidateDirectTransfer(offset, source.Length);
+                ValidateMemoryAlignment(source);
+            }
+            AssertInTransfer();
+            cancellationToken.ThrowIfCancellationRequested();
+            await RandomAccess.WriteAsync(_handle, source, offset, cancellationToken).ConfigureAwait(false);
+            return source.Length;
+        }
+
+        private void ValidateDirectTransfer(long offset, int length)
+        {
+            long mask = Alignment - 1L;
+            if (offset < 0 || (offset & mask) != 0)
+            {
+                throw new ArgumentException($"Direct I/O offset {offset} must be non-negative and aligned to {Alignment} bytes.", nameof(offset));
+            }
+            if (length < 0 || (length & (Alignment - 1)) != 0)
+            {
+                throw new ArgumentException($"Direct I/O transfer length {length} must be aligned to {Alignment} bytes.", nameof(length));
+            }
+        }
+
+        private void ValidateMemoryAlignment(ReadOnlyMemory<byte> memory)
+        {
+            ValidateSpanAlignment(memory.Span);
+        }
+
+        private unsafe void ValidateSpanAlignment(ReadOnlySpan<byte> span)
+        {
+            fixed (byte* ptr = span)
+            {
+                nuint mask = (nuint)(Alignment - 1);
+                if (((nuint)ptr & mask) != 0)
+                {
+                    throw new ArgumentException($"Direct I/O buffer address 0x{((nuint)ptr):X} must be aligned to {Alignment} bytes.");
+                }
+            }
         }
 
         private void AssertInTransfer()

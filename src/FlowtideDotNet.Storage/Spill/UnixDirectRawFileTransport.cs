@@ -110,6 +110,8 @@ namespace FlowtideDotNet.Storage.Spill
 
         public bool SupportsOverlappedAsyncReads => false;
 
+        public bool SupportsOverlappedAsyncWrites => false;
+
         public bool IsRetired => (Volatile.Read(ref _ioState) & RetiringBit) != 0;
 
         public long Length
@@ -475,6 +477,22 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
+        public ValueTask<int> WriteAtAsync(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return ValueTask.FromCanceled<int>(cancellationToken);
+            }
+            try
+            {
+                return ValueTask.FromResult(WriteAt(offset, source.Span));
+            }
+            catch (Exception ex)
+            {
+                return ValueTask.FromException<int>(ex);
+            }
+        }
+
         public void SetLength(long length)
         {
             if (length < 0 || (length & (Alignment - 1L)) != 0)
@@ -574,6 +592,22 @@ namespace FlowtideDotNet.Storage.Spill
             try
             {
                 return ValueTask.FromResult(ReadAtInTransfer(offset, destination.Span));
+            }
+            catch (Exception ex)
+            {
+                return ValueTask.FromException<int>(ex);
+            }
+        }
+
+        public ValueTask<int> WriteAtAsyncInTransfer(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return ValueTask.FromCanceled<int>(cancellationToken);
+            }
+            try
+            {
+                return ValueTask.FromResult(WriteAtInTransfer(offset, source.Span));
             }
             catch (Exception ex)
             {
