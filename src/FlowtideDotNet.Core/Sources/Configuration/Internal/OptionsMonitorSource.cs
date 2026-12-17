@@ -70,13 +70,18 @@ namespace FlowtideDotNet.Core.Sources.Configuration.Internal
             Debug.Assert(_state?.Value != null);
             while (true)
             {
-                output.CancellationToken.ThrowIfCancellationRequested();
-
-                await _updateSemaphore.WaitAsync();
+                // Token on the wait, else stop hangs until a change
+                await _updateSemaphore.WaitAsync(output.CancellationToken);
 
                 await output.EnterCheckpointLock();
-                await SendDataOptions(output);
-                output.ExitCheckpointLock();
+                try
+                {
+                    await SendDataOptions(output);
+                }
+                finally
+                {
+                    output.ExitCheckpointLock();
+                }
             }
         }
 
