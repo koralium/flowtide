@@ -109,6 +109,7 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
             return new FindBoundriesResult(start, end);
         }
 
+        // Requires all referenced keys to share a single EventBatchData with keys[slot].RowIndex == slot.
         void IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>.FindBoundriesBulk(
             ReadOnlySpan<ColumnRowReference> keys,
             ReadOnlySpan<int> sortedLookup,
@@ -125,8 +126,25 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
                 upperBounds.Fill(keyContainer.Count > 0 ? keyContainer.Count - 1 : ~0);
                 return;
             }
-            // All keys come from the same batch
-            var incomingColumns = keys[0].referenceBatch.Columns;
+            if (sortedLookup.IsEmpty)
+            {
+                return;
+            }
+            // All keys in sortedLookup come from the same batch with keys[slot].RowIndex == slot.
+            var batchReference = keys[sortedLookup[0]].referenceBatch;
+#if DEBUG
+            for (int j = 0; j < sortedLookup.Length; j++)
+            {
+                int keyIdx = sortedLookup[j];
+                System.Diagnostics.Debug.Assert(
+                    ReferenceEquals(keys[keyIdx].referenceBatch, batchReference),
+                    "ColumnComparer.FindBoundriesBulk requires all referenced keys to share a single EventBatchData.");
+                System.Diagnostics.Debug.Assert(
+                    keys[keyIdx].RowIndex == keyIdx,
+                    "ColumnComparer.FindBoundriesBulk requires keys[slot].RowIndex == slot.");
+            }
+#endif
+            var incomingColumns = batchReference.Columns;
             _columnBoundarySearch.SearchBoundries(keyContainer._data.Columns, incomingColumns, sortedLookup, lowerBounds, upperBounds, 0, keyContainer.Count - 1, false, lookupBuffer);
         }
     }
