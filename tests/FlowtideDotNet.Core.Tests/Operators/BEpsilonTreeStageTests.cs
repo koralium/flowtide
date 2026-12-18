@@ -5209,13 +5209,16 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 globalMaxBufferedBytes: 512L * 1024 * 1024,
                 bufferPageTargetBytes: 240 * 1024,
                 trackKeyBounds: false,
-                maxGroupFlushBytes: maxGroupFlush);
+                maxGroupFlushBytes: maxGroupFlush)
+            {
+                FreshIdleWindowTicks = 0
+            };
 
             var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1) }, _allocator!);
             try
             {
                 // Attach 2 children into one L1 group (groupSize = 2 -> FlushThresholdBytes = 2 * 16 MiB = 32 MiB).
-                using (var inc = WrapIncoming(batch, 15L * 1024 * 1024))
+                using (var inc = WrapIncoming(batch, 128))
                 {
                     var order = new List<long>();
                     prodBuckets.AttachRoutedToL1Buckets(
@@ -5560,6 +5563,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
             var buckets = (BEpsilonSiblingBuckets)typeof(BEpsilonTreeStage)
                 .GetField("_buckets", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                 .GetValue(stage)!;
+            buckets.FreshIdleWindowTicks = 0;
 
             var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1) }, _allocator!);
             try
@@ -5569,7 +5573,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 {
                     long c0 = 1000L + g * 2;
                     long c1 = c0 + 1;
-                    using var inc = WrapIncoming(batch, 6L * 1024 * 1024);
+                    using var inc = WrapIncoming(batch, 128);
                     var order = new List<long>();
                     buckets.AttachRoutedToL1Buckets(
                         new List<BEpsilonMemSlice> { new(inc, 0, 2) },
@@ -5820,7 +5824,10 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 globalMaxBufferedBytes: 512L * 1024 * 1024,
                 bufferPageTargetBytes: 240 * 1024,
                 maxGroupFlushBytes: 48L * 1024 * 1024,
-                internalFlushBytes: 48L * 1024 * 1024);
+                internalFlushBytes: 48L * 1024 * 1024)
+            {
+                FreshIdleWindowTicks = 0
+            };
 
             var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1) }, _allocator!);
             try
