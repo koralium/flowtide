@@ -3202,5 +3202,757 @@ namespace FlowtideDotNet.Storage.Tests.Spill
 
             Assert.Equal(0L, streamMem.GetAllocatedMemory());
         }
+
+        [Fact]
+        public async Task OverlappedAsyncFlusher_NonContiguousPackedChunk_SubmitsSubRunsConcurrentlyAndDrainsOnFault()
+        {
+            using var streamMem = new StreamMemoryManager("spill_parallel_noncontig_runs");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+
+            // Part 1: Checkerboard free tiles (even indices free, odd occupied -> 64 free >= 8 emergency reserve + 4, 0 contiguous runs).
+            // A single 4-tile packed chunk must get 4 isolated non-contiguous tiles and submit all 4 sub-runs in parallel.
+            const int totalTiles = 128;
+            using (var transport = new InMemoryFaultRawFileTransport(
+                alignment: 4096,
+                enforceAlignment: true,
+                supportsOverlappedAsyncReads: true,
+                supportsOverlappedAsyncWrites: true))
+            {
+                var opts = new SpillStoreOptions
+                {
+                    BufferBytes = 4L * 1024 * 1024,
+                    MaxLocalDiskBytes = totalTiles * SpillLayout.TileSizeBytes
+                };
+                using (var store = new SpillStore(alloc, opts, spillFilePath: null, transportOverride: transport))
+                using (var staging = store.CreateTreeHandle(SpillPlacementClass.StagingBuffer))
+                {
+                    // Occupy all 128 tiles, then punch isolated 1-tile holes at every even index (0, 2, 4, ..., 126).
+                    Assert.Equal(SpillTileReservationOutcome.Reserved, store.TileAllocator.TryReserveTiles(totalTiles, useEmergencyReserve: true));
+                    uint[] preIds = new uint[totalTiles];
+                    uint[] preGens = new uint[totalTiles];
+                    Assert.True(store.TileAllocator.TryAllocateTiles(totalTiles, fromReservation: true, preIds, preGens));
+                    for (int i = 0; i < totalTiles; i += 2)
+                    {
+                        store.TileAllocator.AbortReservedTile(preIds[i], preGens[i]);
+                    }
+
+                    int currentInFlight = 0;
+                    int peakInFlight = 0;
+                    var allFourEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var releaseAll = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    transport.BeforeAsyncWriteHook = async (_, _, ct) =>
+                    {
+                        int cur = Interlocked.Increment(ref currentInFlight);
+                        int prev;
+                        while (cur > (prev = Volatile.Read(ref peakInFlight)))
+                        {
+                            Interlocked.CompareExchange(ref peakInFlight, cur, prev);
+                        }
+                        if (cur >= 4)
+                        {
+                            allFourEntered.TrySetResult();
+                        }
+                        try
+                        {
+                            await releaseAll.Task.WaitAsync(ct).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            Interlocked.Decrement(ref currentInFlight);
+                        }
+                    };
+
+                    var expected = new byte[4][];
+                    for (int i = 0; i < 4; i++)
+                    {
+                        expected[i] = SpillStoreTestHelpers.MakePattern(240 * 1024, (byte)(i + 11));
+                        staging.WriteDirect(9000 + i, new SerializableObject(new SpillTestPayload(expected[i]), serializer));
+                    }
+
+                    var flushTask = store.FlushAllAsync();
+                    try
+                    {
+                        // Proves all 4 non-contiguous tile writes were submitted concurrently instead of serially!
+                        await allFourEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                        Assert.Equal(4, Volatile.Read(ref peakInFlight));
+                    }
+                    finally
+                    {
+                        releaseAll.TrySetResult();
+                    }
+
+                    await flushTask.WaitAsync(TimeSpan.FromSeconds(5));
+                    for (int i = 0; i < 4; i++)
+                    {
+                        Assert.Equal(expected[i], (await staging.ReadAsync(9000 + i, serializer)).Data);
+                    }
+                    staging.ResetTree();
+                }
+                Assert.Equal(0, transport.ActiveOperations);
+            }
+
+            // Part 2: Faulting sub-run #1 while sub-run #2 is still in flight must drain sub-run #2 cleanly before retiring the chunk.
+            using (var transport2 = new InMemoryFaultRawFileTransport(
+                alignment: 4096,
+                enforceAlignment: true,
+                supportsOverlappedAsyncReads: true,
+                supportsOverlappedAsyncWrites: true))
+            {
+                var opts2 = new SpillStoreOptions
+                {
+                    BufferBytes = 4L * 1024 * 1024,
+                    MaxLocalDiskBytes = totalTiles * SpillLayout.TileSizeBytes
+                };
+                using (var store2 = new SpillStore(alloc, opts2, spillFilePath: null, transportOverride: transport2))
+                using (var staging2 = store2.CreateTreeHandle(SpillPlacementClass.StagingBuffer))
+                {
+                    Assert.Equal(SpillTileReservationOutcome.Reserved, store2.TileAllocator.TryReserveTiles(totalTiles, useEmergencyReserve: true));
+                    uint[] preIds = new uint[totalTiles];
+                    uint[] preGens = new uint[totalTiles];
+                    Assert.True(store2.TileAllocator.TryAllocateTiles(totalTiles, fromReservation: true, preIds, preGens));
+                    for (int i = 1; i < totalTiles; i += 2)
+                    {
+                        store2.TileAllocator.AbortReservedTile(preIds[i], preGens[i]);
+                    }
+
+                    int seq = 0;
+                    var run1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var run2Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var run4Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var run1FaultTcs = new TaskCompletionSource();
+                    var releaseRun2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    transport2.BeforeAsyncWriteHook = async (_, _, ct) =>
+                    {
+                        int s = Interlocked.Increment(ref seq);
+                        if (s == 1)
+                        {
+                            run1Entered.TrySetResult();
+                            await run1FaultTcs.Task.WaitAsync(ct).ConfigureAwait(false);
+                        }
+                        else if (s == 2)
+                        {
+                            run2Entered.TrySetResult();
+                            await releaseRun2.Task.WaitAsync(ct).ConfigureAwait(false);
+                        }
+                        else if (s == 4)
+                        {
+                            run4Entered.TrySetResult();
+                        }
+                    };
+
+                    for (int i = 0; i < 4; i++)
+                    {
+                        staging2.WriteDirect(9100 + i, new SerializableObject(new SpillTestPayload(SpillStoreTestHelpers.MakePattern(240 * 1024, (byte)(i + 21))), serializer));
+                    }
+
+                    var flushTask2 = store2.FlushAllAsync();
+                    try
+                    {
+                        await Task.WhenAll(run1Entered.Task, run2Entered.Task, run4Entered.Task).WaitAsync(TimeSpan.FromSeconds(5));
+                        Assert.True(transport2.ActiveOperations >= 2);
+
+                        // Fault sub-run #1 on default ThreadPool context so ConfigureAwait(false) drains #1 synchronously while #2 stays held.
+                        await Task.Run(() => run1FaultTcs.TrySetException(new IOException("Injected fault on non-contiguous sub-run #1")));
+                        Assert.False(flushTask2.IsCompleted);
+                        Assert.Null(store2.TerminalFailure);
+                        Assert.True(transport2.ActiveOperations >= 1);
+                        Assert.True(store2.ChunkPool.InUseBytes >= SpillLayout.ChunkSizeBytes);
+                    }
+                    finally
+                    {
+                        run1FaultTcs.TrySetResult();
+                        releaseRun2.TrySetResult();
+                    }
+
+                    await Assert.ThrowsAnyAsync<IOException>(() => flushTask2.WaitAsync(TimeSpan.FromSeconds(5)));
+                    Assert.NotNull(store2.TerminalFailure);
+                }
+                Assert.Equal(0, transport2.ActiveOperations);
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task WritePackedTileRuns_EarlierSubRunFaultsOrCancels_DrainsLaterInFlightSubRunsBeforeSurfacing()
+        {
+            var chunkMem = new byte[SpillLayout.ChunkSizeBytes];
+            uint[] tileIds = { 0, 2, 4, 6 };
+
+            // Case 1: Earlier pending sub-run #1 faults asynchronously while later sub-run #2 is in flight.
+            using (var transport = new InMemoryFaultRawFileTransport(
+                alignment: 4096,
+                enforceAlignment: true,
+                supportsOverlappedAsyncReads: true,
+                supportsOverlappedAsyncWrites: true))
+            {
+                var scratch = new Task?[SpillLayout.TilesPerChunk];
+                var run1FaultTcs = new TaskCompletionSource();
+                var releaseRun2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                int submitted = 0;
+                transport.BeforeAsyncWriteHook = (_, _, ct) =>
+                {
+                    return Interlocked.Increment(ref submitted) switch
+                    {
+                        1 => new ValueTask(run1FaultTcs.Task),
+                        2 => new ValueTask(releaseRun2.Task.WaitAsync(ct)),
+                        _ => ValueTask.CompletedTask
+                    };
+                };
+
+                Task writeTask = SpillStore.WritePackedTileRunsAsync(transport, chunkMem, tileIds, tileIds.Length, scratch, CancellationToken.None).AsTask();
+                try
+                {
+                    Assert.Equal(4, Volatile.Read(ref submitted));
+                    Assert.Equal(2, transport.ActiveOperations);
+
+                    // Faulting sub-run #1 on default ThreadPool context runs ConfigureAwait(false) continuations inline so #1 drains synchronously while #2 stays held.
+                    await Task.Run(() => run1FaultTcs.SetException(new IOException("Injected fault on sub-run #1")));
+                    Assert.False(writeTask.IsCompleted);
+                    Assert.Equal(1, transport.ActiveOperations);
+                }
+                finally
+                {
+                    run1FaultTcs.TrySetResult();
+                    releaseRun2.TrySetResult();
+                }
+
+                var ex = await Assert.ThrowsAsync<IOException>(() => writeTask.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.Equal("Injected fault on sub-run #1", ex.Message);
+                Assert.Equal(0, transport.ActiveOperations);
+                Assert.All(scratch, t => Assert.Null(t));
+            }
+
+            // Case 2: Earlier pending sub-run #1 cancels asynchronously while later sub-run #2 is in flight.
+            using (var transport = new InMemoryFaultRawFileTransport(
+                alignment: 4096,
+                enforceAlignment: true,
+                supportsOverlappedAsyncReads: true,
+                supportsOverlappedAsyncWrites: true))
+            {
+                var scratch = new Task?[SpillLayout.TilesPerChunk];
+                var run1CancelTcs = new TaskCompletionSource();
+                var releaseRun2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                int submitted = 0;
+                transport.BeforeAsyncWriteHook = (_, _, ct) =>
+                {
+                    return Interlocked.Increment(ref submitted) switch
+                    {
+                        1 => new ValueTask(run1CancelTcs.Task),
+                        2 => new ValueTask(releaseRun2.Task.WaitAsync(ct)),
+                        _ => ValueTask.CompletedTask
+                    };
+                };
+
+                Task writeTask = SpillStore.WritePackedTileRunsAsync(transport, chunkMem, tileIds, tileIds.Length, scratch, CancellationToken.None).AsTask();
+                try
+                {
+                    Assert.Equal(4, Volatile.Read(ref submitted));
+                    Assert.Equal(2, transport.ActiveOperations);
+
+                    await Task.Run(() => run1CancelTcs.SetCanceled());
+                    Assert.False(writeTask.IsCompleted);
+                    Assert.Equal(1, transport.ActiveOperations);
+                }
+                finally
+                {
+                    run1CancelTcs.TrySetResult();
+                    releaseRun2.TrySetResult();
+                }
+
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => writeTask.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.Equal(0, transport.ActiveOperations);
+                Assert.All(scratch, t => Assert.Null(t));
+            }
+
+            // Case 3: Sub-run #2 faults synchronously while sub-run #1 is in flight -> short-circuits #3/#4 and still drains #1.
+            using (var transport = new InMemoryFaultRawFileTransport(
+                alignment: 4096,
+                enforceAlignment: true,
+                supportsOverlappedAsyncReads: true,
+                supportsOverlappedAsyncWrites: true))
+            {
+                var scratch = new Task?[SpillLayout.TilesPerChunk];
+                var releaseRun1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                int submitted = 0;
+                transport.BeforeAsyncWriteHook = (_, _, ct) =>
+                {
+                    return Interlocked.Increment(ref submitted) switch
+                    {
+                        1 => new ValueTask(releaseRun1.Task.WaitAsync(ct)),
+                        2 => ValueTask.FromException(new IOException("Injected sync fault on sub-run #2")),
+                        _ => ValueTask.CompletedTask
+                    };
+                };
+
+                Task writeTask = SpillStore.WritePackedTileRunsAsync(transport, chunkMem, tileIds, tileIds.Length, scratch, CancellationToken.None).AsTask();
+                try
+                {
+                    Assert.Equal(2, Volatile.Read(ref submitted));
+                    Assert.False(writeTask.IsCompleted);
+                    Assert.Equal(1, transport.ActiveOperations);
+                }
+                finally
+                {
+                    releaseRun1.TrySetResult();
+                }
+
+                var ex = await Assert.ThrowsAsync<IOException>(() => writeTask.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.Equal("Injected sync fault on sub-run #2", ex.Message);
+                Assert.Equal(0, transport.ActiveOperations);
+                Assert.All(scratch, t => Assert.Null(t));
+            }
+        }
+
+        [Fact]
+        public async Task OverlappedAsyncFlusher_RentChunkBuffer_WakesMultipleConcurrentWaitersWithoutTimeout()
+        {
+            using var streamMem = new StreamMemoryManager("spill_rent_multi_waiter");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+
+            using (var transport = new InMemoryFaultRawFileTransport(
+                alignment: 4096,
+                enforceAlignment: true,
+                supportsOverlappedAsyncReads: true,
+                supportsOverlappedAsyncWrites: true))
+            {
+                int writeSeq = 0;
+                var write1Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseWrite1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                transport.BeforeAsyncWriteHook = async (_, _, ct) =>
+                {
+                    if (Interlocked.Increment(ref writeSeq) == 1)
+                    {
+                        write1Started.TrySetResult();
+                        await releaseWrite1.Task.WaitAsync(ct).ConfigureAwait(false);
+                    }
+                };
+
+                var opts = new SpillStoreOptions { BufferBytes = 4L * 1024 * 1024 };
+                using (var store = new SpillStore(alloc, opts, spillFilePath: null, transportOverride: transport))
+                using (var staging = store.CreateTreeHandle(SpillPlacementClass.StagingBuffer))
+                {
+                    // Use a 30 s slice and timeout vs 10 s WaitAsync so a lost wakeup fails deterministically (Dispose test pins PulseAll vs Pulse).
+                    store.RentChunkBufferWaitSliceMsForTests = 30_000;
+                    store.RentChunkBufferWaitTimeoutMsForTests = 30_000;
+
+                    // Saturate all 4 MiB while write #1 is gated.
+                    for (int i = 0; i < 16; i++)
+                    {
+                        staging.WriteDirect(7000 + i, new SerializableObject(new SpillTestPayload(SpillStoreTestHelpers.MakePattern(240 * 1024, (byte)i)), serializer));
+                    }
+                    await write1Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                    int waitersRegistered = 0;
+                    int signaledWaits = 0;
+                    int timedOutWaits = 0;
+                    var bothRegistered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    store.OnRentChunkBufferWaitRegisteredForTests = () =>
+                    {
+                        if (Interlocked.Increment(ref waitersRegistered) == 2)
+                        {
+                            bothRegistered.TrySetResult();
+                        }
+                    };
+                    store.OnAfterRentChunkBufferWaitForTests = signaled =>
+                    {
+                        if (signaled) Interlocked.Increment(ref signaledWaits);
+                        else Interlocked.Increment(ref timedOutWaits);
+                    };
+
+                    var pA = SpillStoreTestHelpers.MakePattern(240 * 1024, 71);
+                    var pB = SpillStoreTestHelpers.MakePattern(240 * 1024, 72);
+                    var w1 = Task.Run(() => staging.WriteDirect(7100, new SerializableObject(new SpillTestPayload(pA), serializer)));
+                    var w2 = Task.Run(() => staging.WriteDirect(7101, new SerializableObject(new SpillTestPayload(pB), serializer)));
+
+                    try
+                    {
+                        await bothRegistered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                        releaseWrite1.TrySetResult();
+                        await Task.WhenAll(w1, w2).WaitAsync(TimeSpan.FromSeconds(10));
+                    }
+                    finally
+                    {
+                        releaseWrite1.TrySetResult();
+                        store.OnRentChunkBufferWaitRegisteredForTests = null;
+                        store.OnAfterRentChunkBufferWaitForTests = null;
+                    }
+
+                    Assert.Equal(0, Volatile.Read(ref timedOutWaits));
+                    Assert.True(Volatile.Read(ref signaledWaits) >= 2);
+                    Assert.Equal(0L, store.ChunkPool.OutOfBudgetAllocationsCount);
+
+                    await store.FlushAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Equal(pA, (await staging.ReadAsync(7100, serializer)).Data);
+                    Assert.Equal(pB, (await staging.ReadAsync(7101, serializer)).Data);
+                    staging.ResetTree();
+                }
+                Assert.Equal(0, transport.ActiveOperations);
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task OverlappedAsyncFlusher_RentChunkBuffer_EpochGuardPreventsLostWakeupBeforeMonitorWait()
+        {
+            using var streamMem = new StreamMemoryManager("spill_rent_epoch_guard");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+
+            using (var transport = new InMemoryFaultRawFileTransport(
+                alignment: 4096,
+                enforceAlignment: true,
+                supportsOverlappedAsyncReads: true,
+                supportsOverlappedAsyncWrites: true))
+            {
+                int writeSeq = 0;
+                var write1Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseWrite1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                transport.BeforeAsyncWriteHook = async (_, _, ct) =>
+                {
+                    if (Interlocked.Increment(ref writeSeq) == 1)
+                    {
+                        write1Started.TrySetResult();
+                        await releaseWrite1.Task.WaitAsync(ct).ConfigureAwait(false);
+                    }
+                };
+
+                var opts = new SpillStoreOptions { BufferBytes = 4L * 1024 * 1024 };
+                using (var store = new SpillStore(alloc, opts, spillFilePath: null, transportOverride: transport))
+                using (var staging = store.CreateTreeHandle(SpillPlacementClass.StagingBuffer))
+                {
+                    store.RentChunkBufferWaitSliceMsForTests = 30_000;
+                    store.RentChunkBufferWaitTimeoutMsForTests = 30_000;
+
+                    for (int i = 0; i < 16; i++)
+                    {
+                        staging.WriteDirect(7200 + i, new SerializableObject(new SpillTestPayload(SpillStoreTestHelpers.MakePattern(240 * 1024, (byte)i)), serializer));
+                    }
+                    await write1Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                    int triggered = 0;
+                    int monitorWaitCalls = 0;
+                    var flusherDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    store.OnAfterFlushingCountZeroForTests = () =>
+                    {
+                        if (Volatile.Read(ref triggered) != 0)
+                        {
+                            flusherDrained.TrySetResult();
+                        }
+                    };
+                    store.OnBeforeRentChunkBufferLockForTests = () =>
+                    {
+                        if (Interlocked.Exchange(ref triggered, 1) == 0)
+                        {
+                            // Complete write #1 before entering lock(_chunkReturnLock) so SignalChunkReturned advances epoch with 0 waiters.
+                            releaseWrite1.TrySetResult();
+                            flusherDrained.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                        }
+                    };
+                    store.OnAfterRentChunkBufferWaitForTests = _ => Interlocked.Increment(ref monitorWaitCalls);
+
+                    var pA = SpillStoreTestHelpers.MakePattern(240 * 1024, 73);
+                    try
+                    {
+                        await Task.Run(() => staging.WriteDirect(7300, new SerializableObject(new SpillTestPayload(pA), serializer)))
+                            .WaitAsync(TimeSpan.FromSeconds(10));
+                    }
+                    finally
+                    {
+                        releaseWrite1.TrySetResult();
+                        store.OnAfterFlushingCountZeroForTests = null;
+                        store.OnBeforeRentChunkBufferLockForTests = null;
+                        store.OnAfterRentChunkBufferWaitForTests = null;
+                    }
+
+                    Assert.Equal(1, Volatile.Read(ref triggered));
+                    Assert.Equal(0, Volatile.Read(ref monitorWaitCalls));
+                    Assert.Equal(0L, store.ChunkPool.OutOfBudgetAllocationsCount);
+
+                    await store.FlushAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Equal(pA, (await staging.ReadAsync(7300, serializer)).Data);
+                    staging.ResetTree();
+                }
+                Assert.Equal(0, transport.ActiveOperations);
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task OverlappedAsyncFlusher_RentChunkBuffer_WakesAllParkedWaitersImmediatelyOnDisposeAndTerminalFailure()
+        {
+            using var streamMem = new StreamMemoryManager("spill_rent_wake_dispose_fault");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+
+            // Part 1: Dispose() emits a single SignalChunkReturned() while write #1 stays held; both waiters must wake immediately.
+            using (var transport = new InMemoryFaultRawFileTransport(
+                alignment: 4096,
+                enforceAlignment: true,
+                supportsOverlappedAsyncReads: true,
+                supportsOverlappedAsyncWrites: true))
+            {
+                int writeSeq = 0;
+                var write1Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseWrite1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                transport.BeforeAsyncWriteHook = async (_, _, _) =>
+                {
+                    if (Interlocked.Increment(ref writeSeq) == 1)
+                    {
+                        write1Started.TrySetResult();
+                        await releaseWrite1.Task.ConfigureAwait(false);
+                    }
+                };
+
+                var opts = new SpillStoreOptions { BufferBytes = 4L * 1024 * 1024 };
+                var store = new SpillStore(alloc, opts, spillFilePath: null, transportOverride: transport);
+                using var staging = store.CreateTreeHandle(SpillPlacementClass.StagingBuffer);
+                Task? disposeTask = null;
+                try
+                {
+                    store.RentChunkBufferWaitSliceMsForTests = 30_000;
+                    store.RentChunkBufferWaitTimeoutMsForTests = 30_000;
+
+                    for (int i = 0; i < 16; i++)
+                    {
+                        staging.WriteDirect(7400 + i, new SerializableObject(new SpillTestPayload(SpillStoreTestHelpers.MakePattern(240 * 1024, (byte)i)), serializer));
+                    }
+                    await write1Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                    int registered = 0;
+                    int signaledWaits = 0;
+                    int timedOutWaits = 0;
+                    var bothRegistered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    store.OnRentChunkBufferWaitRegisteredForTests = () =>
+                    {
+                        if (Interlocked.Increment(ref registered) == 2)
+                        {
+                            bothRegistered.TrySetResult();
+                        }
+                    };
+                    store.OnAfterRentChunkBufferWaitForTests = signaled =>
+                    {
+                        if (signaled) Interlocked.Increment(ref signaledWaits);
+                        else Interlocked.Increment(ref timedOutWaits);
+                    };
+
+                    var pA = SpillStoreTestHelpers.MakePattern(240 * 1024, 74);
+                    var pB = SpillStoreTestHelpers.MakePattern(240 * 1024, 75);
+                    var w1 = Task.Run(() => staging.WriteDirect(7500, new SerializableObject(new SpillTestPayload(pA), serializer)));
+                    var w2 = Task.Run(() => staging.WriteDirect(7501, new SerializableObject(new SpillTestPayload(pB), serializer)));
+
+                    await bothRegistered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    disposeTask = Task.Run(() => store.Dispose());
+
+                    // While write #1 is still blocked (no chunk returned), Dispose's single PulseAll must wake both waiters well before 30 s.
+                    await Assert.ThrowsAsync<ObjectDisposedException>(() => w1.WaitAsync(TimeSpan.FromSeconds(10)));
+                    await Assert.ThrowsAsync<ObjectDisposedException>(() => w2.WaitAsync(TimeSpan.FromSeconds(10)));
+                    Assert.Equal(0, Volatile.Read(ref timedOutWaits));
+                    Assert.Equal(2, Volatile.Read(ref signaledWaits));
+                    Assert.Equal(0L, store.ChunkPool.OutOfBudgetAllocationsCount);
+                }
+                finally
+                {
+                    store.OnRentChunkBufferWaitRegisteredForTests = null;
+                    store.OnAfterRentChunkBufferWaitForTests = null;
+                    releaseWrite1.TrySetResult();
+                    if (disposeTask != null)
+                    {
+                        await disposeTask.WaitAsync(TimeSpan.FromSeconds(10));
+                    }
+                    else
+                    {
+                        store.Dispose();
+                    }
+                }
+                Assert.Equal(0, transport.ActiveOperations);
+            }
+
+            // Part 2: Terminal failure wakes both parked waiters immediately with IOException before the 30 s slice expires.
+            using (var transport2 = new InMemoryFaultRawFileTransport(
+                alignment: 4096,
+                enforceAlignment: true,
+                supportsOverlappedAsyncReads: true,
+                supportsOverlappedAsyncWrites: true))
+            {
+                int writeSeq = 0;
+                var write1Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var faultWrite1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                transport2.BeforeAsyncWriteHook = async (_, _, ct) =>
+                {
+                    if (Interlocked.Increment(ref writeSeq) == 1)
+                    {
+                        write1Started.TrySetResult();
+                        await faultWrite1.Task.WaitAsync(ct).ConfigureAwait(false);
+                    }
+                };
+
+                var opts2 = new SpillStoreOptions { BufferBytes = 4L * 1024 * 1024 };
+                using (var store2 = new SpillStore(alloc, opts2, spillFilePath: null, transportOverride: transport2))
+                using (var staging2 = store2.CreateTreeHandle(SpillPlacementClass.StagingBuffer))
+                {
+                    store2.RentChunkBufferWaitSliceMsForTests = 30_000;
+                    store2.RentChunkBufferWaitTimeoutMsForTests = 30_000;
+
+                    for (int i = 0; i < 16; i++)
+                    {
+                        staging2.WriteDirect(7600 + i, new SerializableObject(new SpillTestPayload(SpillStoreTestHelpers.MakePattern(240 * 1024, (byte)i)), serializer));
+                    }
+                    await write1Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                    int registered = 0;
+                    int signaledWaits = 0;
+                    int timedOutWaits = 0;
+                    var bothRegistered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    store2.OnRentChunkBufferWaitRegisteredForTests = () =>
+                    {
+                        if (Interlocked.Increment(ref registered) == 2)
+                        {
+                            bothRegistered.TrySetResult();
+                        }
+                    };
+                    store2.OnAfterRentChunkBufferWaitForTests = signaled =>
+                    {
+                        if (signaled) Interlocked.Increment(ref signaledWaits);
+                        else Interlocked.Increment(ref timedOutWaits);
+                    };
+
+                    var pA = SpillStoreTestHelpers.MakePattern(240 * 1024, 76);
+                    var pB = SpillStoreTestHelpers.MakePattern(240 * 1024, 77);
+                    var w1 = Task.Run(() => staging2.WriteDirect(7700, new SerializableObject(new SpillTestPayload(pA), serializer)));
+                    var w2 = Task.Run(() => staging2.WriteDirect(7701, new SerializableObject(new SpillTestPayload(pB), serializer)));
+
+                    try
+                    {
+                        await bothRegistered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                        faultWrite1.TrySetException(new IOException("Injected terminal write failure"));
+
+                        await Assert.ThrowsAsync<IOException>(() => w1.WaitAsync(TimeSpan.FromSeconds(10)));
+                        await Assert.ThrowsAsync<IOException>(() => w2.WaitAsync(TimeSpan.FromSeconds(10)));
+                        Assert.Equal(0, Volatile.Read(ref timedOutWaits));
+                        Assert.Equal(2, Volatile.Read(ref signaledWaits));
+                        Assert.Equal(0L, store2.ChunkPool.OutOfBudgetAllocationsCount);
+                    }
+                    finally
+                    {
+                        faultWrite1.TrySetResult();
+                        store2.OnRentChunkBufferWaitRegisteredForTests = null;
+                        store2.OnAfterRentChunkBufferWaitForTests = null;
+                    }
+                }
+                Assert.Equal(0, transport2.ActiveOperations);
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task OverlappedAsyncFlusher_RentChunkBuffer_IdleFlusherRechecksEpochBeforeOutOfBudgetFallback()
+        {
+            using var streamMem = new StreamMemoryManager("spill_rent_idle_epoch_recheck");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+
+            using (var transport = new InMemoryFaultRawFileTransport(
+                alignment: 4096,
+                enforceAlignment: true,
+                supportsOverlappedAsyncReads: true,
+                supportsOverlappedAsyncWrites: true))
+            {
+                int writeSeq = 0;
+                var write1Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseWrite1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                transport.BeforeAsyncWriteHook = async (_, _, ct) =>
+                {
+                    if (Interlocked.Increment(ref writeSeq) == 1)
+                    {
+                        write1Started.TrySetResult();
+                        await releaseWrite1.Task.WaitAsync(ct).ConfigureAwait(false);
+                    }
+                };
+
+                // BufferBytes = 4 MiB: 1 open Staging chunk (1 MiB) + 3 MiB held rentals saturate budget while flusher is idle, so a
+                // 300 KiB Run write enters RentChunkBuffer directly with hasPendingWork == false -> seals Staging and sets sealedOpenChunks = true.
+                var opts = new SpillStoreOptions { BufferBytes = 4L * SpillLayout.ChunkSizeBytes };
+                using (var store = new SpillStore(alloc, opts, spillFilePath: null, transportOverride: transport))
+                using (var staging = store.CreateTreeHandle(SpillPlacementClass.StagingBuffer))
+                {
+                    staging.WriteDirect(7800, new SerializableObject(new SpillTestPayload(SpillStoreTestHelpers.MakePattern(240 * 1024, 1)), serializer));
+                    var pads = new SpillPooledBuffer[3];
+                    for (int i = 0; i < pads.Length; i++)
+                    {
+                        Assert.True(store.ChunkPool.TryRent(SpillLayout.ChunkSizeBytes, allowOutOfBudget: false, out pads[i]));
+                    }
+
+                    int hookCalls = 0;
+                    SpillPooledBuffer held = default;
+                    var flusherDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    store.OnAfterFlushingCountZeroForTests = () =>
+                    {
+                        if (Volatile.Read(ref hookCalls) >= 1)
+                        {
+                            flusherDrained.TrySetResult();
+                        }
+                    };
+                    store.OnBeforeRentChunkBufferFlusherBusyCheckForTests = () =>
+                    {
+                        int call = Interlocked.Increment(ref hookCalls);
+                        if (call == 1)
+                        {
+                            // Wait until write #1 starts, then let it finish (advancing _chunkReturnEpoch and making flusher idle)
+                            // while temporarily re-occupying the freed 1 MiB; without the !flusherBusy epoch re-check, RentChunkBuffer
+                            // breaks immediately (sealedOpenChunks is already true) to allowOutOfBudget: true and spills out of budget.
+                            write1Started.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+                            releaseWrite1.TrySetResult();
+                            flusherDrained.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+                            Assert.True(store.ChunkPool.TryRent(SpillLayout.ChunkSizeBytes, allowOutOfBudget: false, out held));
+                        }
+                        else if (call == 2 && held.IsValid)
+                        {
+                            // Epoch re-check retried the loop cleanly; release the temporary rental so the Run write stays in budget.
+                            held.Dispose();
+                            held = default;
+                        }
+                    };
+
+                    var pA = SpillStoreTestHelpers.MakePattern(300 * 1024, 78);
+                    try
+                    {
+                        await Task.Run(() => staging.WriteDirect(7900, new SerializableObject(new SpillTestPayload(pA), serializer)))
+                            .WaitAsync(TimeSpan.FromSeconds(30));
+                    }
+                    finally
+                    {
+                        releaseWrite1.TrySetResult();
+                        store.OnBeforeRentChunkBufferFlusherBusyCheckForTests = null;
+                        store.OnAfterFlushingCountZeroForTests = null;
+                        if (held.IsValid)
+                        {
+                            held.Dispose();
+                        }
+                        for (int i = 0; i < pads.Length; i++)
+                        {
+                            if (pads[i].IsValid)
+                            {
+                                pads[i].Dispose();
+                            }
+                        }
+                    }
+
+                    Assert.Equal(2, Volatile.Read(ref hookCalls));
+                    Assert.Equal(0L, store.ChunkPool.OutOfBudgetAllocationsCount);
+                    await store.FlushAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Equal(pA, (await staging.ReadAsync(7900, serializer)).Data);
+                    staging.ResetTree();
+                }
+                Assert.Equal(0, transport.ActiveOperations);
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
     }
 }
