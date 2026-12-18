@@ -39,6 +39,15 @@ namespace FlowtideDotNet.Storage.Tree
 
         public void AddRangeFrom(IValueContainer<T> container, int start, int count)
         {
+            if (count == 0)
+            {
+                return;
+            }
+            if (container is PrimitiveListValueContainer<T> primitiveContainer)
+            {
+                _values.AddRangeFrom(primitiveContainer._values, start, count);
+                return;
+            }
             for (int i = start; i < start + count; i++)
             {
                 _values.Add(container.Get(i));
@@ -102,10 +111,7 @@ namespace FlowtideDotNet.Storage.Tree
 
         public void DeleteBatch(ReadOnlySpan<int> positions)
         {
-            for (int i = positions.Length - 1; i >= 0; i--)
-            {
-                _values.RemoveAt(positions[i]);
-            }
+            _values.DeleteBatch(positions);
         }
     }
 }

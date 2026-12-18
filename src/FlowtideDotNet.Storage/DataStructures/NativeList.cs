@@ -122,6 +122,11 @@ namespace FlowtideDotNet.Storage.DataStructures
             if (multipleid < dataLength && dataLength > 256)
             {
                 Debug.Assert(!_memory.IsNull);
+                if (_length == 0)
+                {
+                    memoryAllocator.Free(ref _memory);
+                    return;
+                }
                 memoryAllocator.Realloc(ref _memory, _length * sizeof(T));
             }
         }
@@ -291,6 +296,7 @@ namespace FlowtideDotNet.Storage.DataStructures
             for (int i = 0; i < deleteCount; i++)
             {
                 int targetIdx = targets[i];
+                Debug.Assert(targetIdx >= currentSourceIdx && targetIdx < oldCount);
 
                 // Copy the retained block before this deletion target
                 int elementsToMove = targetIdx - currentSourceIdx;

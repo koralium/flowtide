@@ -35,11 +35,11 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
     {
         private readonly ExecutionMode m_executionMode;
         private readonly WriteRelation m_writeRelation;
-        private IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>? m_tree;
+        private IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>? m_tree;
         // Keys changed since the last send, key columns only
-        private IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>? m_modified;
-        private IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>? _modifiedInserter;
-        private IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>? _stagedModifiedInserter;
+        private IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>? m_modified;
+        private IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>? _modifiedInserter;
+        private IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>? _stagedModifiedInserter;
         private ColumnRowReference[] _modifiedKeys = [];
         private int[] _modifiedMarks = [];
         private int[] _modifiedTags = [];
@@ -56,11 +56,11 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
         /// Tree used to store the existing data in the destination, it will be used to compare the existing data with the new data and create delete operations
         /// for those keys that does not exist in the new data.
         /// </summary>
-        private IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>? m_existingData;
+        private IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>? m_existingData;
         private bool m_hasModified;
         // The output tree is written a batch at a time
-        private IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>? _treeInserter;
-        private IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>? _stagedTreeInserter;
+        private IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>? _treeInserter;
+        private IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>? _stagedTreeInserter;
         private MergeJoinInsertComparer? _treeInsertComparer;
         private BatchSorter? _treeSorter;
         private IColumn[] _treeSortColumns = [];
@@ -334,10 +334,10 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             CreateFetchers();
 
             m_tree = await stateManagerClient.GetOrCreateTree("output",
-                new BPlusTreeOptions<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>()
+                new BPlusTreeOptions<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>()
                 {
                     Comparer = _treeInsertComparer = new MergeJoinInsertComparer(treeKeyColumns, _treeColumnCount),
-                    ValueSerializer = new ValueListSerializer<int>(new IntSerializer()),
+                    ValueSerializer = new PrimitiveListValueContainerSerializer<int>(MemoryAllocator),
                     KeySerializer = new ColumnStoreSerializer(_treeColumnCount, MemoryAllocator),
                     MemoryAllocator = MemoryAllocator,
                     UseByteBasedPageSizes = true
@@ -349,10 +349,10 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             _treeSortColumns = new IColumn[_treeInsertComparer.ColumnOrder.Count];
 
             m_modified = await stateManagerClient.GetOrCreateTree("temporary",
-                new BPlusTreeOptions<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>()
+                new BPlusTreeOptions<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>()
                 {
                     Comparer = new ColumnComparer(treeKeyColumns.Count),
-                    ValueSerializer = new ValueListSerializer<int>(new IntSerializer()),
+                    ValueSerializer = new PrimitiveListValueContainerSerializer<int>(MemoryAllocator),
                     KeySerializer = new ColumnStoreSerializer(treeKeyColumns.Count, MemoryAllocator),
                     MemoryAllocator = MemoryAllocator,
                     UseByteBasedPageSizes = true
@@ -377,10 +377,10 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             {
                 m_existingRowComparer = new ExistingRowComparer(m_writeRelation.OutputLength);
                 m_existingData = await stateManagerClient.GetOrCreateTree("existing",
-                new BPlusTreeOptions<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>()
+                new BPlusTreeOptions<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>()
                 {
                     Comparer = new WriteTreeInsertComparer(m_primaryKeyColumns.Select(x => new KeyValuePair<int, ReferenceSegment?>(x, default)).ToList(), m_writeRelation.OutputLength),
-                    ValueSerializer = new ValueListSerializer<int>(new IntSerializer()),
+                    ValueSerializer = new PrimitiveListValueContainerSerializer<int>(MemoryAllocator),
                     KeySerializer = new ColumnStoreSerializer(m_writeRelation.OutputLength, MemoryAllocator),
                     MemoryAllocator = MemoryAllocator,
                     UseByteBasedPageSizes = true
@@ -710,7 +710,7 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             }
         }
 
-        private static async IAsyncEnumerable<ColumnRowReference> IteratePerRow(IBPlusTreeIterator<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>> iterator)
+        private static async IAsyncEnumerable<ColumnRowReference> IteratePerRow(IBPlusTreeIterator<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>> iterator)
         {
             await foreach (var page in iterator)
             {
@@ -1013,11 +1013,11 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             _currentBatchPreSorted = true;
             var savedInserter = _treeInserter;
             var savedModifiedInserter = _modifiedInserter;
-            if (savedInserter is IBPlusTreePrefetchBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>> prefetchTree)
+            if (savedInserter is IBPlusTreePrefetchBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>> prefetchTree)
             {
                 _treeInserter = _stagedTreeInserter ??= prefetchTree.CreateLeafPrefetchWrapper();
             }
-            if (savedModifiedInserter is IBPlusTreePrefetchBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>> prefetchModified)
+            if (savedModifiedInserter is IBPlusTreePrefetchBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>> prefetchModified)
             {
                 _modifiedInserter = _stagedModifiedInserter ??= prefetchModified.CreateLeafPrefetchWrapper();
             }

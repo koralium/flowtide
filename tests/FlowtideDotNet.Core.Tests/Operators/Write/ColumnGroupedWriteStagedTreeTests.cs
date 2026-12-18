@@ -303,13 +303,13 @@ namespace FlowtideDotNet.Core.Tests.Operators.Write
             }
         }
 
-        private sealed class ThrowingModifiedInserter : IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>
+        private sealed class ThrowingModifiedInserter : IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>
         {
-            private readonly IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>> _inner;
+            private readonly IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>> _inner;
             private readonly Action _beforeThrow;
 
             public ThrowingModifiedInserter(
-                IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>> inner,
+                IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>> inner,
                 Action beforeThrow)
             {
                 _inner = inner;
@@ -1674,7 +1674,7 @@ namespace FlowtideDotNet.Core.Tests.Operators.Write
             try
             {
                 var modField = typeof(ColumnGroupedWriteOperator).GetField("_modifiedInserter", BindingFlags.Instance | BindingFlags.NonPublic)!;
-                var orig = (IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>)modField.GetValue(sink)!;
+                var orig = (IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>)modField.GetValue(sink)!;
                 int faultCalls = 0;
                 modField.SetValue(sink, new ThrowingModifiedInserter(orig, () => Interlocked.Increment(ref faultCalls)));
 
@@ -2211,7 +2211,7 @@ namespace FlowtideDotNet.Core.Tests.Operators.Write
         private static async Task<List<long>> ReadTreeInt64KeysAsync(ColumnGroupedWriteOperator sink)
         {
             var treeField = typeof(ColumnGroupedWriteOperator).GetField("m_tree", BindingFlags.Instance | BindingFlags.NonPublic)!;
-            var tree = (IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>)treeField.GetValue(sink)!;
+            var tree = (IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>)treeField.GetValue(sink)!;
             var result = new List<long>();
             using var iter = tree.CreateIterator();
             await iter.SeekFirst();
