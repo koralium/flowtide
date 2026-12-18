@@ -384,7 +384,7 @@
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnKeyStorageContainer_DeleteBatch_System_ReadOnlySpan_System_Int32__" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer.DeleteBatch(System.ReadOnlySpan{System.Int32})">
     <span dir="auto">DeleteBatch(ReadOnlySpan&lt;int&gt;)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnKeyStorageContainer.cs/#L237"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnKeyStorageContainer.cs/#L253"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Removes the keys at the given sorted positions in a single pass.</p>
@@ -655,10 +655,10 @@ Containers that store leaf and internal keys differently can handle this case se
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnKeyStorageContainer_InsertFrom_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnRowReference___System_ReadOnlySpan_System_Int32__System_ReadOnlySpan_System_Int32__System_Span_System_Int32__" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer.InsertFrom(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference[],System.ReadOnlySpan{System.Int32},System.ReadOnlySpan{System.Int32},System.Span{System.Int32})">
     <span dir="auto">InsertFrom(ColumnRowReference[], ReadOnlySpan&lt;int&gt;, ReadOnlySpan&lt;int&gt;, Span&lt;int&gt;)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnKeyStorageContainer.cs/#L207"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnKeyStorageContainer.cs/#L208"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Inserts selected keys from an array at scattered positions in a single pass, used when merging a batch into the node.</p>
+  <div class="markdown level1 summary"><p>Bulk-inserts rows referenced by <code class="paramref">sortedLookup</code> (requires single-batch keys with <code>keys[slot].RowIndex == slot</code>).</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
@@ -669,17 +669,13 @@ Containers that store leaf and internal keys differently can handle this case se
   <h4 class="section">Parameters</h4>
   <dl class="parameters">
     <dt><code>keys</code> <a class="xref" href="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference.html">ColumnRowReference</a>[]</dt>
-    <dd><p>The array to insert keys from.</p>
-</dd>
+    <dd></dd>
     <dt><code>sortedLookup</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.readonlyspan-1">ReadOnlySpan</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a>&gt;</dt>
-    <dd><p>The indices in <code class="paramref">keys</code> of the keys to insert.</p>
-</dd>
+    <dd></dd>
     <dt><code>targetPositions</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.readonlyspan-1">ReadOnlySpan</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a>&gt;</dt>
-    <dd><p>The positions to insert at, in pre-insert coordinate space, in ascending order.</p>
-</dd>
+    <dd></dd>
     <dt><code>lookupBuffer</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.span-1">Span</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a>&gt;</dt>
-    <dd><p>A scratch buffer the implementation may use during the insert.</p>
-</dd>
+    <dd></dd>
   </dl>
 
 

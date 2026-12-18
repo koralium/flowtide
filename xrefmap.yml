@@ -29479,6 +29479,22 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer.CreateEmpty
   nameWithType: ColumnStoreSerializer.CreateEmpty
+- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer.CreateForSplit(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer,System.Int32,System.Int32,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference[],System.ReadOnlySpan{System.Int32},System.Int32)
+  name: CreateForSplit(ColumnKeyStorageContainer, int, int, ColumnRowReference[], ReadOnlySpan<int>, int)
+  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnStoreSerializer_CreateForSplit_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnKeyStorageContainer_System_Int32_System_Int32_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnRowReference___System_ReadOnlySpan_System_Int32__System_Int32_
+  commentId: M:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer.CreateForSplit(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer,System.Int32,System.Int32,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference[],System.ReadOnlySpan{System.Int32},System.Int32)
+  name.vb: CreateForSplit(ColumnKeyStorageContainer, Integer, Integer, ColumnRowReference(), ReadOnlySpan(Of Integer), Integer)
+  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer.CreateForSplit(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer, int, int, FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference[], System.ReadOnlySpan<int>, int)
+  fullName.vb: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer.CreateForSplit(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer, Integer, Integer, FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference(), System.ReadOnlySpan(Of Integer), Integer)
+  nameWithType: ColumnStoreSerializer.CreateForSplit(ColumnKeyStorageContainer, int, int, ColumnRowReference[], ReadOnlySpan<int>, int)
+  nameWithType.vb: ColumnStoreSerializer.CreateForSplit(ColumnKeyStorageContainer, Integer, Integer, ColumnRowReference(), ReadOnlySpan(Of Integer), Integer)
+- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer.CreateForSplit*
+  name: CreateForSplit
+  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnStoreSerializer_CreateForSplit_
+  commentId: Overload:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer.CreateForSplit
+  isSpec: "True"
+  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer.CreateForSplit
+  nameWithType: ColumnStoreSerializer.CreateForSplit
 - uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer.Deserialize(System.Buffers.SequenceReader{System.Byte}@)
   name: Deserialize(ref SequenceReader<byte>)
   href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnStoreSerializer_Deserialize_System_Buffers_SequenceReader_System_Byte___
@@ -53135,6 +53151,24 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeKeySerializer(Of K, TKeyContainer).CreateEmpty
   nameWithType: IBPlusTreeKeySerializer<K, TKeyContainer>.CreateEmpty
   nameWithType.vb: IBPlusTreeKeySerializer(Of K, TKeyContainer).CreateEmpty
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeKeySerializer`2.CreateForSplit(`1,System.Int32,System.Int32,`0[],System.ReadOnlySpan{System.Int32},System.Int32)
+  name: CreateForSplit(TKeyContainer, int, int, K[], ReadOnlySpan<int>, int)
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeKeySerializer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeKeySerializer_2_CreateForSplit__1_System_Int32_System_Int32__0___System_ReadOnlySpan_System_Int32__System_Int32_
+  commentId: M:FlowtideDotNet.Storage.Tree.IBPlusTreeKeySerializer`2.CreateForSplit(`1,System.Int32,System.Int32,`0[],System.ReadOnlySpan{System.Int32},System.Int32)
+  name.vb: CreateForSplit(TKeyContainer, Integer, Integer, K(), ReadOnlySpan(Of Integer), Integer)
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeKeySerializer<K, TKeyContainer>.CreateForSplit(TKeyContainer, int, int, K[], System.ReadOnlySpan<int>, int)
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeKeySerializer(Of K, TKeyContainer).CreateForSplit(TKeyContainer, Integer, Integer, K(), System.ReadOnlySpan(Of Integer), Integer)
+  nameWithType: IBPlusTreeKeySerializer<K, TKeyContainer>.CreateForSplit(TKeyContainer, int, int, K[], ReadOnlySpan<int>, int)
+  nameWithType.vb: IBPlusTreeKeySerializer(Of K, TKeyContainer).CreateForSplit(TKeyContainer, Integer, Integer, K(), ReadOnlySpan(Of Integer), Integer)
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeKeySerializer`2.CreateForSplit*
+  name: CreateForSplit
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeKeySerializer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeKeySerializer_2_CreateForSplit_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.IBPlusTreeKeySerializer`2.CreateForSplit
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeKeySerializer<K, TKeyContainer>.CreateForSplit
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeKeySerializer(Of K, TKeyContainer).CreateForSplit
+  nameWithType: IBPlusTreeKeySerializer<K, TKeyContainer>.CreateForSplit
+  nameWithType.vb: IBPlusTreeKeySerializer(Of K, TKeyContainer).CreateForSplit
 - uid: FlowtideDotNet.Storage.Tree.IBPlusTreeKeySerializer`2.Deserialize(System.Buffers.SequenceReader{System.Byte}@)
   name: Deserialize(ref SequenceReader<byte>)
   href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeKeySerializer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeKeySerializer_2_Deserialize_System_Buffers_SequenceReader_System_Byte___
