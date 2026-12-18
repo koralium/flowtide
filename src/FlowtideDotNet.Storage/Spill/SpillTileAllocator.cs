@@ -58,6 +58,8 @@ namespace FlowtideDotNet.Storage.Spill
 
         private const int HalfPackedTileUsableBytes = MaxPackedTileUsableBytes / 2; // 131,068 B
         private const int PlacementClasses = 3;
+        private const int AffinityNoneBucket = PlacementClasses;
+        private const byte AffinityNone = 0xFF;
         private const byte FlagCollectorPinned = 1;
         private const byte PinWordStateTruncated = 5;
         private const byte PinWordStateDisposed = 6;
@@ -93,6 +95,7 @@ namespace FlowtideDotNet.Storage.Spill
         private readonly List<int> _extentAllocatedBytes = new List<int>();
         private readonly List<int> _extentTileCounts = new List<int>();
         private readonly List<int> _extentFreeCounts = new List<int>();
+        private readonly List<byte> _extentAffinity = new List<byte>();
         private readonly List<int> _extentLivePackedTiles = new List<int>();
         private readonly List<long> _extentLivePackedBytes = new List<long>();
         private readonly List<ulong[]> _extentFreeBitmaps = new List<ulong[]>();
@@ -107,10 +110,15 @@ namespace FlowtideDotNet.Storage.Spill
         private int _activeEmergencyCollectorTiles;
         private long _livePackedTiles;
         private readonly long[] _livePackedTilesByClass = new long[PlacementClasses];
+        private readonly long[] _freeTilesByAffinity = new long[PlacementClasses + 1];
+        private readonly int[] _preferredRunMissMinCount = new int[PlacementClasses];
         private long _livePackedBytes;
         private long _indivisibleLargePackedTiles;
         private uint _generationFloor = 1;
         private int _nextAllocExtent;
+        private readonly int[] _nextAllocExtentByClass = new int[PlacementClasses];
+        private int _nextBorrowExtent;
+        private int _lastAllocationExtentProbes;
         private int _collectCursorExtent;
         private long _emergencyCollectCursorTile;
         private readonly long[] _emergencyCollectCursorByClass = new long[PlacementClasses];
@@ -136,6 +144,7 @@ namespace FlowtideDotNet.Storage.Spill
             MaxDiskBytes = maxDiskBytes;
             MaxDiskTiles = maxDiskBytes > 0 ? maxDiskBytes / SpillLayout.TileSizeBytes : -1;
             EmergencyReserveTiles = emergencyReserveTiles;
+            Array.Fill(_preferredRunMissMinCount, int.MaxValue);
         }
 
         public long MaxDiskBytes { get; }
@@ -149,6 +158,50 @@ namespace FlowtideDotNet.Storage.Spill
         public long PinnedPendingReturnTiles { get { lock (_lock) return _pinnedPendingReturnTiles; } }
         internal int ActiveEmergencyCollectorTiles { get { lock (_lock) return _activeEmergencyCollectorTiles; } }
         public long LivePackedTiles { get { lock (_lock) return _livePackedTiles; } }
+        internal int LastAllocationExtentProbesForTests { get { lock (_lock) return _lastAllocationExtentProbes; } }
+        internal int NextAllocExtentForTests { get { lock (_lock) return _nextAllocExtent; } }
+        internal int GetNextAllocExtentForClassForTests(SpillPlacementClass placementClass)
+        {
+            lock (_lock)
+            {
+                return _nextAllocExtentByClass[(int)placementClass];
+            }
+        }
+        internal void VerifyAffinityBucketsForTests()
+        {
+            lock (_lock)
+            {
+                Span<long> expected = stackalloc long[PlacementClasses + 1];
+                long total = 0;
+                for (int e = 0; e < _extentMetadata.Count; e++)
+                {
+                    var words = _extentFreeBitmaps[e];
+                    int bits = BitOperations.PopCount(words[0])
+                        + BitOperations.PopCount(words[1])
+                        + BitOperations.PopCount(words[2])
+                        + BitOperations.PopCount(words[3]);
+                    if (bits != _extentFreeCounts[e])
+                    {
+                        throw new InvalidOperationException($"Extent {e} free count {_extentFreeCounts[e]} != bitmap popcount {bits}.");
+                    }
+                    byte aff = _extentAffinity[e];
+                    int bucket = aff == AffinityNone ? AffinityNoneBucket : aff;
+                    expected[bucket] += bits;
+                    total += bits;
+                }
+                for (int b = 0; b < expected.Length; b++)
+                {
+                    if (expected[b] != _freeTilesByAffinity[b])
+                    {
+                        throw new InvalidOperationException($"Affinity bucket {b} tracked {_freeTilesByAffinity[b]} != bitmap popcount {expected[b]}.");
+                    }
+                }
+                if (total != _freeTiles + _reservedTiles)
+                {
+                    throw new InvalidOperationException($"Total free bitmap bits {total} != FreeTiles({_freeTiles}) + ReservedTiles({_reservedTiles}).");
+                }
+            }
+        }
         internal long GetLivePackedTilesForClass(SpillPlacementClass placementClass)
         {
             int c = (int)placementClass;
@@ -353,7 +406,8 @@ namespace FlowtideDotNet.Storage.Spill
             Span<uint> tileIndicesOut,
             Span<uint> tileGenerationsOut,
             bool requireContiguous = false,
-            bool useEmergencyReserve = false)
+            bool useEmergencyReserve = false,
+            int preferredPlacementClass = -1)
         {
             if (count <= 0 || tileIndicesOut.Length < count)
             {
@@ -386,7 +440,7 @@ namespace FlowtideDotNet.Storage.Spill
                     }
                 }
 
-                if (!TryAllocateTiles_Locked(count, tileIndicesOut, tileGenerationsOut, requireContiguous))
+                if (!TryAllocateTiles_Locked(count, tileIndicesOut, tileGenerationsOut, requireContiguous, preferredPlacementClass))
                 {
                     return false;
                 }
@@ -408,17 +462,39 @@ namespace FlowtideDotNet.Storage.Spill
             int count,
             Span<uint> tileIndicesOut,
             Span<uint> tileGenerationsOut,
-            bool requireContiguous)
+            bool requireContiguous,
+            int preferredPlacementClass = -1)
         {
-            // First pass: search for a single contiguous free run of length >= count using extent bitmaps.
-            int found = TryFindContiguousFreeRun_Locked(count, tileIndicesOut);
+            int prefCls = (uint)preferredPlacementClass < PlacementClasses ? preferredPlacementClass : -1;
+            int totalProbes = 0;
+
+            // Pass 1: search for a contiguous free run in own-class or unassigned extents (soft placement affinity).
+            int found = 0;
+            if (prefCls >= 0 &&
+                (_freeTilesByAffinity[prefCls] + _freeTilesByAffinity[AffinityNoneBucket]) >= count &&
+                count < _preferredRunMissMinCount[prefCls])
+            {
+                found = TryFindContiguousFreeRun_Locked(count, tileIndicesOut, prefCls, restrictToPreferred: true, out int pass1Probes);
+                totalProbes += pass1Probes;
+                if (found < count)
+                {
+                    _preferredRunMissMinCount[prefCls] = count;
+                }
+            }
+            // Pass 2: fallback to any extent for a contiguous free run so soft affinity never sacrifices contiguity.
+            if (found < count)
+            {
+                found = TryFindContiguousFreeRun_Locked(count, tileIndicesOut, prefCls, restrictToPreferred: false, out int pass2Probes);
+                totalProbes += pass2Probes;
+            }
+            _lastAllocationExtentProbes = totalProbes;
             if (found < count)
             {
                 if (requireContiguous)
                 {
                     return false;
                 }
-                found = GatherFreeTilesViaBitmaps_Locked(count, tileIndicesOut);
+                found = GatherFreeTilesViaBitmaps_Locked(count, tileIndicesOut, prefCls);
             }
 
             if (found < count)
@@ -444,7 +520,21 @@ namespace FlowtideDotNet.Storage.Spill
                 meta.LiveRecordCount = 0;
                 Volatile.Write(ref _extentPinWords[ext][slot], PackPinWord(meta.Generation, 0, (byte)SpillTileState.Reserved));
                 ClearFreeBit_Locked(ext, slot);
-                _extentFreeCounts[ext]--;
+                int remFree = _extentFreeCounts[ext] - 1;
+                _extentFreeCounts[ext] = remFree;
+                byte curAff = _extentAffinity[ext];
+                if (prefCls >= 0 && curAff == AffinityNone)
+                {
+                    // Claim unassigned extent for prefCls and migrate its remaining free tiles between affinity buckets.
+                    _freeTilesByAffinity[AffinityNoneBucket] -= remFree + 1;
+                    _freeTilesByAffinity[prefCls] += remFree;
+                    _extentAffinity[ext] = (byte)prefCls;
+                }
+                else
+                {
+                    int bucket = curAff == AffinityNone ? AffinityNoneBucket : curAff;
+                    _freeTilesByAffinity[bucket]--;
+                }
                 if (!tileGenerationsOut.IsEmpty)
                 {
                     tileGenerationsOut[i] = meta.Generation;
@@ -463,7 +553,8 @@ namespace FlowtideDotNet.Storage.Spill
         internal bool TryReserveAndAllocateCollectorTiles(
             int count,
             Span<uint> tileIndicesOut,
-            Span<uint> tileGenerationsOut)
+            Span<uint> tileGenerationsOut,
+            int preferredPlacementClass = -1)
         {
             if (count <= 0 || tileIndicesOut.Length < count || tileGenerationsOut.Length < count)
             {
@@ -511,7 +602,7 @@ namespace FlowtideDotNet.Storage.Spill
                     }
                 }
 
-                if (!TryAllocateTiles_Locked(count, tileIndicesOut, tileGenerationsOut, requireContiguous: false))
+                if (!TryAllocateTiles_Locked(count, tileIndicesOut, tileGenerationsOut, requireContiguous: false, preferredPlacementClass))
                 {
                     return false;
                 }
@@ -1762,10 +1853,15 @@ namespace FlowtideDotNet.Storage.Spill
                     }
 
                     int allocBytes = _extentAllocatedBytes[lastIdx];
+                    byte lastAff = _extentAffinity[lastIdx];
+                    int lastBucket = lastAff == AffinityNone ? AffinityNoneBucket : lastAff;
+                    _freeTilesByAffinity[lastBucket] -= extTiles;
+                    Debug.Assert(_freeTilesByAffinity[lastBucket] >= 0);
                     _extentMetadata.RemoveAt(lastIdx);
                     _extentAllocatedBytes.RemoveAt(lastIdx);
                     _extentTileCounts.RemoveAt(lastIdx);
                     _extentFreeCounts.RemoveAt(lastIdx);
+                    _extentAffinity.RemoveAt(lastIdx);
                     _extentLivePackedTiles.RemoveAt(lastIdx);
                     _extentLivePackedBytes.RemoveAt(lastIdx);
                     _extentFreeBitmaps.RemoveAt(lastIdx);
@@ -1779,6 +1875,17 @@ namespace FlowtideDotNet.Storage.Spill
                     if (_nextAllocExtent >= _extentMetadata.Count)
                     {
                         _nextAllocExtent = 0;
+                    }
+                    if (_nextBorrowExtent >= _extentMetadata.Count)
+                    {
+                        _nextBorrowExtent = 0;
+                    }
+                    for (int c = 0; c < PlacementClasses; c++)
+                    {
+                        if (_nextAllocExtentByClass[c] >= _extentMetadata.Count)
+                        {
+                            _nextAllocExtentByClass[c] = 0;
+                        }
                     }
                     if (_collectCursorExtent >= _extentMetadata.Count)
                     {
@@ -1837,6 +1944,7 @@ namespace FlowtideDotNet.Storage.Spill
                 _extentAllocatedBytes.Clear();
                 _extentTileCounts.Clear();
                 _extentFreeCounts.Clear();
+                _extentAffinity.Clear();
                 _extentLivePackedTiles.Clear();
                 _extentLivePackedBytes.Clear();
                 _extentFreeBitmaps.Clear();
@@ -1852,10 +1960,14 @@ namespace FlowtideDotNet.Storage.Spill
                 _activeEmergencyCollectorTiles = 0;
                 _livePackedTiles = 0;
                 Array.Clear(_livePackedTilesByClass, 0, _livePackedTilesByClass.Length);
+                Array.Clear(_freeTilesByAffinity, 0, _freeTilesByAffinity.Length);
+                Array.Fill(_preferredRunMissMinCount, int.MaxValue);
                 Array.Clear(_emergencyCollectCursorByClass, 0, _emergencyCollectCursorByClass.Length);
+                Array.Clear(_nextAllocExtentByClass, 0, _nextAllocExtentByClass.Length);
                 _livePackedBytes = 0;
                 _indivisibleLargePackedTiles = 0;
                 _nextAllocExtent = 0;
+                _nextBorrowExtent = 0;
             }
         }
 
@@ -1872,6 +1984,7 @@ namespace FlowtideDotNet.Storage.Spill
             _extentAllocatedBytes.EnsureCapacity(targetCount);
             _extentTileCounts.EnsureCapacity(targetCount);
             _extentFreeCounts.EnsureCapacity(targetCount);
+            _extentAffinity.EnsureCapacity(targetCount);
             _extentLivePackedTiles.EnsureCapacity(targetCount);
             _extentLivePackedBytes.EnsureCapacity(targetCount);
             _extentFreeBitmaps.EnsureCapacity(targetCount);
@@ -1930,6 +2043,7 @@ namespace FlowtideDotNet.Storage.Spill
                 _extentAllocatedBytes.Add(actualBytes);
                 _extentTileCounts.Add(tilesInExtent);
                 _extentFreeCounts.Add(tilesInExtent);
+                _extentAffinity.Add(AffinityNone);
                 _extentLivePackedTiles.Add(0);
                 _extentLivePackedBytes.Add(0);
                 _extentFreeBitmaps.Add(bitmap);
@@ -1941,6 +2055,8 @@ namespace FlowtideDotNet.Storage.Spill
                 Volatile.Write(ref _extentPinSnapshot, nextSnapshot);
                 _totalTiles += tilesInExtent;
                 _freeTiles += tilesInExtent;
+                _freeTilesByAffinity[AffinityNoneBucket] += tilesInExtent;
+                Array.Fill(_preferredRunMissMinCount, int.MaxValue);
             }
             return true;
         }
@@ -1975,22 +2091,83 @@ namespace FlowtideDotNet.Storage.Spill
             _extentFreeBitmaps[ext][slot >> 6] |= 1UL << (slot & 63);
         }
 
-        private int TryFindContiguousFreeRun_Locked(int count, Span<uint> output)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool TryFindRunInWord(ulong word, int count, out int bitPos)
+        {
+            ulong m;
+            if (count == 4)
+            {
+                m = word & (word >> 1);
+                m &= m >> 2;
+            }
+            else if (count == 2)
+            {
+                m = word & (word >> 1);
+            }
+            else if (count == 3)
+            {
+                m = word & (word >> 1) & (word >> 2);
+            }
+            else
+            {
+                m = word;
+                int rem = count - 1;
+                int shift = 1;
+                while (rem > 0)
+                {
+                    int step = Math.Min(shift, rem);
+                    m &= m >> step;
+                    if (m == 0)
+                    {
+                        bitPos = 0;
+                        return false;
+                    }
+                    rem -= step;
+                    shift += step;
+                }
+            }
+            if (m != 0)
+            {
+                bitPos = BitOperations.TrailingZeroCount(m);
+                return true;
+            }
+            bitPos = 0;
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool IsExtentPreferred_Locked(int extentIndex, int preferredClass)
+        {
+            byte aff = _extentAffinity[extentIndex];
+            return aff == (byte)preferredClass || aff == AffinityNone;
+        }
+
+        private int TryFindContiguousFreeRun_Locked(int count, Span<uint> output, int preferredClass, bool restrictToPreferred, out int probedExtents)
         {
             int extentCount = _extentMetadata.Count;
             if (extentCount == 0)
             {
+                probedExtents = 0;
                 return 0;
             }
+
+            ref int cursor = ref (preferredClass >= 0
+                ? ref (restrictToPreferred ? ref _nextAllocExtentByClass[preferredClass] : ref _nextBorrowExtent)
+                : ref _nextAllocExtent);
+            int startExtent = cursor < extentCount ? cursor : 0;
 
             // Fast path for single-tile allocation: next-fit cursor + TrailingZeroCount in O(1) amortized.
             if (count == 1)
             {
-                int startExt = _nextAllocExtent < extentCount ? _nextAllocExtent : 0;
                 for (int step = 0; step < extentCount; step++)
                 {
-                    int e = (startExt + step) % extentCount;
+                    int e = startExtent + step;
+                    if (e >= extentCount) e -= extentCount;
                     if (_extentFreeCounts[e] == 0)
+                    {
+                        continue;
+                    }
+                    if (restrictToPreferred && !IsExtentPreferred_Locked(e, preferredClass))
                     {
                         continue;
                     }
@@ -2002,21 +2179,22 @@ namespace FlowtideDotNet.Storage.Spill
                         {
                             int bit = BitOperations.TrailingZeroCount(bits);
                             output[0] = (uint)(e * SpillLayout.TilesPerExtent + (w << 6) + bit);
-                            _nextAllocExtent = e;
+                            cursor = e;
+                            probedExtents = step + 1;
                             return 1;
                         }
                     }
                 }
+                probedExtents = extentCount;
                 return 0;
             }
 
-            // Multi-tile contiguous run search starting at _nextAllocExtent (O(1) amortized; can span extent boundaries except wrap).
-            int startExtentMulti = _nextAllocExtent < extentCount ? _nextAllocExtent : 0;
+            // Multi-tile contiguous run search using O(1) SWAR per 64-bit bitmap word; can span extent boundaries except wrap.
             int runLen = 0;
             uint runStart = 0;
             for (int step = 0; step < extentCount; step++)
             {
-                int e = startExtentMulti + step;
+                int e = startExtent + step;
                 if (e >= extentCount)
                 {
                     e -= extentCount;
@@ -2026,15 +2204,21 @@ namespace FlowtideDotNet.Storage.Spill
                         runLen = 0;
                     }
                 }
-                int extTiles = _extentTileCounts[e];
-                if (_extentFreeCounts[e] == 0)
+                int freeInExt = _extentFreeCounts[e];
+                if (freeInExt == 0)
                 {
                     runLen = 0;
                     continue;
                 }
-                if (_extentFreeCounts[e] == extTiles)
+                if (restrictToPreferred && !IsExtentPreferred_Locked(e, preferredClass))
                 {
-                    // Whole extent is free — jump in O(1) without scanning individual bits!
+                    runLen = 0;
+                    continue;
+                }
+                int extTiles = _extentTileCounts[e];
+                if (freeInExt == extTiles)
+                {
+                    // Whole extent is free — jump in O(1) without scanning individual bits.
                     if (runLen == 0)
                     {
                         runStart = (uint)(e * SpillLayout.TilesPerExtent);
@@ -2046,13 +2230,44 @@ namespace FlowtideDotNet.Storage.Spill
                         {
                             output[j] = runStart + (uint)j;
                         }
-                        _nextAllocExtent = e;
+                        cursor = e;
+                        probedExtents = step + 1;
                         return count;
                     }
                     continue;
                 }
 
                 var words = _extentFreeBitmaps[e];
+                if (runLen == 0 && freeInExt < count)
+                {
+                    // Partial final extent has no successor and < count free tiles cannot satisfy the run.
+                    if (extTiles < SpillLayout.TilesPerExtent)
+                    {
+                        continue;
+                    }
+                    // Only the trailing suffix of a full extent can bridge forward into the next extent.
+                    int tailOnes = BitOperations.LeadingZeroCount(~words[3]);
+                    if (tailOnes == 0)
+                    {
+                        continue;
+                    }
+                    if (tailOnes == 64)
+                    {
+                        for (int w = 2; w >= 0; w--)
+                        {
+                            int wordTail = BitOperations.LeadingZeroCount(~words[w]);
+                            tailOnes += wordTail;
+                            if (wordTail < 64)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    runLen = tailOnes;
+                    runStart = (uint)(e * SpillLayout.TilesPerExtent + (SpillLayout.TilesPerExtent - tailOnes));
+                    continue;
+                }
+
                 uint baseIdx = (uint)(e * SpillLayout.TilesPerExtent);
                 int wordCount = (extTiles + 63) >> 6;
                 for (int w = 0; w < wordCount; w++)
@@ -2077,69 +2292,102 @@ namespace FlowtideDotNet.Storage.Spill
                             {
                                 output[j] = runStart + (uint)j;
                             }
-                            _nextAllocExtent = e;
+                            cursor = e;
+                            probedExtents = step + 1;
                             return count;
                         }
                         continue;
                     }
 
-                    int wordBase = w << 6;
-                    for (int b = 0; b < bitsInWord; b++)
+                    // 1. Check whether leading 1-bits at bit 0 complete an incoming cross-word / cross-extent run.
+                    if (runLen > 0)
                     {
-                        if (((word >> b) & 1UL) != 0)
-                        {
-                            if (runLen == 0)
-                            {
-                                runStart = baseIdx + (uint)(wordBase + b);
-                            }
-                            runLen++;
-                            if (runLen == count)
-                            {
-                                for (int j = 0; j < count; j++)
-                                {
-                                    output[j] = runStart + (uint)j;
-                                }
-                                _nextAllocExtent = e;
-                                return count;
-                            }
-                        }
-                        else
-                        {
-                            runLen = 0;
-                        }
-                    }
-                }
-            }
-
-            // Bridge a trailing free run at the end of (startExtentMulti - 1) forward into startExtentMulti+.
-            if (runLen > 0 && startExtentMulti > 0)
-            {
-                for (int ext = startExtentMulti; ext < extentCount && runLen < count; ext++)
-                {
-                    if (_extentFreeCounts[ext] == 0)
-                    {
-                        break;
-                    }
-                    int extTiles = _extentTileCounts[ext];
-                    int needed = Math.Min(count - runLen, extTiles);
-                    var words = _extentFreeBitmaps[ext];
-                    bool hitUsed = false;
-                    for (int idx = 0; idx < needed; idx++)
-                    {
-                        if (((words[idx >> 6] >> (idx & 63)) & 1UL) == 0)
-                        {
-                            hitUsed = true;
-                            break;
-                        }
-                        runLen++;
-                        if (runLen == count)
+                        int leadingOnes = BitOperations.TrailingZeroCount(~word);
+                        if (runLen + leadingOnes >= count)
                         {
                             for (int j = 0; j < count; j++)
                             {
                                 output[j] = runStart + (uint)j;
                             }
-                            _nextAllocExtent = ext;
+                            cursor = e;
+                            probedExtents = step + 1;
                             return count;
+                        }
+                        if (leadingOnes == bitsInWord)
+                        {
+                            // Partial word was entirely 1s; keep carrying runLen (only possible at end of final extent).
+                            runLen += bitsInWord;
+                            continue;
+                        }
+                        runLen = 0;
+                    }
+
+                    // 2. Check for an internal run of length `count` inside this 64-bit word using O(log2(count)) SWAR.
+                    if (count <= bitsInWord && TryFindRunInWord(word, count, out int foundBit))
+                    {
+                        runStart = baseIdx + (uint)((w << 6) + foundBit);
+                        for (int j = 0; j < count; j++)
+                        {
+                            output[j] = runStart + (uint)j;
+                        }
+                        cursor = e;
+                        probedExtents = step + 1;
+                        return count;
+                    }
+
+                    // 3. Carry trailing 1-bits at bit 63 into the next word (or next extent).
+                    if (bitsInWord == 64)
+                    {
+                        int trailingOnes = BitOperations.LeadingZeroCount(~word);
+                        if (trailingOnes > 0)
+                        {
+                            runLen = trailingOnes;
+                            runStart = baseIdx + (uint)((w << 6) + (64 - trailingOnes));
+                        }
+                    }
+                }
+            }
+
+            // Bridge a trailing free run at the end of (startExtent - 1) forward into startExtent+.
+            int bridgeProbes = 0;
+            if (runLen > 0 && startExtent > 0)
+            {
+                for (int ext = startExtent; ext < extentCount && runLen < count; ext++)
+                {
+                    bridgeProbes++;
+                    if (_extentFreeCounts[ext] == 0)
+                    {
+                        break;
+                    }
+                    if (restrictToPreferred && !IsExtentPreferred_Locked(ext, preferredClass))
+                    {
+                        break;
+                    }
+                    int extTiles = _extentTileCounts[ext];
+                    int wordCount = (extTiles + 63) >> 6;
+                    var words = _extentFreeBitmaps[ext];
+                    bool hitUsed = false;
+                    for (int w = 0; w < wordCount && runLen < count; w++)
+                    {
+                        int bitsInWord = Math.Min(64, extTiles - (w << 6));
+                        ulong word = words[w];
+                        int leadingOnes = BitOperations.TrailingZeroCount(~word);
+                        if (leadingOnes > bitsInWord) leadingOnes = bitsInWord;
+                        runLen += leadingOnes;
+                        if (runLen >= count)
+                        {
+                            for (int j = 0; j < count; j++)
+                            {
+                                output[j] = runStart + (uint)j;
+                            }
+                            cursor = ext;
+                            probedExtents = extentCount + bridgeProbes;
+                            return count;
+                        }
+                        if (leadingOnes < bitsInWord)
+                        {
+                            hitUsed = true;
+                            break;
                         }
                     }
                     if (hitUsed)
@@ -2148,39 +2396,89 @@ namespace FlowtideDotNet.Storage.Spill
                     }
                 }
             }
+            probedExtents = extentCount + bridgeProbes;
             return 0;
         }
 
-        private int GatherFreeTilesViaBitmaps_Locked(int count, Span<uint> output)
+        private int GatherFreeTilesViaBitmaps_Locked(int count, Span<uint> output, int preferredClass)
         {
             int extentCount = _extentMetadata.Count;
             if (extentCount == 0)
             {
                 return 0;
             }
-            int startExtent = _nextAllocExtent < extentCount ? _nextAllocExtent : 0;
+
             int found = 0;
+            if (preferredClass >= 0)
+            {
+                // Phase 1: gather from own-class or unassigned extents first when any eligible free tiles exist.
+                if ((_freeTilesByAffinity[preferredClass] + _freeTilesByAffinity[AffinityNoneBucket]) > 0)
+                {
+                    int startOwn = _nextAllocExtentByClass[preferredClass] < extentCount ? _nextAllocExtentByClass[preferredClass] : 0;
+                    for (int step = 0; step < extentCount && found < count; step++)
+                    {
+                        int e = startOwn + step;
+                        if (e >= extentCount) e -= extentCount;
+                        if (_extentFreeCounts[e] == 0 || !IsExtentPreferred_Locked(e, preferredClass))
+                        {
+                            continue;
+                        }
+                        found = GatherTilesFromExtent_Locked(e, count, found, output);
+                        _nextAllocExtentByClass[preferredClass] = e;
+                    }
+                    if (found >= count)
+                    {
+                        return found;
+                    }
+                }
+
+                // Phase 2: borrow remaining tiles from other-class extents using a concentrated borrow cursor so
+                // borrowed tiles pack into one extent at a time rather than chessboard-fragmenting all extents.
+                int startBorrow = _nextBorrowExtent < extentCount ? _nextBorrowExtent : 0;
+                for (int step = 0; step < extentCount && found < count; step++)
+                {
+                    int e = startBorrow + step;
+                    if (e >= extentCount) e -= extentCount;
+                    if (_extentFreeCounts[e] == 0 || IsExtentPreferred_Locked(e, preferredClass))
+                    {
+                        continue;
+                    }
+                    found = GatherTilesFromExtent_Locked(e, count, found, output);
+                    _nextBorrowExtent = e;
+                }
+                return found;
+            }
+
+            int startExtent = _nextAllocExtent < extentCount ? _nextAllocExtent : 0;
             for (int step = 0; step < extentCount && found < count; step++)
             {
-                int e = (startExtent + step) % extentCount;
+                int e = startExtent + step;
+                if (e >= extentCount) e -= extentCount;
                 if (_extentFreeCounts[e] == 0)
                 {
                     continue;
                 }
-                var words = _extentFreeBitmaps[e];
-                uint baseIdx = (uint)(e * SpillLayout.TilesPerExtent);
-                for (int w = 0; w < 4 && found < count; w++)
-                {
-                    ulong bits = words[w];
-                    uint wordBase = baseIdx + (uint)(w << 6);
-                    while (bits != 0 && found < count)
-                    {
-                        int bit = BitOperations.TrailingZeroCount(bits);
-                        output[found++] = wordBase + (uint)bit;
-                        bits &= bits - 1;
-                    }
-                }
+                found = GatherTilesFromExtent_Locked(e, count, found, output);
                 _nextAllocExtent = e;
+            }
+            return found;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int GatherTilesFromExtent_Locked(int extentIndex, int targetCount, int found, Span<uint> output)
+        {
+            var words = _extentFreeBitmaps[extentIndex];
+            uint baseIdx = (uint)(extentIndex * SpillLayout.TilesPerExtent);
+            for (int w = 0; w < 4 && found < targetCount; w++)
+            {
+                ulong bits = words[w];
+                uint wordBase = baseIdx + (uint)(w << 6);
+                while (bits != 0 && found < targetCount)
+                {
+                    int bit = BitOperations.TrailingZeroCount(bits);
+                    output[found++] = wordBase + (uint)bit;
+                    bits &= bits - 1;
+                }
             }
             return found;
         }
@@ -2249,9 +2547,101 @@ namespace FlowtideDotNet.Storage.Spill
                 Volatile.Write(ref _extentPinWords[ext][slot], PackPinWord(meta.Generation, 0, (byte)SpillTileState.Free));
             }
             SetFreeBit_Locked(ext, slot);
-            _extentFreeCounts[ext]++;
+            int nextFree = _extentFreeCounts[ext] + 1;
+            _extentFreeCounts[ext] = nextFree;
+            byte curAff = _extentAffinity[ext];
+            if (nextFree == _extentTileCounts[ext])
+            {
+                if (curAff != AffinityNone)
+                {
+                    // Return the extent to unassigned and migrate its free tiles back to the unassigned bucket.
+                    _freeTilesByAffinity[curAff] -= nextFree - 1;
+                    _freeTilesByAffinity[AffinityNoneBucket] += nextFree;
+                    _extentAffinity[ext] = AffinityNone;
+                }
+                else
+                {
+                    _freeTilesByAffinity[AffinityNoneBucket]++;
+                }
+                Array.Fill(_preferredRunMissMinCount, int.MaxValue);
+            }
+            else if (curAff == AffinityNone)
+            {
+                _freeTilesByAffinity[AffinityNoneBucket]++;
+                Array.Fill(_preferredRunMissMinCount, int.MaxValue);
+            }
+            else
+            {
+                _freeTilesByAffinity[curAff]++;
+                int cachedMiss = _preferredRunMissMinCount[curAff];
+                if (cachedMiss != int.MaxValue && CanFreedSlotReachRunLength_Locked(ext, slot, curAff, cachedMiss))
+                {
+                    _preferredRunMissMinCount[curAff] = int.MaxValue;
+                }
+            }
             _inUseTiles = Math.Max(0, _inUseTiles - 1);
             _freeTiles++;
+        }
+
+        private bool CanFreedSlotReachRunLength_Locked(int ext, int slot, int preferredClass, int minRunLen)
+        {
+            if (minRunLen <= 1)
+            {
+                return true;
+            }
+            var words = _extentFreeBitmaps[ext];
+            int extTiles = _extentTileCounts[ext];
+            int w = slot >> 6;
+            int b = slot & 63;
+            ulong word = words[w];
+
+            // Count contiguous free bits strictly below `slot` inside this extent.
+            int below = b > 0 ? BitOperations.LeadingZeroCount(~(word << (64 - b))) : 0;
+            if (below == b)
+            {
+                for (int pw = w - 1; pw >= 0; pw--)
+                {
+                    int prevTail = BitOperations.LeadingZeroCount(~words[pw]);
+                    below += prevTail;
+                    if (prevTail < 64)
+                    {
+                        break;
+                    }
+                }
+                if (below == slot &&
+                    ext > 0 &&
+                    IsExtentPreferred_Locked(ext - 1, preferredClass) &&
+                    (_extentFreeBitmaps[ext - 1][3] & (1UL << 63)) != 0)
+                {
+                    return true;
+                }
+            }
+
+            // Count contiguous free bits strictly above `slot` inside this extent.
+            int above = b < 63 ? BitOperations.TrailingZeroCount(~(word >> (b + 1))) : 0;
+            if (above == 63 - b)
+            {
+                int wordCount = (extTiles + 63) >> 6;
+                for (int nw = w + 1; nw < wordCount; nw++)
+                {
+                    int nextLead = BitOperations.TrailingZeroCount(~words[nw]);
+                    above += nextLead;
+                    if (nextLead < 64)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            if (slot + 1 + above == SpillLayout.TilesPerExtent &&
+                ext + 1 < _extentMetadata.Count &&
+                IsExtentPreferred_Locked(ext + 1, preferredClass) &&
+                (_extentFreeBitmaps[ext + 1][0] & 1UL) != 0)
+            {
+                return true;
+            }
+
+            return below + 1 + above >= minRunLen;
         }
 
         private ref SpillTileMetadata GetTileRef_Locked(uint tileIndex)

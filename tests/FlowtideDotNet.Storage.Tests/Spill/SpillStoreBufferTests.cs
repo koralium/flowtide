@@ -775,5 +775,925 @@ namespace FlowtideDotNet.Storage.Tests.Spill
                 try { Directory.Delete(runDir, recursive: true); } catch { }
             }
         }
+
+        [Fact]
+        public void TileAllocator_SwarContiguousRunSearch_FindsWordAndExtentBoundaryRuns_AndRejectsWrapAround()
+        {
+            using var streamMem = new StreamMemoryManager("spill_swar_runs");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var meta = new SpillMetadataBudget(-1);
+
+            // 2 full extents (512 tiles) + 1 partial tail extent (70 tiles) = 582 tiles total.
+            long maxDiskBytes = 582L * SpillLayout.TileSizeBytes;
+            using (var ta = new SpillTileAllocator(alloc, meta, maxDiskBytes: maxDiskBytes, emergencyReserveTiles: 0))
+            {
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(582));
+                uint[] allIds = new uint[582];
+                uint[] allGens = new uint[582];
+                Assert.True(ta.TryAllocateTiles(582, fromReservation: true, allIds, allGens, requireContiguous: false));
+
+                void FreeRange(int start, int length)
+                {
+                    for (int i = start; i < start + length; i++)
+                    {
+                        ta.AbortReservedTile(allIds[i], allGens[i]);
+                    }
+                }
+
+                // 1. Free [580..581] (end of partial extent 2) and [0..1] (start of extent 0): must NOT bridge wrap-around!
+                FreeRange(580, 2);
+                FreeRange(0, 2);
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                Span<uint> run4 = stackalloc uint[4];
+                Assert.False(ta.TryAllocateTiles(4, fromReservation: true, run4, requireContiguous: true));
+                ta.ReleaseReservedTiles(4);
+
+                // 2. Free [62..65] straddling 64-bit word boundary (word 0 -> word 1 in extent 0).
+                FreeRange(62, 4);
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                Assert.True(ta.TryAllocateTiles(4, fromReservation: true, run4, requireContiguous: true));
+                Assert.Equal(new uint[] { 62, 63, 64, 65 }, run4.ToArray());
+
+                // 3. Free [254..258] (5 tiles) straddling extent 0 -> extent 1, where extent 0 has only 2 free (< 5) at its tail!
+                FreeRange(254, 5);
+                Span<uint> run5 = stackalloc uint[5];
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(5));
+                Assert.True(ta.TryAllocateTiles(5, fromReservation: true, run5, requireContiguous: true));
+                Assert.Equal(new uint[] { 254, 255, 256, 257, 258 }, run5.ToArray());
+
+                // 4. Free 65 contiguous tiles [310..374] straddling multiple 64-bit words in extent 1.
+                FreeRange(310, 65);
+                uint[] run65 = new uint[65];
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(65));
+                Assert.True(ta.TryAllocateTiles(65, fromReservation: true, run65, requireContiguous: true));
+                Assert.Equal(310u, run65[0]);
+                Assert.Equal(374u, run65[64]);
+
+                // 5. Free 7 contiguous tiles [573..579] inside partial tail extent 2 (which already has [580..581] free -> [573..581]).
+                FreeRange(573, 7);
+                Span<uint> run7 = stackalloc uint[7];
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(7));
+                Assert.True(ta.TryAllocateTiles(7, fromReservation: true, run7, requireContiguous: true));
+                Assert.Equal(573u, run7[0]);
+                Assert.Equal(579u, run7[6]);
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void TileAllocator_SwarContiguousRunSearch_ExercisesIntraWordRunsForAllBranches()
+        {
+            using var streamMem = new StreamMemoryManager("spill_swar_intraword");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var meta = new SpillMetadataBudget(-1);
+
+            // 2 full extents + 1 partial tail extent (70 tiles) = 582 tiles total.
+            const int totalTiles = 582;
+            using (var ta = new SpillTileAllocator(alloc, meta, maxDiskBytes: totalTiles * (long)SpillLayout.TileSizeBytes, emergencyReserveTiles: 0))
+            {
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(totalTiles));
+                uint[] allIds = new uint[totalTiles];
+                uint[] allGens = new uint[totalTiles];
+                Assert.True(ta.TryAllocateTiles(totalTiles, fromReservation: true, allIds, allGens, requireContiguous: false));
+
+                void FreeRange(int start, int length)
+                {
+                    for (int i = start; i < start + length; i++)
+                    {
+                        ta.AbortReservedTile(allIds[i], allGens[i]);
+                    }
+                }
+
+                // Every run below lies strictly inside a single partially occupied 64-bit word so TryFindRunInWord must return true.
+                // count = 2 (bits 10..11 in word 0 of extent 0) after verifying two non-adjacent 1-bit holes cannot satisfy count = 2.
+                FreeRange(4, 1);
+                FreeRange(6, 1);
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(2));
+                Span<uint> run2 = stackalloc uint[2];
+                Assert.False(ta.TryAllocateTiles(2, fromReservation: true, run2, requireContiguous: true));
+                ta.ReleaseReservedTiles(2);
+                FreeRange(10, 2);
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(2));
+                Assert.True(ta.TryAllocateTiles(2, fromReservation: true, run2, requireContiguous: true));
+                Assert.Equal(new uint[] { 10, 11 }, run2.ToArray());
+
+                // count = 3 (bits 20..22 in word 0) after verifying isolated 2-bit + 1-bit holes (4 free total) fail.
+                FreeRange(14, 2);
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(3));
+                Span<uint> run3 = stackalloc uint[3];
+                Assert.False(ta.TryAllocateTiles(3, fromReservation: true, run3, requireContiguous: true));
+                ta.ReleaseReservedTiles(3);
+                FreeRange(20, 3);
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(3));
+                Assert.True(ta.TryAllocateTiles(3, fromReservation: true, run3, requireContiguous: true));
+                Assert.Equal(new uint[] { 20, 21, 22 }, run3.ToArray());
+
+                // count = 4 (bits 30..33 in word 0) after verifying isolated 3-bit + smaller holes (7 free total) fail.
+                FreeRange(24, 3);
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                Span<uint> run4 = stackalloc uint[4];
+                Assert.False(ta.TryAllocateTiles(4, fromReservation: true, run4, requireContiguous: true));
+                ta.ReleaseReservedTiles(4);
+                FreeRange(30, 4);
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                Assert.True(ta.TryAllocateTiles(4, fromReservation: true, run4, requireContiguous: true));
+                Assert.Equal(new uint[] { 30, 31, 32, 33 }, run4.ToArray());
+
+                // count = 5 (generic SWAR path, bits 40..44 in word 0) after verifying isolated 4-bit + smaller holes fail.
+                FreeRange(35, 4);
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(5));
+                Span<uint> run5 = stackalloc uint[5];
+                Assert.False(ta.TryAllocateTiles(5, fromReservation: true, run5, requireContiguous: true));
+                ta.ReleaseReservedTiles(5);
+                FreeRange(40, 5);
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(5));
+                Assert.True(ta.TryAllocateTiles(5, fromReservation: true, run5, requireContiguous: true));
+                Assert.Equal(new uint[] { 40, 41, 42, 43, 44 }, run5.ToArray());
+
+                // count = 17 (multi-doubling SWAR path, bits 10..26 in word 2 of extent 0) after verifying a 16-bit hole fails.
+                FreeRange(70, 16);
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(17));
+                uint[] run17 = new uint[17];
+                Assert.False(ta.TryAllocateTiles(17, fromReservation: true, run17, requireContiguous: true));
+                ta.ReleaseReservedTiles(17);
+                FreeRange(128 + 10, 17);
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(17));
+                Assert.True(ta.TryAllocateTiles(17, fromReservation: true, run17, requireContiguous: true));
+                Assert.Equal(138u, run17[0]);
+                Assert.Equal(154u, run17[16]);
+            }
+
+            // Partial final word intra-word run: extent 2 word 1 covers tiles [576..581] (6 bits); free [577..580] only.
+            using (var taPartial = new SpillTileAllocator(alloc, meta, maxDiskBytes: totalTiles * (long)SpillLayout.TileSizeBytes, emergencyReserveTiles: 0))
+            {
+                Assert.Equal(SpillTileReservationOutcome.Reserved, taPartial.TryReserveTiles(totalTiles));
+                uint[] allIds = new uint[totalTiles];
+                uint[] allGens = new uint[totalTiles];
+                Assert.True(taPartial.TryAllocateTiles(totalTiles, fromReservation: true, allIds, allGens, requireContiguous: false));
+                for (int i = 577; i <= 580; i++)
+                {
+                    taPartial.AbortReservedTile(allIds[i], allGens[i]);
+                }
+
+                Span<uint> run4 = stackalloc uint[4];
+                Assert.Equal(SpillTileReservationOutcome.Reserved, taPartial.TryReserveTiles(4));
+                Assert.True(taPartial.TryAllocateTiles(4, fromReservation: true, run4, requireContiguous: true));
+                Assert.Equal(new uint[] { 577, 578, 579, 580 }, run4.ToArray());
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void TileAllocator_ContiguousRunSearch_RejectsWrapAroundFromFullFinalExtent()
+        {
+            using var streamMem = new StreamMemoryManager("spill_swar_wrap_full_tail");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var meta = new SpillMetadataBudget(-1);
+
+            // 3 full extents so the tail run of extent 2 is carried by the fast-skip path into the wrap boundary.
+            const int totalTiles = 768;
+            using (var ta = new SpillTileAllocator(alloc, meta, maxDiskBytes: totalTiles * (long)SpillLayout.TileSizeBytes, emergencyReserveTiles: 0))
+            {
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(totalTiles));
+                uint[] allIds = new uint[totalTiles];
+                uint[] allGens = new uint[totalTiles];
+                // Classless allocation leaves the next-fit cursor on extent 2 so the scan starts there and wraps to extent 0.
+                Assert.True(ta.TryAllocateTiles(totalTiles, fromReservation: true, allIds, allGens, requireContiguous: true));
+                Assert.Equal(2, ta.NextAllocExtentForTests);
+
+                foreach (int i in new[] { 766, 767, 0, 1 })
+                {
+                    ta.AbortReservedTile(allIds[i], allGens[i]);
+                }
+
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                Span<uint> run4 = stackalloc uint[4];
+                Assert.False(ta.TryAllocateTiles(4, fromReservation: true, run4, requireContiguous: true));
+                ta.ReleaseReservedTiles(4);
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void TileAllocator_ContiguousRunSearch_FastSkipExtendsMultiWordTailRunAcrossExtentBoundary()
+        {
+            using var streamMem = new StreamMemoryManager("spill_swar_tail64_extend");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var meta = new SpillMetadataBudget(-1);
+            const int totalTiles = 512;
+
+            using (var ta = new SpillTileAllocator(alloc, meta, maxDiskBytes: totalTiles * (long)SpillLayout.TileSizeBytes, emergencyReserveTiles: 0))
+            {
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(totalTiles));
+                uint[] allIds = new uint[totalTiles];
+                uint[] allGens = new uint[totalTiles];
+                Assert.True(ta.TryAllocateTiles(totalTiles, fromReservation: true, allIds, allGens, requireContiguous: true));
+
+                // Free 76 trailing tiles [180..255] in extent 0 (all 64 bits of word 3 + top 12 bits of word 2) and 10 leading tiles [256..265] in extent 1.
+                for (int i = 180; i <= 265; i++)
+                {
+                    ta.AbortReservedTile(allIds[i], allGens[i]);
+                }
+
+                // Request count = 80 > 76 (freeInExt in extent 0): fast-skip must extend tailOnes == 64 into word 2 to carry all 76 tiles into extent 1.
+                uint[] run80 = new uint[80];
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(80));
+                Assert.True(ta.TryAllocateTiles(80, fromReservation: true, run80, Span<uint>.Empty, requireContiguous: true));
+                Assert.Equal(180u, run80[0]);
+                Assert.Equal(259u, run80[79]);
+                ta.VerifyAffinityBucketsForTests();
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void TileAllocator_ContiguousRunSearch_BridgesAcrossStartExtentBoundary_AndStopsAtIneligibleClass()
+        {
+            using var streamMem = new StreamMemoryManager("spill_swar_bridge_start_extent");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var meta = new SpillMetadataBudget(-1);
+            const int totalTiles = 768;
+            const int committing = (int)SpillPlacementClass.Committing;
+            const int staging = (int)SpillPlacementClass.StagingBuffer;
+
+            // Part 1: startExtent = 1; free [254..257] bridges the tail of extent 0 (startExtent - 1) into extent 1 (startExtent).
+            using (var ta = new SpillTileAllocator(alloc, meta, maxDiskBytes: totalTiles * (long)SpillLayout.TileSizeBytes, emergencyReserveTiles: 0))
+            {
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(totalTiles));
+                uint[] allIds = new uint[totalTiles];
+                uint[] allGens = new uint[totalTiles];
+                Assert.True(ta.TryAllocateTiles(totalTiles, fromReservation: true, allIds, allGens, requireContiguous: true));
+
+                // Move classless next-fit cursor onto extent 1.
+                ta.AbortReservedTile(allIds[300], allGens[300]);
+                Span<uint> one = stackalloc uint[1];
+                Span<uint> oneGen = stackalloc uint[1];
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(1));
+                Assert.True(ta.TryAllocateTiles(1, fromReservation: true, one, oneGen, requireContiguous: true));
+                Assert.Equal(300u, one[0]);
+
+                foreach (int i in new[] { 254, 255, 256, 257 })
+                {
+                    ta.AbortReservedTile(allIds[i], allGens[i]);
+                }
+
+                Span<uint> run4 = stackalloc uint[4];
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                Assert.True(ta.TryAllocateTiles(4, fromReservation: true, run4, requireContiguous: true));
+                Assert.Equal(new uint[] { 254, 255, 256, 257 }, run4.ToArray());
+            }
+
+            // Part 2: Pass 1 must NOT bridge from extent 0 (Committing) into extent 1 (Staging) when startExtent = 1.
+            using (var ta = new SpillTileAllocator(alloc, meta, maxDiskBytes: totalTiles * (long)SpillLayout.TileSizeBytes, emergencyReserveTiles: 0))
+            {
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(totalTiles));
+                uint[] e0Ids = new uint[256];
+                uint[] e0Gens = new uint[256];
+                uint[] e1Ids = new uint[256];
+                uint[] e1Gens = new uint[256];
+                uint[] e2Ids = new uint[256];
+                uint[] e2Gens = new uint[256];
+                Assert.True(ta.TryAllocateTiles(256, fromReservation: true, e0Ids, e0Gens, requireContiguous: true, preferredPlacementClass: committing));
+                Assert.True(ta.TryAllocateTiles(256, fromReservation: true, e1Ids, e1Gens, requireContiguous: true, preferredPlacementClass: staging));
+                Assert.True(ta.TryAllocateTiles(256, fromReservation: true, e2Ids, e2Gens, requireContiguous: true, preferredPlacementClass: committing));
+
+                // Move Committing cursor to extent 1 (initially Committing), then free and reassign extent 1 to Staging so
+                // Pass 1 starts on Staging extent 1 and must NOT bridge extent 0's tail [254,255] into Staging's head [256,257].
+                for (int i = 0; i < 256; i++)
+                {
+                    ta.AbortReservedTile(e1Ids[i], e1Gens[i]);
+                }
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(256));
+                Assert.True(ta.TryAllocateTiles(256, fromReservation: true, e1Ids, e1Gens, requireContiguous: true, preferredPlacementClass: committing));
+                for (int i = 0; i < 256; i++)
+                {
+                    ta.AbortReservedTile(e1Ids[i], e1Gens[i]);
+                }
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(256));
+                Assert.True(ta.TryAllocateTiles(256, fromReservation: true, e1Ids, e1Gens, requireContiguous: true, preferredPlacementClass: staging));
+
+                // Free [254, 255] in Committing extent 0, two isolated single tiles in Committing extent 2 (so Pass 1 runs with
+                // 4 Committing free tiles total), and [256, 257] in Staging extent 1. Pass 1 starts at extent 1, wraps to extent 0,
+                // carries runLen=2, and must break at Staging extent 1 (4 Pass-1 probes), then Pass 2 borrows [254..257] (> 4 probes).
+                ta.AbortReservedTile(e0Ids[254], e0Gens[254]);
+                ta.AbortReservedTile(e0Ids[255], e0Gens[255]);
+                ta.AbortReservedTile(e1Ids[0], e1Gens[0]);
+                ta.AbortReservedTile(e1Ids[1], e1Gens[1]);
+                ta.AbortReservedTile(e2Ids[10], e2Gens[10]);
+                ta.AbortReservedTile(e2Ids[12], e2Gens[12]);
+
+                Span<uint> run4 = stackalloc uint[4];
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                Assert.True(ta.TryAllocateTiles(4, fromReservation: true, run4, Span<uint>.Empty, requireContiguous: true, preferredPlacementClass: committing));
+                Assert.Equal(new uint[] { 254, 255, 256, 257 }, run4.ToArray());
+                Assert.True(ta.LastAllocationExtentProbesForTests > 4, $"Expected Pass 1 to reject cross-class bridge at startExtent=1 and fall back to Pass 2, got probes={ta.LastAllocationExtentProbesForTests}");
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        [InlineData(3)]
+        [InlineData(4)]
+        public void TileAllocator_ContiguousRunSearch_MatchesBruteForceModel(int seed)
+        {
+            using var streamMem = new StreamMemoryManager($"spill_swar_model_{seed}");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var meta = new SpillMetadataBudget(-1);
+            var rng = new Random(seed);
+            int[] counts = { 2, 3, 4, 5, 7, 31, 63, 64, 65, 100, 130, 255, 256, 257, 300 };
+            double[] freeRatios = { 0.3, 0.6, 0.9, 0.97 };
+
+            for (int round = 0; round < 16; round++)
+            {
+                // Alternate a partial tail extent (ends mid-word) with a full tail extent (reaches the wrap guard).
+                int totalTiles = round % 2 == 0 ? 582 : 768;
+                using (var ta = new SpillTileAllocator(alloc, meta, maxDiskBytes: totalTiles * (long)SpillLayout.TileSizeBytes, emergencyReserveTiles: 0))
+                {
+                    Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(totalTiles));
+                    uint[] allIds = new uint[totalTiles];
+                    uint[] allGens = new uint[totalTiles];
+                    Assert.True(ta.TryAllocateTiles(totalTiles, fromReservation: true, allIds, allGens, requireContiguous: true));
+
+                    bool[] free = new bool[totalTiles];
+                    double ratio = freeRatios[round % freeRatios.Length];
+                    for (int i = 0; i < totalTiles; i++)
+                    {
+                        Assert.Equal((uint)i, allIds[i]);
+                        if (rng.NextDouble() < ratio)
+                        {
+                            ta.AbortReservedTile(allIds[i], allGens[i]);
+                            free[i] = true;
+                        }
+                    }
+                    int freeCount = free.Count(f => f);
+                    ta.VerifyAffinityBucketsForTests();
+
+                    for (int trial = 0; trial < 64; trial++)
+                    {
+                        int count = counts[rng.Next(counts.Length)];
+                        int cls = rng.Next(-1, 3);
+                        if (count > freeCount)
+                        {
+                            continue;
+                        }
+
+                        bool exists = false;
+                        int run = 0;
+                        for (int i = 0; i < totalTiles && !exists; i++)
+                        {
+                            run = free[i] ? run + 1 : 0;
+                            exists = run >= count;
+                        }
+
+                        uint[] ids = new uint[count];
+                        uint[] gens = new uint[count];
+                        Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(count));
+                        bool ok = ta.TryAllocateTiles(count, fromReservation: true, ids, gens, requireContiguous: true, preferredPlacementClass: cls);
+                        Assert.True(exists == ok, $"seed={seed} round={round} trial={trial} count={count} cls={cls} exists={exists} ok={ok}");
+                        if (!ok)
+                        {
+                            ta.ReleaseReservedTiles(count);
+                            continue;
+                        }
+
+                        ta.VerifyAffinityBucketsForTests();
+                        for (int i = 0; i < count; i++)
+                        {
+                            Assert.Equal(ids[0] + (uint)i, ids[i]);
+                            Assert.True(free[ids[i]], $"tile {ids[i]} was not free");
+                        }
+                        for (int i = 0; i < count; i++)
+                        {
+                            ta.AbortReservedTile(ids[i], gens[i]);
+                        }
+                        ta.VerifyAffinityBucketsForTests();
+                    }
+                }
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void TileAllocator_SoftPlacementClassAffinity_ResetBeatsBorrowAndBorrowKeepsContiguity()
+        {
+            using var streamMem = new StreamMemoryManager("spill_extent_affinity_reset");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var meta = new SpillMetadataBudget(-1);
+            const int committing = (int)SpillPlacementClass.Committing;
+            const int staging = (int)SpillPlacementClass.StagingBuffer;
+
+            using (var ta = new SpillTileAllocator(alloc, meta, maxDiskBytes: -1, emergencyReserveTiles: 0))
+            {
+                // Grow exactly 3 unassigned extents (768 tiles).
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(768));
+                ta.ReleaseReservedTiles(768);
+
+                uint[] Alloc(int count, int cls, out uint[] gens)
+                {
+                    uint[] ids = new uint[count];
+                    gens = new uint[count];
+                    Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(count));
+                    Assert.True(ta.TryAllocateTiles(count, fromReservation: true, ids, gens, requireContiguous: true, preferredPlacementClass: cls));
+                    for (int i = 1; i < count; i++)
+                    {
+                        Assert.Equal(ids[0] + (uint)i, ids[i]);
+                    }
+                    ta.VerifyAffinityBucketsForTests();
+                    return ids;
+                }
+
+                // Extent 0 -> Staging (filled), extent 1 -> Committing (filled), extent 2 -> Staging.
+                uint[] stg0 = Alloc(4, staging, out var stg0Gens);
+                Assert.Equal(0u, stg0[0]);
+                Alloc(252, staging, out _);
+                Assert.Equal(256u, Alloc(256, committing, out _)[0]);
+                uint[] stg2 = Alloc(4, staging, out var stg2Gens);
+                Assert.Equal(512u, stg2[0]);
+
+                // Extent 0 gets a free 4-run but stays Staging; extent 2 becomes completely free and must drop its affinity.
+                for (int i = 0; i < 4; i++)
+                {
+                    ta.AbortReservedTile(stg0[i], stg0Gens[i]);
+                    ta.AbortReservedTile(stg2[i], stg2Gens[i]);
+                }
+                ta.VerifyAffinityBucketsForTests();
+
+                // With the reset, Pass 1 claims unassigned extent 2 (tile 512); without it, Pass 2 would borrow Staging's extent 0 (tile 0).
+                Assert.Equal(512u, Alloc(4, committing, out _)[0]);
+
+                // Fill the rest of extent 2; the next Committing run must skip Pass 1 in O(1) and borrow extent 0 contiguously.
+                Assert.Equal(516u, Alloc(252, committing, out _)[0]);
+                Assert.Equal(0u, Alloc(4, committing, out _)[0]);
+                Assert.Equal(1, ta.LastAllocationExtentProbesForTests);
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void TileAllocator_SoftPlacementClassAffinity_FragmentedOwnClassCachesNegativeRunSearchAndInvalidatesOnFree()
+        {
+            using var streamMem = new StreamMemoryManager("spill_affinity_neg_cache");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var meta = new SpillMetadataBudget(-1);
+            const int stagingExtents = 16;
+            const int committingExtents = 64;
+            const int totalTiles = (stagingExtents + committingExtents) * SpillLayout.TilesPerExtent;
+            const int committing = (int)SpillPlacementClass.Committing;
+            const int staging = (int)SpillPlacementClass.StagingBuffer;
+
+            using (var ta = new SpillTileAllocator(alloc, meta, maxDiskBytes: totalTiles * (long)SpillLayout.TileSizeBytes, emergencyReserveTiles: 0))
+            {
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(totalTiles));
+                uint[] stg0Ids = new uint[SpillLayout.TilesPerExtent];
+                uint[] stg0Gens = new uint[SpillLayout.TilesPerExtent];
+                uint[] ids = new uint[SpillLayout.TilesPerExtent];
+                uint[] gens = new uint[SpillLayout.TilesPerExtent];
+
+                // Create 16 Staging extents with 2 isolated single free tiles each (32 total free, 0 contiguous 4-runs).
+                for (int e = 0; e < stagingExtents; e++)
+                {
+                    Assert.True(ta.TryAllocateTiles(SpillLayout.TilesPerExtent, fromReservation: true, ids, gens, requireContiguous: true, preferredPlacementClass: staging));
+                    if (e == 0)
+                    {
+                        Array.Copy(ids, stg0Ids, ids.Length);
+                        Array.Copy(gens, stg0Gens, gens.Length);
+                    }
+                    ta.AbortReservedTile(ids[0], gens[0]);
+                    ta.AbortReservedTile(ids[2], gens[2]);
+                }
+
+                // Create 64 Committing extents each with a contiguous 4-run at offset 0..3.
+                for (int e = 0; e < committingExtents; e++)
+                {
+                    Assert.True(ta.TryAllocateTiles(SpillLayout.TilesPerExtent, fromReservation: true, ids, gens, requireContiguous: true, preferredPlacementClass: committing));
+                    for (int t = 0; t < 4; t++)
+                    {
+                        ta.AbortReservedTile(ids[t], gens[t]);
+                    }
+                }
+
+                // 1st Staging 4-run discovers no contiguous 4-run in own-class extents, records negative cache, and borrows from Committing.
+                Span<uint> run4 = stackalloc uint[4];
+                Span<uint> run4Gens = stackalloc uint[4];
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                Assert.True(ta.TryAllocateTiles(4, fromReservation: true, run4, run4Gens, requireContiguous: true, preferredPlacementClass: staging));
+                Assert.True(run4[0] >= (uint)(stagingExtents * SpillLayout.TilesPerExtent));
+                for (int t = 0; t < 4; t++)
+                {
+                    ta.AbortReservedTile(run4[t], run4Gens[t]);
+                }
+
+                // 2nd Staging 4-run skips Pass 1 in O(1) via negative-run cache (probing only 1 borrow extent!).
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                Assert.True(ta.TryAllocateTiles(4, fromReservation: true, run4, run4Gens, requireContiguous: true, preferredPlacementClass: staging));
+                Assert.Equal(1, ta.LastAllocationExtentProbesForTests);
+                for (int t = 0; t < 4; t++)
+                {
+                    ta.AbortReservedTile(run4[t], run4Gens[t]);
+                }
+
+                // Freeing tiles 1 and 3 in Staging extent 0 forms a contiguous 4-run [0..3] and invalidates Staging's negative cache.
+                ta.AbortReservedTile(stg0Ids[1], stg0Gens[1]);
+                ta.AbortReservedTile(stg0Ids[3], stg0Gens[3]);
+
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                Assert.True(ta.TryAllocateTiles(4, fromReservation: true, run4, run4Gens, requireContiguous: true, preferredPlacementClass: staging));
+                Assert.Equal(new uint[] { 0, 1, 2, 3 }, run4.ToArray());
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void TileAllocator_SoftPlacementClassAffinity_IsolatedOwnClassFreeKeepsFailedPreferredSearchSkipped()
+        {
+            using var streamMem = new StreamMemoryManager("spill_affinity_isolated_free");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var meta = new SpillMetadataBudget(-1);
+            const int committingExtents = 64;
+            const int stagingExtents = 16;
+            const int totalTiles = (committingExtents + stagingExtents) * SpillLayout.TilesPerExtent;
+            const int committing = (int)SpillPlacementClass.Committing;
+            const int staging = (int)SpillPlacementClass.StagingBuffer;
+
+            using (var ta = new SpillTileAllocator(alloc, meta, maxDiskBytes: totalTiles * (long)SpillLayout.TileSizeBytes, emergencyReserveTiles: 0))
+            {
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(totalTiles));
+                var cIds = new uint[committingExtents][];
+                var cGens = new uint[committingExtents][];
+                uint[] ids = new uint[SpillLayout.TilesPerExtent];
+                uint[] gens = new uint[SpillLayout.TilesPerExtent];
+
+                // Long-lived class: 64 Committing extents fragmented by isolated single-tile holes (no 4-run).
+                for (int e = 0; e < committingExtents; e++)
+                {
+                    cIds[e] = new uint[SpillLayout.TilesPerExtent];
+                    cGens[e] = new uint[SpillLayout.TilesPerExtent];
+                    Assert.True(ta.TryAllocateTiles(SpillLayout.TilesPerExtent, fromReservation: true, cIds[e], cGens[e], requireContiguous: true, preferredPlacementClass: committing));
+                    ta.AbortReservedTile(cIds[e][0], cGens[e][0]);
+                    ta.AbortReservedTile(cIds[e][2], cGens[e][2]);
+                }
+
+                // Short-lived class: 16 Staging extents, each with a free 4-run.
+                for (int e = 0; e < stagingExtents; e++)
+                {
+                    Assert.True(ta.TryAllocateTiles(SpillLayout.TilesPerExtent, fromReservation: true, ids, gens, requireContiguous: true, preferredPlacementClass: staging));
+                    for (int t = 0; t < 4; t++)
+                    {
+                        ta.AbortReservedTile(ids[t], gens[t]);
+                    }
+                }
+
+                Span<uint> run4 = stackalloc uint[4];
+                Span<uint> run4Gens = stackalloc uint[4];
+                void AllocAndReturnCommittingRun(out uint firstTile, out int probes)
+                {
+                    Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                    Span<uint> got = stackalloc uint[4];
+                    Span<uint> gotGens = stackalloc uint[4];
+                    Assert.True(ta.TryAllocateTiles(4, fromReservation: true, got, gotGens, requireContiguous: true, preferredPlacementClass: committing));
+                    firstTile = got[0];
+                    probes = ta.LastAllocationExtentProbesForTests;
+                    for (int t = 0; t < 4; t++)
+                    {
+                        ta.AbortReservedTile(got[t], gotGens[t]);
+                    }
+                }
+
+                // First miss records the negative cache and borrows a Staging run; the repeat is O(1).
+                AllocAndReturnCommittingRun(out uint first, out _);
+                Assert.Equal((uint)(committingExtents * SpillLayout.TilesPerExtent), first);
+                AllocAndReturnCommittingRun(out _, out int warmProbes);
+                Assert.Equal(1, warmProbes);
+
+                // Steady state: an isolated Committing tile dies between allocations; it cannot form a 4-run, so Pass 1 must stay skipped.
+                for (int i = 0; i < 8; i++)
+                {
+                    ta.AbortReservedTile(cIds[i][100], cGens[i][100]);
+                    AllocAndReturnCommittingRun(out _, out int probes);
+                    Assert.True(probes <= 2, $"Isolated own-class free re-opened a failed Pass 1: iteration {i} probed {probes} extents.");
+                }
+
+                // A free that does complete a 4-run must still re-open Pass 1 (intra-word, cross-word, and cross-extent).
+                ta.AbortReservedTile(cIds[0][1], cGens[0][1]);
+                ta.AbortReservedTile(cIds[0][3], cGens[0][3]);
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                Assert.True(ta.TryAllocateTiles(4, fromReservation: true, run4, run4Gens, requireContiguous: true, preferredPlacementClass: committing));
+                Assert.Equal(new uint[] { 0, 1, 2, 3 }, run4.ToArray());
+
+                // Re-miss to populate negative cache, then complete a cross-word 4-run [62..65] by freeing bit 63 last.
+                AllocAndReturnCommittingRun(out _, out _);
+                ta.AbortReservedTile(cIds[1][62], cGens[1][62]);
+                ta.AbortReservedTile(cIds[1][64], cGens[1][64]);
+                ta.AbortReservedTile(cIds[1][65], cGens[1][65]);
+                AllocAndReturnCommittingRun(out _, out int beforeCrossWordProbes);
+                Assert.Equal(1, beforeCrossWordProbes);
+                ta.AbortReservedTile(cIds[1][63], cGens[1][63]);
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                Assert.True(ta.TryAllocateTiles(4, fromReservation: true, run4, run4Gens, requireContiguous: true, preferredPlacementClass: committing));
+                Assert.Equal(new uint[] { 318, 319, 320, 321 }, run4.ToArray());
+
+                // Re-miss to populate negative cache, then complete a cross-extent 4-run [254..257] freeing extent 0's tail slot 255 LAST
+                // (pins the forward slot + 1 + above == TilesPerExtent cross-extent invalidation branch).
+                AllocAndReturnCommittingRun(out _, out _);
+                ta.AbortReservedTile(cIds[1][1], cGens[1][1]);
+                ta.AbortReservedTile(cIds[0][254], cGens[0][254]);
+                AllocAndReturnCommittingRun(out _, out int beforeCrossExtFwdProbes);
+                Assert.Equal(1, beforeCrossExtFwdProbes);
+                ta.AbortReservedTile(cIds[0][255], cGens[0][255]);
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                Assert.True(ta.TryAllocateTiles(4, fromReservation: true, run4, run4Gens, requireContiguous: true, preferredPlacementClass: committing));
+                Assert.Equal(new uint[] { 254, 255, 256, 257 }, run4.ToArray());
+
+                // Re-miss with [510, 511, 512] already free (3 < 4), then free extent 2's slot 1 (tile 513, forming [512,513,514] = 3 < 4
+                // inside extent 2 alone, but bridging backwards via slot 0 into extent 1's free tail [510,511] to form [510..514]).
+                // Pins the backward below == slot cross-extent invalidation branch.
+                ta.AbortReservedTile(cIds[1][254], cGens[1][254]);
+                ta.AbortReservedTile(cIds[1][255], cGens[1][255]);
+                AllocAndReturnCommittingRun(out _, out _);
+                AllocAndReturnCommittingRun(out _, out int beforeCrossExtBwdProbes);
+                Assert.Equal(1, beforeCrossExtBwdProbes);
+                ta.AbortReservedTile(cIds[2][1], cGens[2][1]);
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                Assert.True(ta.TryAllocateTiles(4, fromReservation: true, run4, run4Gens, requireContiguous: true, preferredPlacementClass: committing));
+                Assert.Equal(new uint[] { 510, 511, 512, 513 }, run4.ToArray());
+                ta.VerifyAffinityBucketsForTests();
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void TileAllocator_SoftPlacementClassAffinity_OwnClassFreeMeasuresWordStartRunAndStopsAtLastExtent()
+        {
+            using var streamMem = new StreamMemoryManager("spill_affinity_word_start_last_extent_free");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var meta = new SpillMetadataBudget(-1);
+            const int committing = (int)SpillPlacementClass.Committing;
+            const int staging = (int)SpillPlacementClass.StagingBuffer;
+
+            using (var ta = new SpillTileAllocator(alloc, meta, maxDiskBytes: 512 * (long)SpillLayout.TileSizeBytes, emergencyReserveTiles: 0))
+            {
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(512));
+                uint[] sIds = new uint[256];
+                uint[] sGens = new uint[256];
+                uint[] cIds = new uint[256];
+                uint[] cGens = new uint[256];
+                Assert.True(ta.TryAllocateTiles(256, fromReservation: true, sIds, sGens, requireContiguous: true, preferredPlacementClass: staging));
+                Assert.True(ta.TryAllocateTiles(256, fromReservation: true, cIds, cGens, requireContiguous: true, preferredPlacementClass: committing));
+
+                // Staging extent 0: a free 4-run to borrow; Committing extent 1 (the last extent): slots {62,63} | {65} | {127} (bit 63 of word 1).
+                for (int t = 0; t < 4; t++)
+                {
+                    ta.AbortReservedTile(sIds[t], sGens[t]);
+                }
+                foreach (int t in new[] { 62, 63, 65, 127 })
+                {
+                    ta.AbortReservedTile(cIds[t], cGens[t]);
+                }
+
+                Span<uint> run4 = stackalloc uint[4];
+                Span<uint> run4Gens = stackalloc uint[4];
+                int AllocAndReturnCommittingRun()
+                {
+                    Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                    Span<uint> got = stackalloc uint[4];
+                    Span<uint> gotGens = stackalloc uint[4];
+                    Assert.True(ta.TryAllocateTiles(4, fromReservation: true, got, gotGens, requireContiguous: true, preferredPlacementClass: committing));
+                    Assert.Equal(0u, got[0]);
+                    for (int t = 0; t < 4; t++)
+                    {
+                        ta.AbortReservedTile(got[t], gotGens[t]);
+                    }
+                    return ta.LastAllocationExtentProbesForTests;
+                }
+
+                // Pass 1 misses and records the negative cache; the repeat skips Pass 1 and borrows from extent 0 in one probe.
+                AllocAndReturnCommittingRun();
+                Assert.Equal(1, AllocAndReturnCommittingRun());
+
+                // Freeing the last slot of the last extent must not probe a successor extent, and keeps the cache.
+                ta.AbortReservedTile(cIds[255], cGens[255]);
+                Assert.Equal(1, AllocAndReturnCommittingRun());
+
+                // Freeing slot 64 (bit 0 of word 1) joins {62,63} from word 0 with {65}: the 4-run must re-open Pass 1.
+                ta.AbortReservedTile(cIds[64], cGens[64]);
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                Assert.True(ta.TryAllocateTiles(4, fromReservation: true, run4, run4Gens, requireContiguous: true, preferredPlacementClass: committing));
+                Assert.Equal(new uint[] { 318, 319, 320, 321 }, run4.ToArray());
+                ta.VerifyAffinityBucketsForTests();
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void TileAllocator_SoftPlacementClassAffinity_GrowthReopensFailedPreferredSearch()
+        {
+            using var streamMem = new StreamMemoryManager("spill_affinity_growth_reopens");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var meta = new SpillMetadataBudget(-1);
+            const int committing = (int)SpillPlacementClass.Committing;
+            const int staging = (int)SpillPlacementClass.StagingBuffer;
+
+            using (var ta = new SpillTileAllocator(alloc, meta, maxDiskBytes: -1, emergencyReserveTiles: 0))
+            {
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(512));
+                uint[] cIds = new uint[256];
+                uint[] cGens = new uint[256];
+                uint[] sIds = new uint[256];
+                uint[] sGens = new uint[256];
+                Assert.True(ta.TryAllocateTiles(256, fromReservation: true, cIds, cGens, requireContiguous: true, preferredPlacementClass: committing));
+                Assert.True(ta.TryAllocateTiles(256, fromReservation: true, sIds, sGens, requireContiguous: true, preferredPlacementClass: staging));
+
+                // Committing extent 0: 4 isolated holes (Pass 1 runs and misses); Staging extent 1: a free 4-run to borrow.
+                foreach (int t in new[] { 0, 2, 4, 6 })
+                {
+                    ta.AbortReservedTile(cIds[t], cGens[t]);
+                }
+                for (int t = 0; t < 4; t++)
+                {
+                    ta.AbortReservedTile(sIds[t], sGens[t]);
+                }
+
+                Span<uint> run4 = stackalloc uint[4];
+                Span<uint> run4Gens = stackalloc uint[4];
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                Assert.True(ta.TryAllocateTiles(4, fromReservation: true, run4, run4Gens, requireContiguous: true, preferredPlacementClass: committing));
+                Assert.Equal(256u, run4[0]);
+                for (int t = 0; t < 4; t++)
+                {
+                    ta.AbortReservedTile(run4[t], run4Gens[t]);
+                }
+
+                // 8 free tiles; reserving 9 grows a fresh unassigned extent, which must re-open Committing's Pass 1.
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(9));
+                ta.ReleaseReservedTiles(5);
+                Assert.True(ta.TryAllocateTiles(4, fromReservation: true, run4, run4Gens, requireContiguous: true, preferredPlacementClass: committing));
+                Assert.Equal(512u, run4[0]);
+                ta.VerifyAffinityBucketsForTests();
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void TileAllocator_GatherFreeTilesViaBitmaps_PrefersOwnClassBeforeBorrowing()
+        {
+            using var streamMem = new StreamMemoryManager("spill_gather_two_phase");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var meta = new SpillMetadataBudget(-1);
+            const int totalTiles = 512;
+            const int committing = (int)SpillPlacementClass.Committing;
+            const int staging = (int)SpillPlacementClass.StagingBuffer;
+
+            using (var ta = new SpillTileAllocator(alloc, meta, maxDiskBytes: totalTiles * (long)SpillLayout.TileSizeBytes, emergencyReserveTiles: 0))
+            {
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(totalTiles));
+                uint[] sIds = new uint[256];
+                uint[] sGens = new uint[256];
+                uint[] cIds = new uint[256];
+                uint[] cGens = new uint[256];
+                // Place Staging in extent 0 and Committing in extent 1 so a naive linear scan from extent 0 would pick {0,2,4,6} and fail.
+                Assert.True(ta.TryAllocateTiles(256, fromReservation: true, sIds, sGens, requireContiguous: true, preferredPlacementClass: staging));
+                Assert.True(ta.TryAllocateTiles(256, fromReservation: true, cIds, cGens, requireContiguous: true, preferredPlacementClass: committing));
+
+                // Create isolated non-contiguous holes: 4 in Staging extent 0, 2 in Committing extent 1.
+                ta.AbortReservedTile(sIds[0], sGens[0]);
+                ta.AbortReservedTile(sIds[2], sGens[2]);
+                ta.AbortReservedTile(sIds[4], sGens[4]);
+                ta.AbortReservedTile(sIds[6], sGens[6]);
+                ta.AbortReservedTile(cIds[0], cGens[0]);
+                ta.AbortReservedTile(cIds[2], cGens[2]);
+
+                // Non-contiguous Committing allocation of 4 tiles must gather own-class {256, 258} first, then borrow {0, 2}.
+                Span<uint> got = stackalloc uint[4];
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                Assert.True(ta.TryAllocateTiles(4, fromReservation: true, got, Span<uint>.Empty, requireContiguous: false, preferredPlacementClass: committing));
+                Assert.Equal(new uint[] { 256, 258, 0, 2 }, got.ToArray());
+
+                // With 0 own-class/unassigned free tiles remaining, next non-contiguous Committing allocation borrows {4, 6}.
+                Span<uint> got2 = stackalloc uint[2];
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(2));
+                Assert.True(ta.TryAllocateTiles(2, fromReservation: true, got2, Span<uint>.Empty, requireContiguous: false, preferredPlacementClass: committing));
+                Assert.Equal(new uint[] { 4, 6 }, got2.ToArray());
+                ta.VerifyAffinityBucketsForTests();
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void TileAllocator_TryTruncateTrailingFreeExtents_ResetsCursorsAndAffinityBuckets()
+        {
+            using var streamMem = new StreamMemoryManager("spill_truncate_affinity_cursors");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var meta = new SpillMetadataBudget(-1);
+            const int committing = (int)SpillPlacementClass.Committing;
+            const int ephemeral = (int)SpillPlacementClass.EphemeralTree;
+            const int staging = (int)SpillPlacementClass.StagingBuffer;
+
+            using (var ta = new SpillTileAllocator(alloc, meta, maxDiskBytes: -1, emergencyReserveTiles: 0))
+            {
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(768));
+                uint[] e0Ids = new uint[256];
+                uint[] e0Gens = new uint[256];
+                uint[] e1Ids = new uint[256];
+                uint[] e1Gens = new uint[256];
+                uint[] e2Ids = new uint[4];
+                uint[] e2Gens = new uint[4];
+                Assert.True(ta.TryAllocateTiles(256, fromReservation: true, e0Ids, e0Gens, requireContiguous: true, preferredPlacementClass: committing));
+                Assert.True(ta.TryAllocateTiles(256, fromReservation: true, e1Ids, e1Gens, requireContiguous: true, preferredPlacementClass: staging));
+                Assert.True(ta.TryAllocateTiles(4, fromReservation: true, e2Ids, e2Gens, requireContiguous: true, preferredPlacementClass: ephemeral));
+                ta.ReleaseReservedTiles(252);
+                Assert.Equal(2, ta.GetNextAllocExtentForClassForTests(SpillPlacementClass.EphemeralTree));
+
+                // Free extent 2 completely so it resets to unassigned and can be truncated while EphemeralTree's cursor points to extent 2.
+                for (int i = 0; i < 4; i++)
+                {
+                    ta.AbortReservedTile(e2Ids[i], e2Gens[i]);
+                }
+                Assert.True(ta.TryTruncateTrailingFreeExtents(1, out long newLen));
+                Assert.Equal(512L * SpillLayout.TileSizeBytes, newLen);
+                Assert.Equal(0, ta.GetNextAllocExtentForClassForTests(SpillPlacementClass.EphemeralTree));
+                ta.VerifyAffinityBucketsForTests();
+
+                // Free a 4-run in extent 0 and allocate for EphemeralTree: must borrow cleanly with exact affinity bucket accounting.
+                for (int i = 0; i < 4; i++)
+                {
+                    ta.AbortReservedTile(e0Ids[i], e0Gens[i]);
+                }
+                Span<uint> run4 = stackalloc uint[4];
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                Assert.True(ta.TryAllocateTiles(4, fromReservation: true, run4, Span<uint>.Empty, requireContiguous: true, preferredPlacementClass: ephemeral));
+                Assert.Equal(new uint[] { 0, 1, 2, 3 }, run4.ToArray());
+                ta.VerifyAffinityBucketsForTests();
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void TileAllocator_SoftPlacementClassAffinity_RepeatedBorrowingSkipsEmptyPreferredPassInConstantProbes()
+        {
+            using var streamMem = new StreamMemoryManager("spill_affinity_o1_borrow");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var meta = new SpillMetadataBudget(-1);
+            const int extentCount = 256;
+            const int totalTiles = extentCount * SpillLayout.TilesPerExtent;
+            const int committing = (int)SpillPlacementClass.Committing;
+            const int staging = (int)SpillPlacementClass.StagingBuffer;
+
+            using (var ta = new SpillTileAllocator(alloc, meta, maxDiskBytes: totalTiles * (long)SpillLayout.TileSizeBytes, emergencyReserveTiles: 0))
+            {
+                // Populate all N extents as Committing with 252 allocated + 4 contiguous free tiles each.
+                Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(totalTiles));
+                uint[] ids = new uint[SpillLayout.TilesPerExtent];
+                uint[] gens = new uint[SpillLayout.TilesPerExtent];
+                for (int e = 0; e < extentCount; e++)
+                {
+                    Assert.True(ta.TryAllocateTiles(SpillLayout.TilesPerExtent, fromReservation: true, ids, gens, requireContiguous: true, preferredPlacementClass: committing));
+                    for (int t = 0; t < 4; t++)
+                    {
+                        ta.AbortReservedTile(ids[t], gens[t]);
+                    }
+                }
+
+                // Repeatedly allocate+abort 4-tile and 1-tile StagingBuffer runs: Pass 1 must skip in O(1) without scanning N extents.
+                Span<uint> run4 = stackalloc uint[4];
+                Span<uint> run4Gens = stackalloc uint[4];
+                for (int iter = 0; iter < 8; iter++)
+                {
+                    Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(4));
+                    Assert.True(ta.TryAllocateTiles(4, fromReservation: true, run4, run4Gens, requireContiguous: true, preferredPlacementClass: staging));
+                    Assert.Equal(1, ta.LastAllocationExtentProbesForTests);
+                    for (int t = 0; t < 4; t++)
+                    {
+                        ta.AbortReservedTile(run4[t], run4Gens[t]);
+                    }
+                }
+
+                Span<uint> run1 = stackalloc uint[1];
+                Span<uint> run1Gens = stackalloc uint[1];
+                for (int iter = 0; iter < 8; iter++)
+                {
+                    Assert.Equal(SpillTileReservationOutcome.Reserved, ta.TryReserveTiles(1));
+                    Assert.True(ta.TryAllocateTiles(1, fromReservation: true, run1, run1Gens, requireContiguous: true, preferredPlacementClass: staging));
+                    Assert.Equal(1, ta.LastAllocationExtentProbesForTests);
+                    ta.AbortReservedTile(run1[0], run1Gens[0]);
+                }
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
     }
 }

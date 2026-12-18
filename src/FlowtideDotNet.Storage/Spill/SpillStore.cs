@@ -191,7 +191,9 @@ namespace FlowtideDotNet.Storage.Spill
 
         // Flusher wake/lifecycle.
         private readonly SemaphoreSlim _flusherSignal = new SemaphoreSlim(0, int.MaxValue);
-        private readonly SemaphoreSlim _chunkReturnedSignal = new SemaphoreSlim(0, int.MaxValue);
+        private readonly object _chunkReturnLock = new object();
+        private long _chunkReturnEpoch;
+        private int _chunkReturnWaiters;
         private readonly CancellationTokenSource _shutdownCts = new CancellationTokenSource();
         private readonly Task _flusherTask;
         private readonly long _flushHighWaterBytes;
@@ -223,6 +225,12 @@ namespace FlowtideDotNet.Storage.Spill
         internal Action<uint>? OnBeforeAbortReservedTileForTests { get; set; }
         internal Action? OnDeferredCapacityForTests { get; set; }
         internal Action? OnBeforeRentChunkBufferWaitForTests { get; set; }
+        internal Action? OnBeforeRentChunkBufferFlusherBusyCheckForTests { get; set; }
+        internal Action? OnBeforeRentChunkBufferLockForTests { get; set; }
+        internal Action? OnRentChunkBufferWaitRegisteredForTests { get; set; }
+        internal Action<bool>? OnAfterRentChunkBufferWaitForTests { get; set; }
+        internal int RentChunkBufferWaitSliceMsForTests { get; set; } = 25;
+        internal int RentChunkBufferWaitTimeoutMsForTests { get; set; } = 1000;
         internal Action? OnAfterFlushingCountZeroForTests { get; set; }
         internal Action? OnAfterRecoveryEnteredCriticalSectionForTests { get; set; }
         internal Action? OnAfterDisposeFlusherJoinedForTests { get; set; }
@@ -332,7 +340,6 @@ namespace FlowtideDotNet.Storage.Spill
                 _chunkPool?.Dispose();
                 _transport.Dispose();
                 _flusherSignal.Dispose();
-                _chunkReturnedSignal.Dispose();
                 _shutdownCts.Dispose();
                 if (_ownsFile && !string.IsNullOrEmpty(_spillFilePath))
                 {
@@ -622,6 +629,7 @@ namespace FlowtideDotNet.Storage.Spill
             {
                 SpillPooledBuffer pooled = RentChunkBuffer(SpillLayout.ChunkSizeBytes, declinable);
                 SpillChunk? newChunk = null;
+                SpillChunk? reusedExisting = null;
                 try
                 {
                     lock (_storeLock)
@@ -633,36 +641,42 @@ namespace FlowtideDotNet.Storage.Spill
                         {
                             IncrementChunkLiveBytes(existing, frameBytes);
                             pooled.Dispose();
-                            return existing;
+                            pooled = default;
+                            reusedExisting = existing;
                         }
-
-                        if (existing != null)
+                        else
                         {
-                            SealOpenChunk_Locked(classIdx);
-                            if (Volatile.Read(ref existing.LiveBytes) <= 0)
+                            if (existing != null)
                             {
-                                SignalFlusher();
+                                SealOpenChunk_Locked(classIdx);
+                                if (Volatile.Read(ref existing.LiveBytes) <= 0)
+                                {
+                                    SignalFlusher();
+                                }
+                                else
+                                {
+                                    MaybeSignalFlusher();
+                                }
                             }
-                            else
-                            {
-                                MaybeSignalFlusher();
-                            }
-                        }
 
-                        newChunk = RegisterChunk(pooled, placementClass, SpillRecordClass.Packed, SpillLayout.TilesPerChunk);
-                        pooled = default;
-                        _openChunks[classIdx] = newChunk;
-                        bool reserved = newChunk.TryReservePackedSlot_UnderStoreLock(frameBytes, out chunkOffset, out _);
-                        Debug.Assert(reserved, "Fresh 1 MiB Packed chunk must always fit any valid Packed record.");
-                        IncrementChunkLiveBytes(newChunk, frameBytes);
-                        return newChunk;
+                            newChunk = RegisterChunk(pooled, placementClass, SpillRecordClass.Packed, SpillLayout.TilesPerChunk);
+                            pooled = default;
+                            _openChunks[classIdx] = newChunk;
+                            bool reserved = newChunk.TryReservePackedSlot_UnderStoreLock(frameBytes, out chunkOffset, out _);
+                            Debug.Assert(reserved, "Fresh 1 MiB Packed chunk must always fit any valid Packed record.");
+                            IncrementChunkLiveBytes(newChunk, frameBytes);
+                            return newChunk;
+                        }
                     }
+                    SignalChunkReturned();
+                    return reusedExisting;
                 }
                 catch
                 {
                     if (pooled.IsValid)
                     {
                         pooled.Dispose();
+                        SignalChunkReturned();
                     }
                     if (newChunk != null)
                     {
@@ -942,6 +956,7 @@ namespace FlowtideDotNet.Storage.Spill
             {
                 pooled.Dispose();
                 pooled = default;
+                SignalChunkReturned();
             }
             if (chunk != null && !enqueued)
             {
@@ -1011,7 +1026,7 @@ namespace FlowtideDotNet.Storage.Spill
             Exception? terminalError = null;
             try
             {
-                if (!_tileAllocator.TryAllocateTiles(tileCount, fromReservation: true, tileIds.AsSpan(0, tileCount), tileGens.AsSpan(0, tileCount), requireContiguous: false))
+                if (!_tileAllocator.TryAllocateTiles(tileCount, fromReservation: true, tileIds.AsSpan(0, tileCount), tileGens.AsSpan(0, tileCount), requireContiguous: false, preferredPlacementClass: (int)placementClass))
                 {
                     _tileAllocator.ReleaseReservedTiles(tileCount);
                     if (declinable)
@@ -1258,20 +1273,21 @@ namespace FlowtideDotNet.Storage.Spill
                 sealedOpenChunks = true;
             }
 
-            // Drain stale return permits accumulated during normal retirements before entering the bounded wait loop.
-            while (_chunkReturnedSignal.Wait(0))
-            {
-            }
             OnBeforeRentChunkBufferWaitForTests?.Invoke();
 
-            // Wait briefly for flusher to free a chunk.
-            for (int attempt = 0; attempt < 40; attempt++)
+            // Wait briefly for flusher to free a chunk using an epoch-guarded time-bounded Monitor.Wait.
+            long waitTimeoutTicks = (Stopwatch.Frequency * RentChunkBufferWaitTimeoutMsForTests) / 1000L;
+            long waitDeadlineTicks = Stopwatch.GetTimestamp() + Math.Max(1L, waitTimeoutTicks);
+            int maxSliceMs = Math.Max(1, RentChunkBufferWaitSliceMsForTests);
+            while (true)
             {
                 ThrowIfDisposedOrFaulted();
+                long observedEpoch = Volatile.Read(ref _chunkReturnEpoch);
                 if (_chunkPool.TryRent(bytes, allowOutOfBudget: false, out buf))
                 {
                     return buf;
                 }
+                OnBeforeRentChunkBufferFlusherBusyCheckForTests?.Invoke();
                 bool flusherBusy;
                 lock (_storeLock)
                 {
@@ -1279,6 +1295,10 @@ namespace FlowtideDotNet.Storage.Spill
                 }
                 if (!flusherBusy)
                 {
+                    if (Volatile.Read(ref _chunkReturnEpoch) != observedEpoch)
+                    {
+                        continue;
+                    }
                     if (!sealedOpenChunks)
                     {
                         SealAnyOpenChunksAndWakeFlusher(forceFlushAll: true);
@@ -1288,7 +1308,38 @@ namespace FlowtideDotNet.Storage.Spill
                     // Flusher is idle with no queued chunks; avoid stalling on tiny configured BufferBytes.
                     break;
                 }
-                _chunkReturnedSignal.Wait(25);
+                long remainingTicks = waitDeadlineTicks - Stopwatch.GetTimestamp();
+                if (remainingTicks <= 0)
+                {
+                    break;
+                }
+                int sliceMs = (int)Math.Clamp((remainingTicks * 1000L) / Stopwatch.Frequency, 1L, maxSliceMs);
+                OnBeforeRentChunkBufferLockForTests?.Invoke();
+                bool enteredWait = false;
+                bool signaled = false;
+                lock (_chunkReturnLock)
+                {
+                    Interlocked.Increment(ref _chunkReturnWaiters);
+                    try
+                    {
+                        if (Volatile.Read(ref _chunkReturnEpoch) == observedEpoch &&
+                            Volatile.Read(ref _disposed) == 0 &&
+                            Volatile.Read(ref _terminalFailure) == null)
+                        {
+                            OnRentChunkBufferWaitRegisteredForTests?.Invoke();
+                            enteredWait = true;
+                            signaled = Monitor.Wait(_chunkReturnLock, sliceMs);
+                        }
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref _chunkReturnWaiters);
+                    }
+                }
+                if (enteredWait)
+                {
+                    OnAfterRentChunkBufferWaitForTests?.Invoke(signaled);
+                }
             }
 
             ThrowIfDisposedOrFaulted();
@@ -2794,6 +2845,7 @@ namespace FlowtideDotNet.Storage.Spill
                     }
                     else if (!restartSucceeded && restartFailure != null)
                     {
+                        SignalChunkReturned();
                         NotifyFlushIdleWaiters(restartFailure);
                     }
                 }
@@ -2827,20 +2879,13 @@ namespace FlowtideDotNet.Storage.Spill
 
         private void SignalChunkReturned()
         {
-            try
+            Interlocked.Increment(ref _chunkReturnEpoch);
+            if (Volatile.Read(ref _chunkReturnWaiters) > 0)
             {
-                if (_chunkReturnedSignal.CurrentCount < 8)
+                lock (_chunkReturnLock)
                 {
-                    _chunkReturnedSignal.Release();
+                    Monitor.PulseAll(_chunkReturnLock);
                 }
-            }
-            catch (ObjectDisposedException)
-            {
-                // Expected when SpillStore disposes the chunk-returned signal during teardown
-            }
-            catch (SemaphoreFullException)
-            {
-                // Bounded wake signal is already saturated
             }
         }
 
@@ -2993,7 +3038,6 @@ namespace FlowtideDotNet.Storage.Spill
             }
 
             _flusherSignal.Dispose();
-            _chunkReturnedSignal.Dispose();
             _shutdownCts.Dispose();
 
             if (_ownsFile && !string.IsNullOrEmpty(pathToDelete))

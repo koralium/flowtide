@@ -699,7 +699,8 @@ namespace FlowtideDotNet.Storage.Spill
                         if (_tileAllocator.TryReserveAndAllocateCollectorTiles(
                             batchLen,
                             destTileIds.Slice(0, batchLen),
-                            destTileGens.Slice(0, batchLen)))
+                            destTileGens.Slice(0, batchLen),
+                            preferredPlacementClass: (int)placementClass))
                         {
                             allocated = true;
                             break;

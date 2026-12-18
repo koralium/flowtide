@@ -43,6 +43,7 @@ namespace FlowtideDotNet.Storage.Spill
             public int TileCount;
             public readonly uint[] TileIds = new uint[SpillLayout.TilesPerChunk];
             public readonly uint[] TileGens = new uint[SpillLayout.TilesPerChunk];
+            public readonly Task?[] RunTasks = new Task?[SpillLayout.TilesPerChunk];
             public SpillTreeLease? RunLease;
             public Task? WriteTask;
             public bool TilesAllocated;
@@ -54,6 +55,7 @@ namespace FlowtideDotNet.Storage.Spill
                 Mode = PendingFlushMode.None;
                 ScatterPublished = false;
                 TileCount = 0;
+                Debug.Assert(Array.TrueForAll(RunTasks, static t => t == null));
                 RunLease = null;
                 WriteTask = null;
                 TilesAllocated = false;
@@ -817,7 +819,7 @@ namespace FlowtideDotNet.Storage.Spill
                 }
             }
 
-            if (!_tileAllocator.TryAllocateTiles(tileCount, fromReservation: true, slot.TileIds.AsSpan(0, tileCount), slot.TileGens.AsSpan(0, tileCount), requireContiguous: false))
+            if (!_tileAllocator.TryAllocateTiles(tileCount, fromReservation: true, slot.TileIds.AsSpan(0, tileCount), slot.TileGens.AsSpan(0, tileCount), requireContiguous: false, preferredPlacementClass: (int)chunk.PlacementClass))
             {
                 _tileAllocator.ReleaseReservedTiles(tileCount);
                 throw new SpillCapacityException("MaxLocalDiskBytes", (long)tileCount * SpillLayout.TileSizeBytes, _tileAllocator.MaxDiskBytes);
@@ -843,7 +845,7 @@ namespace FlowtideDotNet.Storage.Spill
                         SpillLayout.TileOffset(slot.TileIds[0]),
                         chunk.Buffer.Memory.Slice(0, tileCount * SpillLayout.TileSizeBytes),
                         ct)
-                    : WritePackedTileRunsAsync(transport, chunk.Buffer.Memory, slot.TileIds, tileCount, ct);
+                    : WritePackedTileRunsAsync(transport, chunk.Buffer.Memory, slot.TileIds, tileCount, slot.RunTasks, ct);
 
                 if (writeVt.IsCompletedSuccessfully)
                 {
@@ -883,24 +885,69 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
-        private static async ValueTask WritePackedTileRunsAsync(
+        internal static async ValueTask WritePackedTileRunsAsync(
             IRawFileTransport transport,
             ReadOnlyMemory<byte> chunkMem,
             uint[] tileIds,
             int tileCount,
+            Task?[] runTasksScratch,
             CancellationToken ct)
         {
-            int tIdx = 0;
-            while (tIdx < tileCount)
+            int pendingCount = 0;
+            Exception? firstError = null;
+            try
             {
-                int runLen = 1;
-                while (tIdx + runLen < tileCount && tileIds[tIdx + runLen] == tileIds[tIdx] + (uint)runLen)
+                int tIdx = 0;
+                while (tIdx < tileCount)
                 {
-                    runLen++;
+                    int runLen = 1;
+                    while (tIdx + runLen < tileCount && tileIds[tIdx + runLen] == tileIds[tIdx] + (uint)runLen)
+                    {
+                        runLen++;
+                    }
+                    int runStart = tIdx;
+                    tIdx += runLen;
+                    var srcMem = chunkMem.Slice(runStart * SpillLayout.TileSizeBytes, runLen * SpillLayout.TileSizeBytes);
+                    try
+                    {
+                        ValueTask vt = RawTransferHelper.WriteExactAsync(transport, SpillLayout.TileOffset(tileIds[runStart]), srcMem, ct);
+                        if (vt.IsCompleted)
+                        {
+                            vt.GetAwaiter().GetResult();
+                        }
+                        else
+                        {
+                            runTasksScratch[pendingCount++] = vt.AsTask();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        firstError ??= ex;
+                        break;
+                    }
                 }
-                var srcMem = chunkMem.Slice(tIdx * SpillLayout.TileSizeBytes, runLen * SpillLayout.TileSizeBytes);
-                await RawTransferHelper.WriteExactAsync(transport, SpillLayout.TileOffset(tileIds[tIdx]), srcMem, ct).ConfigureAwait(false);
-                tIdx += runLen;
+            }
+            finally
+            {
+                // Always await every submitted overlapped write before returning so chunk memory is never retired during active DMA.
+                for (int i = 0; i < pendingCount; i++)
+                {
+                    var task = runTasksScratch[i]!;
+                    runTasksScratch[i] = null;
+                    try
+                    {
+                        await task.ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        firstError ??= ex;
+                    }
+                }
+            }
+
+            if (firstError != null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstError).Throw();
             }
         }
 
@@ -958,10 +1005,10 @@ namespace FlowtideDotNet.Storage.Spill
                     }
                 }
 
-                bool isContiguous = _tileAllocator.TryAllocateTiles(tileCount, fromReservation: true, slot.TileIds.AsSpan(0, tileCount), slot.TileGens.AsSpan(0, tileCount), requireContiguous: true);
+                bool isContiguous = _tileAllocator.TryAllocateTiles(tileCount, fromReservation: true, slot.TileIds.AsSpan(0, tileCount), slot.TileGens.AsSpan(0, tileCount), requireContiguous: true, preferredPlacementClass: (int)chunk.PlacementClass);
                 if (!isContiguous)
                 {
-                    if (!_tileAllocator.TryAllocateTiles(tileCount, fromReservation: true, slot.TileIds.AsSpan(0, tileCount), slot.TileGens.AsSpan(0, tileCount), requireContiguous: false))
+                    if (!_tileAllocator.TryAllocateTiles(tileCount, fromReservation: true, slot.TileIds.AsSpan(0, tileCount), slot.TileGens.AsSpan(0, tileCount), requireContiguous: false, preferredPlacementClass: (int)chunk.PlacementClass))
                     {
                         _tileAllocator.ReleaseReservedTiles(tileCount);
                         throw new SpillCapacityException("MaxLocalDiskBytes", (long)tileCount * SpillLayout.TileSizeBytes, _tileAllocator.MaxDiskBytes, chunk.RunPageId);
@@ -1722,7 +1769,7 @@ namespace FlowtideDotNet.Storage.Spill
             var ids = tileIds.Slice(0, tileCount);
             var gens = tileGens.Slice(0, tileCount);
 
-            if (!_tileAllocator.TryAllocateTiles(tileCount, fromReservation: true, ids, gens, requireContiguous: false))
+            if (!_tileAllocator.TryAllocateTiles(tileCount, fromReservation: true, ids, gens, requireContiguous: false, preferredPlacementClass: (int)chunk.PlacementClass))
             {
                 _tileAllocator.ReleaseReservedTiles(tileCount);
                 throw new SpillCapacityException("MaxLocalDiskBytes", (long)tileCount * SpillLayout.TileSizeBytes, _tileAllocator.MaxDiskBytes);
@@ -1814,11 +1861,11 @@ namespace FlowtideDotNet.Storage.Spill
                 var ids = tileIds.Slice(0, tileCount);
                 var gens = tileGens.Slice(0, tileCount);
 
-                bool isContiguous = _tileAllocator.TryAllocateTiles(tileCount, fromReservation: true, ids, gens, requireContiguous: true);
+                bool isContiguous = _tileAllocator.TryAllocateTiles(tileCount, fromReservation: true, ids, gens, requireContiguous: true, preferredPlacementClass: (int)chunk.PlacementClass);
                 if (!isContiguous)
                 {
                     // Fragmented disk fallback: convert Run seamlessly into Scatter across non-contiguous tiles!
-                    if (!_tileAllocator.TryAllocateTiles(tileCount, fromReservation: true, ids, gens, requireContiguous: false))
+                    if (!_tileAllocator.TryAllocateTiles(tileCount, fromReservation: true, ids, gens, requireContiguous: false, preferredPlacementClass: (int)chunk.PlacementClass))
                     {
                         _tileAllocator.ReleaseReservedTiles(tileCount);
                         throw new SpillCapacityException("MaxLocalDiskBytes", (long)tileCount * SpillLayout.TileSizeBytes, _tileAllocator.MaxDiskBytes, chunk.RunPageId);
