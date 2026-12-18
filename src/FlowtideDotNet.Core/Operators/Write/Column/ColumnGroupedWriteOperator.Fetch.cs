@@ -287,7 +287,7 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             public int Weight(int row) => _weights[row];
 
             // Weights are only read when a key has several rows
-            public void AddRows(EventBatchData page, int start, int count, ListValueContainer<int>? weights)
+            public void AddRows(EventBatchData page, int start, int count, PrimitiveListValueContainer<int>? weights)
             {
                 var needed = _owner._neededTreeColumns!;
                 for (int i = 0; i < needed.Length; i++)
@@ -509,8 +509,8 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
         }
 
         // The rows of the sought key, page by page
-        private async IAsyncEnumerable<(EventBatchData data, ListValueContainer<int> weights, int start, int count)> RowsOfKey(
-            IBPlusTreeIterator<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>> treeIterator,
+        private async IAsyncEnumerable<(EventBatchData data, PrimitiveListValueContainer<int> weights, int start, int count)> RowsOfKey(
+            IBPlusTreeIterator<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>> treeIterator,
             EventBatchData keys,
             int keyRow)
         {
@@ -558,7 +558,7 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
 
         // Adds the key's rows when the chunk has room for them
         private async ValueTask<KeyAdded> AddRowsOfKey(
-            IBPlusTreeIterator<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>> treeIterator,
+            IBPlusTreeIterator<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>> treeIterator,
             EventBatchData keys,
             int keyRow,
             FetchChunk chunk)
@@ -696,7 +696,7 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
         // Keeps the lowest row and the sum of its equals.
         // When they cancel, the key is read again.
         private async ValueTask<bool> ResolveLargeKey(
-            IBPlusTreeIterator<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>> treeIterator,
+            IBPlusTreeIterator<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>> treeIterator,
             ColumnRowReference key,
             OwnedRow winner)
         {

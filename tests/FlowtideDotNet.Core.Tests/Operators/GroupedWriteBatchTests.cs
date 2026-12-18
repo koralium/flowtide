@@ -122,7 +122,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
             private async ValueTask<IBPlusTreeNode?> CountRead(ValueTask<IBPlusTreeNode?> read)
             {
                 var node = await read;
-                if (node is LeafNode<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>)
+                if (node is LeafNode<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>)
                 {
                     LeafReads++;
                 }
@@ -131,7 +131,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
             public bool TryGetCachedValue(in long key, out IBPlusTreeNode? value)
             {
                 bool found = inner.TryGetCachedValue(key, out value);
-                if (found && value is LeafNode<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>)
+                if (found && value is LeafNode<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>)
                 {
                     LeafReads++;
                 }
@@ -143,7 +143,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
             public Task InitializeSerializerAsync() => inner.InitializeSerializerAsync();
         }
 
-        private sealed class FailingInserter : IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>
+        private sealed class FailingInserter : IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>
         {
             public int LeafHitCount => 0;
             public int[] SortAndGetIndices(ColumnRowReference[] keys, int keyLength) => throw new NotSupportedException();
@@ -319,7 +319,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 var tree = typeof(ColumnGroupedWriteOperator).GetField("m_tree", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(sink)!;
                 if (precedingRows != 0)
                 {
-                    var typedTree = (IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>)tree;
+                    var typedTree = (IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>)tree;
                     using var iterator = typedTree.CreateIterator();
                     await iterator.SeekFirst();
                     await foreach (var page in iterator)
@@ -373,7 +373,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
             await sink.SendAsync(Message(load));
             await Checkpoint(sink);
 
-            var tree = (IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>)typeof(ColumnGroupedWriteOperator).GetField("m_tree", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(sink)!;
+            var tree = (IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>)typeof(ColumnGroupedWriteOperator).GetField("m_tree", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(sink)!;
             // The keys of each leaf, in order
             var leaves = new List<List<long>>();
             using (var iterator = tree.CreateIterator())
@@ -526,7 +526,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
             await sink.SendAsync(Message(Enumerable.Range(0, 96).Select(i => (1, (long)i, text)).ToList()));
             await Checkpoint(sink);
 
-            var tree = (IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>)typeof(ColumnGroupedWriteOperator).GetField("m_tree", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(sink)!;
+            var tree = (IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>)typeof(ColumnGroupedWriteOperator).GetField("m_tree", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(sink)!;
             // The key that ends each leaf but the last
             var leafEnds = new List<long>();
             using (var iterator = tree.CreateIterator())

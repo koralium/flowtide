@@ -146,7 +146,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
 
         private static Task<int> SinkRows(TestSink sink)
         {
-            return Count(Field<IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, ListValueContainer<int>>>(sink, typeof(ColumnGroupedWriteOperator), "m_tree"));
+            return Count(Field<IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>>(sink, typeof(ColumnGroupedWriteOperator), "m_tree"));
         }
 
         private static ReadRelation Read(string name)
