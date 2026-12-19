@@ -17,13 +17,13 @@ using System.Buffers;
 namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
 {
     /// <summary>
-    /// The key serializer of a tree that may run in a mode.
+    /// The key serializer of a tree that may use a mode.
     /// Told a mode with a layout, internal pages keep lengths.
     /// </summary>
     public class ColumnSeparatorStoreSerializer : ColumnStoreSerializer, IBPlusTreeInternalKeySerializer<ColumnRowReference, ColumnKeyStorageContainer>
     {
-        // Key positions of a separator; zero: internal pages hold plain keys
-        private int _separatorPositions;
+        // Null: internal pages hold plain keys
+        private ColumnSeparatorLayout? _separatorLayout;
 
         public ColumnSeparatorStoreSerializer(int columnCount, IMemoryAllocator memoryAllocator)
             : base(columnCount, memoryAllocator)
@@ -33,30 +33,30 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
         // Told at every open; kept across InitializeAsync
         public void UseSeparators(SeparatorMode mode, IBPlusTreeSeparatorComparer<ColumnRowReference, ColumnKeyStorageContainer>? comparer)
         {
-            int positions = mode != SeparatorMode.FullKeys && comparer is IColumnSeparatorLayoutSource source
-                ? source.SeparatorLayout.PositionCount
-                : 0;
-            Volatile.Write(ref _separatorPositions, positions);
+            var layout = mode != SeparatorMode.FullKeys && comparer is IColumnSeparatorLayoutSource source
+                ? source.SeparatorLayout
+                : null;
+            Volatile.Write(ref _separatorLayout, layout);
         }
 
         public ColumnKeyStorageContainer CreateEmptyInternal()
         {
-            int positions = Volatile.Read(ref _separatorPositions);
-            return positions > 0 ? new ColumnSeparatorKeyContainer(columnCount, positions, memoryAllocator) : CreateEmpty();
+            var layout = Volatile.Read(ref _separatorLayout);
+            return layout != null ? new ColumnSeparatorKeyContainer(columnCount, layout, memoryAllocator) : CreateEmpty();
         }
 
         // This page format holds full keys: every length is full
         public ColumnKeyStorageContainer DeserializeInternal(ref SequenceReader<byte> reader)
         {
-            int positions = Volatile.Read(ref _separatorPositions);
-            if (positions == 0)
+            var layout = Volatile.Read(ref _separatorLayout);
+            if (layout == null)
             {
                 return Deserialize(ref reader);
             }
             var batchResult = _batchSerializer.Deserialize(ref reader, memoryAllocator);
             try
             {
-                return new ColumnSeparatorKeyContainer(batchResult.EventBatch.Columns.Count, batchResult.EventBatch, batchResult.Count, positions, memoryAllocator);
+                return new ColumnSeparatorKeyContainer(batchResult.EventBatch.Columns.Count, batchResult.EventBatch, batchResult.Count, layout, memoryAllocator);
             }
             catch
             {

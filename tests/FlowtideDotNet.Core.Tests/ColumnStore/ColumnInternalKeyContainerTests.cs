@@ -31,6 +31,12 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
     // An internal page's key container carries a length per separator
     public class ColumnInternalKeyContainerTests : IDisposable
     {
+        // The key's first columns in order, as many positions as asked
+        private static ColumnSeparatorLayout TestLayout(int positions, int columns)
+        {
+            return new ColumnSeparatorLayout("test", Enumerable.Range(0, positions).Select(p => p % columns).ToArray(), columns);
+        }
+
         private readonly string _directory = $"./data/temp/column_internal_keys_{Guid.NewGuid():N}";
         private readonly FileCachePersistentStorage _storage;
         private readonly List<IDisposable> _managers = new List<IDisposable>();
@@ -72,7 +78,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         private static ColumnKeyStorageContainer Keys(bool withLengths, params int[] numbers)
         {
             ColumnKeyStorageContainer keys = withLengths
-                ? new ColumnSeparatorKeyContainer(2, 2, GlobalMemoryManager.Instance)
+                ? new ColumnSeparatorKeyContainer(2, TestLayout(2, 2), GlobalMemoryManager.Instance)
                 : new ColumnKeyStorageContainer(2, GlobalMemoryManager.Instance);
             using var rows = Rows(numbers);
             for (int i = 0; i < numbers.Length; i++)
@@ -165,8 +171,9 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             Mover(destination).UpdateSeparatorFrom(1, source, 3);
             Assert.Equal(new long[] { 30, 40, 2, 10, 30, 40 }, First(destination));
             Assert.Equal(new byte[] { 1, 0, 0, 0, 1, 0 }, Raws(destination));
-            // The second column moved with the first
-            Assert.Equal(90, destination._data.Columns[1].GetValueAt(0, default).AsLong);
+            // A full key brings its value, a shortened one a placeholder
+            Assert.Equal(120, destination._data.Columns[1].GetValueAt(1, default).AsLong);
+            Assert.Equal(0, destination._data.Columns[1].GetValueAt(0, default).AsLong);
         }
 
         [Fact]
@@ -194,7 +201,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         {
             using var keys = Keys(true, 10, 20, 30);
             keys.SeparatorLengths!.Update(1, 1);
-            var other = new ColumnSeparatorKeyContainer(2, 3, GlobalMemoryManager.Instance);
+            var other = new ColumnSeparatorKeyContainer(2, TestLayout(3, 2), GlobalMemoryManager.Instance);
             using var rows = Rows(5);
             other.Add(new ColumnRowReference() { referenceBatch = rows, RowIndex = 0 });
             // Refused before a column or a length is touched
@@ -383,7 +390,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         private static ColumnKeyStorageContainer MixedKeys(bool withLengths)
         {
             ColumnKeyStorageContainer keys = withLengths
-                ? new ColumnSeparatorKeyContainer(2, 2, GlobalMemoryManager.Instance)
+                ? new ColumnSeparatorKeyContainer(2, TestLayout(2, 2), GlobalMemoryManager.Instance)
                 : new ColumnKeyStorageContainer(2, GlobalMemoryManager.Instance);
             var first = new Column(GlobalMemoryManager.Instance);
             var second = new Column(GlobalMemoryManager.Instance);
@@ -527,8 +534,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             var allocator = new TrackingAllocator();
             using (var rows = Rows(Enumerable.Range(0, 300).ToArray()))
             {
-                var source = new ColumnSeparatorKeyContainer(2, 2, allocator);
-                var destination = new ColumnSeparatorKeyContainer(2, 2, allocator);
+                var source = new ColumnSeparatorKeyContainer(2, TestLayout(2, 2), allocator);
+                var destination = new ColumnSeparatorKeyContainer(2, TestLayout(2, 2), allocator);
                 for (int i = 0; i < 300; i++)
                 {
                     source.Add(new ColumnRowReference() { referenceBatch = rows, RowIndex = i });
@@ -651,7 +658,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         {
             static void TriggerFailedConstruction()
             {
-                Assert.Throws<ArgumentOutOfRangeException>(() => new ColumnSeparatorKeyContainer(2, 0, GlobalMemoryManager.Instance));
+                Assert.Throws<ArgumentOutOfRangeException>(() => new ColumnSeparatorKeyContainer(2, TestLayout(0, 2), GlobalMemoryManager.Instance));
             }
 
             TriggerFailedConstruction();

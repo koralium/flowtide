@@ -78,14 +78,41 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
         /// </summary>
         public int ShortenedCount => _lengths.Count - _counts[0];
 
-        public byte GetRaw(int index) => _lengths.Get(index);
+        public byte GetRaw(int index)
+        {
+            if ((uint)index >= (uint)_lengths.Count)
+            {
+                throw new ArgumentOutOfRangeException(nameof(index));
+            }
+            return _lengths.Get(index);
+        }
+
+        /// <summary>
+        /// True when the range holds a shortened separator.
+        /// </summary>
+        public bool AnyShortened(int start, int count)
+        {
+            CheckRange(start, count);
+            if (_lengths.Count == _counts[0])
+            {
+                return false;
+            }
+            for (int i = start; i < start + count; i++)
+            {
+                if (_lengths.Get(i) != 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
 
         /// <summary>
         /// The positions the separator at the index holds.
         /// </summary>
         public int GetLength(int index)
         {
-            var raw = _lengths.Get(index);
+            var raw = GetRaw(index);
             return raw == 0 ? _positionCount : raw;
         }
 
@@ -111,6 +138,10 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
         public void InsertAt(int index, byte raw)
         {
             CheckRaw(raw);
+            if ((uint)index > (uint)_lengths.Count)
+            {
+                throw new ArgumentOutOfRangeException(nameof(index));
+            }
             _lengths.InsertAt(index, raw);
             Counted(raw);
         }
@@ -118,7 +149,7 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
         public void Update(int index, byte raw)
         {
             CheckRaw(raw);
-            var before = _lengths.Get(index);
+            var before = GetRaw(index);
             if (before == raw)
             {
                 return;
@@ -130,7 +161,7 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
 
         public void RemoveAt(int index)
         {
-            var raw = _lengths.Get(index);
+            var raw = GetRaw(index);
             _lengths.RemoveAt(index);
             Uncounted(raw);
         }
