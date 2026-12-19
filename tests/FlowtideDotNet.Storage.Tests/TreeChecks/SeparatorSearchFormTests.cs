@@ -146,53 +146,58 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             Assert.Equal(model.Reverse(), read);
         }
 
-        // Today a miss inside a leaf answers the row above
+        // Nothing below the first row, the last row above them all
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public async Task ABackwardSeekOfAMissingKeyStartsBelowItOrOneRowTooHigh(bool byteSized)
+        public async Task ABackwardSeekOfAMissingKeyStartsAtTheRowBelowIt(bool byteSized)
         {
             var tree = await _fixture.LongTree($"check_form_backward_miss_{byteSized}", byteSized);
             var model = await StaleSeparatorTree.Fill(tree, 300, 10);
 
-            int asModel = 0;
-            int tooHigh = 0;
+            int misses = 0;
             for (long probe = -5; probe <= 3005; probe++)
             {
                 if (model.Contains(probe))
                 {
                     continue;
                 }
+                misses++;
                 using var iterator = tree.CreateBackwardIterator();
                 await iterator.Seek(probe);
-                var first = await First(iterator);
-                if (probe < model.Min)
-                {
-                    // Below every row there is nothing to read
-                    Assert.Null(first);
-                }
-                else if (probe > model.Max)
-                {
-                    Assert.Equal(model.Max, first);
-                }
-                else if (first == AtOrBelow(model, probe))
-                {
-                    asModel++;
-                }
-                else
-                {
-                    // A new iterator is never further off than one row
-                    Assert.NotNull(first);
-                    Assert.True(first == AtOrAbove(model, probe), $"probe {probe}: {first}");
-                    tooHigh++;
-                }
+                Assert.True(AtOrBelow(model, probe) == await First(iterator), $"probe {probe}");
             }
-            Assert.True(asModel > 0, asModel.ToString());
-            // The known fault: this becomes zero when the seek is repaired
-            Assert.True(tooHigh > 0, tooHigh.ToString());
+            Assert.True(misses > 2000, misses.ToString());
         }
 
-        // Every leaf's rows, leaf by leaf
+        // From any miss every row below it is read, in falling order
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ABackwardSeekOfAMissingKeyReadsEveryRowBelowIt(bool byteSized)
+        {
+            var tree = await _fixture.LongTree($"check_form_backward_miss_all_{byteSized}", byteSized);
+            var model = await StaleSeparatorTree.Fill(tree, 300, 10);
+            var leaves = await LeafRows(tree);
+
+            // Below a leaf's first row, inside a leaf, past the last row
+            foreach (long probe in new long[] { -5, leaves[2][0] - 1, leaves[2][1] + 1, leaves[^1][0] - 1, 3005 })
+            {
+                Assert.DoesNotContain(probe, model);
+                using var iterator = tree.CreateBackwardIterator();
+                await iterator.Seek(probe);
+                var read = new List<long>();
+                await foreach (var page in iterator)
+                {
+                    foreach (var row in page)
+                    {
+                        read.Add(row.Key);
+                    }
+                }
+                Assert.True(model.GetViewBetween(long.MinValue, probe).Reverse().SequenceEqual(read), $"probe {probe}: {read.Count} rows");
+            }
+        }
+
         private static async Task<List<List<long>>> LeafRows(IBPlusTree<long, string, ListKeyContainer<long>, ListValueContainer<string>> tree)
         {
             var typed = (FlowtideDotNet.Storage.Tree.Internal.BPlusTree<long, string, ListKeyContainer<long>, ListValueContainer<string>>)tree;
@@ -213,11 +218,11 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             return leaves;
         }
 
-        // Reused, it starts such a miss at its last start
+        // A second seek does not start where the first one did
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public async Task AReusedBackwardSeekBelowALeafsFirstRowStartsWhereTheLastSeekStarted(bool byteSized)
+        public async Task AReusedBackwardSeekBelowALeafsFirstRowStartsInTheLeafBefore(bool byteSized)
         {
             var tree = await _fixture.LongTree($"check_form_backward_reuse_{byteSized}", byteSized);
             var model = await StaleSeparatorTree.Fill(tree, 300, 10);
@@ -232,8 +237,11 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             long probe = target[0] - 1;
             Assert.Equal(leaves[1][^1], AtOrBelow(model, probe));
             await iterator.Seek(probe);
-            // Today: two rows above the probe, not the row below
-            Assert.Equal(target[2], await First(iterator));
+            Assert.Equal(leaves[1][^1], await First(iterator));
+            // And below every row it has nothing, whatever it held before
+            await iterator.Seek(model.Max);
+            await iterator.Seek(model.Min - 1);
+            Assert.Null(await First(iterator));
         }
 
         private int _leavesOfWidestMatch;
@@ -477,9 +485,9 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             Assert.Equal(1, comparer.BatchSearches);
         }
 
-        // Today the clone shares the first iterator's one rent
+        // Each of the two holds the leaf and gives it back
         [Fact]
-        public async Task ACloneOfABackwardSeekTakesNoRentOfItsOwn()
+        public async Task ACloneOfABackwardSeekHoldsItsLeafWithItsOwnRent()
         {
             var tree = await _fixture.LongTree("check_form_clone", byteSized: true);
             var model = await StaleSeparatorTree.Fill(tree, 300, 10);
@@ -493,14 +501,25 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             }
 
             int before = await LeftmostRents();
-            using var iterator = tree.CreateBackwardIterator();
+            var iterator = tree.CreateBackwardIterator();
             await iterator.Seek(model.Min);
             Assert.Equal(before + 1, await LeftmostRents());
-            // Not disposed: it would give back a rent it never took
             var clone = tree.CreateBackwardIterator();
             iterator.CloneSeekResultTo(clone);
+            Assert.Equal(before + 2, await LeftmostRents());
+            // The clone outlives its source
+            iterator.Dispose();
             Assert.Equal(before + 1, await LeftmostRents());
             Assert.Equal(model.Min, await First(clone));
+            clone.Dispose();
+            Assert.Equal(before, await LeftmostRents());
+
+            // A seek that found nothing clones to nothing
+            using var none = tree.CreateBackwardIterator();
+            await none.Seek(model.Min - 1);
+            using var cloneOfNone = tree.CreateBackwardIterator();
+            none.CloneSeekResultTo(cloneOfNone);
+            Assert.Null(await First(cloneOfNone));
         }
     }
 }

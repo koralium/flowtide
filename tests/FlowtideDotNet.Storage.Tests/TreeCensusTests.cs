@@ -712,7 +712,7 @@ namespace FlowtideDotNet.Storage.Tests
                 tree.m_options.KeySerializer.CreateEmpty(),
                 tree.m_options.MemoryAllocator);
             tree.m_stateClient.AddOrUpdate(emptyInternalId, emptyInternal);
-            tree.m_stateClient.Metadata = tree.m_stateClient.Metadata!.UpdateRoot(emptyInternalId);
+            tree.m_stateClient.Metadata = tree.m_stateClient.Metadata!.UpdateRootAndDepth(emptyInternalId, tree.m_stateClient.Metadata.Depth);
 
             var census = await tree.TakeCensusAsync("damaged", false);
 
@@ -935,7 +935,7 @@ namespace FlowtideDotNet.Storage.Tests
             serializer.OnSerialize = () =>
             {
                 serializer.OnSerialize = null;
-                client.Metadata = client.Metadata!.UpdateRoot(client.Metadata.Root);
+                client.Metadata = client.Metadata!.UpdateRootAndDepth(client.Metadata.Root, client.Metadata.Depth);
             };
 
             var error = await Record.ExceptionAsync(async () => await tree.TakeCensusAsync("t", false));
@@ -944,5 +944,30 @@ namespace FlowtideDotNet.Storage.Tests
             Assert.Contains("changed", error!.Message);
             Assert.All(await Pages(tree), x => Assert.Equal(1, x.rents));
         }
+
+        [Fact]
+        public async Task ATreeSizedByKeyCountKeepsADepthThatAgreesWithTheWalk()
+        {
+            using var stateManager = await CreateStateManager("census_count_depth", new TreeDiagnosticsRecorder());
+            var tree = await CountTree(stateManager, 500);
+
+            var census = await tree.TakeCensusAsync("t", false);
+            Assert.True(census.WalkedDepth >= 3, census.WalkedDepth.ToString());
+            Assert.Equal(census.WalkedDepth - 1, census.MetadataDepth);
+            Assert.True(census.DepthAgrees);
+
+            // Emptied again, a single leaf at depth 0
+            for (int i = 0; i < 500; i++)
+            {
+                await tree.Delete(i);
+            }
+            census = await tree.TakeCensusAsync("t", false);
+            Assert.Equal(0, census.MetadataDepth);
+            Assert.True(census.DepthAgrees);
+
+            tree.m_stateClient.Metadata = tree.m_stateClient.Metadata!.UpdateRootAndDepth(tree.m_stateClient.Metadata.Root, 2);
+            Assert.False((await tree.TakeCensusAsync("t", false)).DepthAgrees);
+        }
+
     }
 }

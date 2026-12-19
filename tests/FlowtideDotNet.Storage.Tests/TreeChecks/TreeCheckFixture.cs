@@ -94,7 +94,7 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
         }
 
         // Long keys of 32 bytes each, pages sized by bytes
-        public async Task<IBPlusTree<long, string, ListKeyContainer<long>, ListValueContainer<string>>> LongTree(string name, bool byteSized, int pageSizeBytes = 512)
+        public async Task<IBPlusTree<long, string, ListKeyContainer<long>, ListValueContainer<string>>> LongTree(string name, bool byteSized, int pageSizeBytes = 512, IBplusTreeComparer<long, ListKeyContainer<long>>? comparer = null)
         {
             if (!byteSized)
             {
@@ -104,7 +104,7 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             {
                 BucketSize = 8,
                 PageSizeBytes = pageSizeBytes,
-                Comparer = new LongGroupComparer(1),
+                Comparer = comparer ?? new LongGroupComparer(1),
                 KeySerializer = new SizedLongKeySerializer(),
                 ValueSerializer = new ValueListSerializer<string>(new StringSerializer()),
                 UseByteBasedPageSizes = true,

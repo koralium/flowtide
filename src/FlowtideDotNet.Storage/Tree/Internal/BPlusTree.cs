@@ -204,6 +204,11 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
         public IBPlusTreeIterator<K, V, TKeyContainer, TValueContainer> CreateBackwardIterator()
         {
+            if (!m_usePreviousPointer)
+            {
+                // Without them it would stop at its first leaf
+                throw new InvalidOperationException("A backward iterator needs a tree made with UsePreviousPointers.");
+            }
             return new BPlusTreeBackwardIterator<K, V, TKeyContainer, TValueContainer>(this);
         }
 

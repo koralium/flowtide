@@ -116,7 +116,6 @@ namespace FlowtideDotNet.Storage.Tree.Diagnostics
 
         /// <summary>
         /// The metadata's depth, 0 for a single leaf.
-        /// A tree sized by key count does not keep it.
         /// </summary>
         public int MetadataDepth { get; }
 
@@ -139,7 +138,7 @@ namespace FlowtideDotNet.Storage.Tree.Diagnostics
         /// <summary>
         /// False when the metadata depth is not the walked one.
         /// </summary>
-        public bool DepthAgrees => !ByteBased || MetadataDepth == WalkedDepth - 1;
+        public bool DepthAgrees => MetadataDepth == WalkedDepth - 1;
 
         public long Rows => Levels.Count == 0 ? 0 : Levels[0].Keys;
 

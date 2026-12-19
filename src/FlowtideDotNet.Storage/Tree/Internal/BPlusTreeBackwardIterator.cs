@@ -68,8 +68,10 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 {
                     return MoveNextAsync_Slow(getNextPageTask);
                 }
+                // Read first: a failed fetch leaves the old leaf held
+                var nextPage = (getNextPageTask.Result as LeafNode<K, V, TKeyContainer, TValueContainer>)!;
                 leafNode.Return();
-                leafNode = (getNextPageTask.Result as LeafNode<K, V, TKeyContainer, TValueContainer>)!;
+                leafNode = nextPage;
                 index = leafNode.keys.Count - 1;
                 pageIterator.Reset(leafNode, index);
                 return ValueTask.FromResult(true);
@@ -104,12 +106,18 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
         public ValueTask Seek(in K key, in IBplusTreeComparer<K, TKeyContainer>? searchComparer = null)
         {
+            if (searchComparer != null && !ReferenceEquals(searchComparer, tree.m_keyComparer))
+            {
+                // Only the full key is searched backwards
+                throw new NotSupportedException("A backward seek uses the tree's own comparer.");
+            }
             if (enumerator.leafNode != null)
             {
                 // Return previous rented node
                 enumerator.leafNode.Return();
                 enumerator.leafNode = null;
             }
+            leafNode = null;
             var comparer = searchComparer == null ? tree.m_keyComparer : searchComparer;
             var searchTask = tree.SearchRoot(key, comparer);
             if (!searchTask.IsCompleted)
@@ -129,61 +137,90 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         private ValueTask AfterSeekTask(in K key, IBplusTreeComparer<K, TKeyContainer> searchComparer)
         {
             Debug.Assert(leafNode != null);
-            var i = searchComparer.FindIndex(key, leafNode.keys);
-
-            if (i == -1)
+            int i;
+            try
             {
-                if (leafNode.previous == 0)
-                {
-                    leafNode.Return();
-                    leafNode = null;
-                }
+                i = searchComparer.FindIndex(key, leafNode.keys);
             }
-            else
+            catch
             {
-                if (i < 0)
-                {
-                    i = ~i;
-                }
-                if (i >= leafNode.keys.Count)
-                {
-                    i = leafNode.keys.Count - 1;
-                }
-                index = i;
+                // Nothing else holds the leaf yet
+                leafNode.Return();
+                leafNode = null;
+                throw;
             }
-            
+            if (i < 0)
+            {
+                // A missing key starts at the row below it
+                i = ~i - 1;
+            }
+            if (i < 0)
+            {
+                // That row is in an earlier leaf
+                return StartInAnEarlierLeaf();
+            }
+            if (i >= leafNode.keys.Count)
+            {
+                i = leafNode.keys.Count - 1;
+            }
+            index = i;
             enumerator.Reset(leafNode, index);
             return ValueTask.CompletedTask;
         }
 
-        private async ValueTask AfterSeekTask_Slow(ValueTask<IBPlusTreeNode?> nextPageTask, K key, IBplusTreeComparer<K, TKeyContainer> searchComparer)
-        {
-            var nextPage = await nextPageTask;
-            leafNode = (nextPage as LeafNode<K, V, TKeyContainer, TValueContainer>)!;
-            await AfterSeekTask(key, searchComparer);
-        }
-
-        private void AfterSeek(in K key, IBplusTreeComparer<K, TKeyContainer> searchComparer)
+        // The last row of the nearest earlier leaf with rows
+        private ValueTask StartInAnEarlierLeaf()
         {
             Debug.Assert(leafNode != null);
-            var i = searchComparer.FindIndex(key, leafNode.keys);
-            if (i < 0)
+            while (true)
             {
-                i = ~i;
-            }
-            index = i;
-            if (index < 0 && leafNode.previous == 0)
-            {
+                long previous = leafNode.previous;
                 leafNode.Return();
                 leafNode = null;
+                if (previous == 0)
+                {
+                    // Nothing is at or below the key
+                    index = 0;
+                    enumerator.Reset(null, index);
+                    return ValueTask.CompletedTask;
+                }
+                var fetch = tree.m_stateClient.GetValue(previous);
+                if (!fetch.IsCompletedSuccessfully)
+                {
+                    return StartInAnEarlierLeaf_Slow(fetch);
+                }
+                leafNode = (LeafNode<K, V, TKeyContainer, TValueContainer>)fetch.Result!;
+                if (leafNode.keys.Count > 0)
+                {
+                    index = leafNode.keys.Count - 1;
+                    enumerator.Reset(leafNode, index);
+                    return ValueTask.CompletedTask;
+                }
             }
-            enumerator.Reset(leafNode, index);
+        }
+
+        private async ValueTask StartInAnEarlierLeaf_Slow(ValueTask<IBPlusTreeNode?> fetch)
+        {
+            leafNode = (LeafNode<K, V, TKeyContainer, TValueContainer>)(await fetch)!;
+            if (leafNode.keys.Count > 0)
+            {
+                index = leafNode.keys.Count - 1;
+                enumerator.Reset(leafNode, index);
+                return;
+            }
+            await StartInAnEarlierLeaf();
         }
 
         public async ValueTask SeekFirst()
         {
             leafNode = await tree.LeftLeaf();
             index = 0;
+            if (leafNode.keys.Count == 0)
+            {
+                // An empty tree has no first row
+                leafNode.Return();
+                leafNode = null;
+            }
             enumerator.Reset(leafNode, index);
         }
 
@@ -194,6 +231,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 enumerator.leafNode.Return();
                 enumerator.leafNode = null;
             }
+            // A disposed iterator has no seek result to clone
+            leafNode = null;
         }
 
         public void Reset()
@@ -211,6 +250,11 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         {
             if (other is BPlusTreeBackwardIterator<K, V, TKeyContainer, TValueContainer> otherIterator)
             {
+                // The seek's leaf, held with a rent of the clone's own
+                if (this.leafNode != null && !this.leafNode.TryRent())
+                {
+                    throw new InvalidOperationException("Cannot rent leaf node");
+                }
                 otherIterator.leafNode = this.leafNode;
                 otherIterator.index = this.index;
                 otherIterator.enumerator.Reset(this.leafNode, this.index);
