@@ -500,7 +500,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
                     (0, 10, -1, 0, 1), (0, 20, 10, 1, 1), (0, 30, 20, 2, 1), (0, 40, 30, 3, 1)
                 };
                 var order1 = new List<long>();
-                buckets.AttachRoutedToL1Buckets(slices1, routed1, new List<long> { 10, 20, 30, 40 }, parentId: 1, groupSize: 4, order1);
+                buckets.AttachRoutedToL1Buckets(slices1, routed1, new List<long> { 10, 20, 30, 40, 50, 60, 70 }, parentId: 1, groupSize: 4, order1);
                 Assert.Single(order1);
                 var spill1 = new List<BEpsilonSpillWorkItem>();
                 buckets.RefreshOrderAndDetachSpillWork(order1, spill1, out _);

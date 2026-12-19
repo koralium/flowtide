@@ -456,13 +456,45 @@ namespace FlowtideDotNet.Core.Operators
         }
     }
 
+    internal readonly struct BEpsilonMemberMeta
+    {
+        public readonly long ParentId;
+        public readonly long LeftAnchorId;
+        public readonly long RightAnchorId;
+
+        public BEpsilonMemberMeta(long parentId, long leftAnchorId, long rightAnchorId)
+        {
+            ParentId = parentId;
+            LeftAnchorId = leftAnchorId;
+            RightAnchorId = rightAnchorId;
+        }
+    }
+
     internal sealed class BEpsilonBucket
     {
         public long BucketId;
         public long ParentId;
+        public long RightSentinelChildId = BEpsilonSiblingBuckets.RightSentinelNone;
+        public long RightSentinelBoundaryNodeId = BEpsilonSiblingBuckets.RightSentinelNone;
+        public long ParentContainerId = BEpsilonSiblingBuckets.RightSentinelNone;
+        public long ParentContainerRightBoundary = BEpsilonSiblingBuckets.RightSentinelNone;
+        public long[]? ParentContainerChildrenSnapshot;
+        public long LeftmostMemberChildId = BEpsilonSiblingBuckets.RightSentinelNone;
+        public long LeftmostParentId = BEpsilonSiblingBuckets.RightSentinelNone;
+        public long LeftmostParentContainerId = BEpsilonSiblingBuckets.RightSentinelNone;
+        public long RightmostMemberChildId = BEpsilonSiblingBuckets.RightSentinelNone;
+        public long RightmostParentId = BEpsilonSiblingBuckets.RightSentinelNone;
+        public long RightmostParentContainerId = BEpsilonSiblingBuckets.RightSentinelNone;
+        public List<long>? TailParentIds;
+        public long LastRecordedParentId = BEpsilonSiblingBuckets.RightSentinelNone;
+        public long LastRecordedLeftEdge = BEpsilonSiblingBuckets.RightSentinelNone;
+        public long LastRecordedRightEdge = BEpsilonSiblingBuckets.RightSentinelNone;
+        public bool RightSentinelIsCrossParent;
+        public bool RightSentinelAtParentTail;
         public int HeightAboveLeaves;
         public long FlushThresholdBytes;
         public readonly List<long> MemberChildIds = new();
+        public readonly List<BEpsilonMemberMeta> MemberMetas = new();
         public List<BEpsilonBufferPageRef> Pages = new();
         public readonly List<BEpsilonMemSlice> MemSlices = new();
         public long DiskBytes;

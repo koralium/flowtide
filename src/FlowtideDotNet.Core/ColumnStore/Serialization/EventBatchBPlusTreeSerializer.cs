@@ -20,9 +20,6 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
     public class EventBatchBPlusTreeSerializer
     {
         private readonly EventBatchSerializer _batchSerializer;
-        private readonly object _lock = new object();
-
-
 
         public EventBatchBPlusTreeSerializer()
         {
@@ -48,10 +45,8 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
 
         public void Serialize(IBufferWriter<byte> bufferWriter, EventBatchData eventBatch, int count)
         {
-            lock (_lock)
-            {
-                _batchSerializer.SerializeEventBatch(bufferWriter, eventBatch, count);
-            }
+            // EventBatchSerializer is stateless with [ThreadStatic] build scratch, so concurrent callers serialize lock-free.
+            _batchSerializer.SerializeEventBatch(bufferWriter, eventBatch, count);
         }
 
         public Task CheckpointAsync(IBPlusTreeSerializerCheckpointContext context)

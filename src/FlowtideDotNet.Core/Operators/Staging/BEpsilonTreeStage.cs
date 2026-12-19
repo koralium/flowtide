@@ -392,7 +392,7 @@ namespace FlowtideDotNet.Core.Operators
                 if (routedDepth == 2)
                 {
                     int gs = _buckets.ComputeGroupSize(plan.RootBytes, rootChildCount);
-                    _buckets.AttachRoutedToL1Buckets(rootSlices, outSlices, orderedChildren, parentId: rootId, groupSize: gs, newOrderedGroupIds);
+                    _buckets.AttachRoutedToL1Buckets(rootSlices, outSlices, orderedChildren, parentId: rootId, groupSize: gs, newOrderedGroupIds, isRightmostParent: true);
                 }
                 else if (IsMultiLevelBufferingActive &&
                          (_multiLevelOverrideForTests ||
@@ -410,9 +410,11 @@ namespace FlowtideDotNet.Core.Operators
                     var frontier = new List<BEpsilonBucket>();
                     var frontierSet = new HashSet<long>();
                     var levelOrder = new List<long>(orderedChildren);
+                    Dictionary<long, (long ContainerId, long InheritedRightBoundary, bool IsLastInContainer)>? levelParentMeta = null;
+                    long rightmostNodeAtLevel = levelOrder.Count > 0 ? levelOrder[levelOrder.Count - 1] : -1;
 
                     _buckets.AttachRoutedInternalSlices(rootSlices, outSlices, parentId: -1, childHeight: currentHeight, frontier, frontierSet);
-                    frontier = OrderFrontierByChildren(frontier, levelOrder);
+                    frontier = OrderByChildren(frontier, levelOrder, static nb => nb.BucketId);
 
                     while (currentHeight > 1 && frontier.Count > 0)
                     {
@@ -461,12 +463,22 @@ namespace FlowtideDotNet.Core.Operators
                         var nextFrontier = new List<BEpsilonBucket>();
                         var nextFrontierSet = new HashSet<long>();
                         var nextLevelOrder = nextHeight > 1 ? new List<long>(256) : null;
+                        var nextLevelParentMeta = nextHeight > 1
+                            ? new Dictionary<long, (long ContainerId, long InheritedRightBoundary, bool IsLastInContainer)>(Math.Max(16, frontier.Count * 8))
+                            : null;
+                        long nextRightmostNodeAtLevel = -1;
+                        int levelCursor = 0;
+                        int prevLevelIdx = -2;
+                        long prevRightmostBucketId = 0;
 
                         for (int i = 0; i < frontier.Count; i++)
                         {
                             var nb = frontier[i];
+                            int curLevelIdx = FindNextLevelOrderIndex(levelOrder, ref levelCursor, nb.BucketId);
                             if (nb.MemSlices.Count == 0)
                             {
+                                prevLevelIdx = -2;
+                                prevRightmostBucketId = 0;
                                 continue;
                             }
                             if (_buckets.HasPagesOrPendingSpill(nb))
@@ -478,6 +490,8 @@ namespace FlowtideDotNet.Core.Operators
                                     plan.DirectFallbackBytes += fbBytes;
                                     plan.DirectFallbackRows += fbRows;
                                 }
+                                prevLevelIdx = -2;
+                                prevRightmostBucketId = 0;
                                 continue;
                             }
 
@@ -494,6 +508,8 @@ namespace FlowtideDotNet.Core.Operators
                                 if (allowFrontierFallback && IsMultiLevelBufferingActive)
                                 {
                                     // Node was evicted concurrently after pre-scan; leave nb buffered at currentHeight >= 2.
+                                    prevLevelIdx = -2;
+                                    prevRightmostBucketId = 0;
                                     continue;
                                 }
                                 missingPageIds.Clear();
@@ -531,8 +547,32 @@ namespace FlowtideDotNet.Core.Operators
                                     plan.DirectFallbackBytes += fbBytes;
                                     plan.DirectFallbackRows += fbRows;
                                 }
+                                prevLevelIdx = -2;
+                                prevRightmostBucketId = 0;
                                 continue;
                             }
+
+                            bool isRightmostNode = rightmostNodeAtLevel >= 0 && nb.BucketId == rightmostNodeAtLevel;
+                            long nbContainerId = levelParentMeta == null ? rootId : BEpsilonSiblingBuckets.RightSentinelNone;
+                            long nbInheritedRightBoundary = BEpsilonSiblingBuckets.RightSentinelNone;
+                            bool nbIsLastInContainer = false;
+                            if (levelParentMeta != null && levelParentMeta.TryGetValue(nb.BucketId, out var pm))
+                            {
+                                nbContainerId = pm.ContainerId;
+                                nbInheritedRightBoundary = pm.InheritedRightBoundary;
+                                nbIsLastInContainer = pm.IsLastInContainer;
+                            }
+                            long immediateRight = !nbIsLastInContainer &&
+                                                  curLevelIdx >= 0 &&
+                                                  curLevelIdx + 1 < levelOrder.Count &&
+                                                  levelOrder[curLevelIdx + 1] != LevelOrderGapMarker
+                                ? levelOrder[curLevelIdx + 1]
+                                : BEpsilonSiblingBuckets.RightSentinelNone;
+                            long effectiveRightBoundary = immediateRight >= 0 ? immediateRight : nbInheritedRightBoundary;
+                            long adjacentPrevBucket = nextHeight == 1 && curLevelIdx >= 0 && prevLevelIdx >= 0 && curLevelIdx == prevLevelIdx + 1
+                                ? prevRightmostBucketId
+                                : 0;
+                            int nextFrontierStart = nextFrontier.Count;
 
                             _buckets.DetachInternalAndRouteChildren(
                                 nb,
@@ -542,17 +582,51 @@ namespace FlowtideDotNet.Core.Operators
                                 nextHeight,
                                 nextFrontier,
                                 nextFrontierSet,
-                                nextHeight == 1 ? newOrderedGroupIds : null);
+                                nextHeight == 1 ? newOrderedGroupIds : null,
+                                isRightmostParent: nextHeight == 1 && isRightmostNode,
+                                prevAdjacentRightmostBucketId: adjacentPrevBucket,
+                                out long curRightmostBucketId,
+                                rightBoundaryNodeId: nextHeight == 1 ? effectiveRightBoundary : BEpsilonSiblingBuckets.RightSentinelNone,
+                                parentLevelOrder: nextHeight == 1 ? levelOrder : null,
+                                parentLevelOrderIndex: nextHeight == 1 ? curLevelIdx : -1,
+                                inheritedRightBoundaryNodeId: nextHeight == 1 ? nbInheritedRightBoundary : BEpsilonSiblingBuckets.RightSentinelNone,
+                                parentContainerId: nextHeight == 1 ? nbContainerId : BEpsilonSiblingBuckets.RightSentinelNone);
 
-                            if (nextHeight > 1)
+                            if (nextHeight == 1)
                             {
-                                nextLevelOrder!.AddRange(orderedChildren);
+                                prevLevelIdx = curLevelIdx;
+                                prevRightmostBucketId = curRightmostBucketId;
+                            }
+                            else if (orderedChildren.Count > 0)
+                            {
+                                AppendLevelOrderChildren(
+                                    nextLevelOrder!,
+                                    orderedChildren,
+                                    hasGapBefore: curLevelIdx < 0 || prevLevelIdx < 0 || curLevelIdx != prevLevelIdx + 1);
+                                long lastOrderedChild = orderedChildren[orderedChildren.Count - 1];
+                                for (int k = nextFrontierStart; k < nextFrontier.Count; k++)
+                                {
+                                    long childId = nextFrontier[k].BucketId;
+                                    nextLevelParentMeta![childId] = (resolvedId, effectiveRightBoundary, childId == lastOrderedChild);
+                                }
+                                prevLevelIdx = curLevelIdx;
+                                if (isRightmostNode)
+                                {
+                                    nextRightmostNodeAtLevel = orderedChildren[orderedChildren.Count - 1];
+                                }
+                            }
+                            else
+                            {
+                                prevLevelIdx = -2;
                             }
                         }
 
                         if (nextHeight > 1 && nextLevelOrder != null)
                         {
-                            nextFrontier = OrderFrontierByChildren(nextFrontier, nextLevelOrder);
+                            nextFrontier = OrderByChildren(nextFrontier, nextLevelOrder, static nb => nb.BucketId);
+                            levelOrder = nextLevelOrder;
+                            levelParentMeta = nextLevelParentMeta;
+                            rightmostNodeAtLevel = nextRightmostNodeAtLevel;
                         }
                         frontier = nextFrontier;
                         currentHeight = nextHeight;
@@ -685,7 +759,7 @@ namespace FlowtideDotNet.Core.Operators
                 if (routedDepth == 2)
                 {
                     int gs = _buckets.ComputeGroupSize(rootBytes, rootChildCount);
-                    _buckets.AttachRoutedToL1Buckets(rootSlices, outSlices, orderedChildren, parentId: rootId, groupSize: gs, newOrderedGroupIds);
+                    _buckets.AttachRoutedToL1Buckets(rootSlices, outSlices, orderedChildren, parentId: rootId, groupSize: gs, newOrderedGroupIds, isRightmostParent: true);
                 }
                 else if (IsMultiLevelBufferingActive &&
                          (_multiLevelOverrideForTests ||
@@ -704,9 +778,11 @@ namespace FlowtideDotNet.Core.Operators
                     var frontier = new List<BEpsilonBucket>();
                     var frontierSet = new HashSet<long>();
                     var levelOrder = new List<long>(orderedChildren);
+                    Dictionary<long, (long ContainerId, long InheritedRightBoundary, bool IsLastInContainer)>? levelParentMeta = null;
+                    long rightmostNodeAtLevel = levelOrder.Count > 0 ? levelOrder[levelOrder.Count - 1] : -1;
 
                     _buckets.AttachRoutedInternalSlices(rootSlices, outSlices, parentId: -1, childHeight: currentHeight, frontier, frontierSet);
-                    frontier = OrderFrontierByChildren(frontier, levelOrder);
+                    frontier = OrderByChildren(frontier, levelOrder, static nb => nb.BucketId);
 
                     while (currentHeight > 1 && frontier.Count > 0)
                     {
@@ -714,7 +790,7 @@ namespace FlowtideDotNet.Core.Operators
                             (frontier.Count >= MinRootChildrenForMultiLevelBuffering ||
                              (currentHeight < routedDepth - 1 && _buckets.ShouldBufferAtInternalLevel(currentHeight))))
                         {
-                            // Stop descending at currentHeight >= 2 once fanout or L1 saturation triggers multi-level buffering.
+                            // Stop descending at currentHeight >= 2 once fanout or live internal buckets require multi-level buffering.
                             break;
                         }
                         ct.ThrowIfCancellationRequested();
@@ -722,12 +798,22 @@ namespace FlowtideDotNet.Core.Operators
                         var nextFrontier = new List<BEpsilonBucket>();
                         var nextFrontierSet = new HashSet<long>();
                         var nextLevelOrder = nextHeight > 1 ? new List<long>(256) : null;
+                        var nextLevelParentMeta = nextHeight > 1
+                            ? new Dictionary<long, (long ContainerId, long InheritedRightBoundary, bool IsLastInContainer)>(Math.Max(16, frontier.Count * 8))
+                            : null;
+                        long nextRightmostNodeAtLevel = -1;
+                        int levelCursor = 0;
+                        int prevLevelIdx = -2;
+                        long prevRightmostBucketId = 0;
 
                         for (int i = 0; i < frontier.Count; i++)
                         {
                             var nb = frontier[i];
+                            int curLevelIdx = FindNextLevelOrderIndex(levelOrder, ref levelCursor, nb.BucketId);
                             if (nb.MemSlices.Count == 0)
                             {
+                                prevLevelIdx = -2;
+                                prevRightmostBucketId = 0;
                                 continue;
                             }
                             if (_buckets.HasPagesOrPendingSpill(nb))
@@ -739,6 +825,8 @@ namespace FlowtideDotNet.Core.Operators
                                     plan.DirectFallbackBytes += fbBytes;
                                     plan.DirectFallbackRows += fbRows;
                                 }
+                                prevLevelIdx = -2;
+                                prevRightmostBucketId = 0;
                                 continue;
                             }
 
@@ -767,8 +855,32 @@ namespace FlowtideDotNet.Core.Operators
                                     plan.DirectFallbackBytes += fbBytes;
                                     plan.DirectFallbackRows += fbRows;
                                 }
+                                prevLevelIdx = -2;
+                                prevRightmostBucketId = 0;
                                 continue;
                             }
+
+                            bool isRightmostNode = rightmostNodeAtLevel >= 0 && nb.BucketId == rightmostNodeAtLevel;
+                            long nbContainerId = levelParentMeta == null ? rootId : BEpsilonSiblingBuckets.RightSentinelNone;
+                            long nbInheritedRightBoundary = BEpsilonSiblingBuckets.RightSentinelNone;
+                            bool nbIsLastInContainer = false;
+                            if (levelParentMeta != null && levelParentMeta.TryGetValue(nb.BucketId, out var pm))
+                            {
+                                nbContainerId = pm.ContainerId;
+                                nbInheritedRightBoundary = pm.InheritedRightBoundary;
+                                nbIsLastInContainer = pm.IsLastInContainer;
+                            }
+                            long immediateRight = !nbIsLastInContainer &&
+                                                  curLevelIdx >= 0 &&
+                                                  curLevelIdx + 1 < levelOrder.Count &&
+                                                  levelOrder[curLevelIdx + 1] != LevelOrderGapMarker
+                                ? levelOrder[curLevelIdx + 1]
+                                : BEpsilonSiblingBuckets.RightSentinelNone;
+                            long effectiveRightBoundary = immediateRight >= 0 ? immediateRight : nbInheritedRightBoundary;
+                            long adjacentPrevBucket = nextHeight == 1 && curLevelIdx >= 0 && prevLevelIdx >= 0 && curLevelIdx == prevLevelIdx + 1
+                                ? prevRightmostBucketId
+                                : 0;
+                            int nextFrontierStart = nextFrontier.Count;
 
                             _buckets.DetachInternalAndRouteChildren(
                                 nb,
@@ -778,17 +890,51 @@ namespace FlowtideDotNet.Core.Operators
                                 nextHeight,
                                 nextFrontier,
                                 nextFrontierSet,
-                                nextHeight == 1 ? newOrderedGroupIds : null);
+                                nextHeight == 1 ? newOrderedGroupIds : null,
+                                isRightmostParent: nextHeight == 1 && isRightmostNode,
+                                prevAdjacentRightmostBucketId: adjacentPrevBucket,
+                                out long curRightmostBucketId,
+                                rightBoundaryNodeId: nextHeight == 1 ? effectiveRightBoundary : BEpsilonSiblingBuckets.RightSentinelNone,
+                                parentLevelOrder: nextHeight == 1 ? levelOrder : null,
+                                parentLevelOrderIndex: nextHeight == 1 ? curLevelIdx : -1,
+                                inheritedRightBoundaryNodeId: nextHeight == 1 ? nbInheritedRightBoundary : BEpsilonSiblingBuckets.RightSentinelNone,
+                                parentContainerId: nextHeight == 1 ? nbContainerId : BEpsilonSiblingBuckets.RightSentinelNone);
 
-                            if (nextHeight > 1)
+                            if (nextHeight == 1)
                             {
-                                nextLevelOrder!.AddRange(orderedChildren);
+                                prevLevelIdx = curLevelIdx;
+                                prevRightmostBucketId = curRightmostBucketId;
+                            }
+                            else if (orderedChildren.Count > 0)
+                            {
+                                AppendLevelOrderChildren(
+                                    nextLevelOrder!,
+                                    orderedChildren,
+                                    hasGapBefore: curLevelIdx < 0 || prevLevelIdx < 0 || curLevelIdx != prevLevelIdx + 1);
+                                long lastOrderedChild = orderedChildren[orderedChildren.Count - 1];
+                                for (int k = nextFrontierStart; k < nextFrontier.Count; k++)
+                                {
+                                    long childId = nextFrontier[k].BucketId;
+                                    nextLevelParentMeta![childId] = (resolvedId, effectiveRightBoundary, childId == lastOrderedChild);
+                                }
+                                prevLevelIdx = curLevelIdx;
+                                if (isRightmostNode)
+                                {
+                                    nextRightmostNodeAtLevel = orderedChildren[orderedChildren.Count - 1];
+                                }
+                            }
+                            else
+                            {
+                                prevLevelIdx = -2;
                             }
                         }
 
                         if (nextHeight > 1 && nextLevelOrder != null)
                         {
-                            nextFrontier = OrderFrontierByChildren(nextFrontier, nextLevelOrder);
+                            nextFrontier = OrderByChildren(nextFrontier, nextLevelOrder, static nb => nb.BucketId);
+                            levelOrder = nextLevelOrder;
+                            levelParentMeta = nextLevelParentMeta;
+                            rightmostNodeAtLevel = nextRightmostNodeAtLevel;
                         }
                         frontier = nextFrontier;
                         currentHeight = nextHeight;
@@ -1999,7 +2145,7 @@ namespace FlowtideDotNet.Core.Operators
                     var missingPageIds = new List<long>(8);
                     HashSet<long>? previouslyWarmed = null;
                     bool routedFullDescent = false;
-                    List<(List<BEpsilonMemSlice> Slices, List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> Routed, List<long> OrderedChildren, long ParentId, long Bytes)>? preparedTargetGroups = null;
+                    List<(List<BEpsilonMemSlice> Slices, List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> Routed, List<long> OrderedChildren, long ParentId, long Bytes, bool IsRightmostParent, bool IsAdjacentToPrev, long RightBoundaryNodeId, List<long>? ParentLevelOrder, int ParentLevelOrderIndex, long InheritedRightBoundaryNodeId, long ParentContainerId)>? preparedTargetGroups = null;
 
                     for (int attempt = 0; attempt <= MaxWarmRounds; attempt++)
                     {
@@ -2042,15 +2188,19 @@ namespace FlowtideDotNet.Core.Operators
                                         spillWork,
                                         out pendingSpillBytes,
                                         sourceLastTouchedTicks,
-                                        sourceBucketTotalBytes);
+                                        sourceBucketTotalBytes,
+                                        isRightmostParent: effectiveTargetHeight == 1);
                                     routedFullDescent = true;
                                 }
                                 else
                                 {
                                     // Descend from Root to effectiveTargetHeight in one read-lock pass, deferring PrepareChildSpillWorkForCascade until all nodes hit and pre-scanning cold nodes per level.
-                                    var levelGroups = GroupRoutedSlicesByChild(rootSlices, outSlices);
+                                    var levelOrder = new List<long>(orderedChildren);
+                                    Dictionary<long, (long ContainerId, long InheritedRightBoundary, bool IsLastInContainer)>? levelParentMeta = null;
+                                    long rightmostNodeAtLevel = levelOrder.Count > 0 ? levelOrder[levelOrder.Count - 1] : -1;
+                                    var levelGroups = OrderByChildren(GroupRoutedSlicesByChild(rootSlices, outSlices), levelOrder, static g => g.NodeId);
                                     preparedTargetGroups?.Clear();
-                                    preparedTargetGroups ??= new List<(List<BEpsilonMemSlice>, List<(int, long, long, int, int)>, List<long>, long, long)>(levelGroups.Count);
+                                    preparedTargetGroups ??= new List<(List<BEpsilonMemSlice>, List<(int, long, long, int, int)>, List<long>, long, long, bool, bool, long, List<long>?, int, long, long)>(levelGroups.Count);
                                     bool allHit = true;
 
                                     while (currentChildHeight > effectiveTargetHeight && levelGroups.Count > 0)
@@ -2075,10 +2225,18 @@ namespace FlowtideDotNet.Core.Operators
                                         var nextLevelGroups = nextChildHeight > effectiveTargetHeight
                                             ? new List<(long NodeId, List<BEpsilonMemSlice> Slices, long Bytes)>(levelGroups.Count * 2)
                                             : null;
+                                        var nextLevelOrder = nextChildHeight > effectiveTargetHeight ? new List<long>(levelGroups.Count * 8) : null;
+                                        var nextLevelParentMeta = nextChildHeight > effectiveTargetHeight && effectiveTargetHeight == 1
+                                            ? new Dictionary<long, (long ContainerId, long InheritedRightBoundary, bool IsLastInContainer)>(Math.Max(16, levelGroups.Count * 8))
+                                            : null;
+                                        long nextRightmostNodeAtLevel = -1;
+                                        int levelCursor = 0;
+                                        int prevLevelIdx = -2;
 
                                         for (int g = 0; g < levelGroups.Count; g++)
                                         {
                                             var (nodeId, gSlices, gBytes) = levelGroups[g];
+                                            int curLevelIdx = FindNextLevelOrderIndex(levelOrder, ref levelCursor, nodeId);
                                             if (!TryRouteMemSlicesSingleLevelFromCache(nodeId, gSlices, outSlices, orderedChildren, out long resolvedId, out _, out int childCount, out long groupMissingId))
                                             {
                                                 allHit = false;
@@ -2104,13 +2262,73 @@ namespace FlowtideDotNet.Core.Operators
                                                 missingPageIds.Clear();
                                                 break;
                                             }
+                                            bool isRightmostNode = rightmostNodeAtLevel >= 0 && nodeId == rightmostNodeAtLevel;
+                                            long nodeContainerId = levelParentMeta == null ? rootId : BEpsilonSiblingBuckets.RightSentinelNone;
+                                            long nodeInheritedRightBoundary = BEpsilonSiblingBuckets.RightSentinelNone;
+                                            bool nodeIsLastInContainer = false;
+                                            if (levelParentMeta != null && levelParentMeta.TryGetValue(nodeId, out var pm))
+                                            {
+                                                nodeContainerId = pm.ContainerId;
+                                                nodeInheritedRightBoundary = pm.InheritedRightBoundary;
+                                                nodeIsLastInContainer = pm.IsLastInContainer;
+                                            }
+                                            long immediateRight = !nodeIsLastInContainer &&
+                                                                  curLevelIdx >= 0 &&
+                                                                  curLevelIdx + 1 < levelOrder.Count &&
+                                                                  levelOrder[curLevelIdx + 1] != LevelOrderGapMarker
+                                                ? levelOrder[curLevelIdx + 1]
+                                                : BEpsilonSiblingBuckets.RightSentinelNone;
+                                            long effectiveRightBoundary = immediateRight >= 0 ? immediateRight : nodeInheritedRightBoundary;
                                             if (nextChildHeight == effectiveTargetHeight)
                                             {
-                                                preparedTargetGroups.Add((gSlices, new List<(int, long, long, int, int)>(outSlices), new List<long>(orderedChildren), resolvedId, gBytes));
+                                                bool isAdjacentToPrev = effectiveTargetHeight == 1 &&
+                                                                        curLevelIdx >= 0 &&
+                                                                        prevLevelIdx >= 0 &&
+                                                                        curLevelIdx == prevLevelIdx + 1;
+                                                preparedTargetGroups.Add((
+                                                    gSlices,
+                                                    new List<(int, long, long, int, int)>(outSlices),
+                                                    new List<long>(orderedChildren),
+                                                    resolvedId,
+                                                    gBytes,
+                                                    effectiveTargetHeight == 1 && isRightmostNode,
+                                                    isAdjacentToPrev,
+                                                    effectiveTargetHeight == 1 ? effectiveRightBoundary : BEpsilonSiblingBuckets.RightSentinelNone,
+                                                    effectiveTargetHeight == 1 ? levelOrder : null,
+                                                    effectiveTargetHeight == 1 ? curLevelIdx : -1,
+                                                    effectiveTargetHeight == 1 ? nodeInheritedRightBoundary : BEpsilonSiblingBuckets.RightSentinelNone,
+                                                    effectiveTargetHeight == 1 ? nodeContainerId : BEpsilonSiblingBuckets.RightSentinelNone));
+                                                prevLevelIdx = curLevelIdx;
                                             }
                                             else
                                             {
-                                                nextLevelGroups!.AddRange(GroupRoutedSlicesByChild(gSlices, outSlices));
+                                                if (orderedChildren.Count > 0)
+                                                {
+                                                    AppendLevelOrderChildren(
+                                                        nextLevelOrder!,
+                                                        orderedChildren,
+                                                        hasGapBefore: curLevelIdx < 0 || prevLevelIdx < 0 || curLevelIdx != prevLevelIdx + 1);
+                                                    prevLevelIdx = curLevelIdx;
+                                                    if (isRightmostNode)
+                                                    {
+                                                        nextRightmostNodeAtLevel = orderedChildren[orderedChildren.Count - 1];
+                                                    }
+                                                }
+                                                else
+                                                {
+                                                    prevLevelIdx = -2;
+                                                }
+                                                int nextGroupStart = nextLevelGroups!.Count;
+                                                nextLevelGroups.AddRange(GroupRoutedSlicesByChild(gSlices, outSlices));
+                                                if (nextLevelParentMeta != null)
+                                                {
+                                                    long lastOrderedChild = orderedChildren.Count > 0 ? orderedChildren[orderedChildren.Count - 1] : BEpsilonSiblingBuckets.RightSentinelNone;
+                                                    for (int k = nextGroupStart; k < nextLevelGroups.Count; k++)
+                                                    {
+                                                        long childId = nextLevelGroups[k].NodeId;
+                                                        nextLevelParentMeta[childId] = (resolvedId, effectiveRightBoundary, childId == lastOrderedChild);
+                                                    }
+                                                }
                                             }
                                         }
 
@@ -2118,7 +2336,10 @@ namespace FlowtideDotNet.Core.Operators
                                         {
                                             break;
                                         }
-                                        levelGroups = nextLevelGroups!;
+                                        levelGroups = OrderByChildren(nextLevelGroups!, nextLevelOrder!, static g => g.NodeId);
+                                        levelOrder = nextLevelOrder!;
+                                        levelParentMeta = nextLevelParentMeta;
+                                        rightmostNodeAtLevel = nextRightmostNodeAtLevel;
                                         currentChildHeight = nextChildHeight;
                                     }
 
@@ -2132,6 +2353,7 @@ namespace FlowtideDotNet.Core.Operators
                                                 totalGroupBytes += preparedTargetGroups[t].Bytes;
                                             }
                                         }
+                                        long prevRightmostBucketId = 0;
                                         for (int t = 0; t < preparedTargetGroups.Count; t++)
                                         {
                                             var tg = preparedTargetGroups[t];
@@ -2151,8 +2373,17 @@ namespace FlowtideDotNet.Core.Operators
                                                 tg.Bytes,
                                                 spillWork,
                                                 out long pb,
+                                                out long curRightmostBucketId,
                                                 sourceLastTouchedTicks,
-                                                groupSourceBytes);
+                                                groupSourceBytes,
+                                                isRightmostParent: tg.IsRightmostParent,
+                                                prevAdjacentRightmostBucketId: tg.IsAdjacentToPrev ? prevRightmostBucketId : 0,
+                                                rightBoundaryNodeId: tg.RightBoundaryNodeId,
+                                                parentLevelOrder: tg.ParentLevelOrder,
+                                                parentLevelOrderIndex: tg.ParentLevelOrderIndex,
+                                                inheritedRightBoundaryNodeId: tg.InheritedRightBoundaryNodeId,
+                                                parentContainerId: tg.ParentContainerId);
+                                            prevRightmostBucketId = curRightmostBucketId;
                                             pendingSpillBytes += pb;
                                         }
                                         routedFullDescent = true;
@@ -4021,23 +4252,50 @@ namespace FlowtideDotNet.Core.Operators
             }
         }
 
-        private static List<BEpsilonBucket> OrderFrontierByChildren(List<BEpsilonBucket> frontier, List<long> orderedChildren)
+        internal const long LevelOrderGapMarker = long.MinValue;
+
+        private static void AppendLevelOrderChildren(
+            List<long> nextLevelOrder,
+            List<long> orderedChildren,
+            bool hasGapBefore)
         {
-            if (frontier.Count <= 1 || orderedChildren.Count == 0)
+            if (nextLevelOrder.Count > 0 && hasGapBefore)
             {
-                return frontier;
+                nextLevelOrder.Add(LevelOrderGapMarker);
             }
-            var map = new Dictionary<long, BEpsilonBucket>(frontier.Count);
-            for (int i = 0; i < frontier.Count; i++)
+            nextLevelOrder.AddRange(orderedChildren);
+        }
+
+        private static int FindNextLevelOrderIndex(List<long> levelOrder, ref int cursor, long bucketId)
+        {
+            for (int i = cursor; i < levelOrder.Count; i++)
             {
-                map[frontier[i].BucketId] = frontier[i];
+                if (levelOrder[i] == bucketId)
+                {
+                    cursor = i + 1;
+                    return i;
+                }
             }
-            var sorted = new List<BEpsilonBucket>(frontier.Count);
+            return -2;
+        }
+
+        private static List<T> OrderByChildren<T>(List<T> items, List<long> orderedChildren, Func<T, long> keySelector)
+        {
+            if (items.Count <= 1 || orderedChildren.Count == 0)
+            {
+                return items;
+            }
+            var map = new Dictionary<long, T>(items.Count);
+            for (int i = 0; i < items.Count; i++)
+            {
+                map[keySelector(items[i])] = items[i];
+            }
+            var sorted = new List<T>(items.Count);
             for (int i = 0; i < orderedChildren.Count; i++)
             {
-                if (map.Remove(orderedChildren[i], out var nb))
+                if (map.Remove(orderedChildren[i], out var item))
                 {
-                    sorted.Add(nb);
+                    sorted.Add(item);
                 }
             }
             if (map.Count > 0)

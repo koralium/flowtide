@@ -14,6 +14,7 @@ using FlowtideDotNet.Core.ColumnStore;
 using FlowtideDotNet.Core.ColumnStore.DataValues;
 using FlowtideDotNet.Core.Operators.Join.MultiJoin;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace FlowtideDotNet.Core.Operators
 {
@@ -115,8 +116,14 @@ namespace FlowtideDotNet.Core.Operators
         private const long MaxDynamicTotalBufferedBytes = 256L * 1024 * 1024 * 1024;
         private const int MaxConsecutiveUpperPinnedSlicesUnderBackpressure = 8;
         private const int SmallCapMaxL2PinnedSlicesUnderBackpressure = 4;
+        internal const long RightSentinelNone = -1;
+        internal const long RightSentinelUnbounded = -2;
+        internal const long RightSentinelParentEdge = -3;
+        private const long MaxDynamicCapMembersPerBucket = 256L;
 
         internal Func<long>? TimestampProviderForTests;
+        internal long FreshIdleWindowTicks = Stopwatch.Frequency * 2L;
+        internal Func<int, CancellationToken, Task>? DelayAsyncForTests;
 
         private long NowTicks() => TimestampProviderForTests?.Invoke() ?? Stopwatch.GetTimestamp();
         private long GetMinIdleL1Bytes(BEpsilonBucket nb)
@@ -169,13 +176,30 @@ namespace FlowtideDotNet.Core.Operators
         private readonly long _maxGroupFlushBytes;
         private readonly long _globalMaxBufferedBytes;
         private readonly int _bufferPageTargetBytes;
+        private readonly bool _isProductionScale;
+        private readonly long _minBucketFlushBytes;
+        private readonly int _maxMergedPages;
         private readonly bool _trackKeyBounds;
         private readonly Func<long>? _mergeBudgetProvider;
 
         private readonly object _bufLock = new();
         private readonly Dictionary<long, BEpsilonBucket> _buckets = new();
         private readonly Dictionary<long, BEpsilonBucket> _childToGroup = new();
-        private readonly Dictionary<BEpsilonBucket, int> _lastIndexByBucketScratch = new();
+        private readonly Dictionary<long, BEpsilonBucket> _sentinelToBucket = new();
+        private readonly Dictionary<long, BEpsilonBucket> _sentinelBoundaryToBucket = new();
+        private readonly Dictionary<long, BEpsilonBucket> _tailBucketByParent = new();
+        private readonly Dictionary<long, int> _memberCountByParent = new();
+        private readonly Dictionary<long, long[]> _parentLastChildren = new();
+        private long[]? _lastContainerSnapshot;
+        private BEpsilonBucket? _unboundedRightmostBucket;
+        private readonly Dictionary<BEpsilonBucket, (int First, int Last, int Count)> _bucketSpanScratch = new();
+        private readonly Dictionary<long, int> _childIndexScratch = new();
+        private HashSet<long>? _prevChildrenBeforeLastLiveScratch;
+        private BEpsilonBucket? _step1bCheckedBucket;
+        private long _step1bCheckedSentinel = RightSentinelNone;
+        private bool _step1bSentinelAndRightGone;
+        private readonly Dictionary<long, long> _routedBytesScratch = new();
+        private readonly Dictionary<BEpsilonBucket, long> _bucketFlushBytesScratch = new();
         private readonly List<long> _orderedGroupIds = new();
         private readonly Queue<BEpsilonWorkItem> _directQueue = new();
         private List<BEpsilonWorkItem>? _inFlightItems;
@@ -185,6 +209,7 @@ namespace FlowtideDotNet.Core.Operators
         private long _inFlightBytes;
         private long _spaceWakeLiveBytes;
         private long _dynamicMaxBufferedBytes = DefaultMaxTotalBufferedBytes;
+        private long _clampedL1MemberCount;
         private int _liveInternalBucketCount;
         private int _elevatorCursor;
         private long _pinnedInternalCascadeBucketId;
@@ -205,6 +230,15 @@ namespace FlowtideDotNet.Core.Operators
                 : Math.Max(_l1FlushBytes * 4, _maxGroupFlushBytes);
             _globalMaxBufferedBytes = globalMaxBufferedBytes;
             _bufferPageTargetBytes = Math.Max(1024, bufferPageTargetBytes);
+            _isProductionScale = _l1FlushBytes >= 1L * 1024 * 1024;
+            bool hasProductionPageSize = _isProductionScale &&
+                                         _bufferPageTargetBytes >= BEpsilonTreeStage.MinProductionDirectMergePageTargetBytes;
+            _minBucketFlushBytes = hasProductionPageSize
+                ? Math.Max((_bufferPageTargetBytes * 3L) / 4, 180L * 1024)
+                : (_bufferPageTargetBytes * 3L) / 4;
+            _maxMergedPages = hasProductionPageSize
+                ? Math.Clamp((int)(128L * 1024 * 1024 / _bufferPageTargetBytes), 512, 4096)
+                : 512;
             _trackKeyBounds = trackKeyBounds;
             _mergeBudgetProvider = mergeBudgetProvider;
         }
@@ -237,51 +271,29 @@ namespace FlowtideDotNet.Core.Operators
             return GetSafeDirectL1Bytes(GetMaxDirectMergeBytes(mergeBudget));
         }
 
-        /// <summary>Returns true when Stage 1 should buffer at <paramref name="heightAboveLeaves"/> due to live internal buckets or L1 direct-merge saturation.</summary>
+        /// <summary>Returns true when Stage 1 should keep buffering at <paramref name="heightAboveLeaves"/> (&gt;= 2) because live internal buckets already exist at that height.</summary>
         public bool ShouldBufferAtInternalLevel(int heightAboveLeaves)
         {
             if (heightAboveLeaves < 2)
             {
                 return false;
             }
-            bool productionScale = _l1FlushBytes >= 1L * 1024 * 1024;
-            long overflowPerL1 = 0;
-            if (productionScale && heightAboveLeaves == 2)
-            {
-                long mergeBudget = Math.Max(0, _mergeBudgetProvider?.Invoke() ?? 0);
-                long maxDirectBytes = GetMaxDirectMergeBytes(mergeBudget);
-                overflowPerL1 = Math.Max(_l1FlushBytes * 4L, (maxDirectBytes * 5L) / 4L);
-            }
             lock (_bufLock)
             {
-                // O(1) fast-out on the common 1-level path when no internal buckets are live and L1 cannot reach 16x overflowPerL1.
-                if (_liveInternalBucketCount == 0 && (heightAboveLeaves > 2 || !productionScale || _totalBufferedBytes < 16L * overflowPerL1))
+                // O(1) fast-out on the common 1-level path when no internal buckets are live.
+                if (_liveInternalBucketCount == 0)
                 {
                     return false;
                 }
-                int activeL1Count = 0;
-                long totalL1DiskBytes = 0;
                 foreach (var nb in _buckets.Values)
                 {
                     // Check Pages/PendingSpillCount (not MemSlices) so Stage 1's own frontier doesn't self-trigger.
-                    if (nb.Pages.Count == 0 && nb.PendingSpillCount == 0)
-                    {
-                        continue;
-                    }
-                    if (nb.HeightAboveLeaves == heightAboveLeaves)
+                    if (nb.HeightAboveLeaves == heightAboveLeaves && (nb.Pages.Count > 0 || nb.PendingSpillCount > 0))
                     {
                         return true;
                     }
-                    if (productionScale && heightAboveLeaves == 2 && nb.HeightAboveLeaves == 1 && nb.Pages.Count > 0)
-                    {
-                        activeL1Count++;
-                        totalL1DiskBytes += nb.DiskBytes;
-                    }
                 }
-                return productionScale &&
-                       heightAboveLeaves == 2 &&
-                       activeL1Count >= 16 &&
-                       totalL1DiskBytes >= (long)activeL1Count * overflowPerL1;
+                return false;
             }
         }
 
@@ -330,16 +342,28 @@ namespace FlowtideDotNet.Core.Operators
             }
         }
 
+        private void SyncClampedL1MemberCountLocked(BEpsilonBucket b, int oldCount)
+        {
+            if (b.HeightAboveLeaves != 1)
+            {
+                return;
+            }
+            long prev = Math.Min(oldCount, MaxDynamicCapMembersPerBucket);
+            long next = Math.Min(b.MemberChildIds.Count, MaxDynamicCapMembersPerBucket);
+            _clampedL1MemberCount += next - prev;
+        }
+
         private void UpdateDynamicCapLocked()
         {
             if (_globalMaxBufferedBytes > 0)
             {
                 return;
             }
-            long liveL1Count = _childToGroup.Count;
+            long liveL1Count = Math.Max(0, _clampedL1MemberCount);
             long liveInternalCount = Math.Max(0, _liveInternalBucketCount);
             long effectiveL1Count = Math.Max(liveL1Count, liveInternalCount * 16L);
-            long l1Cap = effectiveL1Count * _l1FlushBytes * 3;
+            long capUnitBytes = Math.Min(_l1FlushBytes, 4L * 1024 * 1024);
+            long l1Cap = effectiveL1Count * capUnitBytes * 3;
             long scaled = Math.Clamp(l1Cap, DefaultMaxTotalBufferedBytes, MaxDynamicTotalBufferedBytes);
             if (scaled != _dynamicMaxBufferedBytes)
             {
@@ -433,16 +457,13 @@ namespace FlowtideDotNet.Core.Operators
             {
                 return 1;
             }
-            bool productionScale = _l1FlushBytes >= 1L * 1024 * 1024;
-            // Target ~75% of _bufferPageTargetBytes so each bucket fills most of a page without a tiny tail page.
-            long minBucketBytes = (_bufferPageTargetBytes * 3L) / 4;
-            int maxGroup = productionScale ? 128 : 32;
-            if (minBucketBytes <= 0 || parentBytes / childCount >= minBucketBytes)
+            int maxGroup = _isProductionScale ? 128 : 32;
+            if (_minBucketFlushBytes <= 0 || parentBytes / childCount >= _minBucketFlushBytes)
             {
                 return 1;
             }
-            int raw = (int)Math.Ceiling(((double)childCount * minBucketBytes) / Math.Max(1d, (double)parentBytes));
-            return Math.Clamp(raw, 2, maxGroup);
+            double raw = Math.Ceiling(((double)childCount * _minBucketFlushBytes) / Math.Max(1d, (double)parentBytes));
+            return (int)Math.Clamp(raw, 2d, (double)maxGroup);
         }
 
         private int ComputeCascadeL1GroupSize(long routedBytes, int childCount, long sourceBucketTotalBytes = 0)
@@ -491,11 +512,32 @@ namespace FlowtideDotNet.Core.Operators
             List<long> orderedChildren,
             long parentId,
             int groupSize,
-            List<long> orderedGroupIdsOut)
+            List<long> orderedGroupIdsOut,
+            bool isRightmostParent = false,
+            long prevAdjacentRightmostBucketId = 0,
+            long rightBoundaryNodeId = RightSentinelNone,
+            List<long>? parentLevelOrder = null,
+            int parentLevelOrderIndex = -1,
+            long inheritedRightBoundaryNodeId = RightSentinelNone,
+            long parentContainerId = RightSentinelNone)
         {
             lock (_bufLock)
             {
-                AttachRoutedToL1BucketsLocked(sourceSlices, routed, orderedChildren, parentId, groupSize, orderedGroupIdsOut);
+                AttachRoutedToL1BucketsLocked(
+                    sourceSlices,
+                    routed,
+                    orderedChildren,
+                    parentId,
+                    groupSize,
+                    orderedGroupIdsOut,
+                    isRightmostParent,
+                    prevAdjacentRightmostBucketId,
+                    rightBoundaryNodeId,
+                    inheritedRightBoundaryNodeId,
+                    parentContainerId,
+                    parentLevelOrder,
+                    parentLevelOrderIndex,
+                    out _);
             }
         }
 
@@ -562,7 +604,38 @@ namespace FlowtideDotNet.Core.Operators
             List<BEpsilonBucket>? nextFrontier,
             HashSet<long>? nextFrontierSet,
             List<long>? orderedGroupIdsOut)
+            => DetachInternalAndRouteChildren(
+                internalBucket,
+                routed,
+                orderedChildren,
+                resolvedParentId,
+                childHeight,
+                nextFrontier,
+                nextFrontierSet,
+                orderedGroupIdsOut,
+                isRightmostParent: false,
+                prevAdjacentRightmostBucketId: 0,
+                out _);
+
+        public void DetachInternalAndRouteChildren(
+            BEpsilonBucket internalBucket,
+            List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> routed,
+            List<long> orderedChildren,
+            long resolvedParentId,
+            int childHeight,
+            List<BEpsilonBucket>? nextFrontier,
+            HashSet<long>? nextFrontierSet,
+            List<long>? orderedGroupIdsOut,
+            bool isRightmostParent,
+            long prevAdjacentRightmostBucketId,
+            out long rightmostBucketId,
+            long rightBoundaryNodeId = RightSentinelNone,
+            List<long>? parentLevelOrder = null,
+            int parentLevelOrderIndex = -1,
+            long inheritedRightBoundaryNodeId = RightSentinelNone,
+            long parentContainerId = RightSentinelNone)
         {
+            rightmostBucketId = 0;
             lock (_bufLock)
             {
                 var parentSlices = new List<BEpsilonMemSlice>(internalBucket.MemSlices);
@@ -584,7 +657,21 @@ namespace FlowtideDotNet.Core.Operators
                 if (childHeight == 1)
                 {
                     int gs = ComputeGroupSize(parentBytes, orderedChildren.Count);
-                    AttachRoutedToL1BucketsLocked(parentSlices, routed, orderedChildren, resolvedParentId, gs, orderedGroupIdsOut!);
+                    AttachRoutedToL1BucketsLocked(
+                        parentSlices,
+                        routed,
+                        orderedChildren,
+                        resolvedParentId,
+                        gs,
+                        orderedGroupIdsOut!,
+                        isRightmostParent,
+                        prevAdjacentRightmostBucketId,
+                        rightBoundaryNodeId,
+                        inheritedRightBoundaryNodeId,
+                        parentContainerId,
+                        parentLevelOrder,
+                        parentLevelOrderIndex,
+                        out rightmostBucketId);
                 }
                 else
                 {
@@ -648,9 +735,56 @@ namespace FlowtideDotNet.Core.Operators
             List<BEpsilonSpillWorkItem> spillWorkOut,
             out long pendingSpillBytes,
             long sourceLastTouchedTicks = 0,
-            long sourceBucketTotalBytes = 0)
+            long sourceBucketTotalBytes = 0,
+            bool isRightmostParent = false,
+            long prevAdjacentRightmostBucketId = 0,
+            long rightBoundaryNodeId = RightSentinelNone,
+            List<long>? parentLevelOrder = null,
+            int parentLevelOrderIndex = -1,
+            long inheritedRightBoundaryNodeId = RightSentinelNone,
+            long parentContainerId = RightSentinelNone)
+            => PrepareChildSpillWorkForCascade(
+                sourceSlices,
+                routed,
+                orderedChildren,
+                parentId,
+                childHeight,
+                totalRoutedBytes,
+                spillWorkOut,
+                out pendingSpillBytes,
+                out _,
+                sourceLastTouchedTicks,
+                sourceBucketTotalBytes,
+                isRightmostParent,
+                prevAdjacentRightmostBucketId,
+                rightBoundaryNodeId,
+                parentLevelOrder,
+                parentLevelOrderIndex,
+                inheritedRightBoundaryNodeId,
+                parentContainerId);
+
+        public void PrepareChildSpillWorkForCascade(
+            List<BEpsilonMemSlice> sourceSlices,
+            List<(int InputIndex, long ChildId, long PrevChildId, int RelOffset, int Length)> routed,
+            List<long> orderedChildren,
+            long parentId,
+            int childHeight,
+            long totalRoutedBytes,
+            List<BEpsilonSpillWorkItem> spillWorkOut,
+            out long pendingSpillBytes,
+            out long rightmostBucketId,
+            long sourceLastTouchedTicks = 0,
+            long sourceBucketTotalBytes = 0,
+            bool isRightmostParent = false,
+            long prevAdjacentRightmostBucketId = 0,
+            long rightBoundaryNodeId = RightSentinelNone,
+            List<long>? parentLevelOrder = null,
+            int parentLevelOrderIndex = -1,
+            long inheritedRightBoundaryNodeId = RightSentinelNone,
+            long parentContainerId = RightSentinelNone)
         {
             pendingSpillBytes = 0;
+            rightmostBucketId = 0;
             if (routed.Count == 0)
             {
                 return;
@@ -676,15 +810,28 @@ namespace FlowtideDotNet.Core.Operators
                         }
                     }
 
-                    // Record rightmost index of each existing bucket to detect interior B+Tree splits.
-                    Dictionary<BEpsilonBucket, int>? lastIndexByBucket = PopulateLastIndexByBucketLocked(orderedChildren);
                     int absorbCap = gs <= 1 ? 1 : gs + Math.Max(1, gs / 2);
-
-                    // Ensure every child in orderedChildren has an L1 bucket while preserving contiguous ranges.
                     var newlyCreated = (List<BEpsilonBucket>?)null;
                     BEpsilonBucket? prevGroup = null;
+                    Dictionary<BEpsilonBucket, (List<BEpsilonMemSlice> Slices, long Bytes, long Rows)> perBucket;
                     try
                     {
+                        bool hasExistingSpans = PopulateOrderedChildIndicesLocked(orderedChildren, out int cascadeMaxMappedIdx);
+                        PruneStaleMembersLocked(orderedChildren, parentId, parentContainerId, isRightmostParent);
+                        TryAbsorbLeadingCrossParentLocked(
+                            orderedChildren,
+                            parentId,
+                            threshold,
+                            isRightmostParent,
+                            prevAdjacentRightmostBucketId,
+                            rightBoundaryNodeId,
+                            inheritedRightBoundaryNodeId,
+                            parentContainerId,
+                            parentLevelOrder,
+                            parentLevelOrderIndex,
+                            hasExistingSpans,
+                            ref cascadeMaxMappedIdx);
+
                         for (int c = 0; c < orderedChildren.Count; c++)
                         {
                             long cid = orderedChildren[c];
@@ -694,82 +841,73 @@ namespace FlowtideDotNet.Core.Operators
                                 cur.FlushThresholdBytes = threshold;
                                 bool curIsInteriorToPrev = prevGroup != null &&
                                                            !ReferenceEquals(prevGroup, cur) &&
-                                                           lastIndexByBucket != null &&
-                                                           lastIndexByBucket.TryGetValue(prevGroup, out int prevLast) &&
-                                                           c < prevLast;
+                                                           hasExistingSpans &&
+                                                           _bucketSpanScratch.TryGetValue(prevGroup, out var prevSpan) &&
+                                                           c < prevSpan.Last;
                                 if (!curIsInteriorToPrev)
                                 {
                                     prevGroup = cur;
                                 }
                             }
-                            else if (TryAbsorbUnmappedChildLocked(orderedChildren, c, cid, gs, absorbCap, threshold, lastIndexByBucket, ref prevGroup))
+                            else if (TryAbsorbUnmappedChildLocked(orderedChildren, c, cid, parentId, parentContainerId, gs, absorbCap, threshold, hasExistingSpans, ref prevGroup, cascadeMaxMappedIdx))
                             {
                                 // Absorbed into prevGroup or nextGroup.
                             }
                             else
                             {
-                                long bucketKey = gs <= 1 ? cid : -(_nextGroupId++);
-                                var created = new BEpsilonBucket
-                                {
-                                    BucketId = bucketKey,
-                                    ParentId = parentId,
-                                    HeightAboveLeaves = 1,
-                                    FlushThresholdBytes = threshold
-                                };
-                                created.MemberChildIds.Add(cid);
-                                _buckets.Add(bucketKey, created);
-                                _childToGroup[cid] = created;
+                                var created = CreateL1BucketLocked(orderedChildren, c, cid, parentId, parentContainerId, gs, threshold);
                                 newlyCreated ??= new List<BEpsilonBucket>();
                                 newlyCreated.Add(created);
                                 prevGroup = created;
                             }
                         }
+
+                        perBucket = new Dictionary<BEpsilonBucket, (List<BEpsilonMemSlice> Slices, long Bytes, long Rows)>(orderedChildren.Count);
+                        for (int r = 0; r < routed.Count; r++)
+                        {
+                            var (inIdx, cid, _, relOff, len) = routed[r];
+                            var src = sourceSlices[inIdx];
+                            long sliceBytes = (long)len * src.Entry.AvgRowBytes;
+                            if (!_childToGroup.TryGetValue(cid, out var target))
+                            {
+                                target = CreateL1BucketLocked(orderedChildren, -1, cid, parentId, parentContainerId, gs, threshold);
+                            }
+                            if (!perBucket.TryGetValue(target, out var agg))
+                            {
+                                agg = (new List<BEpsilonMemSlice>(4), 0, 0);
+                            }
+                            agg.Slices.Add(new BEpsilonMemSlice(src.Entry, src.Offset + relOff, len));
+                            agg.Bytes += sliceBytes;
+                            agg.Rows += len;
+                            perBucket[target] = agg;
+                        }
+
+                        if (newlyCreated != null)
+                        {
+                            for (int i = 0; i < newlyCreated.Count; i++)
+                            {
+                                var nb = newlyCreated[i];
+                                if (!perBucket.ContainsKey(nb) && nb.Pages.Count == 0 && nb.MemSlices.Count == 0 && nb.PendingSpillCount == 0)
+                                {
+                                    RemoveBucketLocked(nb);
+                                }
+                            }
+                        }
+
+                        rightmostBucketId = RecordRightSentinelsLocked(
+                            orderedChildren,
+                            parentId,
+                            isRightmostParent,
+                            prevAdjacentRightmostBucketId,
+                            rightBoundaryNodeId,
+                            inheritedRightBoundaryNodeId,
+                            parentContainerId,
+                            parentLevelOrder,
+                            parentLevelOrderIndex);
                     }
                     finally
                     {
-                        _lastIndexByBucketScratch.Clear();
-                    }
-
-                    var perBucket = new Dictionary<BEpsilonBucket, (List<BEpsilonMemSlice> Slices, long Bytes, long Rows)>(orderedChildren.Count);
-                    for (int r = 0; r < routed.Count; r++)
-                    {
-                        var (inIdx, cid, _, relOff, len) = routed[r];
-                        var src = sourceSlices[inIdx];
-                        long sliceBytes = (long)len * src.Entry.AvgRowBytes;
-                        if (!_childToGroup.TryGetValue(cid, out var target))
-                        {
-                            long bucketKey = gs <= 1 ? cid : -(_nextGroupId++);
-                            target = new BEpsilonBucket
-                            {
-                                BucketId = bucketKey,
-                                ParentId = parentId,
-                                HeightAboveLeaves = 1,
-                                FlushThresholdBytes = threshold
-                            };
-                            target.MemberChildIds.Add(cid);
-                            _buckets.Add(bucketKey, target);
-                            _childToGroup[cid] = target;
-                        }
-                        if (!perBucket.TryGetValue(target, out var agg))
-                        {
-                            agg = (new List<BEpsilonMemSlice>(4), 0, 0);
-                        }
-                        agg.Slices.Add(new BEpsilonMemSlice(src.Entry, src.Offset + relOff, len));
-                        agg.Bytes += sliceBytes;
-                        agg.Rows += len;
-                        perBucket[target] = agg;
-                    }
-
-                    if (newlyCreated != null)
-                    {
-                        for (int i = 0; i < newlyCreated.Count; i++)
-                        {
-                            var nb = newlyCreated[i];
-                            if (!perBucket.ContainsKey(nb) && nb.Pages.Count == 0 && nb.MemSlices.Count == 0 && nb.PendingSpillCount == 0)
-                            {
-                                RemoveBucketLocked(nb);
-                            }
-                        }
+                        ClearRoutingScratchLocked();
                     }
 
                     // Append any new L1 bucket IDs in child order to _orderedGroupIds.
@@ -888,23 +1026,37 @@ namespace FlowtideDotNet.Core.Operators
                     }
                 }
 
+                // Emit L1 spill work in left-to-right _orderedGroupIds key order first, then any remaining buckets.
+                for (int i = 0; i < _orderedGroupIds.Count; i++)
+                {
+                    if (_buckets.TryGetValue(_orderedGroupIds[i], out var nb) && nb.MemSlices.Count > 0)
+                    {
+                        DetachBucketMemSlicesLocked(nb, spillWork, ref pendingSpillBytes);
+                    }
+                }
+
                 foreach (var nb in _buckets.Values)
                 {
                     if (nb.MemSlices.Count > 0)
                     {
-                        var slicesCopy = new List<BEpsilonMemSlice>(nb.MemSlices);
-                        long memBytes = nb.MemBytes;
-                        long memRows = nb.MemRows;
-                        nb.MemSlices.Clear();
-                        nb.MemBytes = 0;
-                        nb.MemRows = 0;
-                        nb.TotalRows = nb.DiskRows;
-                        nb.PendingSpillCount++;
-                        pendingSpillBytes += memBytes;
-                        spillWork.Add(new BEpsilonSpillWorkItem(nb, slicesCopy, memBytes, memRows));
+                        DetachBucketMemSlicesLocked(nb, spillWork, ref pendingSpillBytes);
                     }
                 }
             }
+        }
+
+        private static void DetachBucketMemSlicesLocked(BEpsilonBucket nb, List<BEpsilonSpillWorkItem> spillWork, ref long pendingSpillBytes)
+        {
+            var slicesCopy = new List<BEpsilonMemSlice>(nb.MemSlices);
+            long memBytes = nb.MemBytes;
+            long memRows = nb.MemRows;
+            nb.MemSlices.Clear();
+            nb.MemBytes = 0;
+            nb.MemRows = 0;
+            nb.TotalRows = nb.DiskRows;
+            nb.PendingSpillCount++;
+            pendingSpillBytes += memBytes;
+            spillWork.Add(new BEpsilonSpillWorkItem(nb, slicesCopy, memBytes, memRows));
         }
 
         public void CommitSpilledPages(
@@ -1427,10 +1579,11 @@ namespace FlowtideDotNet.Core.Operators
         {
             while (true)
             {
-                Task wakeTask;
+                TaskCompletionSource<bool> wakeTcs;
+                long freshIdleDelayMs;
                 lock (_bufLock)
                 {
-                    var item = TryStealNextBucketLocked(_drainingToWatermark);
+                    var item = TryStealNextBucketLocked(_drainingToWatermark, default, useFilter: false, out _, out freshIdleDelayMs);
                     if (item != null)
                     {
                         return item;
@@ -1439,10 +1592,23 @@ namespace FlowtideDotNet.Core.Operators
                     {
                         return null;
                     }
-                    _drainWakeTcs ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    wakeTask = _drainWakeTcs.Task;
+                    wakeTcs = _drainWakeTcs ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 }
-                await wakeTask.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    if (freshIdleDelayMs > 0)
+                    {
+                        await WaitForWakeOrDelayAsync(wakeTcs.Task, (int)Math.Min(int.MaxValue, freshIdleDelayMs), ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await wakeTcs.Task.WaitAsync(ct).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    ReleaseDrainWakeTcs(wakeTcs);
+                }
             }
         }
 
@@ -1482,9 +1648,10 @@ namespace FlowtideDotNet.Core.Operators
             while (true)
             {
                 TaskCompletionSource<bool> wakeTcs;
+                long freshIdleDelayMs;
                 lock (_bufLock)
                 {
-                    var item = TryStealNextBucketLocked(_drainingToWatermark);
+                    var item = TryStealNextBucketLocked(_drainingToWatermark, default, useFilter: false, out _, out freshIdleDelayMs);
                     if (item == null && drainIdleSubThreshold && !_drainingToWatermark)
                     {
                         item = TryStealSubThresholdOuterNullableLocked();
@@ -1503,20 +1670,65 @@ namespace FlowtideDotNet.Core.Operators
                 try
                 {
                     onParkedIdle?.Invoke();
-                    await wakeTcs.Task.WaitAsync(ct).ConfigureAwait(false);
-                }
-                catch
-                {
-                    lock (_bufLock)
+                    if (freshIdleDelayMs > 0)
                     {
-                        if (ReferenceEquals(_drainWakeTcs, wakeTcs))
-                        {
-                            Volatile.Write(ref _drainWakeTcs, null);
-                        }
+                        await WaitForWakeOrDelayAsync(wakeTcs.Task, (int)Math.Min(int.MaxValue, freshIdleDelayMs), ct).ConfigureAwait(false);
                     }
-                    throw;
+                    else
+                    {
+                        await wakeTcs.Task.WaitAsync(ct).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    ReleaseDrainWakeTcs(wakeTcs);
                 }
             }
+        }
+
+        private void ReleaseDrainWakeTcs(TaskCompletionSource<bool> wakeTcs)
+        {
+            if (wakeTcs.Task.IsCompleted)
+            {
+                return;
+            }
+            bool cleared = false;
+            lock (_bufLock)
+            {
+                if (ReferenceEquals(_drainWakeTcs, wakeTcs))
+                {
+                    Volatile.Write(ref _drainWakeTcs, null);
+                    cleared = true;
+                }
+            }
+            if (cleared)
+            {
+                // Complete cleared TCS outside lock so no hypothetical co-waiter can be orphaned.
+                wakeTcs.TrySetResult(true);
+            }
+        }
+
+        private async Task WaitForWakeOrDelayAsync(Task wakeTask, int delayMs, CancellationToken ct)
+        {
+            if (DelayAsyncForTests != null)
+            {
+                using var timerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var delayTask = DelayAsyncForTests(delayMs, timerCts.Token);
+                var winner = await Task.WhenAny(wakeTask, delayTask).ConfigureAwait(false);
+                timerCts.Cancel();
+                if (ReferenceEquals(winner, wakeTask))
+                {
+                    await wakeTask.ConfigureAwait(false);
+                    return;
+                }
+                ct.ThrowIfCancellationRequested();
+                await delayTask.ConfigureAwait(false);
+                return;
+            }
+            // SuppressThrowing avoids throwing a TimeoutException on every fresh-idle expiry; cancellation is re-observed below.
+            await wakeTask.WaitAsync(TimeSpan.FromMilliseconds(delayMs), ct)
+                .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            ct.ThrowIfCancellationRequested();
         }
 
         private BEpsilonWorkItem? TryStealSubThresholdOuterNullableLocked()
@@ -1672,11 +1884,20 @@ namespace FlowtideDotNet.Core.Operators
                 _orderedGroupIds.Clear();
                 _buckets.Clear();
                 _childToGroup.Clear();
+                _sentinelToBucket.Clear();
+                _sentinelBoundaryToBucket.Clear();
+                _tailBucketByParent.Clear();
+                _memberCountByParent.Clear();
+                _parentLastChildren.Clear();
+                _lastContainerSnapshot = null;
+                _unboundedRightmostBucket = null;
+                ClearRoutingScratchLocked();
                 _directQueue.Clear();
                 _totalBufferedBytes = 0;
                 _inFlightBytes = 0;
                 _spaceWakeLiveBytes = 0;
                 _liveInternalBucketCount = 0;
+                _clampedL1MemberCount = 0;
                 Volatile.Write(ref _dynamicMaxBufferedBytes, DefaultMaxTotalBufferedBytes);
                 _inFlightItems?.Clear();
                 _pendingCompletedItems?.Clear();
@@ -1728,6 +1949,14 @@ namespace FlowtideDotNet.Core.Operators
                 }
                 _buckets.Clear();
                 _childToGroup.Clear();
+                _sentinelToBucket.Clear();
+                _sentinelBoundaryToBucket.Clear();
+                _tailBucketByParent.Clear();
+                _memberCountByParent.Clear();
+                _parentLastChildren.Clear();
+                _lastContainerSnapshot = null;
+                _unboundedRightmostBucket = null;
+                ClearRoutingScratchLocked();
                 _orderedGroupIds.Clear();
                 _directQueue.Clear();
                 _drainingToWatermark = false;
@@ -1737,6 +1966,7 @@ namespace FlowtideDotNet.Core.Operators
                 _inFlightBytes = 0;
                 _spaceWakeLiveBytes = 0;
                 _liveInternalBucketCount = 0;
+                _clampedL1MemberCount = 0;
                 Volatile.Write(ref _dynamicMaxBufferedBytes, DefaultMaxTotalBufferedBytes);
                 _inFlightItems?.Clear();
                 _pendingCompletedItems?.Clear();
@@ -1750,57 +1980,1285 @@ namespace FlowtideDotNet.Core.Operators
             }
         }
 
-        private Dictionary<BEpsilonBucket, int>? PopulateLastIndexByBucketLocked(List<long> orderedChildren)
+        private void ClearRoutingScratchLocked()
         {
-            _lastIndexByBucketScratch.Clear();
-            if (orderedChildren.Count <= 1 || _childToGroup.Count == 0)
+            _bucketSpanScratch.Clear();
+            _childIndexScratch.Clear();
+            _routedBytesScratch.Clear();
+            _bucketFlushBytesScratch.Clear();
+            if (_prevChildrenBeforeLastLiveScratch != null && _prevChildrenBeforeLastLiveScratch.Count > 0)
+            {
+                _prevChildrenBeforeLastLiveScratch.Clear();
+            }
+            _step1bCheckedBucket = null;
+            _step1bCheckedSentinel = RightSentinelNone;
+            _step1bSentinelAndRightGone = false;
+        }
+
+        private void AdjustParentMemberCountLocked(long parentId, int delta)
+        {
+            if (parentId < 0)
+            {
+                return;
+            }
+            if (delta > 0)
+            {
+                _memberCountByParent[parentId] = (_memberCountByParent.TryGetValue(parentId, out int c) ? c : 0) + delta;
+            }
+            else if (_memberCountByParent.TryGetValue(parentId, out int c))
+            {
+                int next = c + delta;
+                if (next <= 0)
+                {
+                    _memberCountByParent.Remove(parentId);
+                    _parentLastChildren.Remove(parentId);
+                }
+                else
+                {
+                    _memberCountByParent[parentId] = next;
+                }
+            }
+        }
+
+        private void RecordParentChildrenSnapshotLocked(long parentId, List<long> orderedChildren)
+        {
+            if (parentId < 0 || orderedChildren.Count == 0 || !_memberCountByParent.ContainsKey(parentId))
+            {
+                return;
+            }
+            if (_parentLastChildren.TryGetValue(parentId, out var existing) && existing.Length == orderedChildren.Count)
+            {
+                for (int i = 0; i < existing.Length; i++)
+                {
+                    existing[i] = orderedChildren[i];
+                }
+                return;
+            }
+            _parentLastChildren[parentId] = orderedChildren.ToArray();
+        }
+
+        private static void SetBucketParentContainerLocked(BEpsilonBucket nb, long containerId, long containerRightBoundary, long[]? containerSnapshot = null)
+        {
+            nb.ParentContainerId = containerId;
+            nb.ParentContainerRightBoundary = containerId >= 0 ? containerRightBoundary : RightSentinelNone;
+            nb.ParentContainerChildrenSnapshot = containerId >= 0 ? containerSnapshot : null;
+        }
+
+        private long[]? CaptureContainerChildrenSnapshotLocked(long containerId, List<long>? parentLevelOrder, int parentLevelOrderIndex)
+        {
+            if (containerId < 0 ||
+                parentLevelOrder == null ||
+                parentLevelOrderIndex < 0 ||
+                parentLevelOrderIndex >= parentLevelOrder.Count)
             {
                 return null;
             }
-            for (int c = 0; c < orderedChildren.Count; c++)
+            FindSegmentBounds(parentLevelOrder, parentLevelOrderIndex, out int segStart, out int segEnd);
+            int len = segEnd - segStart;
+            if (len <= 0)
             {
-                if (_childToGroup.TryGetValue(orderedChildren[c], out var b))
+                return null;
+            }
+            if (_lastContainerSnapshot != null &&
+                _lastContainerSnapshot.Length == len)
+            {
+                bool equal = true;
+                for (int i = 0; i < len; i++)
                 {
-                    _lastIndexByBucketScratch[b] = c;
+                    if (_lastContainerSnapshot[i] != parentLevelOrder[segStart + i])
+                    {
+                        equal = false;
+                        break;
+                    }
+                }
+                if (equal)
+                {
+                    return _lastContainerSnapshot;
                 }
             }
-            return _lastIndexByBucketScratch.Count > 0 ? _lastIndexByBucketScratch : null;
+            var copy = new long[len];
+            for (int i = 0; i < len; i++)
+            {
+                copy[i] = parentLevelOrder[segStart + i];
+            }
+            _lastContainerSnapshot = copy;
+            return copy;
         }
 
-        /// <summary>
-        /// Absorbs an unmapped L1 child into an adjacent bucket on interior splits, normal group fill, or short boundary runs.
-        /// </summary>
+        private static bool ArrayContains(long[] items, long value)
+        {
+            for (int i = 0; i < items.Length; i++)
+            {
+                if (items[i] == value)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static int IndexOfInArray(long[] items, long value)
+        {
+            for (int i = 0; i < items.Length; i++)
+            {
+                if (items[i] == value)
+                {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        private static BEpsilonMemberMeta MakeMemberMeta(List<long> orderedChildren, int index, long parentId)
+        {
+            if (index < 0 || orderedChildren.Count == 0)
+            {
+                return new BEpsilonMemberMeta(parentId, RightSentinelNone, RightSentinelNone);
+            }
+            long leftAnchor = index > 0 ? orderedChildren[0] : RightSentinelNone;
+            long rightAnchor = index + 1 < orderedChildren.Count ? orderedChildren[orderedChildren.Count - 1] : RightSentinelNone;
+            return new BEpsilonMemberMeta(parentId, leftAnchor, rightAnchor);
+        }
+
+        private BEpsilonBucket CreateL1BucketLocked(List<long> orderedChildren, int index, long cid, long parentId, long parentContainerId, int groupSize, long threshold)
+        {
+            long bucketKey = groupSize <= 1 ? cid : -(_nextGroupId++);
+            var created = new BEpsilonBucket
+            {
+                BucketId = bucketKey,
+                ParentId = parentId,
+                HeightAboveLeaves = 1,
+                FlushThresholdBytes = threshold,
+                LeftmostMemberChildId = cid,
+                LeftmostParentId = parentId,
+                LeftmostParentContainerId = parentContainerId,
+                RightmostMemberChildId = cid,
+                RightmostParentId = parentId,
+                RightmostParentContainerId = parentContainerId
+            };
+            created.MemberChildIds.Add(cid);
+            created.MemberMetas.Add(MakeMemberMeta(orderedChildren, index, parentId));
+            AdjustParentMemberCountLocked(parentId, 1);
+            SyncClampedL1MemberCountLocked(created, 0);
+            _buckets.Add(bucketKey, created);
+            _childToGroup[cid] = created;
+            return created;
+        }
+
+        private void AddMemberToBucketLocked(
+            BEpsilonBucket target,
+            List<long> orderedChildren,
+            int index,
+            long cid,
+            long parentId,
+            long threshold,
+            Dictionary<BEpsilonBucket, long>? bucketFlushBytes = null,
+            long cidBytes = 0)
+        {
+            int oldCount = target.MemberChildIds.Count;
+            target.MemberChildIds.Add(cid);
+            target.MemberMetas.Add(MakeMemberMeta(orderedChildren, index, parentId));
+            AdjustParentMemberCountLocked(parentId, 1);
+            SyncClampedL1MemberCountLocked(target, oldCount);
+            target.FlushThresholdBytes = threshold;
+            _childToGroup[cid] = target;
+            if (bucketFlushBytes != null && cidBytes > 0)
+            {
+                bucketFlushBytes[target] = (bucketFlushBytes.TryGetValue(target, out long prev) ? prev : 0) + cidBytes;
+            }
+        }
+
+        private void ClearRightSentinelBoundaryLocked(BEpsilonBucket nb)
+        {
+            long oldBoundary = nb.RightSentinelBoundaryNodeId;
+            if (oldBoundary >= 0 && _sentinelBoundaryToBucket.TryGetValue(oldBoundary, out var owner) && ReferenceEquals(owner, nb))
+            {
+                _sentinelBoundaryToBucket.Remove(oldBoundary);
+            }
+            nb.RightSentinelBoundaryNodeId = RightSentinelNone;
+            SetBucketParentContainerLocked(nb, RightSentinelNone, RightSentinelNone);
+        }
+
+        private void SetRightSentinelBoundaryLocked(BEpsilonBucket nb, long boundaryNodeId)
+        {
+            long oldBoundary = nb.RightSentinelBoundaryNodeId;
+            if (oldBoundary == boundaryNodeId)
+            {
+                if (boundaryNodeId >= 0)
+                {
+                    if (_sentinelBoundaryToBucket.TryGetValue(boundaryNodeId, out var curOwner) && !ReferenceEquals(curOwner, nb))
+                    {
+                        curOwner.RightSentinelBoundaryNodeId = RightSentinelNone;
+                        SetBucketParentContainerLocked(curOwner, RightSentinelNone, RightSentinelNone);
+                    }
+                    _sentinelBoundaryToBucket[boundaryNodeId] = nb;
+                }
+                return;
+            }
+            if (oldBoundary >= 0 && _sentinelBoundaryToBucket.TryGetValue(oldBoundary, out var prevBndOwner) && ReferenceEquals(prevBndOwner, nb))
+            {
+                _sentinelBoundaryToBucket.Remove(oldBoundary);
+            }
+            nb.RightSentinelBoundaryNodeId = RightSentinelNone;
+            if (boundaryNodeId >= 0)
+            {
+                if (_sentinelBoundaryToBucket.TryGetValue(boundaryNodeId, out var prevOwner) && !ReferenceEquals(prevOwner, nb))
+                {
+                    prevOwner.RightSentinelBoundaryNodeId = RightSentinelNone;
+                    SetBucketParentContainerLocked(prevOwner, RightSentinelNone, RightSentinelNone);
+                }
+                nb.RightSentinelBoundaryNodeId = boundaryNodeId;
+                _sentinelBoundaryToBucket[boundaryNodeId] = nb;
+            }
+            else
+            {
+                SetBucketParentContainerLocked(nb, RightSentinelNone, RightSentinelNone);
+            }
+        }
+
+        private void SetRightSentinelLocked(BEpsilonBucket nb, long sentinelChildId, bool isCrossParent = false, bool isAtParentTail = false)
+        {
+            long old = nb.RightSentinelChildId;
+            if (old != sentinelChildId)
+            {
+                if (old >= 0 && _sentinelToBucket.TryGetValue(old, out var prevOwner) && ReferenceEquals(prevOwner, nb))
+                {
+                    _sentinelToBucket.Remove(old);
+                }
+                else if (old == RightSentinelUnbounded && ReferenceEquals(_unboundedRightmostBucket, nb))
+                {
+                    _unboundedRightmostBucket = null;
+                }
+                nb.RightSentinelChildId = sentinelChildId;
+            }
+            nb.RightSentinelIsCrossParent = sentinelChildId >= 0 && isCrossParent;
+            nb.RightSentinelAtParentTail = sentinelChildId >= 0 && isAtParentTail;
+            if (sentinelChildId != RightSentinelParentEdge && !(sentinelChildId >= 0 && (isCrossParent || isAtParentTail)))
+            {
+                ClearRightSentinelBoundaryLocked(nb);
+            }
+            if (sentinelChildId >= 0)
+            {
+                _sentinelToBucket[sentinelChildId] = nb;
+            }
+            else if (sentinelChildId == RightSentinelUnbounded)
+            {
+                if (_unboundedRightmostBucket != null && !ReferenceEquals(_unboundedRightmostBucket, nb))
+                {
+                    // Transition displaced unbounded bucket to ParentEdge so same-parent tail splits remain absorbed.
+                    _unboundedRightmostBucket.RightSentinelChildId = RightSentinelParentEdge;
+                    _unboundedRightmostBucket.RightSentinelIsCrossParent = false;
+                    _unboundedRightmostBucket.RightSentinelAtParentTail = false;
+                }
+                _unboundedRightmostBucket = nb;
+            }
+        }
+
+        private void ClearRightSentinelLocked(BEpsilonBucket nb)
+        {
+            long old = nb.RightSentinelChildId;
+            if (old >= 0 && _sentinelToBucket.TryGetValue(old, out var owner) && ReferenceEquals(owner, nb))
+            {
+                _sentinelToBucket.Remove(old);
+            }
+            else if (old == RightSentinelUnbounded && ReferenceEquals(_unboundedRightmostBucket, nb))
+            {
+                _unboundedRightmostBucket = null;
+            }
+            nb.RightSentinelChildId = RightSentinelNone;
+            nb.RightSentinelIsCrossParent = false;
+            nb.RightSentinelAtParentTail = false;
+            ClearRightSentinelBoundaryLocked(nb);
+        }
+
+        private void RegisterTailParentLocked(long parentId, BEpsilonBucket nb)
+        {
+            if (parentId < 0)
+            {
+                return;
+            }
+            if (_tailBucketByParent.TryGetValue(parentId, out var prev))
+            {
+                if (ReferenceEquals(prev, nb))
+                {
+                    return;
+                }
+                prev.TailParentIds?.Remove(parentId);
+            }
+            _tailBucketByParent[parentId] = nb;
+            var list = nb.TailParentIds ??= new List<long>(2);
+            if (!list.Contains(parentId))
+            {
+                list.Add(parentId);
+            }
+        }
+
+        private void ClearTailParentEntryLocked(long parentId, BEpsilonBucket nb)
+        {
+            if (parentId >= 0)
+            {
+                if (_tailBucketByParent.TryGetValue(parentId, out var tail) && ReferenceEquals(tail, nb))
+                {
+                    _tailBucketByParent.Remove(parentId);
+                }
+                nb.TailParentIds?.Remove(parentId);
+            }
+        }
+
+        private void ClearAllTailParentEntriesLocked(BEpsilonBucket nb)
+        {
+            var list = nb.TailParentIds;
+            if (list == null || list.Count == 0)
+            {
+                return;
+            }
+            for (int i = 0; i < list.Count; i++)
+            {
+                long pid = list[i];
+                if (_tailBucketByParent.TryGetValue(pid, out var tail) && ReferenceEquals(tail, nb))
+                {
+                    _tailBucketByParent.Remove(pid);
+                }
+            }
+            list.Clear();
+        }
+
+        private void RetireUnusedTailParentsLocked(BEpsilonBucket b)
+        {
+            var list = b.TailParentIds;
+            if (list == null || list.Count == 0)
+            {
+                return;
+            }
+            for (int i = list.Count - 1; i >= 0; i--)
+            {
+                long pid = list[i];
+                bool stillHasMemberInParent = false;
+                for (int m = 0; m < b.MemberMetas.Count; m++)
+                {
+                    if (b.MemberMetas[m].ParentId == pid)
+                    {
+                        stillHasMemberInParent = true;
+                        break;
+                    }
+                }
+                if (!stillHasMemberInParent)
+                {
+                    if (_tailBucketByParent.TryGetValue(pid, out var tail) && ReferenceEquals(tail, b))
+                    {
+                        _tailBucketByParent.Remove(pid);
+                    }
+                    list.RemoveAt(i);
+                }
+            }
+        }
+
+        private bool PopulateOrderedChildIndicesLocked(List<long> orderedChildren, out int maxMappedIndex)
+        {
+            _bucketSpanScratch.Clear();
+            _childIndexScratch.Clear();
+            maxMappedIndex = -1;
+            bool hasMappings = _childToGroup.Count > 0;
+            for (int c = 0; c < orderedChildren.Count; c++)
+            {
+                long cid = orderedChildren[c];
+                _childIndexScratch[cid] = c;
+                if (hasMappings && _childToGroup.TryGetValue(cid, out var b))
+                {
+                    ref var span = ref CollectionsMarshal.GetValueRefOrAddDefault(_bucketSpanScratch, b, out bool exists);
+                    if (!exists)
+                    {
+                        span = (c, c, 1);
+                    }
+                    else
+                    {
+                        span = (span.First, c, span.Count + 1);
+                    }
+                    maxMappedIndex = c;
+                }
+            }
+            return _bucketSpanScratch.Count > 0;
+        }
+
+        private void PruneStaleMembersLocked(List<long> orderedChildren, long parentId, long parentContainerId, bool isRightmostParent)
+        {
+            if (_bucketSpanScratch.Count == 0 || orderedChildren.Count == 0)
+            {
+                return;
+            }
+            long firstEdge = orderedChildren[0];
+            long lastEdge = orderedChildren[orderedChildren.Count - 1];
+            _parentLastChildren.TryGetValue(parentId, out var prevChildren);
+            int lastLivePrevIdx = -2;
+            bool prevChildrenIndexed = false;
+            foreach (var kv in _bucketSpanScratch)
+            {
+                var b = kv.Key;
+                var span = kv.Value;
+                if (b.MemberChildIds.Count <= span.Count)
+                {
+                    continue;
+                }
+                int oldCount = b.MemberChildIds.Count;
+                int write = 0;
+                bool prunedLeftmost = false;
+                bool prunedRightmost = false;
+                bool parentIdChanged = false;
+                for (int i = 0; i < oldCount; i++)
+                {
+                    long mid = b.MemberChildIds[i];
+                    var meta = b.MemberMetas[i];
+                    if (_childIndexScratch.TryGetValue(mid, out int idx))
+                    {
+                        if (meta.ParentId != parentId)
+                        {
+                            AdjustParentMemberCountLocked(meta.ParentId, -1);
+                            AdjustParentMemberCountLocked(parentId, 1);
+                            parentIdChanged = true;
+                        }
+                        b.MemberChildIds[write] = mid;
+                        b.MemberMetas[write] = new BEpsilonMemberMeta(
+                            parentId,
+                            idx > 0 ? firstEdge : RightSentinelNone,
+                            idx + 1 < orderedChildren.Count ? lastEdge : RightSentinelNone);
+                        write++;
+                        continue;
+                    }
+                    // A member is provably deleted (never moved by split or internal borrow) when a recorded
+                    // left anchor and a recorded right-of-member child (or rightmost parent) remain live here.
+                    bool provablyDead = false;
+                    if (meta.LeftAnchorId >= 0 &&
+                        _childIndexScratch.ContainsKey(meta.LeftAnchorId))
+                    {
+                        bool rightAlive = isRightmostParent ||
+                                          (meta.RightAnchorId >= 0 && _childIndexScratch.ContainsKey(meta.RightAnchorId));
+                        if (!rightAlive)
+                        {
+                            if (meta.ParentId == parentId)
+                            {
+                                if (prevChildren != null)
+                                {
+                                    if (lastLivePrevIdx == -2)
+                                    {
+                                        lastLivePrevIdx = -1;
+                                        for (int k = prevChildren.Length - 1; k >= 0; k--)
+                                        {
+                                            if (_childIndexScratch.ContainsKey(prevChildren[k]))
+                                            {
+                                                lastLivePrevIdx = k;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (lastLivePrevIdx > 0)
+                                    {
+                                        if (!prevChildrenIndexed)
+                                        {
+                                            var beforeSet = _prevChildrenBeforeLastLiveScratch ??= new HashSet<long>(lastLivePrevIdx);
+                                            beforeSet.Clear();
+                                            for (int k = 0; k < lastLivePrevIdx; k++)
+                                            {
+                                                beforeSet.Add(prevChildren[k]);
+                                            }
+                                            prevChildrenIndexed = true;
+                                        }
+                                        rightAlive = _prevChildrenBeforeLastLiveScratch!.Contains(mid);
+                                    }
+                                }
+                            }
+                            else if (meta.ParentId >= 0 && _parentLastChildren.TryGetValue(meta.ParentId, out var metaPrevChildren))
+                            {
+                                int prevIdx = IndexOfInArray(metaPrevChildren, mid);
+                                if (prevIdx >= 0)
+                                {
+                                    for (int k = prevIdx + 1; k < metaPrevChildren.Length; k++)
+                                    {
+                                        if (_childIndexScratch.ContainsKey(metaPrevChildren[k]))
+                                        {
+                                            rightAlive = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        provablyDead = rightAlive;
+                    }
+                    if (provablyDead)
+                    {
+                        AdjustParentMemberCountLocked(meta.ParentId, -1);
+                        if (meta.ParentId != parentId)
+                        {
+                            parentIdChanged = true;
+                        }
+                        if (_childToGroup.TryGetValue(mid, out var owner) && ReferenceEquals(owner, b))
+                        {
+                            _childToGroup.Remove(mid);
+                        }
+                        if (mid == b.LeftmostMemberChildId)
+                        {
+                            prunedLeftmost = true;
+                        }
+                        if (mid == b.RightmostMemberChildId)
+                        {
+                            prunedRightmost = true;
+                        }
+                    }
+                    else
+                    {
+                        b.MemberChildIds[write] = mid;
+                        b.MemberMetas[write] = meta;
+                        write++;
+                    }
+                }
+                if (write < oldCount)
+                {
+                    b.MemberChildIds.RemoveRange(write, oldCount - write);
+                    b.MemberMetas.RemoveRange(write, oldCount - write);
+                    SyncClampedL1MemberCountLocked(b, oldCount);
+                    if (prunedLeftmost)
+                    {
+                        b.LeftmostMemberChildId = orderedChildren[span.First];
+                        b.LeftmostParentId = parentId;
+                        b.LeftmostParentContainerId = parentContainerId;
+                    }
+                    if (prunedRightmost)
+                    {
+                        b.RightmostMemberChildId = orderedChildren[span.Last];
+                        b.RightmostParentId = parentId;
+                        b.RightmostParentContainerId = parentContainerId;
+                    }
+                }
+                if (parentIdChanged)
+                {
+                    RetireUnusedTailParentsLocked(b);
+                }
+            }
+        }
+
+        private void CompleteLeadingAbsorptionLocked(
+            BEpsilonBucket target,
+            List<long> orderedChildren,
+            int countExclusive,
+            long parentId,
+            long parentContainerId,
+            long threshold,
+            bool updateRightmost,
+            bool hasExistingSpans,
+            ref int maxMappedIndex)
+        {
+            int absorbedEnd = -1;
+            for (int k = 0; k < countExclusive; k++)
+            {
+                long leadCid = orderedChildren[k];
+                if (!_childToGroup.ContainsKey(leadCid))
+                {
+                    AddMemberToBucketLocked(target, orderedChildren, k, leadCid, parentId, threshold);
+                    absorbedEnd = k;
+                }
+            }
+            if (absorbedEnd >= 0)
+            {
+                if (updateRightmost)
+                {
+                    target.RightmostMemberChildId = orderedChildren[absorbedEnd];
+                    target.RightmostParentId = parentId;
+                    target.RightmostParentContainerId = parentContainerId;
+                }
+                if (hasExistingSpans)
+                {
+                    // Only .Last is consulted by Step 1 interior checks; existing target spans already end at >= countExclusive > absorbedEnd.
+                    ref var span = ref CollectionsMarshal.GetValueRefOrAddDefault(_bucketSpanScratch, target, out bool exists);
+                    if (!exists)
+                    {
+                        span = (0, absorbedEnd, absorbedEnd + 1);
+                    }
+                }
+                if (absorbedEnd > maxMappedIndex)
+                {
+                    maxMappedIndex = absorbedEnd;
+                }
+            }
+        }
+
+        private bool IsEligibleBoundaryOwnerLocked(BEpsilonBucket owner, long parentId)
+        {
+            bool validSentinel = owner.RightSentinelChildId == RightSentinelParentEdge ||
+                                 (owner.RightSentinelChildId >= 0 &&
+                                  (owner.RightSentinelIsCrossParent || owner.RightSentinelAtParentTail) &&
+                                  !_childIndexScratch.ContainsKey(owner.RightSentinelChildId));
+            return validSentinel &&
+                   owner.ParentId != parentId &&
+                   owner.LeftmostParentId != parentId &&
+                   owner.RightmostParentId != parentId &&
+                   _buckets.TryGetValue(owner.BucketId, out var live) &&
+                   ReferenceEquals(live, owner) &&
+                   (owner.Pages.Count > 0 || owner.PendingSpillCount > 0);
+        }
+
+        private static bool DoesOwnerExtendRight(
+            BEpsilonBucket owner,
+            long rightBoundaryNodeId,
+            long inheritedRightBoundaryNodeId,
+            long parentContainerId,
+            List<long>? parentLevelOrder,
+            int parentLevelOrderIndex,
+            int segStart,
+            int segEnd)
+        {
+            if (parentLevelOrder != null &&
+                parentLevelOrderIndex >= 0 &&
+                parentLevelOrderIndex < parentLevelOrder.Count &&
+                SegmentContainsParent(parentLevelOrder, segStart, parentLevelOrderIndex, owner.RightmostParentId))
+            {
+                return false;
+            }
+            if (owner.RightmostParentId >= 0 && owner.RightmostParentId == rightBoundaryNodeId)
+            {
+                return true;
+            }
+            if (owner.RightmostParentContainerId >= 0)
+            {
+                if (owner.RightmostParentContainerId == inheritedRightBoundaryNodeId ||
+                    owner.RightmostParentContainerId == rightBoundaryNodeId)
+                {
+                    return true;
+                }
+                if (parentContainerId >= 0 &&
+                    owner.ParentContainerId >= 0 &&
+                    parentContainerId == owner.ParentContainerId &&
+                    owner.RightmostParentContainerId != parentContainerId &&
+                    owner.RightmostParentContainerId != owner.LeftmostParentContainerId)
+                {
+                    return true;
+                }
+            }
+            return parentLevelOrder != null &&
+                   parentLevelOrderIndex >= 0 &&
+                   parentLevelOrderIndex < parentLevelOrder.Count &&
+                   SegmentContainsParent(parentLevelOrder, parentLevelOrderIndex + 1, segEnd, owner.RightmostParentId);
+        }
+
+        private static bool SegmentContainsParent(List<long> levelOrder, int startInclusive, int endExclusive, long targetParentId)
+        {
+            if (targetParentId < 0)
+            {
+                return false;
+            }
+            for (int i = startInclusive; i < endExclusive; i++)
+            {
+                if (levelOrder[i] == targetParentId)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void FindSegmentBounds(List<long> levelOrder, int index, out int segStart, out int segEnd)
+        {
+            segStart = index;
+            while (segStart > 0 && levelOrder[segStart - 1] != BEpsilonTreeStage.LevelOrderGapMarker)
+            {
+                segStart--;
+            }
+            segEnd = FindSegmentEnd(levelOrder, index);
+        }
+
+        private static int FindSegmentEnd(List<long> levelOrder, int index)
+        {
+            int segEnd = index + 1;
+            while (segEnd < levelOrder.Count && levelOrder[segEnd] != BEpsilonTreeStage.LevelOrderGapMarker)
+            {
+                segEnd++;
+            }
+            return segEnd;
+        }
+
+        private BEpsilonBucket? FindMiddleParentBoundaryOwnerLocked(
+            long parentId,
+            long rightBoundaryNodeId,
+            long inheritedRightBoundaryNodeId,
+            long parentContainerId,
+            List<long>? parentLevelOrder,
+            int parentLevelOrderIndex,
+            out bool ownerExtendsRight)
+        {
+            ownerExtendsRight = false;
+            // 1. O(1) direct match on this parent's immediate right boundary node.
+            if (rightBoundaryNodeId >= 0 &&
+                _sentinelBoundaryToBucket.TryGetValue(rightBoundaryNodeId, out var directOwner) &&
+                IsEligibleBoundaryOwnerLocked(directOwner, parentId))
+            {
+                if (parentLevelOrder != null && parentLevelOrderIndex >= 0 && parentLevelOrderIndex < parentLevelOrder.Count)
+                {
+                    FindSegmentBounds(parentLevelOrder, parentLevelOrderIndex, out int segStart, out int segEnd);
+                    long startParent = directOwner.LeftmostParentId >= 0 ? directOwner.LeftmostParentId : directOwner.ParentId;
+                    bool ownerStartsRight = SegmentContainsParent(parentLevelOrder, parentLevelOrderIndex + 1, segEnd, startParent);
+                    if (!ownerStartsRight)
+                    {
+                        bool sameContainer = directOwner.ParentContainerId >= 0 &&
+                                             parentContainerId >= 0 &&
+                                             directOwner.ParentContainerId == parentContainerId;
+                        bool sameContainerValid = !sameContainer ||
+                                                  (directOwner.ParentContainerChildrenSnapshot != null
+                                                      ? !ArrayContains(directOwner.ParentContainerChildrenSnapshot, parentId)
+                                                      : SegmentContainsParent(parentLevelOrder, segStart, parentLevelOrderIndex, startParent));
+                        if (sameContainerValid)
+                        {
+                            ownerExtendsRight = DoesOwnerExtendRight(
+                                directOwner, rightBoundaryNodeId, inheritedRightBoundaryNodeId, parentContainerId,
+                                parentLevelOrder, parentLevelOrderIndex, segStart, segEnd);
+                            return directOwner;
+                        }
+                    }
+                }
+                else
+                {
+                    ownerExtendsRight = DoesOwnerExtendRight(
+                        directOwner, rightBoundaryNodeId, inheritedRightBoundaryNodeId, parentContainerId,
+                        null, -1, 0, 0);
+                    return directOwner;
+                }
+            }
+            // 2. O(1) inherited ancestor right-boundary match (depth 4+ multi-child middle L3 splits and cross-L3 splits).
+            if (inheritedRightBoundaryNodeId >= 0 &&
+                inheritedRightBoundaryNodeId != rightBoundaryNodeId &&
+                _sentinelBoundaryToBucket.TryGetValue(inheritedRightBoundaryNodeId, out var ancestorOwner) &&
+                IsEligibleBoundaryOwnerLocked(ancestorOwner, parentId))
+            {
+                bool sameContainer = ancestorOwner.ParentContainerId >= 0 &&
+                                     parentContainerId >= 0 &&
+                                     ancestorOwner.ParentContainerId == parentContainerId;
+                if (parentLevelOrder != null && parentLevelOrderIndex >= 0 && parentLevelOrderIndex < parentLevelOrder.Count)
+                {
+                    FindSegmentBounds(parentLevelOrder, parentLevelOrderIndex, out int segStart, out int segEnd);
+                    long startParent = ancestorOwner.LeftmostParentId >= 0 ? ancestorOwner.LeftmostParentId : ancestorOwner.ParentId;
+                    bool ownerStartsRight = SegmentContainsParent(parentLevelOrder, parentLevelOrderIndex + 1, segEnd, startParent);
+                    if (!ownerStartsRight)
+                    {
+                        bool sameContainerValid = !sameContainer ||
+                                                  (ancestorOwner.ParentContainerChildrenSnapshot != null
+                                                      ? !ArrayContains(ancestorOwner.ParentContainerChildrenSnapshot, parentId)
+                                                      : SegmentContainsParent(parentLevelOrder, segStart, parentLevelOrderIndex, startParent));
+                        if (sameContainerValid)
+                        {
+                            ownerExtendsRight = DoesOwnerExtendRight(
+                                ancestorOwner, rightBoundaryNodeId, inheritedRightBoundaryNodeId, parentContainerId,
+                                parentLevelOrder, parentLevelOrderIndex, segStart, segEnd);
+                            return ancestorOwner;
+                        }
+                    }
+                }
+                else if (!sameContainer)
+                {
+                    ownerExtendsRight = DoesOwnerExtendRight(
+                        ancestorOwner, rightBoundaryNodeId, inheritedRightBoundaryNodeId, parentContainerId,
+                        null, -1, 0, 0);
+                    return ancestorOwner;
+                }
+            }
+            // 3. Nearest live left-neighbor tail bucket check (walks left stopping at gap markers; O(1) no-split rejection before computing segEnd).
+            if (_tailBucketByParent.Count > 0 &&
+                parentLevelOrder != null &&
+                parentLevelOrderIndex > 0 &&
+                parentLevelOrderIndex < parentLevelOrder.Count)
+            {
+                for (int j = parentLevelOrderIndex - 1; j >= 0; j--)
+                {
+                    long leftPid = parentLevelOrder[j];
+                    if (leftPid == BEpsilonTreeStage.LevelOrderGapMarker)
+                    {
+                        break;
+                    }
+                    if (!_tailBucketByParent.TryGetValue(leftPid, out var leftOwner))
+                    {
+                        continue;
+                    }
+                    if (!_buckets.TryGetValue(leftOwner.BucketId, out var live) || !ReferenceEquals(live, leftOwner))
+                    {
+                        _tailBucketByParent.Remove(leftPid);
+                        continue;
+                    }
+                    // No bucket further left can cross over a live bucket's right edge.
+                    if (!IsEligibleBoundaryOwnerLocked(leftOwner, parentId))
+                    {
+                        return null;
+                    }
+                    long bnd = leftOwner.RightSentinelBoundaryNodeId;
+                    if (bnd < 0 || bnd == parentId || bnd == parentContainerId || parentLevelOrder[j + 1] == bnd)
+                    {
+                        return null;
+                    }
+                    // Reject if bnd lies strictly between leftPid and parentId.
+                    if (SegmentContainsParent(parentLevelOrder, j + 2, parentLevelOrderIndex, bnd))
+                    {
+                        return null;
+                    }
+                    int segEnd = FindSegmentEnd(parentLevelOrder, parentLevelOrderIndex);
+                    bool multiSplitSandwich = bnd == inheritedRightBoundaryNodeId ||
+                                              SegmentContainsParent(parentLevelOrder, parentLevelOrderIndex + 1, segEnd, bnd);
+                    bool containerSplitOrRootGrowth = false;
+                    if (!multiSplitSandwich &&
+                        leftOwner.ParentContainerId >= 0 &&
+                        parentContainerId >= 0 &&
+                        leftOwner.ParentContainerId == parentContainerId &&
+                        leftOwner.ParentContainerRightBoundary != inheritedRightBoundaryNodeId)
+                    {
+                        var prevContainerChildren = leftOwner.ParentContainerChildrenSnapshot;
+                        if (prevContainerChildren != null)
+                        {
+                            // Require parentId and intermediate unmapped parents to be newly split and free of live non-tail buckets.
+                            containerSplitOrRootGrowth = true;
+                            for (int m = j + 1; m <= parentLevelOrderIndex; m++)
+                            {
+                                long midPid = parentLevelOrder[m];
+                                if (ArrayContains(prevContainerChildren, midPid) ||
+                                    (m < parentLevelOrderIndex && _memberCountByParent.ContainsKey(midPid)))
+                                {
+                                    containerSplitOrRootGrowth = false;
+                                    break;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            containerSplitOrRootGrowth = true;
+                        }
+                    }
+                    if (multiSplitSandwich || containerSplitOrRootGrowth)
+                    {
+                        int segStart = j;
+                        while (segStart > 0 && parentLevelOrder[segStart - 1] != BEpsilonTreeStage.LevelOrderGapMarker)
+                        {
+                            segStart--;
+                        }
+                        ownerExtendsRight = DoesOwnerExtendRight(
+                            leftOwner, rightBoundaryNodeId, inheritedRightBoundaryNodeId, parentContainerId,
+                            parentLevelOrder, parentLevelOrderIndex, segStart, segEnd);
+                        return leftOwner;
+                    }
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        private void TryAbsorbLeadingCrossParentLocked(
+            List<long> orderedChildren,
+            long parentId,
+            long threshold,
+            bool isRightmostParent,
+            long prevAdjacentRightmostBucketId,
+            long rightBoundaryNodeId,
+            long inheritedRightBoundaryNodeId,
+            long parentContainerId,
+            List<long>? parentLevelOrder,
+            int parentLevelOrderIndex,
+            bool hasExistingSpans,
+            ref int maxMappedIndex)
+        {
+            if (orderedChildren.Count == 0 || _childToGroup.ContainsKey(orderedChildren[0]))
+            {
+                return;
+            }
+            // Branch 1: Absorb leading unmapped children strictly before a live bucket's recorded sentinel,
+            // or (Branch 1b) before a mapped member of a live bucket whose leftmost member lies in an earlier parent.
+            for (int c = 1; c < orderedChildren.Count; c++)
+            {
+                long scid = orderedChildren[c];
+                if (_sentinelToBucket.TryGetValue(scid, out var sentinelOwner) &&
+                    _buckets.TryGetValue(sentinelOwner.BucketId, out var liveOwner) &&
+                    ReferenceEquals(liveOwner, sentinelOwner) &&
+                    (sentinelOwner.Pages.Count > 0 || sentinelOwner.PendingSpillCount > 0))
+                {
+                    CompleteLeadingAbsorptionLocked(
+                        sentinelOwner, orderedChildren, c, parentId, parentContainerId, threshold,
+                        updateRightmost: true, hasExistingSpans, ref maxMappedIndex);
+                    return;
+                }
+                if (_childToGroup.TryGetValue(scid, out var firstOwner))
+                {
+                    if (_buckets.TryGetValue(firstOwner.BucketId, out var liveFirstOwner) &&
+                        ReferenceEquals(liveFirstOwner, firstOwner) &&
+                        (firstOwner.Pages.Count > 0 || firstOwner.PendingSpillCount > 0) &&
+                        firstOwner.LeftmostMemberChildId >= 0 &&
+                        firstOwner.LeftmostParentId != parentId &&
+                        !_childIndexScratch.ContainsKey(firstOwner.LeftmostMemberChildId) &&
+                        _childToGroup.TryGetValue(firstOwner.LeftmostMemberChildId, out var leftOwner) &&
+                        ReferenceEquals(leftOwner, firstOwner))
+                    {
+                        bool leftParentValid = true;
+                        if (parentLevelOrder != null &&
+                            parentLevelOrderIndex >= 0 &&
+                            parentLevelOrderIndex < parentLevelOrder.Count &&
+                            firstOwner.LeftmostParentId >= 0)
+                        {
+                            // Within the same L3 container, verify LeftmostParentId still exists strictly to our left (prevents parent-merge false absorb).
+                            bool crossContainer = firstOwner.LeftmostParentContainerId >= 0 &&
+                                                  parentContainerId >= 0 &&
+                                                  firstOwner.LeftmostParentContainerId != parentContainerId;
+                            if (!crossContainer)
+                            {
+                                FindSegmentBounds(parentLevelOrder, parentLevelOrderIndex, out int segStart, out _);
+                                leftParentValid = SegmentContainsParent(parentLevelOrder, segStart, parentLevelOrderIndex, firstOwner.LeftmostParentId);
+                            }
+                        }
+                        if (leftParentValid)
+                        {
+                            CompleteLeadingAbsorptionLocked(
+                                firstOwner, orderedChildren, c, parentId, parentContainerId, threshold,
+                                updateRightmost: false, hasExistingSpans, ref maxMappedIndex);
+                            return;
+                        }
+                    }
+                    break;
+                }
+            }
+            // Branch 2: Absorb leading unmapped children when the adjacent left parent's rightmost bucket split across parents.
+            if (prevAdjacentRightmostBucketId != 0 &&
+                _buckets.TryGetValue(prevAdjacentRightmostBucketId, out var prevAdjOwner) &&
+                (prevAdjOwner.Pages.Count > 0 || prevAdjOwner.PendingSpillCount > 0))
+            {
+                long prevSentinel = prevAdjOwner.RightSentinelChildId;
+                bool isSelfSentinel = prevSentinel >= 0 &&
+                                      _childToGroup.TryGetValue(prevSentinel, out var sentinelMemberOwner) &&
+                                      ReferenceEquals(sentinelMemberOwner, prevAdjOwner);
+                bool splitCrossedParent = prevSentinel == RightSentinelUnbounded ||
+                                          (prevSentinel >= 0 &&
+                                           prevAdjOwner.RightSentinelIsCrossParent &&
+                                           !isSelfSentinel &&
+                                           prevSentinel != orderedChildren[0] &&
+                                           !_childIndexScratch.ContainsKey(prevSentinel));
+                if (splitCrossedParent)
+                {
+                    int firstMapped = orderedChildren.Count;
+                    for (int c = 1; c < orderedChildren.Count; c++)
+                    {
+                        if (_childToGroup.ContainsKey(orderedChildren[c]))
+                        {
+                            firstMapped = c;
+                            break;
+                        }
+                    }
+                    CompleteLeadingAbsorptionLocked(
+                        prevAdjOwner, orderedChildren, firstMapped, parentId, parentContainerId, threshold,
+                        updateRightmost: true, hasExistingSpans, ref maxMappedIndex);
+                    return;
+                }
+            }
+            // Branch 3: Append-only rightmost parent split when the previous rightmost parent received 0 rows this flush.
+            if (isRightmostParent &&
+                maxMappedIndex < 0 &&
+                _unboundedRightmostBucket != null &&
+                _buckets.TryGetValue(_unboundedRightmostBucket.BucketId, out var liveUnbounded) &&
+                ReferenceEquals(liveUnbounded, _unboundedRightmostBucket) &&
+                (liveUnbounded.Pages.Count > 0 || liveUnbounded.PendingSpillCount > 0))
+            {
+                CompleteLeadingAbsorptionLocked(
+                    liveUnbounded, orderedChildren, orderedChildren.Count, parentId, parentContainerId, threshold,
+                    updateRightmost: true, hasExistingSpans, ref maxMappedIndex);
+                return;
+            }
+            // Branch 3b: Non-rightmost middle-parent split when the old parent received 0 rows this flush.
+            if (!isRightmostParent && maxMappedIndex < 0 && _sentinelBoundaryToBucket.Count > 0)
+            {
+                BEpsilonBucket? boundaryOwner = FindMiddleParentBoundaryOwnerLocked(
+                    parentId,
+                    rightBoundaryNodeId,
+                    inheritedRightBoundaryNodeId,
+                    parentContainerId,
+                    parentLevelOrder,
+                    parentLevelOrderIndex,
+                    out bool ownerExtendsRight);
+                if (boundaryOwner != null)
+                {
+                    CompleteLeadingAbsorptionLocked(
+                        boundaryOwner, orderedChildren, orderedChildren.Count, parentId, parentContainerId, threshold,
+                        updateRightmost: !ownerExtendsRight, hasExistingSpans, ref maxMappedIndex);
+                }
+            }
+        }
+
+        private void RefreshLiveMemberAnchorsLocked(BEpsilonBucket b, List<long> orderedChildren, long parentId)
+        {
+            long firstEdge = orderedChildren[0];
+            long lastEdge = orderedChildren[orderedChildren.Count - 1];
+            if (b.LastRecordedParentId == parentId &&
+                b.LastRecordedLeftEdge == firstEdge &&
+                b.LastRecordedRightEdge == lastEdge)
+            {
+                return;
+            }
+            bool parentIdChanged = false;
+            for (int i = 0; i < b.MemberChildIds.Count; i++)
+            {
+                if (_childIndexScratch.TryGetValue(b.MemberChildIds[i], out int idx))
+                {
+                    long oldParentId = b.MemberMetas[i].ParentId;
+                    if (oldParentId != parentId)
+                    {
+                        AdjustParentMemberCountLocked(oldParentId, -1);
+                        AdjustParentMemberCountLocked(parentId, 1);
+                        parentIdChanged = true;
+                    }
+                    b.MemberMetas[i] = new BEpsilonMemberMeta(
+                        parentId,
+                        idx > 0 ? firstEdge : RightSentinelNone,
+                        idx + 1 < orderedChildren.Count ? lastEdge : RightSentinelNone);
+                }
+            }
+            if (parentIdChanged)
+            {
+                RetireUnusedTailParentsLocked(b);
+            }
+            b.LastRecordedParentId = parentId;
+            b.LastRecordedLeftEdge = firstEdge;
+            b.LastRecordedRightEdge = lastEdge;
+        }
+
+        private long RecordRightSentinelsLocked(
+            List<long> orderedChildren,
+            long parentId,
+            bool isRightmostParent,
+            long prevAdjacentRightmostBucketId,
+            long rightBoundaryNodeId,
+            long inheritedRightBoundaryNodeId,
+            long parentContainerId,
+            List<long>? parentLevelOrder,
+            int parentLevelOrderIndex)
+        {
+            long rightmostBucketId = 0;
+            if (prevAdjacentRightmostBucketId != 0 &&
+                orderedChildren.Count > 0 &&
+                _buckets.TryGetValue(prevAdjacentRightmostBucketId, out var prevParentRightBucket))
+            {
+                long firstCid = orderedChildren[0];
+                if (!_childToGroup.TryGetValue(firstCid, out var firstCur) || !ReferenceEquals(prevParentRightBucket, firstCur))
+                {
+                    SetRightSentinelLocked(prevParentRightBucket, firstCid, isCrossParent: true);
+                    if (prevParentRightBucket.RightSentinelBoundaryNodeId < 0)
+                    {
+                        SetRightSentinelBoundaryLocked(prevParentRightBucket, parentId);
+                    }
+                }
+            }
+            if (orderedChildren.Count > 0 &&
+                _sentinelBoundaryToBucket.TryGetValue(parentId, out var boundaryLeftOwner) &&
+                _buckets.TryGetValue(boundaryLeftOwner.BucketId, out var liveBoundaryOwner) &&
+                ReferenceEquals(liveBoundaryOwner, boundaryLeftOwner))
+            {
+                long firstCid = orderedChildren[0];
+                if (!_childToGroup.TryGetValue(firstCid, out var firstCur) || !ReferenceEquals(boundaryLeftOwner, firstCur))
+                {
+                    // Upgrade parent-level boundary sentinel to exact cross-parent child sentinel while keeping boundary parent for middle-parent splits.
+                    SetRightSentinelLocked(boundaryLeftOwner, firstCid, isCrossParent: true);
+                }
+            }
+            _bucketSpanScratch.Clear();
+            for (int c = orderedChildren.Count - 1; c >= 0; c--)
+            {
+                long cid = orderedChildren[c];
+                if (_childToGroup.TryGetValue(cid, out var bCur) &&
+                    !_bucketSpanScratch.ContainsKey(bCur))
+                {
+                    _bucketSpanScratch[bCur] = (c, c, 1);
+                    RefreshLiveMemberAnchorsLocked(bCur, orderedChildren, parentId);
+                    if (bCur.LeftmostMemberChildId >= 0 && _childIndexScratch.ContainsKey(bCur.LeftmostMemberChildId))
+                    {
+                        bCur.LeftmostParentId = parentId;
+                        bCur.LeftmostParentContainerId = parentContainerId;
+                    }
+                    long prevRightmost = bCur.RightmostMemberChildId;
+                    bool sentinelInThisParent = bCur.RightSentinelChildId >= 0 &&
+                                                _childIndexScratch.ContainsKey(bCur.RightSentinelChildId);
+                    bool rightEdgeInAnotherParent = prevRightmost >= 0 &&
+                                                    !sentinelInThisParent &&
+                                                    !_childIndexScratch.ContainsKey(prevRightmost) &&
+                                                    _childToGroup.TryGetValue(prevRightmost, out var rightOwner) &&
+                                                    ReferenceEquals(rightOwner, bCur) &&
+                                                    !(c == orderedChildren.Count - 1 && isRightmostParent) &&
+                                                    (c == orderedChildren.Count - 1 || bCur.RightSentinelChildId != RightSentinelParentEdge);
+                    if (rightEdgeInAnotherParent)
+                    {
+                        if (c == orderedChildren.Count - 1)
+                        {
+                            rightmostBucketId = bCur.BucketId;
+                            RegisterTailParentLocked(parentId, bCur);
+                        }
+                        continue;
+                    }
+
+                    bCur.RightmostMemberChildId = cid;
+                    bCur.RightmostParentId = parentId;
+                    bCur.RightmostParentContainerId = parentContainerId;
+                    if (c < orderedChildren.Count - 1)
+                    {
+                        SetRightSentinelLocked(bCur, orderedChildren[c + 1], isCrossParent: false);
+                        ClearTailParentEntryLocked(parentId, bCur);
+                    }
+                    else
+                    {
+                        if (isRightmostParent)
+                        {
+                            SetRightSentinelLocked(bCur, RightSentinelUnbounded, isCrossParent: false);
+                        }
+                        else
+                        {
+                            long curSentinel = bCur.RightSentinelChildId;
+                            if (curSentinel == RightSentinelNone ||
+                                (curSentinel >= 0 && _childIndexScratch.ContainsKey(curSentinel)))
+                            {
+                                SetRightSentinelLocked(bCur, RightSentinelParentEdge, isCrossParent: false);
+                                if (rightBoundaryNodeId >= 0)
+                                {
+                                    SetRightSentinelBoundaryLocked(bCur, rightBoundaryNodeId);
+                                    SetBucketParentContainerLocked(
+                                        bCur, parentContainerId, inheritedRightBoundaryNodeId,
+                                        CaptureContainerChildrenSnapshotLocked(parentContainerId, parentLevelOrder, parentLevelOrderIndex));
+                                }
+                            }
+                            else if (curSentinel == RightSentinelParentEdge || (curSentinel >= 0 && bCur.RightSentinelIsCrossParent))
+                            {
+                                // Preserve existing boundary node and container snapshot so an unrouted middle-parent split or root growth does not narrow it.
+                                if (bCur.RightSentinelBoundaryNodeId < 0 && rightBoundaryNodeId >= 0)
+                                {
+                                    SetRightSentinelBoundaryLocked(bCur, rightBoundaryNodeId);
+                                    SetBucketParentContainerLocked(
+                                        bCur, parentContainerId, inheritedRightBoundaryNodeId,
+                                        CaptureContainerChildrenSnapshotLocked(parentContainerId, parentLevelOrder, parentLevelOrderIndex));
+                                }
+                            }
+                            else if (curSentinel >= 0)
+                            {
+                                // Positive in-parent sentinel is absent at this non-rightmost parent tail (moved to right sibling parent or deleted):
+                                // keep registered in _sentinelToBucket with IsCrossParent=false (Branch 1 works, Branch 2 stays off), enable Step 1b tail splits,
+                                // and record parent boundary for middle-parent F36 recovery.
+                                bCur.RightSentinelAtParentTail = true;
+                                if (bCur.RightSentinelBoundaryNodeId < 0 && rightBoundaryNodeId >= 0)
+                                {
+                                    SetRightSentinelBoundaryLocked(bCur, rightBoundaryNodeId);
+                                    SetBucketParentContainerLocked(
+                                        bCur, parentContainerId, inheritedRightBoundaryNodeId,
+                                        CaptureContainerChildrenSnapshotLocked(parentContainerId, parentLevelOrder, parentLevelOrderIndex));
+                                }
+                            }
+                        }
+                        rightmostBucketId = bCur.BucketId;
+                        RegisterTailParentLocked(parentId, bCur);
+                    }
+                }
+            }
+            RecordParentChildrenSnapshotLocked(parentId, orderedChildren);
+            return rightmostBucketId;
+        }
+
+        /// <summary>Absorbs an unmapped L1 child into an adjacent bucket on interior/right-edge splits, normal fill, or short boundary runs.</summary>
         private bool TryAbsorbUnmappedChildLocked(
             List<long> orderedChildren,
             int index,
             long cid,
+            long parentId,
+            long parentContainerId,
             int groupSize,
             int absorbCap,
             long threshold,
-            Dictionary<BEpsilonBucket, int>? lastIndexByBucket,
-            ref BEpsilonBucket? prevGroup)
+            bool hasExistingSpans,
+            ref BEpsilonBucket? prevGroup,
+            int maxMappedIndex,
+            bool useTrafficCap = false)
         {
-            // 1. Interior B+Tree split: always absorb into prevGroup so its key range remains contiguous and disjoint.
+            long cidBytes = useTrafficCap && _routedBytesScratch.TryGetValue(cid, out long cb) ? cb : 0;
+            Dictionary<BEpsilonBucket, long>? bucketFlushBytes = useTrafficCap ? _bucketFlushBytesScratch : null;
+            // 1. Interior B+Tree split: absorb into prevGroup to keep its key range contiguous.
             if (prevGroup != null &&
-                lastIndexByBucket != null &&
-                lastIndexByBucket.TryGetValue(prevGroup, out int prevLast) &&
-                index < prevLast)
+                hasExistingSpans &&
+                _bucketSpanScratch.TryGetValue(prevGroup, out var prevSpan) &&
+                index < prevSpan.Last)
             {
-                prevGroup.MemberChildIds.Add(cid);
-                prevGroup.FlushThresholdBytes = threshold;
-                _childToGroup[cid] = prevGroup;
+                AddMemberToBucketLocked(prevGroup, orderedChildren, index, cid, parentId, threshold, bucketFlushBytes, cidBytes);
                 return true;
+            }
+            // 1b. Right-edge B+Tree split of a non-empty bucket within its historical key range.
+            if (prevGroup != null &&
+                (prevGroup.Pages.Count > 0 || prevGroup.PendingSpillCount > 0))
+            {
+                long sentinel = prevGroup.RightSentinelChildId;
+                bool absorbRightEdge = false;
+                if (sentinel == RightSentinelUnbounded || sentinel == RightSentinelParentEdge)
+                {
+                    absorbRightEdge = maxMappedIndex >= 0 && index > maxMappedIndex;
+                }
+                else if (sentinel >= 0)
+                {
+                    if (_childIndexScratch.TryGetValue(sentinel, out int sentinelIdx))
+                    {
+                        absorbRightEdge = index < sentinelIdx;
+                    }
+                    else if (maxMappedIndex >= 0 && index > maxMappedIndex)
+                    {
+                        if (prevGroup.RightSentinelIsCrossParent ||
+                            prevGroup.RightSentinelAtParentTail ||
+                            (prevGroup.RightmostMemberChildId >= 0 &&
+                             !_childIndexScratch.ContainsKey(prevGroup.RightmostMemberChildId) &&
+                             _childToGroup.TryGetValue(prevGroup.RightmostMemberChildId, out var rmOwner) &&
+                             ReferenceEquals(rmOwner, prevGroup)))
+                        {
+                            absorbRightEdge = true;
+                        }
+                        else if (ReferenceEquals(_step1bCheckedBucket, prevGroup) && _step1bCheckedSentinel == sentinel)
+                        {
+                            absorbRightEdge = _step1bSentinelAndRightGone;
+                        }
+                        else if (prevGroup.RightmostParentId == parentId &&
+                                 prevGroup.RightmostMemberChildId >= 0 &&
+                                 _childIndexScratch.ContainsKey(prevGroup.RightmostMemberChildId) &&
+                                 _parentLastChildren.TryGetValue(parentId, out var prevChildren))
+                        {
+                            bool sentinelAndRightGone = false;
+                            int sIdx = IndexOfInArray(prevChildren, sentinel);
+                            if (sIdx >= 0)
+                            {
+                                sentinelAndRightGone = true;
+                                for (int k = sIdx; k < prevChildren.Length; k++)
+                                {
+                                    if (_childIndexScratch.ContainsKey(prevChildren[k]))
+                                    {
+                                        sentinelAndRightGone = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            _step1bCheckedBucket = prevGroup;
+                            _step1bCheckedSentinel = sentinel;
+                            _step1bSentinelAndRightGone = sentinelAndRightGone;
+                            absorbRightEdge = sentinelAndRightGone;
+                        }
+                    }
+                }
+                if (absorbRightEdge)
+                {
+                    AddMemberToBucketLocked(prevGroup, orderedChildren, index, cid, parentId, threshold, bucketFlushBytes, cidBytes);
+                    return true;
+                }
             }
             if (groupSize <= 1)
             {
                 return false;
             }
-            // 2. Normal fill while prevGroup is still below target groupSize.
-            if (prevGroup != null && prevGroup.MemberChildIds.Count < groupSize)
+            long minFlushBytes = useTrafficCap ? _minBucketFlushBytes : 0;
+            if (useTrafficCap && cidBytes >= minFlushBytes)
             {
-                prevGroup.MemberChildIds.Add(cid);
-                prevGroup.FlushThresholdBytes = threshold;
-                _childToGroup[cid] = prevGroup;
+                // Standalone bucket for children already at or above the per-flush byte floor.
+                return false;
+            }
+            long prevFlushBytes = useTrafficCap && prevGroup != null && _bucketFlushBytesScratch.TryGetValue(prevGroup, out long pfb) ? pfb : 0;
+            // 2. Normal fill while prevGroup is below groupSize and minFlushBytes.
+            if (prevGroup != null &&
+                prevGroup.MemberChildIds.Count < groupSize &&
+                (!useTrafficCap || prevFlushBytes < minFlushBytes))
+            {
+                AddMemberToBucketLocked(prevGroup, orderedChildren, index, cid, parentId, threshold, bucketFlushBytes, cidBytes);
                 return true;
             }
             // 3. Short unmapped run (<= groupSize / 2): absorb into prevGroup or nextGroup up to absorbCap.
@@ -1814,22 +3272,50 @@ namespace FlowtideDotNet.Core.Operators
             }
             if (runLen <= shortRunLimit)
             {
-                if (prevGroup != null && prevGroup.MemberChildIds.Count + runLen <= absorbCap)
+                if (prevGroup != null &&
+                    prevGroup.MemberChildIds.Count + runLen <= absorbCap &&
+                    (!useTrafficCap || prevFlushBytes + cidBytes <= minFlushBytes * 2))
                 {
-                    prevGroup.MemberChildIds.Add(cid);
-                    prevGroup.FlushThresholdBytes = threshold;
-                    _childToGroup[cid] = prevGroup;
+                    AddMemberToBucketLocked(prevGroup, orderedChildren, index, cid, parentId, threshold, bucketFlushBytes, cidBytes);
                     return true;
                 }
                 if (index + runLen < orderedChildren.Count &&
                     _childToGroup.TryGetValue(orderedChildren[index + runLen], out var nextGroup) &&
                     nextGroup.MemberChildIds.Count + runLen <= absorbCap)
                 {
-                    nextGroup.MemberChildIds.Add(cid);
-                    nextGroup.FlushThresholdBytes = threshold;
-                    _childToGroup[cid] = nextGroup;
-                    prevGroup = nextGroup;
-                    return true;
+                    bool nextTrafficOk = true;
+                    if (useTrafficCap)
+                    {
+                        long nextFlushBytes = _bucketFlushBytesScratch.TryGetValue(nextGroup, out long nfb) ? nfb : 0;
+                        long runBytes = 0;
+                        for (int k = 0; k < runLen; k++)
+                        {
+                            long rb = _routedBytesScratch.TryGetValue(orderedChildren[index + k], out long rVal) ? rVal : 0;
+                            if (rb >= minFlushBytes)
+                            {
+                                nextTrafficOk = false;
+                                break;
+                            }
+                            runBytes += rb;
+                        }
+                        if (nextTrafficOk && nextFlushBytes + runBytes > minFlushBytes * 2)
+                        {
+                            nextTrafficOk = false;
+                        }
+                    }
+                    if (nextTrafficOk)
+                    {
+                        AddMemberToBucketLocked(nextGroup, orderedChildren, index, cid, parentId, threshold, bucketFlushBytes, cidBytes);
+                        if (nextGroup.LeftmostMemberChildId < 0 ||
+                            (_childIndexScratch.TryGetValue(nextGroup.LeftmostMemberChildId, out int oldLeftIdx) && index < oldLeftIdx))
+                        {
+                            nextGroup.LeftmostMemberChildId = cid;
+                            nextGroup.LeftmostParentId = parentId;
+                            nextGroup.LeftmostParentContainerId = parentContainerId;
+                        }
+                        prevGroup = nextGroup;
+                        return true;
+                    }
                 }
             }
             return false;
@@ -1841,22 +3327,28 @@ namespace FlowtideDotNet.Core.Operators
             List<long> orderedChildren,
             long parentId,
             int groupSize,
-            List<long> orderedGroupIdsOut)
+            List<long> orderedGroupIdsOut,
+            bool isRightmostParent,
+            long prevAdjacentRightmostBucketId,
+            long rightBoundaryNodeId,
+            long inheritedRightBoundaryNodeId,
+            long parentContainerId,
+            List<long>? parentLevelOrder,
+            int parentLevelOrderIndex,
+            out long rightmostBucketId)
         {
+            rightmostBucketId = 0;
             long threshold = groupSize <= 1
                 ? _l1FlushBytes
                 : Math.Min(_maxGroupFlushBytes, _l1FlushBytes * groupSize);
-            bool productionScale = _l1FlushBytes >= 1L * 1024 * 1024;
             long normalMergeByteCap = threshold * 2;
-            long healingMergeByteCap = productionScale
+            long healingMergeByteCap = _isProductionScale
                 ? Math.Max(normalMergeByteCap, 48L * 1024 * 1024)
                 : normalMergeByteCap;
-            const int MaxMergedPages = 512;
             int absorbCap = groupSize <= 1 ? 1 : groupSize + Math.Max(1, groupSize / 2);
             int smallBucketLimit = Math.Max(1, groupSize / 2);
 
-            // Step 0: Prune any buckets emptied by the background elevator drain so contiguous L1s
-            // cleanly re-pack into full groupSize buckets (prevents half-sized bucket bloat after splits).
+            // Step 0: Prune buckets emptied by background drain so contiguous L1s repack cleanly.
             for (int c = 0; c < orderedChildren.Count; c++)
             {
                 if (_childToGroup.TryGetValue(orderedChildren[c], out var existing) &&
@@ -1868,14 +3360,55 @@ namespace FlowtideDotNet.Core.Operators
                 }
             }
 
-            // Step 0.5: Record each existing bucket's rightmost position to detect interior splits and heal orphans.
-            Dictionary<BEpsilonBucket, int>? lastIndexByBucket = PopulateLastIndexByBucketLocked(orderedChildren);
-
-            // Step 1: Left-to-right contiguous pass over L2's ordered children[].
+            bool useTrafficGroupingCap = _isProductionScale &&
+                                         groupSize > 1 &&
+                                         _bufferPageTargetBytes >= BEpsilonTreeStage.MinProductionDirectMergePageTargetBytes;
+            long minFlushBytes = useTrafficGroupingCap ? _minBucketFlushBytes : 0;
             List<BEpsilonBucket>? newlyCreated = null;
             BEpsilonBucket? prevGroup = null;
             try
             {
+                // Step 0.5: Record each existing bucket's span and child indices, then prune provably dead member IDs.
+                bool hasExistingSpans = PopulateOrderedChildIndicesLocked(orderedChildren, out int maxMappedIndex);
+                PruneStaleMembersLocked(orderedChildren, parentId, parentContainerId, isRightmostParent);
+
+                // Step 0.75: Handle cross-parent right-edge splits for leading unmapped children.
+                TryAbsorbLeadingCrossParentLocked(
+                    orderedChildren,
+                    parentId,
+                    threshold,
+                    isRightmostParent,
+                    prevAdjacentRightmostBucketId,
+                    rightBoundaryNodeId,
+                    inheritedRightBoundaryNodeId,
+                    parentContainerId,
+                    parentLevelOrder,
+                    parentLevelOrderIndex,
+                    hasExistingSpans,
+                    ref maxMappedIndex);
+
+                // Step 1: Left-to-right contiguous pass over orderedChildren.
+                if (useTrafficGroupingCap)
+                {
+                    _routedBytesScratch.Clear();
+                    _bucketFlushBytesScratch.Clear();
+                    for (int r = 0; r < routed.Count; r++)
+                    {
+                        var (inIdx, rCid, _, _, rLen) = routed[r];
+                        long rBytes = (long)rLen * sourceSlices[inIdx].Entry.AvgRowBytes;
+                        _routedBytesScratch[rCid] = (_routedBytesScratch.TryGetValue(rCid, out long prevB) ? prevB : 0) + rBytes;
+                    }
+                    for (int c = 0; c < orderedChildren.Count; c++)
+                    {
+                        long cid = orderedChildren[c];
+                        if (_childToGroup.TryGetValue(cid, out var b) &&
+                            _routedBytesScratch.TryGetValue(cid, out long cb) && cb > 0)
+                        {
+                            _bucketFlushBytesScratch[b] = (_bucketFlushBytesScratch.TryGetValue(b, out long prevB) ? prevB : 0) + cb;
+                        }
+                    }
+                }
+
                 for (int c = 0; c < orderedChildren.Count; c++)
                 {
                     long cid = orderedChildren[c];
@@ -1883,14 +3416,14 @@ namespace FlowtideDotNet.Core.Operators
                     {
                         bool curIsInteriorToPrev = prevGroup != null &&
                                                    !ReferenceEquals(prevGroup, cur) &&
-                                                   lastIndexByBucket != null &&
-                                                   lastIndexByBucket.TryGetValue(prevGroup, out int prevLast) &&
-                                                   c < prevLast;
+                                                   hasExistingSpans &&
+                                                   _bucketSpanScratch.TryGetValue(prevGroup, out var prevSpan) &&
+                                                   c < prevSpan.Last;
                         bool canMerge = false;
                         if (prevGroup != null &&
                             !ReferenceEquals(prevGroup, cur) &&
                             cur.PendingSpillCount == 0 &&
-                            prevGroup.Pages.Count + cur.Pages.Count <= MaxMergedPages)
+                            prevGroup.Pages.Count + cur.Pages.Count <= _maxMergedPages)
                         {
                             int prevCount = prevGroup.MemberChildIds.Count;
                             int curCount = cur.MemberChildIds.Count;
@@ -1902,12 +3435,30 @@ namespace FlowtideDotNet.Core.Operators
                             }
                             else if (groupSize > 1 && mergedBytes < normalMergeByteCap)
                             {
-                                canMerge = combined <= groupSize ||
-                                           (Math.Min(prevCount, curCount) <= smallBucketLimit && combined <= absorbCap);
+                                bool countOk = combined <= groupSize ||
+                                               (Math.Min(prevCount, curCount) <= smallBucketLimit && combined <= absorbCap);
+                                if (countOk && useTrafficGroupingCap)
+                                {
+                                    long prevFb = _bucketFlushBytesScratch.TryGetValue(prevGroup, out long pf) ? pf : 0;
+                                    long curFb = _bucketFlushBytesScratch.TryGetValue(cur, out long cf) ? cf : 0;
+                                    canMerge = (prevFb < minFlushBytes || curFb < minFlushBytes) &&
+                                               (prevFb + curFb <= minFlushBytes * 2);
+                                }
+                                else
+                                {
+                                    canMerge = countOk;
+                                }
                             }
                         }
                         if (canMerge)
                         {
+                            if (useTrafficGroupingCap)
+                            {
+                                long prevFb = _bucketFlushBytesScratch.TryGetValue(prevGroup!, out long pf) ? pf : 0;
+                                long curFb = _bucketFlushBytesScratch.TryGetValue(cur, out long cf) ? cf : 0;
+                                _bucketFlushBytesScratch[prevGroup!] = prevFb + curFb;
+                                _bucketFlushBytesScratch.Remove(cur);
+                            }
                             bool curHadPages = cur.Pages.Count > 0;
                             if (curHadPages)
                             {
@@ -1934,21 +3485,104 @@ namespace FlowtideDotNet.Core.Operators
                             }
                             cur.ClearKeyRange();
                             prevGroup.FlushThresholdBytes = threshold;
-                            for (int m = 0; m < cur.MemberChildIds.Count; m++)
+                            int prevOldCount = prevGroup.MemberChildIds.Count;
+                            int curOldCount = cur.MemberChildIds.Count;
+                            for (int m = 0; m < curOldCount; m++)
                             {
                                 long mid = cur.MemberChildIds[m];
                                 prevGroup.MemberChildIds.Add(mid);
+                                prevGroup.MemberMetas.Add(cur.MemberMetas[m]);
                                 _childToGroup[mid] = prevGroup;
                             }
-                            if (lastIndexByBucket != null && lastIndexByBucket.TryGetValue(cur, out int curLast))
+                            prevGroup.LastRecordedParentId = RightSentinelNone;
+                            if (hasExistingSpans && _bucketSpanScratch.TryGetValue(cur, out var curSpan))
                             {
-                                if (!lastIndexByBucket.TryGetValue(prevGroup, out int pLast) || curLast > pLast)
+                                ref var pSpan = ref CollectionsMarshal.GetValueRefOrAddDefault(_bucketSpanScratch, prevGroup, out bool pExists);
+                                if (!pExists)
                                 {
-                                    lastIndexByBucket[prevGroup] = curLast;
+                                    pSpan = curSpan;
                                 }
-                                lastIndexByBucket.Remove(cur);
+                                else
+                                {
+                                    pSpan = (Math.Min(pSpan.First, curSpan.First), Math.Max(pSpan.Last, curSpan.Last), pSpan.Count + curSpan.Count);
+                                }
+                                _bucketSpanScratch.Remove(cur);
+                            }
+                            long curSentinel = cur.RightSentinelChildId;
+                            bool curCrossParent = cur.RightSentinelIsCrossParent;
+                            bool curAtParentTail = cur.RightSentinelAtParentTail;
+                            long curBoundary = cur.RightSentinelBoundaryNodeId;
+                            long curContainer = cur.ParentContainerId;
+                            long curContainerBoundary = cur.ParentContainerRightBoundary;
+                            long[]? curContainerSnapshot = cur.ParentContainerChildrenSnapshot;
+                            long curRightmostMember = cur.RightmostMemberChildId;
+                            long curRightmostParent = cur.RightmostParentId;
+                            long curRightmostContainer = cur.RightmostParentContainerId;
+                            var curTailParents = cur.TailParentIds;
+                            if (curTailParents != null && curTailParents.Count > 0)
+                            {
+                                for (int tp = 0; tp < curTailParents.Count; tp++)
+                                {
+                                    long tid = curTailParents[tp];
+                                    if (!_tailBucketByParent.TryGetValue(tid, out var prevTail) || !ReferenceEquals(prevTail, cur))
+                                    {
+                                        continue;
+                                    }
+                                    if (tid == parentId)
+                                    {
+                                        _tailBucketByParent.Remove(tid);
+                                    }
+                                    else
+                                    {
+                                        _tailBucketByParent[tid] = prevGroup;
+                                        var prevTails = prevGroup.TailParentIds ??= new List<long>(2);
+                                        if (!prevTails.Contains(tid))
+                                        {
+                                            prevTails.Add(tid);
+                                        }
+                                    }
+                                }
+                                curTailParents.Clear();
+                            }
+                            if (!curIsInteriorToPrev)
+                            {
+                                prevGroup.RightmostMemberChildId = curRightmostMember >= 0 ? curRightmostMember : cid;
+                                prevGroup.RightmostParentId = curRightmostParent >= 0 ? curRightmostParent : parentId;
+                                prevGroup.RightmostParentContainerId = curRightmostParent >= 0 ? curRightmostContainer : parentContainerId;
+                                if (curSentinel != RightSentinelNone)
+                                {
+                                    bool syncBoundary = curSentinel == RightSentinelParentEdge ||
+                                                        (curSentinel >= 0 && (curCrossParent || curAtParentTail));
+                                    ClearRightSentinelLocked(cur);
+                                    SetRightSentinelLocked(prevGroup, curSentinel, curCrossParent, curAtParentTail);
+                                    if (syncBoundary)
+                                    {
+                                        // Unconditionally sync boundary (clears stale boundary on prevGroup when curBoundary < 0).
+                                        SetRightSentinelBoundaryLocked(prevGroup, curBoundary);
+                                        if (curBoundary >= 0)
+                                        {
+                                            SetBucketParentContainerLocked(prevGroup, curContainer, curContainerBoundary, curContainerSnapshot);
+                                        }
+                                        else
+                                        {
+                                            SetBucketParentContainerLocked(prevGroup, RightSentinelNone, RightSentinelNone);
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    ClearRightSentinelLocked(cur);
+                                    ClearRightSentinelLocked(prevGroup);
+                                }
+                            }
+                            else
+                            {
+                                ClearRightSentinelLocked(cur);
                             }
                             cur.MemberChildIds.Clear();
+                            cur.MemberMetas.Clear();
+                            SyncClampedL1MemberCountLocked(prevGroup, prevOldCount);
+                            SyncClampedL1MemberCountLocked(cur, curOldCount);
                             _buckets.Remove(cur.BucketId);
                             cur = prevGroup;
                             prevGroup = cur;
@@ -1965,90 +3599,85 @@ namespace FlowtideDotNet.Core.Operators
                     }
                     else
                     {
-                        if (!TryAbsorbUnmappedChildLocked(orderedChildren, c, cid, groupSize, absorbCap, threshold, lastIndexByBucket, ref prevGroup))
+                        if (!TryAbsorbUnmappedChildLocked(orderedChildren, c, cid, parentId, parentContainerId, groupSize, absorbCap, threshold, hasExistingSpans, ref prevGroup, maxMappedIndex, useTrafficGroupingCap))
                         {
-                            long bucketKey = groupSize <= 1 ? cid : -(_nextGroupId++);
-                            var created = new BEpsilonBucket
+                            var created = CreateL1BucketLocked(orderedChildren, c, cid, parentId, parentContainerId, groupSize, threshold);
+                            if (useTrafficGroupingCap && _routedBytesScratch.TryGetValue(cid, out long cfb) && cfb > 0)
                             {
-                                BucketId = bucketKey,
-                                ParentId = parentId,
-                                HeightAboveLeaves = 1,
-                                FlushThresholdBytes = threshold
-                            };
-                            created.MemberChildIds.Add(cid);
-                            _buckets.Add(bucketKey, created);
-                            _childToGroup[cid] = created;
+                                _bucketFlushBytesScratch[created] = cfb;
+                            }
                             newlyCreated ??= new List<BEpsilonBucket>();
                             newlyCreated.Add(created);
                             prevGroup = created;
                         }
                     }
                 }
-            }
-            finally
-            {
-                _lastIndexByBucketScratch.Clear();
-            }
 
-            // Step 2: Attach routed slices into their contiguous sibling buckets, coalescing adjacent slices.
-            for (int r = 0; r < routed.Count; r++)
-            {
-                var (inIdx, childId, _, relOff, len) = routed[r];
-                var src = sourceSlices[inIdx];
-                long sliceBytes = (long)len * src.Entry.AvgRowBytes;
-
-                if (!_childToGroup.TryGetValue(childId, out var bucketBuf))
+                // Step 2: Attach routed slices into their contiguous sibling buckets, coalescing adjacent slices.
+                for (int r = 0; r < routed.Count; r++)
                 {
-                    long bucketKey = groupSize <= 1 ? childId : -(_nextGroupId++);
-                    bucketBuf = new BEpsilonBucket
-                    {
-                        BucketId = bucketKey,
-                        ParentId = parentId,
-                        HeightAboveLeaves = 1,
-                        FlushThresholdBytes = threshold
-                    };
-                    bucketBuf.MemberChildIds.Add(childId);
-                    _buckets.Add(bucketKey, bucketBuf);
-                    _childToGroup[childId] = bucketBuf;
-                }
+                    var (inIdx, childId, _, relOff, len) = routed[r];
+                    var src = sourceSlices[inIdx];
+                    long sliceBytes = (long)len * src.Entry.AvgRowBytes;
 
-                int newOff = src.Offset + relOff;
-                var memList = bucketBuf.MemSlices;
-                if (memList.Count > 0)
-                {
-                    var last = memList[memList.Count - 1];
-                    if (ReferenceEquals(last.Entry, src.Entry) && last.Offset + last.Length == newOff)
+                    if (!_childToGroup.TryGetValue(childId, out var bucketBuf))
                     {
-                        memList[memList.Count - 1] = new BEpsilonMemSlice(last.Entry, last.Offset, last.Length + len);
+                        bucketBuf = CreateL1BucketLocked(orderedChildren, -1, childId, parentId, parentContainerId, groupSize, threshold);
+                    }
+
+                    int newOff = src.Offset + relOff;
+                    var memList = bucketBuf.MemSlices;
+                    if (memList.Count > 0)
+                    {
+                        var last = memList[memList.Count - 1];
+                        if (ReferenceEquals(last.Entry, src.Entry) && last.Offset + last.Length == newOff)
+                        {
+                            memList[memList.Count - 1] = new BEpsilonMemSlice(last.Entry, last.Offset, last.Length + len);
+                        }
+                        else
+                        {
+                            memList.Add(new BEpsilonMemSlice(src.Entry, newOff, len));
+                        }
                     }
                     else
                     {
                         memList.Add(new BEpsilonMemSlice(src.Entry, newOff, len));
                     }
-                }
-                else
-                {
-                    memList.Add(new BEpsilonMemSlice(src.Entry, newOff, len));
+
+                    bucketBuf.MemBytes += sliceBytes;
+                    bucketBuf.MemRows += len;
+                    bucketBuf.TotalRows += len;
+                    _totalBufferedBytes += sliceBytes;
+                    BEpsilonStats.UpdatePeakBufferedBytes(_totalBufferedBytes);
                 }
 
-                bucketBuf.MemBytes += sliceBytes;
-                bucketBuf.MemRows += len;
-                bucketBuf.TotalRows += len;
-                _totalBufferedBytes += sliceBytes;
-                BEpsilonStats.UpdatePeakBufferedBytes(_totalBufferedBytes);
-            }
-
-            // Prune any newly created groups that received 0 slices in this flush.
-            if (newlyCreated != null)
-            {
-                for (int i = 0; i < newlyCreated.Count; i++)
+                // Prune any newly created groups that received 0 slices in this flush.
+                if (newlyCreated != null)
                 {
-                    var nb = newlyCreated[i];
-                    if (nb.Pages.Count == 0 && nb.MemSlices.Count == 0 && nb.TotalRows == 0)
+                    for (int i = 0; i < newlyCreated.Count; i++)
                     {
-                        RemoveBucketLocked(nb);
+                        var nb = newlyCreated[i];
+                        if (nb.Pages.Count == 0 && nb.MemSlices.Count == 0 && nb.TotalRows == 0)
+                        {
+                            RemoveBucketLocked(nb);
+                        }
                     }
                 }
+
+                rightmostBucketId = RecordRightSentinelsLocked(
+                    orderedChildren,
+                    parentId,
+                    isRightmostParent,
+                    prevAdjacentRightmostBucketId,
+                    rightBoundaryNodeId,
+                    inheritedRightBoundaryNodeId,
+                    parentContainerId,
+                    parentLevelOrder,
+                    parentLevelOrderIndex);
+            }
+            finally
+            {
+                ClearRoutingScratchLocked();
             }
 
             // Emit left-to-right ordered group IDs for the continuous elevator sweep.
@@ -2072,91 +3701,15 @@ namespace FlowtideDotNet.Core.Operators
             _pinnedInternalBackpressureSlices = 0;
         }
 
-        private long ComputeCascadeValveOrSliceCapLocked(
-            BEpsilonBucket cascadeBucket,
-            long maxInternalCascadeBytes,
-            long maxDirectBytes,
-            long safeDirectL1Bytes,
-            out BEpsilonBucket? fullL1ToDrain)
+        private long ComputeDirectMergeCascadeSliceCap(long maxInternalCascadeBytes, long maxDirectBytes, bool hasDirectHeadroom)
         {
-            const int chunkTailPageReserve = 16;
-            int maxDirectPages = BEpsilonTreeStage.ProductionMaxMergeRamPages;
-            long maxNoL1Slice = Math.Min(maxInternalCascadeBytes, Math.Max(1L, (maxDirectBytes * 4L) / 5L));
-            int slicePagesEstimate = (int)((maxNoL1Slice + _bufferPageTargetBytes - 1) / _bufferPageTargetBytes);
-            int safeDirectPages = Math.Clamp(
-                maxDirectPages - chunkTailPageReserve - slicePagesEstimate,
-                BEpsilonTreeStage.MaxMergeRamPages * 2,
-                (maxDirectPages * 3) / 4);
-
-            BEpsilonBucket? heaviestGlobalL1 = null;
-            long heaviestGlobalEffBytes = 0;
-            BEpsilonBucket? pageFullL1 = null;
-            BEpsilonBucket? tightestChildL1 = null;
-            long tightestChildHeadroom = long.MaxValue;
-            foreach (var nb in _buckets.Values)
+            if (!hasDirectHeadroom)
             {
-                if (nb.HeightAboveLeaves != 1 || nb.Pages.Count == 0)
-                {
-                    continue;
-                }
-                long effBytes = Math.Max(nb.DiskBytes, (long)nb.Pages.Count * BEpsilonTreeStage.MinEstimatedDirectPageBytes);
-                if (heaviestGlobalL1 == null || effBytes > heaviestGlobalEffBytes)
-                {
-                    heaviestGlobalL1 = nb;
-                    heaviestGlobalEffBytes = effBytes;
-                }
-                if (nb.Pages.Count >= safeDirectPages && (pageFullL1 == null || nb.Pages.Count > pageFullL1.Pages.Count))
-                {
-                    pageFullL1 = nb;
-                }
-                if (cascadeBucket.HeightAboveLeaves == 2 && nb.ParentId == cascadeBucket.BucketId)
-                {
-                    long byteHeadroom = maxDirectBytes - effBytes;
-                    long pageHeadroomBytes = (long)Math.Max(0, maxDirectPages - nb.Pages.Count - chunkTailPageReserve) * _bufferPageTargetBytes;
-                    long childHeadroom = Math.Min(byteHeadroom, pageHeadroomBytes);
-                    if (tightestChildL1 == null || childHeadroom < tightestChildHeadroom)
-                    {
-                        tightestChildL1 = nb;
-                        tightestChildHeadroom = childHeadroom;
-                    }
-                }
+                return maxInternalCascadeBytes;
             }
-            if (heaviestGlobalL1 != null && heaviestGlobalEffBytes >= safeDirectL1Bytes)
-            {
-                fullL1ToDrain = heaviestGlobalL1;
-                return 0;
-            }
-            if (pageFullL1 != null)
-            {
-                fullL1ToDrain = pageFullL1;
-                return 0;
-            }
-            if (cascadeBucket.HeightAboveLeaves == 2)
-            {
-                long emptyHeadroom = Math.Min(
-                    maxDirectBytes,
-                    (long)Math.Max(0, maxDirectPages - chunkTailPageReserve) * _bufferPageTargetBytes);
-                long headroom = tightestChildL1 != null ? tightestChildHeadroom : emptyHeadroom;
-                long firstPageBytes = Math.Max(0, cascadeBucket.Pages[0].ByteSize);
-                long minSliceFloor = Math.Min(
-                    Math.Min(maxInternalCascadeBytes, maxDirectBytes / 4L),
-                    Math.Max(_bufferPageTargetBytes * 8L, maxInternalCascadeBytes / 8L));
-                if (tightestChildL1 != null &&
-                    (firstPageBytes > headroom || (cascadeBucket.DiskBytes > headroom && (headroom * 4L) / 5L < minSliceFloor)))
-                {
-                    fullL1ToDrain = tightestChildL1;
-                    return 0;
-                }
-                if (cascadeBucket.DiskBytes > headroom)
-                {
-                    // Account for StealBucketPagesLocked's 1.25x tail tolerance so child L1 stays within direct-merge byte and page ceilings.
-                    long capped = (headroom * 4L) / 5L;
-                    fullL1ToDrain = null;
-                    return Math.Min(maxInternalCascadeBytes, Math.Max(1L, capped));
-                }
-            }
-            fullL1ToDrain = null;
-            return maxInternalCascadeBytes;
+            // Apply 4/5 factor for StealBucketPagesLocked's 1.25x tail tolerance so slices stay within maxDirectBytes.
+            long directSafeSlice = Math.Max(1L, (maxDirectBytes * 4L) / 5L);
+            return Math.Min(maxInternalCascadeBytes, directSafeSlice);
         }
 
         private BEpsilonBucket? FindLowerHeightYieldTargetLocked(int yieldedHeight)
@@ -2194,16 +3747,22 @@ namespace FlowtideDotNet.Core.Operators
                 return;
             }
             _buckets.Remove(nb.BucketId);
+            ClearRightSentinelLocked(nb);
+            ClearAllTailParentEntriesLocked(nb);
             if (_pinnedInternalCascadeBucketId == nb.BucketId)
             {
                 ClearPinStateLocked();
             }
             SyncLiveInternalCountLocked(nb);
-            for (int i = 0; i < nb.MemberChildIds.Count; i++)
+            int oldCount = nb.MemberChildIds.Count;
+            for (int i = 0; i < oldCount; i++)
             {
                 _childToGroup.Remove(nb.MemberChildIds[i]);
+                AdjustParentMemberCountLocked(nb.MemberMetas[i].ParentId, -1);
             }
             nb.MemberChildIds.Clear();
+            nb.MemberMetas.Clear();
+            SyncClampedL1MemberCountLocked(nb, oldCount);
             if (_orderedGroupIds.Count > _buckets.Count * 2 + 64)
             {
                 int write = 0;
@@ -2219,6 +3778,10 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     _orderedGroupIds.RemoveRange(write, _orderedGroupIds.Count - write);
                 }
+            }
+            if (_buckets.Count == 0)
+            {
+                _lastContainerSnapshot = null;
             }
             UpdateDynamicCapLocked();
         }
@@ -2247,15 +3810,24 @@ namespace FlowtideDotNet.Core.Operators
         }
 
         private BEpsilonWorkItem? TryStealNextBucketLocked(bool isWatermark)
-            => TryStealNextBucketLocked(isWatermark, default, useFilter: false, out _);
+            => TryStealNextBucketLocked(isWatermark, default, useFilter: false, out _, out _);
 
         private BEpsilonWorkItem? TryStealNextBucketLocked(
             bool isWatermark,
             in BEpsilonLookaheadFilter filter,
             bool useFilter,
             out bool deferredByFilter)
+            => TryStealNextBucketLocked(isWatermark, in filter, useFilter, out deferredByFilter, out _);
+
+        private BEpsilonWorkItem? TryStealNextBucketLocked(
+            bool isWatermark,
+            in BEpsilonLookaheadFilter filter,
+            bool useFilter,
+            out bool deferredByFilter,
+            out long nextFreshIdleDelayMs)
         {
             deferredByFilter = false;
+            nextFreshIdleDelayMs = 0;
             if (_directQueue.Count > 0)
             {
                 if (useFilter)
@@ -2293,7 +3865,8 @@ namespace FlowtideDotNet.Core.Operators
                 : _internalFlushBytes * 2;
             bool hardBackpressure = _spaceWakeTcs != null || _totalBufferedBytes >= (effectiveCap * 85) / 100;
 
-            // 0. Watermark internal cascades: top-down by height, draining full L1s and capping L2 slices within direct-merge headroom.
+            // 0. Watermark internal cascades: pure top-down coalescing by height (L3 -> L2 -> L1) before draining L1 to leaves.
+            long cascadeSliceCap = ComputeDirectMergeCascadeSliceCap(maxInternalCascadeBytes, maxDirectBytes, hasDirectHeadroom);
             if (isWatermark)
             {
                 BEpsilonBucket? cascadeCandidate = null;
@@ -2321,20 +3894,11 @@ namespace FlowtideDotNet.Core.Operators
                     {
                         cascadeCandidate = pinnedWm;
                     }
-                    long wmSliceCap = maxInternalCascadeBytes;
-                    if (hasDirectHeadroom)
-                    {
-                        wmSliceCap = ComputeCascadeValveOrSliceCapLocked(cascadeCandidate, maxInternalCascadeBytes, maxDirectBytes, safeDirectL1Bytes, out var fullL1Wm);
-                        if (fullL1Wm != null)
-                        {
-                            return StealBucketPagesLocked(fullL1Wm);
-                        }
-                    }
-                    return StealBucketPagesLocked(cascadeCandidate, wmSliceCap);
+                    return StealBucketPagesLocked(cascadeCandidate, cascadeSliceCap);
                 }
             }
 
-            // 0.5. Pinned internal cascade completion (!isWatermark, production scale): keep cascading the active subtree while preserving direct-merge L1 headroom and yielding under hard backpressure.
+            // 0.5. Pinned internal cascade completion (!isWatermark, production scale): finish cascading the pinned subtree as one coalesced wave, yielding under hard backpressure.
             if (!isWatermark &&
                 productionScale &&
                 _pinnedInternalCascadeBucketId != 0 &&
@@ -2342,29 +3906,17 @@ namespace FlowtideDotNet.Core.Operators
                 pinnedActive.HeightAboveLeaves >= 2 &&
                 pinnedActive.Pages.Count > 0)
             {
-                long pinnedSliceCap = maxInternalCascadeBytes;
-                if (hasDirectHeadroom)
-                {
-                    pinnedSliceCap = ComputeCascadeValveOrSliceCapLocked(pinnedActive, maxInternalCascadeBytes, maxDirectBytes, safeDirectL1Bytes, out var fullL1);
-                    if (fullL1 != null)
-                    {
-                        return TryStealIfAcceptedLocked(fullL1, 0, in filter, useFilter, out deferredByFilter);
-                    }
-                }
-                bool shouldYieldPin = hardBackpressure &&
-                    ((pinnedActive.HeightAboveLeaves >= 3 && _pinnedInternalBackpressureSlices >= MaxConsecutiveUpperPinnedSlicesUnderBackpressure) ||
-                     (pinnedActive.HeightAboveLeaves == 2 && productionL2ReadyBytes == 0 && _pinnedInternalBackpressureSlices >= SmallCapMaxL2PinnedSlicesUnderBackpressure));
+                int maxBpSlices = pinnedActive.HeightAboveLeaves == 2 && productionL2ReadyBytes == 0
+                    ? SmallCapMaxL2PinnedSlicesUnderBackpressure
+                    : MaxConsecutiveUpperPinnedSlicesUnderBackpressure;
+                bool shouldYieldPin = hardBackpressure && _pinnedInternalBackpressureSlices >= maxBpSlices;
                 if (shouldYieldPin)
                 {
                     var yieldTarget = FindLowerHeightYieldTargetLocked(pinnedActive.HeightAboveLeaves);
                     if (yieldTarget != null)
                     {
                         long oldPinnedId = pinnedActive.BucketId;
-                        long yieldCap = yieldTarget.HeightAboveLeaves >= 2 ? maxInternalCascadeBytes : 0;
-                        if (yieldTarget.HeightAboveLeaves == 2 && hasDirectHeadroom)
-                        {
-                            yieldCap = ComputeCascadeValveOrSliceCapLocked(yieldTarget, maxInternalCascadeBytes, maxDirectBytes, safeDirectL1Bytes, out _);
-                        }
+                        long yieldCap = yieldTarget.HeightAboveLeaves >= 2 ? cascadeSliceCap : 0;
                         var stolenYield = TryStealIfAcceptedLocked(yieldTarget, yieldCap, in filter, useFilter, out deferredByFilter, underBackpressure: hardBackpressure);
                         if (stolenYield != null && !useFilter && _pinnedInternalCascadeBucketId == oldPinnedId)
                         {
@@ -2379,11 +3931,11 @@ namespace FlowtideDotNet.Core.Operators
                 }
                 else
                 {
-                    return TryStealIfAcceptedLocked(pinnedActive, pinnedSliceCap, in filter, useFilter, out deferredByFilter, underBackpressure: hardBackpressure);
+                    return TryStealIfAcceptedLocked(pinnedActive, cascadeSliceCap, in filter, useFilter, out deferredByFilter, underBackpressure: hardBackpressure);
                 }
             }
 
-            // 1. Hot-bucket preempt (normal mode): drain skewed L1 >= 2x threshold; preserve Step 1b hot internal preempt when large L2 accumulation is inactive.
+            // 1. Hot-bucket preempt (normal mode): drain skewed L1 >= hotFloor; preserve Step 1b hot internal preempt when large L2 accumulation is inactive.
             if (!isWatermark)
             {
                 BEpsilonBucket? hotBest = null;
@@ -2394,7 +3946,8 @@ namespace FlowtideDotNet.Core.Operators
                         continue;
                     }
                     long thresh = nb.FlushThresholdBytes > 0 ? nb.FlushThresholdBytes : _l1FlushBytes;
-                    if (nb.DiskBytes >= thresh * 2 && (hotBest == null || nb.DiskBytes > hotBest.DiskBytes))
+                    long hotFloor = productionScale ? Math.Max(thresh * 2, _maxGroupFlushBytes * 2) : thresh * 2;
+                    if (nb.DiskBytes >= hotFloor && (hotBest == null || nb.DiskBytes > hotBest.DiskBytes))
                     {
                         hotBest = nb;
                     }
@@ -2437,16 +3990,7 @@ namespace FlowtideDotNet.Core.Operators
                                 hotInternal = pinnedHot;
                             }
                         }
-                        long sliceCap = maxInternalCascadeBytes;
-                        if (hasDirectHeadroom && hotInternal.HeightAboveLeaves == 2)
-                        {
-                            sliceCap = ComputeCascadeValveOrSliceCapLocked(hotInternal, maxInternalCascadeBytes, maxDirectBytes, safeDirectL1Bytes, out var hotFullL1);
-                            if (hotFullL1 != null)
-                            {
-                                return TryStealIfAcceptedLocked(hotFullL1, 0, in filter, useFilter, out deferredByFilter);
-                            }
-                        }
-                        return TryStealIfAcceptedLocked(hotInternal, sliceCap, in filter, useFilter, out deferredByFilter, underBackpressure: false);
+                        return TryStealIfAcceptedLocked(hotInternal, cascadeSliceCap, in filter, useFilter, out deferredByFilter, underBackpressure: false);
                     }
                 }
             }
@@ -2539,16 +4083,7 @@ namespace FlowtideDotNet.Core.Operators
                             readyInternal = pinnedReady;
                         }
                     }
-                    long readyCap = maxInternalCascadeBytes;
-                    if (hasDirectHeadroom && readyInternal.HeightAboveLeaves == 2)
-                    {
-                        readyCap = ComputeCascadeValveOrSliceCapLocked(readyInternal, maxInternalCascadeBytes, maxDirectBytes, safeDirectL1Bytes, out var readyFullL1);
-                        if (readyFullL1 != null)
-                        {
-                            return TryStealIfAcceptedLocked(readyFullL1, 0, in filter, useFilter, out deferredByFilter);
-                        }
-                    }
-                    return TryStealIfAcceptedLocked(readyInternal, readyCap, in filter, useFilter, out deferredByFilter, underBackpressure: false);
+                    return TryStealIfAcceptedLocked(readyInternal, cascadeSliceCap, in filter, useFilter, out deferredByFilter, underBackpressure: false);
                 }
             }
 
@@ -2558,6 +4093,10 @@ namespace FlowtideDotNet.Core.Operators
                 Math.Max(_l1FlushBytes, effectiveCap / 8));
             if (!isWatermark && !hardBackpressure && _inFlightDoneTcs == null)
             {
+                long staleIdleWindowTicks = Volatile.Read(ref FreshIdleWindowTicks);
+                bool allowFreshIdleL1 = !_isProductionScale || staleIdleWindowTicks <= 0 || _totalBufferedBytes >= effectiveCap / 2;
+                long nowIdleTicks = allowFreshIdleL1 ? 0 : NowTicks();
+                long minRemainingFreshTicks = long.MaxValue;
                 BEpsilonBucket? bestIdleL1 = null;
                 int bestIdleL1Idx = -1;
                 if (count > 0)
@@ -2571,10 +4110,22 @@ namespace FlowtideDotNet.Core.Operators
                             nb.Pages.Count > 0 &&
                             nb.DiskBytes >= GetMinIdleL1Bytes(nb))
                         {
-                            if (bestIdleL1 == null || nb.LastTouchedTicks < bestIdleL1.LastTouchedTicks)
+                            long elapsed = allowFreshIdleL1 ? staleIdleWindowTicks : nowIdleTicks - nb.LastTouchedTicks;
+                            if (allowFreshIdleL1 || elapsed >= staleIdleWindowTicks)
                             {
-                                bestIdleL1 = nb;
-                                bestIdleL1Idx = idx;
+                                if (bestIdleL1 == null || nb.LastTouchedTicks < bestIdleL1.LastTouchedTicks)
+                                {
+                                    bestIdleL1 = nb;
+                                    bestIdleL1Idx = idx;
+                                }
+                            }
+                            else
+                            {
+                                long remaining = staleIdleWindowTicks - Math.Max(0, elapsed);
+                                if (remaining < minRemainingFreshTicks)
+                                {
+                                    minRemainingFreshTicks = remaining;
+                                }
                             }
                         }
                     }
@@ -2608,12 +4159,25 @@ namespace FlowtideDotNet.Core.Operators
                             maxL1Disk = nb.DiskBytes;
                             heaviestL1 = nb;
                         }
-                        if (nb.DiskBytes >= GetMinIdleL1Bytes(nb) &&
-                            (bestIdleL1 == null ||
-                             nb.LastTouchedTicks < bestIdleL1.LastTouchedTicks))
+                        if (nb.DiskBytes >= GetMinIdleL1Bytes(nb))
                         {
-                            bestIdleL1 = nb;
-                            bestIdleL1Idx = -1;
+                            long elapsed = allowFreshIdleL1 ? staleIdleWindowTicks : nowIdleTicks - nb.LastTouchedTicks;
+                            if (allowFreshIdleL1 || elapsed >= staleIdleWindowTicks)
+                            {
+                                if (bestIdleL1 == null || nb.LastTouchedTicks < bestIdleL1.LastTouchedTicks)
+                                {
+                                    bestIdleL1 = nb;
+                                    bestIdleL1Idx = -1;
+                                }
+                            }
+                            else
+                            {
+                                long remaining = staleIdleWindowTicks - Math.Max(0, elapsed);
+                                if (remaining < minRemainingFreshTicks)
+                                {
+                                    minRemainingFreshTicks = remaining;
+                                }
+                            }
                         }
                     }
                     else if (nb.HeightAboveLeaves >= 2 && nb.DiskBytes >= minIdleInt)
@@ -2677,16 +4241,11 @@ namespace FlowtideDotNet.Core.Operators
                 }
                 if (idleInternal != null)
                 {
-                    long idleCap = maxInternalCascadeBytes;
-                    if (hasDirectHeadroom && idleInternal.HeightAboveLeaves == 2)
-                    {
-                        idleCap = ComputeCascadeValveOrSliceCapLocked(idleInternal, maxInternalCascadeBytes, maxDirectBytes, safeDirectL1Bytes, out var idleFullL1);
-                        if (idleFullL1 != null)
-                        {
-                            return TryStealIfAcceptedLocked(idleFullL1, 0, in filter, useFilter, out deferredByFilter);
-                        }
-                    }
-                    return TryStealIfAcceptedLocked(idleInternal, idleCap, in filter, useFilter, out deferredByFilter, underBackpressure: false);
+                    return TryStealIfAcceptedLocked(idleInternal, cascadeSliceCap, in filter, useFilter, out deferredByFilter, underBackpressure: false);
+                }
+                if (minRemainingFreshTicks < long.MaxValue)
+                {
+                    nextFreshIdleDelayMs = Math.Max(1L, (long)Math.Ceiling(minRemainingFreshTicks * 1000.0 / Stopwatch.Frequency));
                 }
             }
 
@@ -2788,16 +4347,7 @@ namespace FlowtideDotNet.Core.Operators
                 }
                 if (heaviestInternal != null)
                 {
-                    long bpCap = maxInternalCascadeBytes;
-                    if (hasDirectHeadroom && heaviestInternal.HeightAboveLeaves == 2)
-                    {
-                        bpCap = ComputeCascadeValveOrSliceCapLocked(heaviestInternal, maxInternalCascadeBytes, maxDirectBytes, safeDirectL1Bytes, out var bpFullL1);
-                        if (bpFullL1 != null)
-                        {
-                            return TryStealIfAcceptedLocked(bpFullL1, 0, in filter, useFilter, out deferredByFilter);
-                        }
-                    }
-                    return TryStealIfAcceptedLocked(heaviestInternal, bpCap, in filter, useFilter, out deferredByFilter, underBackpressure: true);
+                    return TryStealIfAcceptedLocked(heaviestInternal, cascadeSliceCap, in filter, useFilter, out deferredByFilter, underBackpressure: true);
                 }
             }
 
@@ -2808,7 +4358,7 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     if (kv.Value.Pages.Count > 0)
                     {
-                        return StealBucketPagesLocked(kv.Value, maxInternalCascadeBytes);
+                        return StealBucketPagesLocked(kv.Value, cascadeSliceCap);
                     }
                 }
             }
