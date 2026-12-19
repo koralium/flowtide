@@ -57,18 +57,9 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             where TKeyContainer : IKeyContainer<K>
             where TValueContainer : IValueContainer<V>
         {
-            if (options.Comparer is IBPlusTreeSeparatorComparer<K, TKeyContainer>)
-            {
-                // Refused before a state client is made for it
-                if (!options.UseByteBasedPageSizes)
-                {
-                    throw new NotSupportedException("A comparer that builds separators needs a tree sized by bytes.");
-                }
-                if (typeof(TKeyContainer).IsValueType)
-                {
-                    throw new NotSupportedException("A comparer that builds separators needs a key container that is a class.");
-                }
-            }
+            // Refused before a state client is made for it
+            var managerSeparatorMode = stateManager.SeparatorModeOverride;
+            SeparatorModes.Requested(options, managerSeparatorMode, SeparatorModes.ProcessDefault);
             var serializer = new BPlusTreeSerializer<K, V, TKeyContainer, TValueContainer>(options.KeySerializer, options.ValueSerializer, options.MemoryAllocator);
             var stateClient = await CreateStateClient<IBPlusTreeNode, BPlusTreeMetadata>(name, serializer, options.MemoryAllocator, ephemeral, options.UseOverlappedFileCacheReads);
 
@@ -81,7 +72,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 options.PageSizeBytes = stateClient.BPlusTreePageSizeBytes;
             }
 
-            var tree = new BPlusTree<K, V, TKeyContainer, TValueContainer>(stateClient, options);
+            var tree = new BPlusTree<K, V, TKeyContainer, TValueContainer>(stateClient, options, managerSeparatorMode);
             await tree.InitializeAsync();
             // Only a state manager given a recorder lists its trees
             stateManager.TreeDiagnostics?.Register($"{m_name}_{name}", tree, ephemeral);
@@ -92,9 +83,9 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             where TKeyContainer : IKeyContainer<K>
             where TValueContainer : IValueContainer<V>
         {
-            if (options.Comparer is IBPlusTreeSeparatorComparer<K, TKeyContainer>)
+            if (options.SeparatorMode.HasValue && SeparatorModes.Defined(options.SeparatorMode.Value) != SeparatorMode.FullKeys)
             {
-                throw new NotSupportedException("An append tree does not take a comparer that builds separators.");
+                throw new NotSupportedException("An append tree stores full keys only.");
             }
             var stateClient = await CreateStateClient<IBPlusTreeNode, AppendTreeMetadata>(name, new BPlusTreeSerializer<K, V, TKeyContainer, TValueContainer>(options.KeySerializer, options.ValueSerializer, options.MemoryAllocator), options.MemoryAllocator);
 
@@ -116,7 +107,8 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             var combinedName = $"{m_name}_{name}";
 
             CompressedStateSerializer<V>? compressedSerializer = null;
-            if (stateManager.SerializeOptions.CompressionType == CompressionType.Zstd && stateManager.SerializeOptions.CompressionMethod == CompressionMethod.Page)
+            // A client already made keeps its own serializer
+            if (!stateManager.HasStateClient(combinedName) && stateManager.SerializeOptions.CompressionType == CompressionType.Zstd && stateManager.SerializeOptions.CompressionMethod == CompressionMethod.Page)
             {
                 compressedSerializer = new CompressedStateSerializer<V>(
                     serializer,

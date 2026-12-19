@@ -113,6 +113,11 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
         public ValueTask Seek(in K key, in IBplusTreeComparer<K, TKeyContainer>? searchComparer = null)
         {
+            if (searchComparer != null && tree.m_separatorMode != SeparatorMode.FullKeys)
+            {
+                // Refused before the position is given up
+                tree.ValidateSeparatorSearch(searchComparer, SeparatorSearchPath.ScalarSeek);
+            }
             if (enumerator.leafNode != null)
             {
                 // Return previous rented node

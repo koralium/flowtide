@@ -87,6 +87,7 @@ public class SeparatorRefusalTests
         PageSizeBytes = 512,
         UseByteBasedPageSizes = false,
         Comparer = comparer,
+        SeparatorMode = comparer is SeparatorComparer ? SeparatorMode.Truncated : null,
         KeySerializer = new KeyListSerializer<long>(new LongSerializer()),
         ValueSerializer = new ValueListSerializer<string>(new StringSerializer()),
         MemoryAllocator = GlobalMemoryManager.Instance
@@ -94,6 +95,14 @@ public class SeparatorRefusalTests
 
     private sealed class SeparatorComparer() : BPlusTreeListComparer<long>(Comparer<long>.Default), IBPlusTreeSeparatorComparer<long, ListKeyContainer<long>>
     {
+        public string SeparatorFingerprint => "test";
+
+        public bool TryValidateSeparatorSearch(IBplusTreeComparer<long, ListKeyContainer<long>> searchComparer, SeparatorSearchPath path, out string reason)
+        {
+            reason = "";
+            return true;
+        }
+
         public void InsertSeparator(ListKeyContainer<long> destination, int destinationIndex, in long leftMax, in long rightMin) => destination.Insert_Internal(destinationIndex, leftMax);
         public void UpdateSeparator(ListKeyContainer<long> destination, int destinationIndex, in long leftMax, in long rightMin) => destination.Update(destinationIndex, leftMax);
     }

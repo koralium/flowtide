@@ -200,6 +200,14 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
 
             public FindBoundriesResult FindBoundries(in long key, in ListKeyContainer<long> keyContainer, int startIndex, int endIndex) => _inner.FindBoundries(in key, in keyContainer, startIndex, endIndex);
 
+            public string SeparatorFingerprint => "test";
+
+            public bool TryValidateSeparatorSearch(IBplusTreeComparer<long, ListKeyContainer<long>> searchComparer, SeparatorSearchPath path, out string reason)
+            {
+                reason = "";
+                return true;
+            }
+
             public void InsertSeparator(ListKeyContainer<long> destination, int destinationIndex, in long leftMax, in long rightMin)
             {
                 watch.Built();
@@ -456,6 +464,7 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
                 BucketSize = 8,
                 PageSizeBytes = 256,
                 Comparer = new GapComparer(watch),
+                SeparatorMode = SeparatorMode.Truncated,
                 KeySerializer = new WatchedSerializer(watch),
                 ValueSerializer = new ValueListSerializer<string>(new StringSerializer()),
                 UseByteBasedPageSizes = true,

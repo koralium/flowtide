@@ -18,6 +18,9 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
         public abstract ValueTask Reset(bool clearMetadata);
         public abstract long MetadataId { get; }
 
+        // What its first tree handle asked for; null: none yet
+        internal object? SeparatorBinding;
+
         /// <summary>
         /// Last page id of this client, the stream skips past it.
         /// </summary>

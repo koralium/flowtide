@@ -76,8 +76,10 @@ public class StructKeyContainerTests
     }
 
     // A builder would get a struct container as a copy
-    [Fact]
-    public async Task StructKeysRefuseAComparerThatBuildsSeparators()
+    [Theory]
+    [InlineData(SeparatorMode.Lengths)]
+    [InlineData(SeparatorMode.Truncated)]
+    public async Task StructKeysRefuseAComparerThatBuildsSeparators(SeparatorMode asked)
     {
         string directory = $"./data/temp/struct_refusal_{Guid.NewGuid():N}";
         try
@@ -99,6 +101,7 @@ public class StructKeyContainerTests
                     PageSizeBytes = 128,
                     UseByteBasedPageSizes = true,
                     Comparer = new StructGapComparer(),
+                    SeparatorMode = asked,
                     KeySerializer = new StructKeySerializer(),
                     ValueSerializer = new ValueListSerializer<long>(new LongSerializer()),
                     MemoryAllocator = GlobalMemoryManager.Instance,
@@ -122,6 +125,14 @@ public class StructKeyContainerTests
         public int CompareTo(in long x, in long y) => x.CompareTo(y);
         public int CompareTo(in long key, in StructKeys keyContainer, in int index) => _inner.CompareTo(in key, in keyContainer, in index);
         public FindBoundriesResult FindBoundries(in long key, in StructKeys keyContainer, int startIndex, int endIndex) => _inner.FindBoundries(in key, in keyContainer, startIndex, endIndex);
+        public string SeparatorFingerprint => "test";
+
+        public bool TryValidateSeparatorSearch(IBplusTreeComparer<long, StructKeys> searchComparer, SeparatorSearchPath path, out string reason)
+        {
+            reason = "";
+            return true;
+        }
+
         public void InsertSeparator(StructKeys destination, int destinationIndex, in long leftMax, in long rightMin) => destination.Insert_Internal(destinationIndex, rightMin - 1);
         public void UpdateSeparator(StructKeys destination, int destinationIndex, in long leftMax, in long rightMin) => destination.Update(destinationIndex, rightMin - 1);
     }

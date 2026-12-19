@@ -14,6 +14,8 @@ using FlowtideDotNet.Storage.FileCache;
 using FlowtideDotNet.Storage.Persistence;
 using FlowtideDotNet.Storage.Spill;
 
+using FlowtideDotNet.Storage.Tree;
+
 namespace FlowtideDotNet.Storage.StateManager
 {
     public class StateManagerOptions
@@ -45,6 +47,11 @@ namespace FlowtideDotNet.Storage.StateManager
         /// -1 disables the limit and only uses cache page count.
         /// </summary>
         public long MaxProcessMemory { get; set; } = -1;
+
+        /// <summary>
+        /// The separator mode of trees marked eligible that set none themselves.
+        /// </summary>
+        public SeparatorMode? SeparatorModeOverride { get; set; }
 
         public IPersistentStorage? PersistentStorage { get; set; }
 
