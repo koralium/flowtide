@@ -189,6 +189,14 @@ namespace FlowtideDotNet.Storage.StateManager
 
         internal Tree.SeparatorMode? SeparatorModeOverride => options?.SeparatorModeOverride;
 
+        internal StateClient? FindStateClient(string client)
+        {
+            lock (m_lock)
+            {
+                return _stateClients.TryGetValue(client, out var found) ? found : null;
+            }
+        }
+
         internal bool HasStateClient(string client)
         {
             lock (m_lock)

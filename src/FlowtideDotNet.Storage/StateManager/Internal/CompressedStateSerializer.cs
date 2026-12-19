@@ -302,6 +302,8 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
         where TValue : ICacheObject
     {
         private readonly IStateSerializer<TValue> _serializer;
+
+        internal IStateSerializer<TValue> Inner => _serializer;
         private readonly object _writeLock = new object();
         private readonly object _readLock = new object();
         private readonly CodecWorkspacePool? _workspacePool;

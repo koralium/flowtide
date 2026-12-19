@@ -25,9 +25,14 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         where TValueContainer : IValueContainer<V>
     {
         private readonly IBPlusTreeKeySerializer<K, TKeyContainer> _keySerializer;
+        // For internal pages: the same serializer unless it has internal operations
+        private readonly IBPlusTreeKeySerializer<K, TKeyContainer> _internalKeySerializer;
         private readonly IBplusTreeValueSerializer<V, TValueContainer> _valueSerializer;
         private readonly IMemoryAllocator _memoryAllocator;
         private readonly BPlusTreeSerializerCheckpointContext _serializeContext;
+
+        // The key serializer this state's pages are read with
+        internal IBPlusTreeKeySerializer<K, TKeyContainer> KeySerializer => _keySerializer;
 
         public BPlusTreeSerializer(
             IBPlusTreeKeySerializer<K, TKeyContainer> keySerializer,
@@ -36,6 +41,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             )
         {
             _keySerializer = keySerializer;
+            _internalKeySerializer = InternalKeySerializerAdapter<K, TKeyContainer>.For(keySerializer);
             _valueSerializer = valueSerializer;
             _memoryAllocator = memoryAllocator;
             _serializeContext = new BPlusTreeSerializerCheckpointContext();
@@ -152,7 +158,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                     throw new Exception("Could not read id");
                 }
 
-                var keyContainer = _keySerializer.Deserialize(ref sequenceReader);
+                var keyContainer = _internalKeySerializer.Deserialize(ref sequenceReader);
                 try
                 {
                     if (!sequenceReader.TryReadLittleEndian(out int childrenByteLength))
@@ -223,7 +229,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 BinaryPrimitives.WriteInt64LittleEndian(headerSpan.Slice(1), parent.Id);
                 bufferWriter.Advance(9);
 
-                _keySerializer.Serialize(bufferWriter, parent.keys);
+                _internalKeySerializer.Serialize(bufferWriter, parent.keys);
 
                 var childrenLengthSpan = bufferWriter.GetSpan(4);
                 var childrenSpan = parent.children.SlicedSpan;

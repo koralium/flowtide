@@ -28,13 +28,19 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         internal readonly IStateClient<IBPlusTreeNode, BPlusTreeMetadata> m_stateClient;
         internal readonly BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> m_options;
         internal IBplusTreeComparer<K, TKeyContainer> m_keyComparer;
+        // The key serializer the state's pages are read with
+        internal readonly IBPlusTreeKeySerializer<K, TKeyContainer> m_pageKeySerializer;
+        // Null: the serializer has no internal operations to tell
+        private readonly IBPlusTreeInternalKeySerializer<K, TKeyContainer>? m_internalKeySerializer;
+        // Makes internal pages' keys; the page serializer itself without them
+        private readonly IBPlusTreeKeySerializer<K, TKeyContainer> m_internalKeyFactory;
         private int minSize;
         private bool m_isByteBased;
         internal readonly int byteMinSize;
         internal readonly bool m_usePreviousPointer;
         private IBPlusTreeUpperLevelGuard? _upperLevelGuard;
 
-        public BPlusTree(IStateClient<IBPlusTreeNode, BPlusTreeMetadata> stateClient, BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options, SeparatorMode? managerSeparatorMode = null)
+        public BPlusTree(IStateClient<IBPlusTreeNode, BPlusTreeMetadata> stateClient, BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options, SeparatorMode? managerSeparatorMode = null, IBPlusTreeKeySerializer<K, TKeyContainer>? pageKeySerializer = null)
         {
             Debug.Assert(options.BucketSize.HasValue);
             Debug.Assert(options.PageSizeBytes.HasValue);
@@ -42,6 +48,9 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             this.m_options = options;
             minSize = options.BucketSize.Value / 3;
             this.m_keyComparer = options.Comparer;
+            m_pageKeySerializer = pageKeySerializer ?? options.KeySerializer;
+            m_internalKeySerializer = m_pageKeySerializer as IBPlusTreeInternalKeySerializer<K, TKeyContainer>;
+            m_internalKeyFactory = InternalKeySerializerAdapter<K, TKeyContainer>.For(m_pageKeySerializer);
             m_requestedSeparatorMode = SeparatorModes.Requested(options, managerSeparatorMode, SeparatorModes.ProcessDefault);
             m_separatorsUnsupported = SeparatorModes.Unsupported(options);
             m_isByteBased = options.UseByteBasedPageSizes;
@@ -78,6 +87,12 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 Interlocked.MemoryBarrier();
             }
             m_stateClient.Metadata = next;
+        }
+
+        // An empty key container for an internal page
+        internal TKeyContainer NewInternalKeys()
+        {
+            return m_internalKeyFactory.CreateEmpty();
         }
 
         public bool SupportsConcurrentRouting =>

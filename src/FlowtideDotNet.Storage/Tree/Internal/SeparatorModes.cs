@@ -59,6 +59,20 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 var mine = requested == SeparatorMode.FullKeys ? s_fullKeys : new Binding(requested, fingerprint);
                 bound = (Binding?)Interlocked.CompareExchange(ref client.SeparatorBinding, mine, null) ?? mine;
             }
+            Check(bound, requested, fingerprint);
+        }
+
+        // Refuses a request the state's live handles do not share
+        internal static void CheckBound(object stateClient, SeparatorMode requested, string? fingerprint)
+        {
+            if (stateClient is StateManager.Internal.StateClient client && Volatile.Read(ref client.SeparatorBinding) is Binding bound)
+            {
+                Check(bound, requested, fingerprint);
+            }
+        }
+
+        private static void Check(Binding bound, SeparatorMode requested, string? fingerprint)
+        {
             if (bound.Requested != requested || (requested != SeparatorMode.FullKeys && !string.Equals(bound.Fingerprint, fingerprint, StringComparison.Ordinal)))
             {
                 throw new InvalidOperationException($"The state is open with the separator mode {Named(bound.Requested, bound.Fingerprint)}; it cannot also be opened with {Named(requested, fingerprint)}.");

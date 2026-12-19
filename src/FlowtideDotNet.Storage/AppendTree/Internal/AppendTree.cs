@@ -29,6 +29,14 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
         private readonly int m_bucketSize;
         private List<long> m_rightInternalNodes;
 
+        private readonly IBPlusTreeKeySerializer<K, TKeyContainer> m_internalKeyFactory;
+
+        // Made as its page serializer reads internal pages
+        private TKeyContainer NewInternalKeys()
+        {
+            return m_internalKeyFactory.CreateEmpty();
+        }
+
         public AppendTree(IStateClient<IBPlusTreeNode, AppendTreeMetadata> stateClient, BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options)
         {
             Debug.Assert(options.BucketSize.HasValue);
@@ -38,6 +46,7 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
             }
             this.m_stateClient = stateClient;
             this.m_options = options;
+            m_internalKeyFactory = InternalKeySerializerAdapter<K, TKeyContainer>.For(options.KeySerializer);
             m_bucketSize = options.BucketSize.Value;
             this.m_keyComparer = options.Comparer;
             m_rightInternalNodes = new List<long>();
