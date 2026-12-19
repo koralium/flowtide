@@ -1440,7 +1440,7 @@ namespace FlowtideDotNet.Core.Operators
             {
                 var col = Column.Create(_allocator);
                 cols[c] = col;
-                col.AppendGatheredFromBatches(batches, c, bSpan, rSpan);
+                col.AppendGatheredFromBatches(batches, c, bSpan, rSpan, exactCapacity: true);
             }
             new ReadOnlySpan<int>((int*)_pickWeightsPtr, pickCount).CopyTo(dstWeights);
         }

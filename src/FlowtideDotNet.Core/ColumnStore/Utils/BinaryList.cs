@@ -138,6 +138,19 @@ namespace FlowtideDotNet.Core.ColumnStore.Utils
             }
         }
 
+        private void EnsureExactCapacity(int length, IMemoryAllocator memoryAllocator)
+        {
+            if ((uint)_memory.Length < (uint)length)
+            {
+                if (length < 0)
+                {
+                    throw new OverflowException("BinaryList capacity exceeded Int32.MaxValue.");
+                }
+                int allocLength = length < 64 ? 64 : length;
+                memoryAllocator.Realloc(ref _memory, allocLength);
+            }
+        }
+
         private void CheckSizeReduction(IMemoryAllocator memoryAllocator)
         {
             var length = DataByteLength;
@@ -562,7 +575,8 @@ namespace FlowtideDotNet.Core.ColumnStore.Utils
             ReadOnlySpan<nint> srcOffsetPtrs,
             ReadOnlySpan<int> batchIds,
             ReadOnlySpan<int> rowIndices,
-            IMemoryAllocator memoryAllocator)
+            IMemoryAllocator memoryAllocator,
+            bool exactCapacity = false)
         {
             int count = batchIds.Length;
             if (count == 0) return;
@@ -601,8 +615,16 @@ namespace FlowtideDotNet.Core.ColumnStore.Utils
                 throw new OverflowException("BinaryList element count exceeded maximum allocatable offset capacity.");
             }
 
-            EnsureCapacity((int)requiredBytes, memoryAllocator);
-            _offsets.EnsureCapacity((int)requiredOffsets, memoryAllocator);
+            if (exactCapacity)
+            {
+                EnsureExactCapacity((int)requiredBytes, memoryAllocator);
+                _offsets.EnsureExactCapacity((int)requiredOffsets, memoryAllocator);
+            }
+            else
+            {
+                EnsureCapacity((int)requiredBytes, memoryAllocator);
+                _offsets.EnsureCapacity((int)requiredOffsets, memoryAllocator);
+            }
 
             byte* dstData = (byte*)_memory.Pointer;
             int* dstOffs = _offsets.GetPointer_Unsafe();

@@ -1363,7 +1363,7 @@ namespace FlowtideDotNet.Core.Operators
                 {
                     var col = Column.Create(_allocator);
                     outCols[c] = col;
-                    col.AppendGatheredFromBatches(srcBatches, c, batchIds, foldedIndices);
+                    col.AppendGatheredFromBatches(srcBatches, c, batchIds, foldedIndices, exactCapacity: true);
                 }
                 // Stage 1/2 reads weights from BEpsilonIncomingBatch.FoldedW and always emits iteration 0,
                 // so leave the compacted batch's weight and iteration lists empty (0 native bytes).
