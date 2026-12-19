@@ -14,11 +14,13 @@ using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Tree;
 using System.Runtime.CompilerServices;
 
+using System.Diagnostics;
+
 namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
 {
     public class ColumnKeyStorageContainer : IKeyContainer<ColumnRowReference>
     {
-        private readonly int columnCount;
+        private protected readonly int columnCount;
         internal EventBatchData _data;
         private DataValueContainer? _dataValueContainer;
         private readonly Column[]? _pooledShells;
@@ -69,7 +71,12 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
 
         public int Count => _count;
 
-        public void Add(ColumnRowReference key)
+        /// <summary>
+        /// The length of each separator; null: all full keys.
+        /// </summary>
+        internal virtual ColumnSeparatorLengths? SeparatorLengths => null;
+
+        public virtual void Add(ColumnRowReference key)
         {
             var dv = DataValue;
             for (int i = 0; i < columnCount; i++)
@@ -80,7 +87,7 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
             _count++;
         }
 
-        public void AddRangeFrom(IKeyContainer<ColumnRowReference> container, int start, int count)
+        public virtual void AddRangeFrom(IKeyContainer<ColumnRowReference> container, int start, int count)
         {
             if (container is ColumnKeyStorageContainer columnKeyStorageContainer)
             {
@@ -114,7 +121,7 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
             _data.Dispose();
         }
 
-        public void Dispose()
+        public virtual void Dispose()
         {
             if (_pool != null)
             {
@@ -144,7 +151,7 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
             };
         }
 
-        public void Insert(int index, ColumnRowReference key)
+        public virtual void Insert(int index, ColumnRowReference key)
         {
             var dv = DataValue;
             for (int i = 0; i < columnCount; i++)
@@ -155,7 +162,7 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
             _count++;
         }
 
-        public void Insert_Internal(int index, ColumnRowReference key)
+        public virtual void Insert_Internal(int index, ColumnRowReference key)
         {
             var dv = DataValue;
             for (int i = 0; i < columnCount; i++)
@@ -166,7 +173,7 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
             _count++;
         }
 
-        public void RemoveAt(int index)
+        public virtual void RemoveAt(int index)
         {
             for (int i = 0; i < columnCount; i++)
             {
@@ -175,7 +182,7 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
             _count--;
         }
 
-        public void RemoveRange(int start, int count)
+        public virtual void RemoveRange(int start, int count)
         {
             for (int i = 0; i < columnCount; i++)
             {
@@ -184,7 +191,7 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
             _count -= count;
         }
 
-        public void Update(int index, ColumnRowReference key)
+        public virtual void Update(int index, ColumnRowReference key)
         {
             var dv = DataValue;
             for (int i = 0; i < columnCount; i++)
@@ -194,12 +201,12 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
             }
         }
 
-        public int GetByteSize()
+        public virtual int GetByteSize()
         {
             return _data.GetByteSize();
         }
 
-        public int GetByteSize(int start, int end)
+        public virtual int GetByteSize(int start, int end)
         {
             return _data.GetByteSize(start, end);
         }
@@ -207,6 +214,8 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
         /// <summary>Bulk-inserts rows referenced by <paramref name="sortedLookup"/> (requires single-batch keys with <c>keys[slot].RowIndex == slot</c>).</summary>
         public void InsertFrom(ColumnRowReference[] keys, ReadOnlySpan<int> sortedLookup, ReadOnlySpan<int> targetPositions, Span<int> lookupBuffer)
         {
+            // A batch of keys lands on leaves only
+            Debug.Assert(SeparatorLengths == null);
             int count = sortedLookup.Length;
             if (count == 0)
             {
@@ -250,7 +259,7 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
             _count += count;
         }
 
-        public void DeleteBatch(ReadOnlySpan<int> positions)
+        public virtual void DeleteBatch(ReadOnlySpan<int> positions)
         {
             for (int i = 0; i < _data.Columns.Count; i++)
             {

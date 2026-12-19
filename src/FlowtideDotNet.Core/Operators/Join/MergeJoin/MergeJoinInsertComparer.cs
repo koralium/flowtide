@@ -19,7 +19,7 @@ using System.Collections.Concurrent;
 
 namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
 {
-    internal class MergeJoinInsertComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>, IBatchKeyBoundaryComparer<ColumnRowReference, ColumnKeyStorageContainer>, IBPlusTreeSeparatorComparer<ColumnRowReference, ColumnKeyStorageContainer>, ISeparatorSearchForm
+    internal class MergeJoinInsertComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>, IBatchKeyBoundaryComparer<ColumnRowReference, ColumnKeyStorageContainer>, IBPlusTreeSeparatorComparer<ColumnRowReference, ColumnKeyStorageContainer>, ISeparatorSearchForm, IColumnSeparatorLayoutSource
     {
         private DataValueContainer dataValueContainer;
         private readonly ColumnBoundarySearch _columnBoundarySearch;
@@ -63,7 +63,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
         internal ReadOnlySpan<int> Order => _order;
 
         // Built on first use; a full-key tree never asks
-        internal ColumnSeparatorLayout SeparatorLayout => Volatile.Read(ref _separatorLayout) ?? BuildSeparatorLayout();
+        public ColumnSeparatorLayout SeparatorLayout => Volatile.Read(ref _separatorLayout) ?? BuildSeparatorLayout();
 
         private ColumnSeparatorLayout BuildSeparatorLayout()
         {
