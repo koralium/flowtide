@@ -63,9 +63,9 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
 
     public class ColumnStoreSerializer : IBPlusTreeKeySerializer<ColumnRowReference, ColumnKeyStorageContainer>
     {
-        private readonly int columnCount;
-        private readonly IMemoryAllocator memoryAllocator;
-        private readonly EventBatchBPlusTreeSerializer _batchSerializer;
+        private protected readonly int columnCount;
+        private protected readonly IMemoryAllocator memoryAllocator;
+        private protected readonly EventBatchBPlusTreeSerializer _batchSerializer;
         private readonly ColumnShellPool _pool;
         private readonly bool _padForMutation;
 
