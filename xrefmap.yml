@@ -29428,6 +29428,92 @@ references:
   commentId: F:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference.referenceBatch
   fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference.referenceBatch
   nameWithType: ColumnRowReference.referenceBatch
+- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer
+  name: ColumnSeparatorStoreSerializer
+  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.html
+  commentId: T:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer
+  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer
+  nameWithType: ColumnSeparatorStoreSerializer
+- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.#ctor(System.Int32,FlowtideDotNet.Storage.Memory.IMemoryAllocator)
+  name: ColumnSeparatorStoreSerializer(int, IMemoryAllocator)
+  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer__ctor_System_Int32_FlowtideDotNet_Storage_Memory_IMemoryAllocator_
+  commentId: M:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.#ctor(System.Int32,FlowtideDotNet.Storage.Memory.IMemoryAllocator)
+  name.vb: New(Integer, IMemoryAllocator)
+  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.ColumnSeparatorStoreSerializer(int, FlowtideDotNet.Storage.Memory.IMemoryAllocator)
+  fullName.vb: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.New(Integer, FlowtideDotNet.Storage.Memory.IMemoryAllocator)
+  nameWithType: ColumnSeparatorStoreSerializer.ColumnSeparatorStoreSerializer(int, IMemoryAllocator)
+  nameWithType.vb: ColumnSeparatorStoreSerializer.New(Integer, IMemoryAllocator)
+- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.#ctor*
+  name: ColumnSeparatorStoreSerializer
+  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer__ctor_
+  commentId: Overload:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.#ctor
+  isSpec: "True"
+  name.vb: New
+  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.ColumnSeparatorStoreSerializer
+  fullName.vb: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.New
+  nameWithType: ColumnSeparatorStoreSerializer.ColumnSeparatorStoreSerializer
+  nameWithType.vb: ColumnSeparatorStoreSerializer.New
+- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.CreateEmptyInternal
+  name: CreateEmptyInternal()
+  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_CreateEmptyInternal
+  commentId: M:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.CreateEmptyInternal
+  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.CreateEmptyInternal()
+  nameWithType: ColumnSeparatorStoreSerializer.CreateEmptyInternal()
+- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.CreateEmptyInternal*
+  name: CreateEmptyInternal
+  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_CreateEmptyInternal_
+  commentId: Overload:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.CreateEmptyInternal
+  isSpec: "True"
+  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.CreateEmptyInternal
+  nameWithType: ColumnSeparatorStoreSerializer.CreateEmptyInternal
+- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.DeserializeInternal(System.Buffers.SequenceReader{System.Byte}@)
+  name: DeserializeInternal(ref SequenceReader<byte>)
+  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_DeserializeInternal_System_Buffers_SequenceReader_System_Byte___
+  commentId: M:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.DeserializeInternal(System.Buffers.SequenceReader{System.Byte}@)
+  name.vb: DeserializeInternal(SequenceReader(Of Byte))
+  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.DeserializeInternal(ref System.Buffers.SequenceReader<byte>)
+  fullName.vb: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.DeserializeInternal(System.Buffers.SequenceReader(Of Byte))
+  nameWithType: ColumnSeparatorStoreSerializer.DeserializeInternal(ref SequenceReader<byte>)
+  nameWithType.vb: ColumnSeparatorStoreSerializer.DeserializeInternal(SequenceReader(Of Byte))
+- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.DeserializeInternal*
+  name: DeserializeInternal
+  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_DeserializeInternal_
+  commentId: Overload:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.DeserializeInternal
+  isSpec: "True"
+  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.DeserializeInternal
+  nameWithType: ColumnSeparatorStoreSerializer.DeserializeInternal
+- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.SerializeInternal(System.Buffers.IBufferWriter{System.Byte}@,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer@)
+  name: SerializeInternal(in IBufferWriter<byte>, in ColumnKeyStorageContainer)
+  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_SerializeInternal_System_Buffers_IBufferWriter_System_Byte___FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnKeyStorageContainer__
+  commentId: M:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.SerializeInternal(System.Buffers.IBufferWriter{System.Byte}@,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer@)
+  name.vb: SerializeInternal(IBufferWriter(Of Byte), ColumnKeyStorageContainer)
+  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.SerializeInternal(in System.Buffers.IBufferWriter<byte>, in FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer)
+  fullName.vb: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.SerializeInternal(System.Buffers.IBufferWriter(Of Byte), FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer)
+  nameWithType: ColumnSeparatorStoreSerializer.SerializeInternal(in IBufferWriter<byte>, in ColumnKeyStorageContainer)
+  nameWithType.vb: ColumnSeparatorStoreSerializer.SerializeInternal(IBufferWriter(Of Byte), ColumnKeyStorageContainer)
+- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.SerializeInternal*
+  name: SerializeInternal
+  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_SerializeInternal_
+  commentId: Overload:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.SerializeInternal
+  isSpec: "True"
+  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.SerializeInternal
+  nameWithType: ColumnSeparatorStoreSerializer.SerializeInternal
+- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.UseSeparators(FlowtideDotNet.Storage.Tree.SeparatorMode,FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer{FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer})
+  name: UseSeparators(SeparatorMode, IBPlusTreeSeparatorComparer<ColumnRowReference, ColumnKeyStorageContainer>?)
+  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_UseSeparators_FlowtideDotNet_Storage_Tree_SeparatorMode_FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnRowReference_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnKeyStorageContainer__
+  commentId: M:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.UseSeparators(FlowtideDotNet.Storage.Tree.SeparatorMode,FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer{FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer})
+  name.vb: UseSeparators(SeparatorMode, IBPlusTreeSeparatorComparer(Of ColumnRowReference, ColumnKeyStorageContainer))
+  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.UseSeparators(FlowtideDotNet.Storage.Tree.SeparatorMode, FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer<FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference, FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer>?)
+  fullName.vb: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.UseSeparators(FlowtideDotNet.Storage.Tree.SeparatorMode, FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer(Of FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference, FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer))
+  nameWithType: ColumnSeparatorStoreSerializer.UseSeparators(SeparatorMode, IBPlusTreeSeparatorComparer<ColumnRowReference, ColumnKeyStorageContainer>?)
+  nameWithType.vb: ColumnSeparatorStoreSerializer.UseSeparators(SeparatorMode, IBPlusTreeSeparatorComparer(Of ColumnRowReference, ColumnKeyStorageContainer))
+- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.UseSeparators*
+  name: UseSeparators
+  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_UseSeparators_
+  commentId: Overload:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.UseSeparators
+  isSpec: "True"
+  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.UseSeparators
+  nameWithType: ColumnSeparatorStoreSerializer.UseSeparators
 - uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer
   name: ColumnStoreSerializer
   href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer.html
