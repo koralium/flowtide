@@ -632,7 +632,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             }
             for (int i = 0; i < SortCount; i++)
             {
-                SortColumns[i] = batch.Columns[Comparer.ColumnOrder[i]];
+                SortColumns[i] = batch.Columns[Comparer.Order[i]];
             }
             var indirect = Sorted.AsSpan(0, count);
             var tags = Tags.AsSpan(0, count);

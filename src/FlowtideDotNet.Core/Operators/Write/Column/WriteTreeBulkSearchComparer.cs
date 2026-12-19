@@ -19,15 +19,26 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
     /// <summary>
     /// Finds the rows of many keys in a sink's tree
     /// </summary>
-    internal sealed class WriteTreeBulkSearchComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>
+    internal sealed class WriteTreeBulkSearchComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>, ISeparatorSearchForm
     {
         private readonly IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer> _inner;
+        private readonly ISeparatorSearchForm _innerForm;
 
         public WriteTreeBulkSearchComparer(List<int> treeKeyColumns)
         {
             // The keys searched for hold the key columns alone, in order
-            _inner = new MergeJoinSearchComparer(treeKeyColumns, Enumerable.Range(0, treeKeyColumns.Count).ToList());
+            var inner = new MergeJoinSearchComparer(treeKeyColumns, Enumerable.Range(0, treeKeyColumns.Count).ToList());
+            _inner = inner;
+            _innerForm = inner;
         }
+
+        IReadOnlyList<int> ISeparatorSearchForm.SearchTreeColumns => _innerForm.SearchTreeColumns;
+
+        IReadOnlyList<FlowtideDotNet.Substrait.Relations.JoinComparisonType>? ISeparatorSearchForm.SearchComparisonTypes => null;
+
+        bool ISeparatorSearchForm.SearchesInBulk => true;
+
+        bool ISeparatorSearchForm.SearchesNestedPaths => false;
 
         // A key past its leaf's end may start the next leaf
         public bool SeekNextPageForValue => true;

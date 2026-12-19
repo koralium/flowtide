@@ -1473,9 +1473,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             {
                 _duplicatesTagBuffer = new int[keyLength];
             }
-            for (int i = 0; i < comparer.ColumnOrder.Count; i++)
+            var order = comparer.Order;
+            for (int i = 0; i < order.Length; i++)
             {
-                sortColumns[i] = batchData.Columns[comparer.ColumnOrder[i]];
+                sortColumns[i] = batchData.Columns[order[i]];
             }
             for (int i = 0; i < keyLength; i++)
             {

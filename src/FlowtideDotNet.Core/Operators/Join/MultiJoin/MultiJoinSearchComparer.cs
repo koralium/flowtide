@@ -19,12 +19,12 @@ using FlowtideDotNet.Substrait.Relations;
 
 namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
 {
-    internal class MultiJoinSearchComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>, IRouteToLeftmost
+    internal class MultiJoinSearchComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>, IRouteToLeftmost, ISeparatorSearchForm
     {
         private DataValueContainer dataValueContainer;
-        private readonly List<int> selfColumns;
-        private readonly List<int> referenceColumns;
-        private readonly List<JoinComparisonType>? comparisonTypes;
+        private readonly int[] selfColumns;
+        private readonly int[] referenceColumns;
+        private readonly JoinComparisonType[]? comparisonTypes;
         private readonly ColumnBoundarySearch _columnBoundarySearch;
 
         public int start;
@@ -33,26 +33,46 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
 
         public bool SeekNextPageForValue => true;
 
+        private readonly IReadOnlyList<int> _formColumns;
+        private readonly IReadOnlyList<JoinComparisonType>? _formComparisons;
+
+        IReadOnlyList<int> ISeparatorSearchForm.SearchTreeColumns => _formColumns;
+
+        IReadOnlyList<JoinComparisonType>? ISeparatorSearchForm.SearchComparisonTypes => _formComparisons;
+
+        bool ISeparatorSearchForm.SearchesInBulk => true;
+
+        bool ISeparatorSearchForm.SearchesNestedPaths => false;
+
         // A null key finds the rows that hold null there
         public bool MatchNulls { get; init; }
 
-        public bool RouteToLeftmost => comparisonTypes != null && comparisonTypes.Count > 0 &&
+        public bool RouteToLeftmost => comparisonTypes != null && comparisonTypes.Length > 0 &&
                                        (comparisonTypes[0] == JoinComparisonType.LessThan || comparisonTypes[0] == JoinComparisonType.LessThanOrEqual);
 
         public MultiJoinSearchComparer(List<int> selfColumns, List<int> referenceColumns, List<JoinComparisonType>? comparisonTypes = null)
         {
             dataValueContainer = new DataValueContainer();
-            this.selfColumns = selfColumns;
-            this.referenceColumns = referenceColumns;
-            this.comparisonTypes = comparisonTypes;
-            _columnBoundarySearch = new ColumnBoundarySearch(selfColumns, referenceColumns, comparisonTypes);
+            ArgumentNullException.ThrowIfNull(selfColumns);
+            ArgumentNullException.ThrowIfNull(referenceColumns);
+            if (referenceColumns.Count < selfColumns.Count)
+            {
+                throw new ArgumentException("Every tree column compared needs a column of the searched key.", nameof(referenceColumns));
+            }
+            // Copies: a caller's later change must not reach a search
+            this.selfColumns = selfColumns.ToArray();
+            this.referenceColumns = referenceColumns.ToArray();
+            this.comparisonTypes = comparisonTypes?.ToArray();
+            _formColumns = Array.AsReadOnly(this.selfColumns);
+            _formComparisons = this.comparisonTypes == null ? null : Array.AsReadOnly(this.comparisonTypes);
+            _columnBoundarySearch = new ColumnBoundarySearch(this.selfColumns, this.referenceColumns, this.comparisonTypes);
         }
         private readonly DataValueContainer _yDataValueContainer = new DataValueContainer();
 
         public int CompareTo(in ColumnRowReference x, in ColumnRowReference y)
         {
             // Usually not called for SearchComparer, but implementing similarly if needed
-            for (int i = 0; i < selfColumns.Count; i++)
+            for (int i = 0; i < selfColumns.Length; i++)
             {
                 var col = selfColumns[i];
                 x.referenceBatch.Columns[col].GetValueAt(x.RowIndex, dataValueContainer, default);
@@ -68,7 +88,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
 
         public int CompareTo(in ColumnRowReference key, in ColumnKeyStorageContainer keyContainer, in int index)
         {
-            for (int i = 0; i < selfColumns.Count; i++)
+            for (int i = 0; i < selfColumns.Length; i++)
             {
                 var col = selfColumns[i];
                 key.referenceBatch.Columns[referenceColumns[i]].GetValueAt(key.RowIndex, dataValueContainer, default);
@@ -88,7 +108,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             start = 0;
             end = keyContainer.Count - 1;
             noMatch = false;
-            for (int i = 0; i < selfColumns.Count; i++)
+            for (int i = 0; i < selfColumns.Length; i++)
             {
                 // Get value by container to skip boxing for each value
                 key.referenceBatch.Columns[referenceColumns[i]].GetValueAt(key.RowIndex, dataValueContainer, default);
@@ -132,7 +152,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         {
             int currentStart = startIndex;
             int currentEnd = endIndex;
-            for (int i = 0; i < selfColumns.Count; i++)
+            for (int i = 0; i < selfColumns.Length; i++)
             {
                 // Get value by container to skip boxing for each value
                 key.referenceBatch.Columns[referenceColumns[i]].GetValueAt(key.RowIndex, dataValueContainer, default);
@@ -143,7 +163,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 }
                 var (low, high) = keyContainer._data.Columns[selfColumns[i]].SearchBoundries(dataValueContainer, currentStart, currentEnd, default);
 
-                var op = comparisonTypes != null && i < comparisonTypes.Count ? comparisonTypes[i] : JoinComparisonType.Equal;
+                var op = comparisonTypes != null && i < comparisonTypes.Length ? comparisonTypes[i] : JoinComparisonType.Equal;
                 int matchStart;
                 int matchEnd;
 

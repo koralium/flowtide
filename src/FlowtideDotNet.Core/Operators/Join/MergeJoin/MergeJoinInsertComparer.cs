@@ -19,7 +19,7 @@ using System.Collections.Concurrent;
 
 namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
 {
-    internal class MergeJoinInsertComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>, IBatchKeyBoundaryComparer<ColumnRowReference, ColumnKeyStorageContainer>
+    internal class MergeJoinInsertComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>, IBatchKeyBoundaryComparer<ColumnRowReference, ColumnKeyStorageContainer>, IBPlusTreeSeparatorComparer<ColumnRowReference, ColumnKeyStorageContainer>, ISeparatorSearchForm
     {
         private DataValueContainer dataValueContainer;
         private readonly ColumnBoundarySearch _columnBoundarySearch;
@@ -28,27 +28,79 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
         private ConcurrentBag<ColumnBoundarySearch>? _routingSearchOverflow;
 
         bool IBatchKeyBoundaryComparer<ColumnRowReference, ColumnKeyStorageContainer>.SupportsConcurrentRouting => true;
-        public List<int> ColumnOrder { get; }
+        // Its own copy: a caller's list cannot change the order later
+        private readonly int[] _order;
+        private readonly int _columnCount;
+        private ColumnSeparatorLayout? _separatorLayout;
+
+        public IReadOnlyList<int> ColumnOrder { get; }
+
         public MergeJoinInsertComparer(List<int> comparisonColumns, int columnCount)
         {
-            
             dataValueContainer = new DataValueContainer();
-            ColumnOrder = new List<int>();
+            var order = new List<int>();
             // Add the comparison columns first
             for (int i = 0; i < comparisonColumns.Count; i++)
             {
-                ColumnOrder.Add(comparisonColumns[i]);
+                order.Add(comparisonColumns[i]);
             }
 
             // Add the missing columns in the order they appear in the data
             for (int i = 0; i < columnCount; i++)
             {
-                if (!ColumnOrder.Contains(i))
+                if (!order.Contains(i))
                 {
-                    ColumnOrder.Add(i);
+                    order.Add(i);
                 }
             }
-            _columnBoundarySearch = new ColumnBoundarySearch(ColumnOrder, ColumnOrder);
+            _order = order.ToArray();
+            ColumnOrder = Array.AsReadOnly(_order);
+            _columnCount = columnCount;
+            _columnBoundarySearch = new ColumnBoundarySearch(_order, _order);
+        }
+
+        // The order as run, for hot readers
+        internal ReadOnlySpan<int> Order => _order;
+
+        // Built on first use; a full-key tree never asks
+        internal ColumnSeparatorLayout SeparatorLayout => Volatile.Read(ref _separatorLayout) ?? BuildSeparatorLayout();
+
+        private ColumnSeparatorLayout BuildSeparatorLayout()
+        {
+            // Two threads may both build: one is kept, fully built
+            Interlocked.CompareExchange(ref _separatorLayout, new ColumnSeparatorLayout("merge-join-insert", _order, _columnCount), null);
+            return _separatorLayout!;
+        }
+
+        public string SeparatorFingerprint => SeparatorLayout.Fingerprint;
+
+        IReadOnlyList<int> ISeparatorSearchForm.SearchTreeColumns => ColumnOrder;
+
+        IReadOnlyList<FlowtideDotNet.Substrait.Relations.JoinComparisonType>? ISeparatorSearchForm.SearchComparisonTypes => null;
+
+        bool ISeparatorSearchForm.SearchesInBulk => true;
+
+        bool ISeparatorSearchForm.SearchesNestedPaths => false;
+
+        public bool TryValidateSeparatorSearch(IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer> searchComparer, SeparatorSearchPath path, out string reason)
+        {
+            if (searchComparer is ISeparatorSearchForm form)
+            {
+                return SeparatorLayout.TryValidateSearch(form, path, out reason);
+            }
+            reason = $"{searchComparer.GetType().Name} does not say which key positions it compares";
+            return false;
+        }
+
+        // Full length for now: the left leaf's last key
+        public void InsertSeparator(ColumnKeyStorageContainer destination, int destinationIndex, in ColumnRowReference leftMax, in ColumnRowReference rightMin)
+        {
+            destination.Insert_Internal(destinationIndex, leftMax);
+        }
+
+        public void UpdateSeparator(ColumnKeyStorageContainer destination, int destinationIndex, in ColumnRowReference leftMax, in ColumnRowReference rightMin)
+        {
+            destination.Update(destinationIndex, leftMax);
         }
 
         public bool SeekNextPageForValue => false;
@@ -57,9 +109,9 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
 
         public int CompareTo(in ColumnRowReference x, in ColumnRowReference y)
         {
-            for (int i = 0; i < ColumnOrder.Count; i++)
+            for (int i = 0; i < _order.Length; i++)
             {
-                var col = ColumnOrder[i];
+                var col = _order[i];
                 x.referenceBatch.Columns[col].GetValueAt(x.RowIndex, dataValueContainer, default);
                 y.referenceBatch.Columns[col].GetValueAt(y.RowIndex, _yDataValueContainer, default);
                 int cmp = FlowtideDotNet.Core.ColumnStore.Comparers.DataValueComparer.CompareTo(dataValueContainer, _yDataValueContainer);
@@ -73,9 +125,9 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
 
         public int CompareTo(in ColumnRowReference key, in ColumnKeyStorageContainer keyContainer, in int index)
         {
-            for (int i = 0; i < ColumnOrder.Count; i++)
+            for (int i = 0; i < _order.Length; i++)
             {
-                var col = ColumnOrder[i];
+                var col = _order[i];
                 key.referenceBatch.Columns[col].GetValueAt(key.RowIndex, dataValueContainer, default);
                 keyContainer._data.Columns[col].GetValueAt(index, _yDataValueContainer, default);
                 int cmp = FlowtideDotNet.Core.ColumnStore.Comparers.DataValueComparer.CompareTo(dataValueContainer, _yDataValueContainer);
@@ -91,9 +143,9 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
         {
             int start = startIndex;
             int end = endIndex;
-            for (int i = 0; i < ColumnOrder.Count; i++)
+            for (int i = 0; i < _order.Length; i++)
             {
-                var column = ColumnOrder[i];
+                var column = _order[i];
                 key.referenceBatch.Columns[column].GetValueAt(key.RowIndex, dataValueContainer, default);
                 var (low, high) = keyContainer._data.Columns[column].SearchBoundries(dataValueContainer, start, end, default);
 
@@ -139,7 +191,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             {
                 return s;
             }
-            return new ColumnBoundarySearch(ColumnOrder, ColumnOrder);
+            return new ColumnBoundarySearch(_order, _order);
         }
 
         private void ReturnRoutingSearch(ColumnBoundarySearch s)
@@ -187,9 +239,9 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             int index = -1;
             int start = 0;
             int end = keyContainer.Count - 1;
-            for (int i = 0; i < ColumnOrder.Count; i++)
+            for (int i = 0; i < _order.Length; i++)
             {
-                var column = ColumnOrder[i];
+                var column = _order[i];
                 // Get value by container to skip boxing for each value
                 key.referenceBatch.Columns[column].GetValueAt(key.RowIndex, dataValueContainer, default);
                 var (low, high) = keyContainer._data.Columns[column].SearchBoundries(dataValueContainer, start, end, default);
