@@ -165,7 +165,7 @@
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnStoreSerializer__ctor_System_Int32_FlowtideDotNet_Storage_Memory_IMemoryAllocator_" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer.#ctor(System.Int32,FlowtideDotNet.Storage.Memory.IMemoryAllocator)">
     <span dir="auto">ColumnStoreSerializer(int, IMemoryAllocator)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnStoreSerializer.cs/#L72"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnStoreSerializer.cs/#L73"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -202,7 +202,7 @@
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnStoreSerializer_CheckpointAsync_FlowtideDotNet_Storage_Tree_IBPlusTreeSerializerCheckpointContext_" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer.CheckpointAsync(FlowtideDotNet.Storage.Tree.IBPlusTreeSerializerCheckpointContext)">
     <span dir="auto">CheckpointAsync(IBPlusTreeSerializerCheckpointContext)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnStoreSerializer.cs/#L753"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnStoreSerializer.cs/#L760"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Called on each checkpoint, its primary function is to allow a serializer to write any potential metadata
@@ -241,7 +241,7 @@ Runs before the checkpoint's pages are serialized, so the metadata must not depe
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnStoreSerializer_CreateEmpty" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer.CreateEmpty">
     <span dir="auto">CreateEmpty()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnStoreSerializer.cs/#L141"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnStoreSerializer.cs/#L148"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Creates a new empty key container, used when a new node is created.</p>
@@ -273,7 +273,7 @@ Runs before the checkpoint's pages are serialized, so the metadata must not depe
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnStoreSerializer_CreateForSplit_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnKeyStorageContainer_System_Int32_System_Int32_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnRowReference___System_ReadOnlySpan_System_Int32__System_Int32_" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer.CreateForSplit(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer,System.Int32,System.Int32,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference[],System.ReadOnlySpan{System.Int32},System.Int32)">
     <span dir="auto">CreateForSplit(ColumnKeyStorageContainer, int, int, ColumnRowReference[], ReadOnlySpan&lt;int&gt;, int)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnStoreSerializer.cs/#L151"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnStoreSerializer.cs/#L158"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Creates an empty key container pre-sized for a sibling leaf produced during an N-way bulk split using the sibling's key byte budget.</p>
@@ -320,7 +320,7 @@ Runs before the checkpoint's pages are serialized, so the metadata must not depe
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnStoreSerializer_Deserialize_System_Buffers_SequenceReader_System_Byte___" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer.Deserialize(System.Buffers.SequenceReader{System.Byte}@)">
     <span dir="auto">Deserialize(ref SequenceReader&lt;byte&gt;)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnStoreSerializer.cs/#L714"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnStoreSerializer.cs/#L721"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Reads a key container from its serialized bytes.</p>
@@ -359,7 +359,7 @@ Runs before the checkpoint's pages are serialized, so the metadata must not depe
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnStoreSerializer_InitializeAsync_FlowtideDotNet_Storage_Tree_IBPlusTreeSerializerInitializeContext_" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer.InitializeAsync(FlowtideDotNet.Storage.Tree.IBPlusTreeSerializerInitializeContext)">
     <span dir="auto">InitializeAsync(IBPlusTreeSerializerInitializeContext)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnStoreSerializer.cs/#L758"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnStoreSerializer.cs/#L765"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Called once during the initialization of the serializer.
@@ -400,7 +400,7 @@ a previous checkpoint.</p>
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnStoreSerializer_Serialize_System_Buffers_IBufferWriter_System_Byte___FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnKeyStorageContainer__" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnStoreSerializer.Serialize(System.Buffers.IBufferWriter{System.Byte}@,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer@)">
     <span dir="auto">Serialize(in IBufferWriter&lt;byte&gt;, in ColumnKeyStorageContainer)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnStoreSerializer.cs/#L748"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnStoreSerializer.cs/#L755"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Writes a key container to bytes.</p>
