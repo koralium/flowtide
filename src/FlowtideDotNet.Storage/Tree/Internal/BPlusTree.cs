@@ -34,7 +34,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         internal readonly bool m_usePreviousPointer;
         private IBPlusTreeUpperLevelGuard? _upperLevelGuard;
 
-        public BPlusTree(IStateClient<IBPlusTreeNode, BPlusTreeMetadata> stateClient, BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options)
+        public BPlusTree(IStateClient<IBPlusTreeNode, BPlusTreeMetadata> stateClient, BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options, SeparatorMode? managerSeparatorMode = null)
         {
             Debug.Assert(options.BucketSize.HasValue);
             Debug.Assert(options.PageSizeBytes.HasValue);
@@ -42,17 +42,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             this.m_options = options;
             minSize = options.BucketSize.Value / 3;
             this.m_keyComparer = options.Comparer;
-            m_separatorComparer = options.Comparer as IBPlusTreeSeparatorComparer<K, TKeyContainer>;
-            if (m_separatorComparer != null && !options.UseByteBasedPageSizes)
-            {
-                // Its write path builds full keys only
-                throw new NotSupportedException("A comparer that builds separators needs a tree sized by bytes.");
-            }
-            if (m_separatorComparer != null && typeof(TKeyContainer).IsValueType)
-            {
-                // A struct would be passed to the builder as a copy
-                throw new NotSupportedException("A comparer that builds separators needs a key container that is a class.");
-            }
+            m_requestedSeparatorMode = SeparatorModes.Requested(options, managerSeparatorMode, SeparatorModes.ProcessDefault);
+            m_separatorsUnsupported = SeparatorModes.Unsupported(options);
             m_isByteBased = options.UseByteBasedPageSizes;
             byteMinSize = (options.PageSizeBytes.Value) / 3;
             m_usePreviousPointer = options.UsePreviousPointers;
@@ -98,13 +89,21 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             Debug.Assert(m_options.PageSizeBytes.HasValue);
             if (m_stateClient.Metadata == null)
             {
+                // A refused open takes no page and builds no root
+                ResolveSeparators(null);
                 var rootId = m_stateClient.GetNewPageId();
 
                 var emptyKeyContainer = m_options.KeySerializer.CreateEmpty();
                 var emptyValueContainer = m_options.ValueSerializer.CreateEmpty();
                 var root = new LeafNode<K, V, TKeyContainer, TValueContainer>(rootId, emptyKeyContainer, emptyValueContainer);
-                m_stateClient.Metadata = BPlusTreeMetadata.Create(m_options.BucketSize.Value, rootId, rootId, m_options.PageSizeBytes.Value, new List<long>(), new List<long>(), 0);
+                m_stateClient.Metadata = BPlusTreeMetadata.Create(m_options.BucketSize.Value, rootId, rootId, m_options.PageSizeBytes.Value, new List<long>(), new List<long>(), 0, m_separatorFingerprint);
                 m_stateClient.AddOrUpdate(rootId, root);
+            }
+            else
+            {
+                ResolveSeparators(m_stateClient.Metadata.SeparatorFingerprint);
+                // Full keys stay valid under a mode asked later
+                RecordSeparatorLayout();
             }
             return Task.CompletedTask;
         }
@@ -271,7 +270,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 var emptyKeys = m_options.KeySerializer.CreateEmpty();
                 var emptyValues = m_options.ValueSerializer.CreateEmpty();
                 var root = new LeafNode<K, V, TKeyContainer, TValueContainer>(rootId, emptyKeys, emptyValues);
-                PublishMetadata(BPlusTreeMetadata.Create(m_options.BucketSize.Value, rootId, rootId, m_options.PageSizeBytes.Value, new List<long>(), new List<long>(), 0));
+                PublishMetadata(BPlusTreeMetadata.Create(m_options.BucketSize.Value, rootId, rootId, m_options.PageSizeBytes.Value, new List<long>(), new List<long>(), 0, m_separatorFingerprint));
                 m_stateClient.AddOrUpdate(rootId, root);
             }
             finally
@@ -283,6 +282,11 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         public IBplusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer> CreateBulkSearcher<TComparer>(TComparer comparer)
             where TComparer : IBplusTreeComparer<K, TKeyContainer>
         {
+            ArgumentNullException.ThrowIfNull(comparer);
+            if (m_separatorMode != SeparatorMode.FullKeys)
+            {
+                ValidateSeparatorSearch(comparer, SeparatorSearchPath.BulkBoundary);
+            }
             return new BPlusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer, AllMatches>(this, comparer);
         }
 
@@ -294,6 +298,10 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             {
                 // A first row may start the next leaf, never the previous
                 throw new ArgumentException("A first-match search needs a comparer that seeks the next page and not the previous.", nameof(comparer));
+            }
+            if (m_separatorMode != SeparatorMode.FullKeys)
+            {
+                ValidateSeparatorSearch(comparer, SeparatorSearchPath.BulkBoundary);
             }
             return new BPlusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer, FirstMatch>(this, comparer);
         }

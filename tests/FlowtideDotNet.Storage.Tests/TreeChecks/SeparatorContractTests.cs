@@ -58,6 +58,14 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
                 return rightMin - 1;
             }
 
+            public string SeparatorFingerprint => "test";
+
+            public bool TryValidateSeparatorSearch(IBplusTreeComparer<long, ListKeyContainer<long>> searchComparer, SeparatorSearchPath path, out string reason)
+            {
+                reason = "";
+                return true;
+            }
+
             public void InsertSeparator(ListKeyContainer<long> destination, int destinationIndex, in long leftMax, in long rightMin)
             {
                 Inserted++;
@@ -419,6 +427,14 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
                 return new FindBoundriesResult(idx, idx);
             }
 
+            public string SeparatorFingerprint => "test";
+
+            public bool TryValidateSeparatorSearch(IBplusTreeComparer<long, TaggedKeyContainer> searchComparer, SeparatorSearchPath path, out string reason)
+            {
+                reason = "";
+                return true;
+            }
+
             public void InsertSeparator(TaggedKeyContainer destination, int destinationIndex, in long leftMax, in long rightMin)
             {
                 Assert.True(leftMax < rightMin);
@@ -454,6 +470,7 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
                     BucketSize = 8,
                     PageSizeBytes = 512,
                     Comparer = new TaggedSeparatorComparer(),
+                    SeparatorMode = SeparatorMode.Truncated,
                     KeySerializer = new TaggedKeySerializer(),
                     ValueSerializer = new ValueListSerializer<string>(new StringSerializer()),
                     UseByteBasedPageSizes = true,

@@ -86,6 +86,7 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             {
                 BucketSize = bucketSize,
                 Comparer = comparer ?? new BPlusTreeListComparer<long>(new LongComparer()),
+                SeparatorMode = comparer is IBPlusTreeSeparatorComparer<long, ListKeyContainer<long>> ? SeparatorMode.Truncated : null,
                 KeySerializer = new KeyListSerializer<long>(new LongSerializer()),
                 ValueSerializer = new ValueListSerializer<string>(new StringSerializer()),
                 MemoryAllocator = GlobalMemoryManager.Instance,
@@ -105,6 +106,7 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
                 BucketSize = 8,
                 PageSizeBytes = pageSizeBytes,
                 Comparer = comparer ?? new LongGroupComparer(1),
+                SeparatorMode = comparer is IBPlusTreeSeparatorComparer<long, ListKeyContainer<long>> ? SeparatorMode.Truncated : null,
                 KeySerializer = keySerializer ?? new SizedLongKeySerializer(),
                 ValueSerializer = new ValueListSerializer<string>(new StringSerializer()),
                 UseByteBasedPageSizes = true,
@@ -120,7 +122,7 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             public override int GetByteSize(int start, int end) => (end - start + 1) * 32;
         }
 
-        private sealed class SizedLongKeySerializer : IBPlusTreeKeySerializer<long, ListKeyContainer<long>>
+        internal sealed class SizedLongKeySerializer : IBPlusTreeKeySerializer<long, ListKeyContainer<long>>
         {
             private readonly KeyListSerializer<long> inner = new(new LongSerializer());
 
@@ -152,6 +154,7 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
                 PageSizeBytes = pageSizeBytes,
                 UseByteBasedPageSizes = true,
                 Comparer = comparer ?? new PrimitiveListComparer<long>(),
+                SeparatorMode = comparer is IBPlusTreeSeparatorComparer<long, PrimitiveListKeyContainer<long>> ? SeparatorMode.Truncated : null,
                 KeySerializer = new PrimitiveListKeyContainerSerializer<long>(GlobalMemoryManager.Instance),
                 ValueSerializer = new PrimitiveListValueContainerSerializer<long>(GlobalMemoryManager.Instance),
                 MemoryAllocator = GlobalMemoryManager.Instance,

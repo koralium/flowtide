@@ -187,6 +187,16 @@ namespace FlowtideDotNet.Storage.StateManager
 
         internal Tree.Diagnostics.TreeDiagnosticsRecorder? TreeDiagnostics => options?.TreeDiagnostics;
 
+        internal Tree.SeparatorMode? SeparatorModeOverride => options?.SeparatorModeOverride;
+
+        internal bool HasStateClient(string client)
+        {
+            lock (m_lock)
+            {
+                return _stateClients.ContainsKey(client);
+            }
+        }
+
         internal StateSerializeOptions SerializeOptions => options?.SerializeOptions ?? throw new InvalidOperationException("Manager must be initialized before getting serialize options");
 
         internal SpillStoreOptions SpillStoreOptions => options.SpillStoreOptions ??= new SpillStoreOptions();
