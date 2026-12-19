@@ -156,12 +156,14 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         private sealed class InterceptingKeySerializer : IBPlusTreeKeySerializer<ColumnRowReference, ColumnKeyStorageContainer>
         {
             private readonly ColumnStoreSerializer _inner;
+            private readonly ColumnStoreSerializer _emptyInner;
             private int _createForSplitCalls;
             private int _createEmptyCalls;
 
-            public InterceptingKeySerializer(ColumnStoreSerializer inner)
+            public InterceptingKeySerializer(ColumnStoreSerializer inner, ColumnStoreSerializer? emptyInner = null)
             {
                 _inner = inner;
+                _emptyInner = emptyInner ?? inner;
             }
 
             public int CreateForSplitCalls => Volatile.Read(ref _createForSplitCalls);
@@ -172,7 +174,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             public ColumnKeyStorageContainer CreateEmpty()
             {
                 Interlocked.Increment(ref _createEmptyCalls);
-                return _inner.CreateEmpty();
+                return _emptyInner.CreateEmpty();
             }
 
             public ColumnKeyStorageContainer CreateForSplit(
@@ -1425,6 +1427,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         public async Task BPlusTreeBulkInserter_NWaySplit_NoEviction_VerifiesSplitArgs_ZeroKeyReallocs_AndImmediateFaultCleanup()
         {
             var keyAlloc = new TrackingSlabAllocator(supportsSlab: true, poisonSlabs: true);
+            var emptyKeyAlloc = new TrackingSlabAllocator(supportsSlab: true, poisonSlabs: true);
             var valAlloc = new TrackingSlabAllocator(supportsSlab: false);
             using var meter = new Meter($"b2_noevict_{Guid.NewGuid():N}");
             using var persistent = new ReservoirPersistentStorage(new ReservoirStorageOptions
@@ -1441,7 +1444,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             await stateManager.InitializeAsync();
 
             var client = stateManager.GetOrCreateClient("node");
-            var spySerializer = new InterceptingKeySerializer(new ColumnStoreSerializer(3, keyAlloc));
+            var spySerializer = new InterceptingKeySerializer(new ColumnStoreSerializer(3, keyAlloc), new ColumnStoreSerializer(3, emptyKeyAlloc));
             var tree = await client.GetOrCreateTree<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>(
                 "tree",
                 new BPlusTreeOptions<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>
@@ -1486,7 +1489,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                     return batch;
                 }
 
-                // Warm up root node with enough initial leaves so root has headroom for split keys.
+                // Warm up initial leaves so the split batch targets a populated leaf.
                 var warmupIds = Enumerable.Range(0, 600).Select(i => (long)(i * 10)).ToArray();
                 var warmupBatch = BuildBatch(warmupIds, out var wKeys, out var wVals, out var wSorted, out var wDups);
                 batches.Add(warmupBatch);
@@ -1498,14 +1501,16 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 var splitBatch = BuildBatch(splitIds, out var bKeys, out var bVals, out var bSorted, out var bDups);
                 batches.Add(splitBatch);
 
+                int createEmptyBefore = spySerializer.CreateEmptyCalls;
                 spySerializer.RecordedSplits.Clear();
                 keyAlloc.ResetCounts();
                 await inserter.ApplyBatch(bKeys, bVals, bKeys.Length, bSorted, bDups, new UpsertIntMutator(), splitBatch.GetByteSize() + bKeys.Length * sizeof(int));
                 foreach (long k in splitIds) expectedKeys.Add(k);
 
                 Assert.True(spySerializer.RecordedSplits.Count >= 3);
+                Assert.Equal(createEmptyBefore, spySerializer.CreateEmptyCalls);
                 Assert.Equal(spySerializer.RecordedSplits.Count, keyAlloc.SlabAllocations);
-                // Zero reallocs on pre-sized split siblings (every key allocation event is one of the split slabs).
+                // Zero reallocs on pre-sized split siblings (root CreateEmpty growth is isolated on emptyKeyAlloc).
                 Assert.Equal(spySerializer.RecordedSplits.Count, keyAlloc.AllocationEvents);
                 Assert.All(spySerializer.RecordedSplits, s => Assert.True(s.SourceLength + s.IncomingCount > 0));
 
@@ -1513,6 +1518,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 using (var faultBatch = BuildBatch(Enumerable.Range(0, 400).Select(i => (long)(50_000 + i)).ToArray(), out var fKeys, out var fVals, out var fSorted, out var fDups))
                 {
                     long keyBytesBeforeFault = keyAlloc.OutstandingBytes;
+                    long emptyKeyBytesBeforeFault = emptyKeyAlloc.OutstandingBytes;
                     long valBytesBeforeFault = valAlloc.OutstandingBytes;
                     spySerializer.ThrowOnSplitCallNumber = spySerializer.CreateForSplitCalls + 2;
                     await Assert.ThrowsAsync<InvalidOperationException>(async () =>
@@ -1521,6 +1527,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
 
                     // All aborted sibling slabs and value containers created during the failed split must be freed immediately.
                     Assert.Equal(keyBytesBeforeFault, keyAlloc.OutstandingBytes);
+                    Assert.Equal(emptyKeyBytesBeforeFault, emptyKeyAlloc.OutstandingBytes);
                     Assert.Equal(valBytesBeforeFault, valAlloc.OutstandingBytes);
                 }
 
@@ -1550,6 +1557,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 stateManager.Dispose();
             }
             Assert.Equal(0L, keyAlloc.OutstandingBytes);
+            Assert.Equal(0L, emptyKeyAlloc.OutstandingBytes);
             Assert.Equal(0L, valAlloc.OutstandingBytes);
         }
 

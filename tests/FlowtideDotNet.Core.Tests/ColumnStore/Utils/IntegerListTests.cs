@@ -196,5 +196,41 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore.Utils
             Assert.Equal(first.GetColumnSizeInfo().BitWidth, second.GetColumnSizeInfo().BitWidth);
             Assert.Equal(8, first.GetColumnSizeInfo().BitWidth);
         }
+
+        [Fact]
+        public void RemoveAt_Int8_SizeReductionLeavesTheReductionWindow()
+        {
+            using var streamManager = new StreamMemoryManager("int8_shrink_test");
+            var allocator = streamManager.CreateOperatorMemoryManager("op");
+            var memory = allocator.AllocateMemory(512);
+            for (int i = 0; i < 205; i++)
+            {
+                memory.Span[i] = (byte)(i % 100);
+            }
+
+            var list = new IntegerList(memory, 205, 1);
+            try
+            {
+                Assert.Equal(512L, streamManager.GetAllocatedMemory());
+                list.RemoveAt(list.Count - 1, allocator);
+                long afterFirstShrink = streamManager.GetAllocatedMemory();
+                Assert.True(afterFirstShrink < 512L, $"Expected Int8 IntegerList to shrink below 512 B, got {afterFirstShrink}");
+
+                while (list.Count > 162)
+                {
+                    list.RemoveAt(list.Count - 1, allocator);
+                    Assert.Equal(afterFirstShrink, streamManager.GetAllocatedMemory());
+                }
+                for (int i = 0; i < list.Count; i++)
+                {
+                    Assert.Equal(i % 100, list.Get(i));
+                }
+            }
+            finally
+            {
+                list.Dispose(allocator);
+            }
+            Assert.Equal(0L, streamManager.GetAllocatedMemory());
+        }
     }
 }

@@ -14,8 +14,6 @@ using FlowtideDotNet.Storage.Memory;
 
 namespace FlowtideDotNet.Storage.Spill
 {
-    using MiMalloc = FlowtideDotNet.MiMalloc.MiMalloc;
-
     /// <summary>
     /// Tracks native spill metadata allocations (table segments, directories, scatter tile lists, tile metadata)
     /// against an optional <see cref="SpillStoreOptions.MetadataBytes"/> ceiling (-1 = unbounded).
@@ -34,23 +32,7 @@ namespace FlowtideDotNet.Storage.Spill
         /// (accounting for alignment rounding and mimalloc size-class rounding on 64-bit processes).
         /// </summary>
         public static int PredictAllocatedBytes(int requestedBytes, int alignment = IMemoryAllocator.FlowtideMemoryAlignment)
-        {
-            if (requestedBytes <= 0)
-            {
-                throw new ArgumentOutOfRangeException(nameof(requestedBytes));
-            }
-            int aligned = RawTransferHelper.AlignUpInt(requestedBytes, alignment);
-            if (IntPtr.Size == 8)
-            {
-                nuint good = MiMalloc.mi_good_size((nuint)aligned);
-                if (good > int.MaxValue)
-                {
-                    throw new OverflowException($"Allocator rounded size {good} exceeds Int32.MaxValue.");
-                }
-                return (int)good;
-            }
-            return aligned;
-        }
+            => FlowtideMemoryAllocation.PredictAllocatedBytes(requestedBytes, alignment);
 
         public SpillMetadataBudget(long limitBytes = -1)
         {

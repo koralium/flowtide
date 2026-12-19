@@ -21,7 +21,7 @@ namespace FlowtideDotNet.Storage.Memory
         /// </summary>
         public const int FlowtideMemoryAlignment = 64;
 
-        public const int MaxSlabBodyLength = (int.MaxValue & ~(65536 - 1)) - FlowtideSlabHeader.HeaderSize;
+        public const int MaxSlabBodyLength = (int.MaxValue & ~(4 * 1024 * 1024 - 1)) - FlowtideSlabHeader.HeaderSize;
 
         bool SupportsSlab => false;
 
