@@ -97,7 +97,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                     PublishMetadata(m_stateClient.Metadata.UpdateRootAndDepth(nextId, m_stateClient.Metadata.Depth + 1));
                     LeafNode<K, V, TKeyContainer, TValueContainer> newNode;
 
-                    (newNode, _) = SplitLeafNodeBasedOnBytes(in newParentNode, 0, in leafNode, in byteSize);
+                    newNode = SplitLeafNodeBasedOnBytes(in newParentNode, 0, in leafNode, in byteSize);
 
                     var isFull = false;
                     isFull |= m_stateClient.AddOrUpdate(newParentNode.Id, newParentNode);
@@ -202,7 +202,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 {
                     LeafNode<K, V, TKeyContainer, TValueContainer> newNode;
 
-                    (newNode, _) = SplitLeafNodeBasedOnBytes(in parentNode, in index, in leafNode, in byteSize);
+                    newNode = SplitLeafNodeBasedOnBytes(in parentNode, in index, in leafNode, in byteSize);
 
                     // Save all the nodes that was changed
                     var isFull = false;
@@ -323,7 +323,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 newParentNode.children.InsertAt(0, internalNode.Id);
                 PublishMetadata(m_stateClient.Metadata!.UpdateRootAndDepth(nextId, m_stateClient.Metadata.Depth + 1));
 
-                var (newNode, _) = SplitInternalNodeBasedOnBytes(in newParentNode, 0, in internalNode, in byteSize);
+                var newNode = SplitInternalNodeBasedOnBytes(in newParentNode, 0, in internalNode, in byteSize);
 
                 isFull = false;
                 isFull |= m_stateClient.AddOrUpdate(newNode.Id, newNode);
@@ -460,7 +460,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             bool isFull;
             try
             {
-                var (newNode, splitKey) = SplitInternalNodeBasedOnBytes(in parentNode, in index, in internalNode, in byteSize);
+                var newNode = SplitInternalNodeBasedOnBytes(in parentNode, in index, in internalNode, in byteSize);
 
                 isFull = false;
                 isFull |= m_stateClient.AddOrUpdate(newNode.Id, newNode);
@@ -610,8 +610,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 {
                     // Borrow
                     var previousIndex = index - 1;
-                    var parentKey = parentNode.keys.Get(previousIndex);
-                    DistributeBetweenNodesInternalBasedOnBytes(in leftNode, in internalNode, in parentKey, in previousIndex, in parentNode);
+                    DistributeBetweenNodesInternalBasedOnBytes(in leftNode, in internalNode, in previousIndex, in parentNode);
 
                     isFull = false;
                     isFull |= m_stateClient.AddOrUpdate(leftNode.Id, leftNode);
@@ -620,8 +619,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 }
                 else
                 {
-                    var parentKey = parentNode.keys.Get(index - 1);
-                    MergeInternalNodesIntoLeft(in leftNode, in internalNode, in parentKey);
+                    MergeInternalNodesIntoLeft(in leftNode, in internalNode, parentNode.keys, index - 1);
 
                     parentNode.EnterWriteLock();
                     parentNode.keys.RemoveAt(index - 1);
@@ -723,9 +721,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                     (byteSize >= (m_stateClient.Metadata!.PageSizeBytes / 2) || (byteSize + leftSize) >= m_stateClient.Metadata.PageSizeBytes) &&
                     ((rightNode.keys.Count + internalNode.keys.Count) > minPageSizeBeforeSplit))
                 {
-                    var parentKey = parentNode.keys.Get(index);
-
-                    DistributeBetweenNodesInternalBasedOnBytes(in internalNode, in rightNode, in parentKey, in index, in parentNode);
+                    DistributeBetweenNodesInternalBasedOnBytes(in internalNode, in rightNode, in index, in parentNode);
 
                     isFull = false;
                     isFull |= m_stateClient.AddOrUpdate(rightNode.Id, rightNode);
@@ -734,8 +730,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 }
                 else
                 {
-                    var parentKey = parentNode.keys.Get(index);
-                    MergeInternalNodesIntoLeft(internalNode, rightNode, parentKey);
+                    MergeInternalNodesIntoLeft(internalNode, rightNode, parentNode.keys, index);
 
                     parentNode.EnterWriteLock();
                     parentNode.keys.RemoveAt(index);
@@ -794,11 +789,12 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 (leftSize >= m_stateClient.Metadata.PageSizeBytes / 2 || (leftSize + rightSize) > m_stateClient.Metadata.PageSizeBytes) &&
                 ((leftNode.keys.Count + leafNode.keys.Count) > minPageSizeBeforeSplit))
             {
-                var newSplitKey = SplitBetweenNodesByteBased(in leftNode, in leafNode);
+                SplitBetweenNodesByteBased(in leftNode, in leafNode);
+                var newSplitKey = leftNode.keys.Get(leftNode.keys.Count - 1);
 
                 // Since this is the most right node, the key will always be on the left
                 parentNode.EnterWriteLock();
-                parentNode.keys.Update(index - 1, newSplitKey);
+                UpdateBoundary(ref parentNode.keys, index - 1, in newSplitKey, leafNode.keys, 0);
                 parentNode.ExitWriteLock();
 
                 // Save all changes
@@ -876,10 +872,11 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 ((rightNodeSize >= m_stateClient.Metadata.PageSizeBytes / 2) || (leftSize + rightNodeSize) > m_stateClient.Metadata.PageSizeBytes) &&
                 ((rightNode.keys.Count + leafNode.keys.Count) > minPageSizeBeforeSplit))
             {
-                var newSplitKey = SplitBetweenNodesByteBased(in leafNode, in rightNode);
+                SplitBetweenNodesByteBased(in leafNode, in rightNode);
+                var newSplitKey = leafNode.keys.Get(leafNode.keys.Count - 1);
 
                 parentNode.EnterWriteLock();
-                parentNode.keys.Update(index, newSplitKey);
+                UpdateBoundary(ref parentNode.keys, index, in newSplitKey, rightNode.keys, 0);
                 parentNode.ExitWriteLock();
 
                 // Save all changes
@@ -995,12 +992,10 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         /// </summary>
         /// <param name="leftNode"></param>
         /// <param name="rightNode"></param>
-        /// <param name="parentKey"></param>
         /// <returns></returns>
         internal void DistributeBetweenNodesInternalBasedOnBytes(
             ref readonly InternalNode<K, V, TKeyContainer> leftNode,
             ref readonly InternalNode<K, V, TKeyContainer> rightNode,
-            ref readonly K parentKey,
             ref readonly int parentIndex,
             ref readonly InternalNode<K, V, TKeyContainer> parent)
         {
@@ -1032,13 +1027,12 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
                 var remainder = splitIndex;
                 // Add a new key with the most right value on left side
-                leftNode.keys.Add(parentKey);
-                leftNode.keys.AddRangeFrom(rightNode.keys, 0, remainder - 1);
+                // The parent's separator comes down, the right page's goes up
+                AddSeparatorFrom(ref leftNode.keys, parent.keys, parentIndex);
+                AddSeparatorRangeFrom(ref leftNode.keys, rightNode.keys, 0, remainder - 1);
 
-                // Set the split key to the most right value
-                var splitKey = rightNode.keys.Get(remainder - 1);
                 parent.EnterWriteLock();
-                parent.keys.Update(parentIndex, splitKey);
+                UpdateSeparatorFrom(ref parent.keys, parentIndex, rightNode.keys, remainder - 1);
                 parent.ExitWriteLock();
                 leftNode.children.AddRangeFrom(rightNode.children, 0, remainder);
 
@@ -1046,7 +1040,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 var rightKeys = m_options.KeySerializer.CreateEmpty(); //new List<K>(rightNodeSize);
                 var rightChildren = new PrimitiveList<long>(m_options.MemoryAllocator);
 
-                rightKeys.AddRangeFrom(rightNode.keys, remainder, rightNodeSize);
+                AddSeparatorRangeFrom(ref rightKeys, rightNode.keys, remainder, rightNodeSize);
                 rightChildren.AddRangeFrom(rightNode.children, remainder, rightNode.children.Count - remainder);
 
                 // Set the right node keys as disposable since it will no longer be used
@@ -1081,10 +1075,10 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 var remainder = dataToMove;
 
 
-                leftNode.keys.Add(parentKey);
+                AddSeparatorFrom(ref leftNode.keys, parent.keys, parentIndex);
                 // Copy values from left to right at the beginning
-                rightKeys.AddRangeFrom(leftNode.keys, leftNode.keys.Count - remainder, remainder);
-                rightKeys.AddRangeFrom(rightNode.keys, 0, rightNode.keys.Count);
+                AddSeparatorRangeFrom(ref rightKeys, leftNode.keys, leftNode.keys.Count - remainder, remainder);
+                AddSeparatorRangeFrom(ref rightKeys, rightNode.keys, 0, rightNode.keys.Count);
 
                 rightChildren.AddRangeFrom(leftNode.children, leftNode.children.Count - remainder, remainder);
                 rightChildren.AddRangeFrom(rightNode.children, 0, rightNode.children.Count);
@@ -1097,10 +1091,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
                 rightNode.keys = rightKeys;
                 rightNode.children = rightChildren;
-                var splitKey = leftNode.keys.Get(leftNode.keys.Count - 1);
-
                 parent.EnterWriteLock();
-                parent.keys.Update(parentIndex, splitKey);
+                UpdateSeparatorFrom(ref parent.keys, parentIndex, leftNode.keys, leftNode.keys.Count - 1);
                 parent.ExitWriteLock();
 
                 leftNode.keys.RemoveAt(leftNode.keys.Count - 1);
@@ -1113,7 +1105,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             leftNode.ExitWriteLock();
         }
 
-        private (LeafNode<K, V, TKeyContainer, TValueContainer>, K splitKey) SplitLeafNodeBasedOnBytes(
+        private LeafNode<K, V, TKeyContainer, TValueContainer> SplitLeafNodeBasedOnBytes(
             ref readonly InternalNode<K, V, TKeyContainer> parent,
             in int index,
             ref readonly LeafNode<K, V, TKeyContainer, TValueContainer> child,
@@ -1169,7 +1161,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             // Add the children to the parent node
             parent.EnterWriteLock();
 
-            parent.keys.Insert_Internal(index, splitKey);
+            InsertBoundary(ref parent.keys, index, in splitKey, newNode.keys, 0);
 
             parent.children.InsertAt(index + 1, newNodeId);
             parent.ExitWriteLock();
@@ -1178,10 +1170,10 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             Debug.Assert(newNode.keys.Count >= minPageSizeAfterSplit && child.keys.Count >= minPageSizeAfterSplit, "Split did not work as expected");
 
 
-            return (newNode, splitKey);
+            return newNode;
         }
 
-        private (InternalNode<K, V, TKeyContainer>, K splitKey) SplitInternalNodeBasedOnBytes(
+        private InternalNode<K, V, TKeyContainer> SplitInternalNodeBasedOnBytes(
             ref readonly InternalNode<K, V, TKeyContainer> parent,
             in int index,
             ref readonly InternalNode<K, V, TKeyContainer> child,
@@ -1207,13 +1199,11 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             var newNode = new InternalNode<K, V, TKeyContainer>(newNodeId, emptyKeys, m_options.MemoryAllocator);
 
             var childKeyCount = child.keys.Count;
-            newNode.keys.AddRangeFrom(child.keys, start, childKeyCount - start);
+            AddSeparatorRangeFrom(ref newNode.keys, child.keys, start, childKeyCount - start);
             newNode.children.AddRangeFrom(child.children, start, (childKeyCount - start) + 1);
 
-            var splitKey = child.keys.Get(start - 1);
-
             parent.EnterWriteLock();
-            parent.keys.Insert_Internal(index, splitKey);
+            InsertSeparatorFrom(ref parent.keys, index, child.keys, start - 1);
             parent.children.InsertAt(index + 1, newNodeId);
             parent.ExitWriteLock();
 
@@ -1225,7 +1215,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             // TODO: Remove when comfortable
             Debug.Assert(newNode.keys.Count >= minPageSizeAfterSplit && child.keys.Count >= minPageSizeAfterSplit, "Split did not work as expected");
 
-            return (newNode, splitKey);
+            return newNode;
         }
 
         /// <summary>
@@ -1234,8 +1224,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         /// </summary>
         /// <param name="leftNode"></param>
         /// <param name="rightNode"></param>
-        /// <returns></returns>
-        private K SplitBetweenNodesByteBased(ref readonly LeafNode<K, V, TKeyContainer, TValueContainer> leftNode, ref readonly LeafNode<K, V, TKeyContainer, TValueContainer> rightNode)
+        private void SplitBetweenNodesByteBased(ref readonly LeafNode<K, V, TKeyContainer, TValueContainer> leftNode, ref readonly LeafNode<K, V, TKeyContainer, TValueContainer> rightNode)
         {
             leftNode.EnterWriteLock();
             rightNode.EnterWriteLock();
@@ -1382,9 +1371,6 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
             // TODO: Remove when comfortable
             Debug.Assert(leftNode.keys.Count >= minPageSize && rightNode.keys.Count >= minPageSize, "Split did not work as expected");
-
-            var splitKey = leftNode.keys.Get(leftNode.keys.Count - 1);
-            return splitKey;
         }
     }
 }

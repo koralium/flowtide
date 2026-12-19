@@ -42,6 +42,17 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             this.m_options = options;
             minSize = options.BucketSize.Value / 3;
             this.m_keyComparer = options.Comparer;
+            m_separatorComparer = options.Comparer as IBPlusTreeSeparatorComparer<K, TKeyContainer>;
+            if (m_separatorComparer != null && !options.UseByteBasedPageSizes)
+            {
+                // Its write path builds full keys only
+                throw new NotSupportedException("A comparer that builds separators needs a tree sized by bytes.");
+            }
+            if (m_separatorComparer != null && typeof(TKeyContainer).IsValueType)
+            {
+                // A struct would be passed to the builder as a copy
+                throw new NotSupportedException("A comparer that builds separators needs a key container that is a class.");
+            }
             m_isByteBased = options.UseByteBasedPageSizes;
             byteMinSize = (options.PageSizeBytes.Value) / 3;
             m_usePreviousPointer = options.UsePreviousPointers;

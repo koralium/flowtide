@@ -614,8 +614,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 }
                 else
                 {
-                    var parentKey = parentNode.keys.Get(index);
-                    MergeInternalNodesIntoLeft(internalNode, rightNode, parentKey);
+                    MergeInternalNodesIntoLeft(internalNode, rightNode, parentNode.keys, index);
 
                     parentNode.EnterWriteLock();
                     parentNode.keys.RemoveAt(index);
@@ -882,8 +881,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 }
                 else
                 {
-                    var parentKey = parentNode.keys.Get(index - 1);
-                    MergeInternalNodesIntoLeft(leftNode, internalNode, parentKey);
+                    MergeInternalNodesIntoLeft(leftNode, internalNode, parentNode.keys, index - 1);
 
                     parentNode.EnterWriteLock();
                     parentNode.keys.RemoveAt(index - 1);
@@ -1152,12 +1150,13 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             return (splitKey, splitKeyDisposable);
         }
 
-        internal void MergeInternalNodesIntoLeft(in InternalNode<K, V, TKeyContainer> leftNode, in InternalNode<K, V, TKeyContainer> rightNode, in K parentKey)
+        // The parent's separator comes down between the two pages' own
+        internal void MergeInternalNodesIntoLeft(in InternalNode<K, V, TKeyContainer> leftNode, in InternalNode<K, V, TKeyContainer> rightNode, TKeyContainer parentKeys, int parentIndex)
         {
             leftNode.EnterWriteLock();
-            leftNode.keys.Add(parentKey);
+            AddSeparatorFrom(ref leftNode.keys, parentKeys, parentIndex);
 
-            leftNode.keys.AddRangeFrom(rightNode.keys, 0, rightNode.keys.Count);
+            AddSeparatorRangeFrom(ref leftNode.keys, rightNode.keys, 0, rightNode.keys.Count);
 
             leftNode.children.AddRangeFrom(rightNode.children, 0, rightNode.children.Count);
 

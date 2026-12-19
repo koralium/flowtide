@@ -57,6 +57,18 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             where TKeyContainer : IKeyContainer<K>
             where TValueContainer : IValueContainer<V>
         {
+            if (options.Comparer is IBPlusTreeSeparatorComparer<K, TKeyContainer>)
+            {
+                // Refused before a state client is made for it
+                if (!options.UseByteBasedPageSizes)
+                {
+                    throw new NotSupportedException("A comparer that builds separators needs a tree sized by bytes.");
+                }
+                if (typeof(TKeyContainer).IsValueType)
+                {
+                    throw new NotSupportedException("A comparer that builds separators needs a key container that is a class.");
+                }
+            }
             var serializer = new BPlusTreeSerializer<K, V, TKeyContainer, TValueContainer>(options.KeySerializer, options.ValueSerializer, options.MemoryAllocator);
             var stateClient = await CreateStateClient<IBPlusTreeNode, BPlusTreeMetadata>(name, serializer, options.MemoryAllocator, ephemeral, options.UseOverlappedFileCacheReads);
 
@@ -80,6 +92,10 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             where TKeyContainer : IKeyContainer<K>
             where TValueContainer : IValueContainer<V>
         {
+            if (options.Comparer is IBPlusTreeSeparatorComparer<K, TKeyContainer>)
+            {
+                throw new NotSupportedException("An append tree does not take a comparer that builds separators.");
+            }
             var stateClient = await CreateStateClient<IBPlusTreeNode, AppendTreeMetadata>(name, new BPlusTreeSerializer<K, V, TKeyContainer, TValueContainer>(options.KeySerializer, options.ValueSerializer, options.MemoryAllocator), options.MemoryAllocator);
 
             if (options.BucketSize == null)
