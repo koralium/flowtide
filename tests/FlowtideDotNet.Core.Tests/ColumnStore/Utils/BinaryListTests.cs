@@ -1070,5 +1070,36 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore.Utils
             BinaryList binaryList = default;
             binaryList.Dispose(GlobalMemoryManager.Instance);
         }
+
+        [Theory]
+        [InlineData(512, 204, 162)]
+        [InlineData(1024, 409, 386)]
+        public void RemoveAt_SizeReductionLeavesTheReductionWindow(int initialCapacity, int fill, int stopAt)
+        {
+            var list = new BinaryList(GlobalMemoryManager.Instance, initialRowCapacity: fill + 4, initialDataCapacity: initialCapacity);
+            try
+            {
+                Assert.Equal(initialCapacity, list.CapacitySpan.Length);
+                Span<byte> oneByte = stackalloc byte[1];
+                for (int i = 0; i < fill + 1; i++)
+                {
+                    oneByte[0] = (byte)i;
+                    list.Add(oneByte, GlobalMemoryManager.Instance);
+                }
+
+                while (list.Count > stopAt)
+                {
+                    list.RemoveAt(list.Count - 1, GlobalMemoryManager.Instance);
+                    int len = list.DataSpan.Length;
+                    int cap = list.CapacitySpan.Length;
+                    bool inWindow = ((len << 1) + (len >> 1)) < cap && cap > 256;
+                    Assert.False(inWindow, $"len={len} cap={cap}: BinaryList did not shrink out of reduction window");
+                }
+            }
+            finally
+            {
+                list.Dispose(GlobalMemoryManager.Instance);
+            }
+        }
     }
 }

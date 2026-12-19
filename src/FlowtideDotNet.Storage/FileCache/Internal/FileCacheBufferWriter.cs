@@ -29,6 +29,8 @@ namespace FlowtideDotNet.Storage.FileCache.Internal
 
         internal int CapacityForTests => _memory?.Memory.Length ?? 0;
 
+        private int UsableCapacity => _memory == null ? 0 : (_memory.Memory.Length / sectorSize) * sectorSize;
+
         private Memory<byte> SliceMemory()
         {
             var alignedLength = (_position + sectorSize - 1) / sectorSize * sectorSize;
@@ -52,7 +54,7 @@ namespace FlowtideDotNet.Storage.FileCache.Internal
             {
                 _memory = memoryAllocator.Allocate(alignedLength, sectorSize);
             }
-            else if (_memory.Memory.Length < alignedLength)
+            else if (UsableCapacity < alignedLength)
             {
                 _memory = memoryAllocator.Realloc(_memory, alignedLength, sectorSize);
             }
@@ -77,11 +79,11 @@ namespace FlowtideDotNet.Storage.FileCache.Internal
             }
             var newLength = _position + sizeHint;
             var alignedLength = (newLength + sectorSize - 1) / sectorSize * sectorSize;
-            if (_memory.Memory.Length < alignedLength)
+            if (UsableCapacity < alignedLength)
             {
                 _memory = memoryAllocator.Realloc(_memory, alignedLength, sectorSize);
             }
-            return _memory.Memory.Slice(_position);
+            return _memory.Memory.Slice(_position, UsableCapacity - _position);
         }
 
         public Span<byte> GetSpan(int sizeHint = 0)

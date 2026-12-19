@@ -13,12 +13,14 @@
 using System;
 using System.Diagnostics;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace FlowtideDotNet.Storage.Memory
 {
     // note: alias inside the namespace, the FlowtideDotNet.MiMalloc NAMESPACE otherwise
     // shadows the type name when resolving from FlowtideDotNet.* namespaces
+    using Mi = FlowtideDotNet.MiMalloc.Mi;
     using MiMalloc = FlowtideDotNet.MiMalloc.MiMalloc;
 
     internal unsafe struct FlowtideAllocatedMemory
@@ -30,6 +32,7 @@ namespace FlowtideDotNet.Storage.Memory
     {
         // The managed mimalloc port requires a 64-bit process; on 32-bit fall back to NativeMemory.
         private static readonly bool _useMimalloc = IntPtr.Size == 8;
+        private static readonly nuint _systemPageSize = (nuint)Environment.SystemPageSize;
 
         /// <summary>
         /// Whether <see cref="GetAllocationSize"/> can recover a block's size from its pointer alone.
@@ -68,12 +71,126 @@ namespace FlowtideDotNet.Storage.Memory
 
         public static FlowtideAllocatedMemory AllocateAligned(int size, int alignment)
         {
-            Debug.Assert(BitOperations.IsPow2(alignment), "Alignment must be a power of 2");
+            if (size < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(size));
+            }
+            if (!BitOperations.IsPow2(alignment))
+            {
+                throw new ArgumentOutOfRangeException(nameof(alignment), alignment, "Alignment must be a positive power of two.");
+            }
             if (_useMimalloc)
             {
-                return AllocateMimalloc(size, alignment);
+                return AllocateMimalloc(size, alignment, nameof(size));
             }
             return AllocateNativeMemory(size, alignment);
+        }
+
+        public static int PredictAllocatedBytes(int requestedBytes, int alignment)
+        {
+            if (requestedBytes <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(requestedBytes));
+            }
+            if (!BitOperations.IsPow2(alignment))
+            {
+                throw new ArgumentOutOfRangeException(nameof(alignment), alignment, "Alignment must be a positive power of two.");
+            }
+            if (_useMimalloc)
+            {
+                if (!TryPredictMimallocUpperBound(requestedBytes, alignment, out nuint predicted))
+                {
+                    throw new OverflowException($"Allocator rounded size for ({requestedBytes}, align {alignment}) exceeds Int32.MaxValue.");
+                }
+                return (int)predicted;
+            }
+            return PredictNativeFallbackAllocatedBytes(requestedBytes, alignment);
+        }
+
+        internal static int PredictNativeFallbackAllocatedBytes(int requestedBytes, int alignment)
+        {
+            if (requestedBytes <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(requestedBytes));
+            }
+            if (!BitOperations.IsPow2(alignment))
+            {
+                throw new ArgumentOutOfRangeException(nameof(alignment), alignment, "Alignment must be a positive power of two.");
+            }
+            if (requestedBytes > (int.MaxValue & ~(alignment - 1)))
+            {
+                throw new OverflowException($"Allocator rounded size for ({requestedBytes}, align {alignment}) exceeds Int32.MaxValue.");
+            }
+            return requestedBytes;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static nuint MimallocOsGoodAllocSize(nuint size)
+        {
+            nuint rounded = Mi._mi_os_good_alloc_size(size);
+            if (rounded < _systemPageSize || (rounded & (_systemPageSize - 1)) != 0)
+            {
+                if (size <= nuint.MaxValue - _systemPageSize)
+                {
+                    rounded = (size + _systemPageSize - 1) & ~(_systemPageSize - 1);
+                }
+            }
+            return rounded;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static nuint MimallocBlockSize(nuint size)
+            => size <= Mi.MI_LARGE_MAX_OBJ_SIZE ? MiMalloc.mi_good_size(size) : MimallocOsGoodAllocSize(size);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool IsNaturallyAlignedBlock(nuint block)
+            => (block <= Mi.MI_PAGE_MAX_START_BLOCK_ALIGN2 && BitOperations.IsPow2(block))
+                || (block >= Mi.MI_PAGE_OSPAGE_BLOCK_ALIGN2 && (block & (Mi.MI_PAGE_OSPAGE_BLOCK_ALIGN2 - 1)) == 0);
+
+        private static bool TryPredictMimallocUpperBound(int size, int alignment, out nuint upperBound)
+        {
+            if ((nuint)alignment <= (nuint)Mi.MI_MAX_ALIGN_SIZE)
+            {
+                upperBound = MimallocBlockSize((nuint)Math.Max(size, alignment));
+                return upperBound <= int.MaxValue;
+            }
+
+            if ((nuint)alignment <= Mi.MI_PAGE_MAX_START_BLOCK_ALIGN2)
+            {
+                if (size > (int.MaxValue & ~(alignment - 1)))
+                {
+                    upperBound = 0;
+                    return false;
+                }
+                int alignedSize = size == 0 ? alignment : (size + alignment - 1) & ~(alignment - 1);
+                nuint block = MimallocBlockSize((nuint)alignedSize);
+                if (block > int.MaxValue)
+                {
+                    upperBound = 0;
+                    return false;
+                }
+                if (IsNaturallyAlignedBlock(block))
+                {
+                    upperBound = block;
+                    return true;
+                }
+                nuint overReq = (nuint)alignedSize <= Mi.MI_SMALL_SIZE_MAX
+                    ? (nuint)alignedSize
+                    : (nuint)Math.Max(size, Mi.MI_MAX_ALIGN_SIZE);
+                upperBound = MimallocBlockSize(overReq + (nuint)alignment - 1);
+                return upperBound <= int.MaxValue;
+            }
+
+            if ((nuint)alignment <= Mi.MI_PAGE_MAX_OVERALLOC_ALIGN)
+            {
+                nuint rawReq = (nuint)Math.Max(size, Mi.MI_MAX_ALIGN_SIZE);
+                upperBound = MimallocBlockSize(rawReq + (nuint)alignment - 1);
+                return upperBound <= int.MaxValue;
+            }
+
+            nuint singletonReq = (nuint)size <= Mi.MI_SMALL_SIZE_MAX ? Mi.MI_SMALL_SIZE_MAX + 1 : (nuint)size;
+            upperBound = MimallocOsGoodAllocSize(singletonReq);
+            return upperBound <= int.MaxValue;
         }
 
         public static void FreeAligned(void* ptr, nuint alignment)
@@ -93,6 +210,14 @@ namespace FlowtideDotNet.Storage.Memory
 
         public static FlowtideAllocatedMemory ReallocAligned(void* ptr, int oldSize, int newSize, int alignment)
         {
+            if (newSize < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(newSize));
+            }
+            if (!BitOperations.IsPow2(alignment))
+            {
+                throw new ArgumentOutOfRangeException(nameof(alignment), alignment, "Alignment must be a positive power of two.");
+            }
             if (_useMimalloc)
             {
                 return ReallocMimalloc(ptr, oldSize, newSize, alignment);
@@ -112,32 +237,30 @@ namespace FlowtideDotNet.Storage.Memory
 
         private static FlowtideAllocatedMemory ReallocMimalloc(void* ptr, int oldSize, int newSize, int alignment)
         {
-            Debug.Assert(BitOperations.IsPow2(alignment), "Alignment must be a power of 2");
-
-            if (newSize < 0 || newSize > (int.MaxValue & ~(alignment - 1)))
+            if (ptr == null)
             {
-                throw new ArgumentOutOfRangeException(nameof(newSize));
+                return AllocateMimalloc(newSize, alignment, nameof(newSize));
             }
 
-            var alignedsize = (newSize + alignment - 1) & ~(alignment - 1);
-            nuint goodSize = MiMalloc.mi_good_size((nuint)alignedsize);
-            if (goodSize > (nuint)int.MaxValue)
+            bool aligned = ((nuint)ptr & ((nuint)alignment - 1)) == 0;
+            if (newSize > 0 && newSize <= oldSize && aligned)
             {
-                throw new ArgumentOutOfRangeException(nameof(newSize));
-            }
-            int goodSizeInt = (int)goodSize;
-            if (goodSizeInt == oldSize)
-            {
-                return new FlowtideAllocatedMemory() { ptr = ptr, length = oldSize };
+                // Keep in-place shrink on the 50% rule or when the target bin cannot shrink.
+                if (newSize >= oldSize - (oldSize >> 1)
+                    || (TryPredictMimallocUpperBound(newSize, alignment, out nuint upperBound) && upperBound >= (nuint)oldSize))
+                {
+                    return new FlowtideAllocatedMemory { ptr = ptr, length = oldSize };
+                }
             }
 
-            void* newPtr = MiMalloc.mi_realloc_aligned(ptr, goodSize, (nuint)alignment);
-
-            if (newPtr == GlobalMemoryManager.NullPtr)
+            var next = AllocateMimalloc(newSize, alignment, nameof(newSize));
+            int copyBytes = Math.Min(oldSize, newSize);
+            if (copyBytes > 0)
             {
-                throw new InvalidOperationException("Could not reallocate memory");
+                Buffer.MemoryCopy(ptr, next.ptr, next.length, copyBytes);
             }
-            return new FlowtideAllocatedMemory() { ptr = newPtr, length = goodSizeInt };
+            MiMalloc.mi_free(ptr);
+            return next;
         }
 
         private static FlowtideAllocatedMemory AllocateNativeMemory(int size, int alignment)
@@ -150,27 +273,73 @@ namespace FlowtideDotNet.Storage.Memory
             return new FlowtideAllocatedMemory { ptr = ptr, length = size };
         }
 
-        private static FlowtideAllocatedMemory AllocateMimalloc(int size, int alignment)
+        private static FlowtideAllocatedMemory AllocateMimalloc(int size, int alignment, string sizeParamName)
         {
-            if (size < 0 || size > (int.MaxValue & ~(alignment - 1)))
-            {
-                throw new ArgumentOutOfRangeException(nameof(size));
-            }
+            void* ptr;
+            nuint usable = 0;
 
-            var alignedsize = (size + alignment - 1) & ~(alignment - 1);
-            nuint goodSize = MiMalloc.mi_good_size((nuint)alignedsize);
-            if (goodSize > (nuint)int.MaxValue)
+            if ((nuint)alignment <= (nuint)Mi.MI_MAX_ALIGN_SIZE)
             {
-                throw new ArgumentOutOfRangeException(nameof(size));
+                // Natural <= 16 B alignment via mi_umalloc.
+                nuint block = MimallocBlockSize((nuint)Math.Max(size, alignment));
+                if (block > int.MaxValue)
+                {
+                    throw new ArgumentOutOfRangeException(sizeParamName);
+                }
+                ptr = Mi.mi_umalloc(block, &usable);
             }
+            else if ((nuint)alignment <= Mi.MI_PAGE_MAX_START_BLOCK_ALIGN2)
+            {
+                if (size > (int.MaxValue & ~(alignment - 1)))
+                {
+                    throw new ArgumentOutOfRangeException(sizeParamName);
+                }
+                int alignedSize = size == 0 ? alignment : (size + alignment - 1) & ~(alignment - 1);
+                nuint block = MimallocBlockSize((nuint)alignedSize);
+                if (block > int.MaxValue)
+                {
+                    throw new ArgumentOutOfRangeException(sizeParamName);
+                }
 
-            void* ptr = MiMalloc.mi_aligned_alloc((nuint)alignment, goodSize);
+                if (IsNaturallyAlignedBlock(block))
+                {
+                    // Naturally aligned bin (pow2 <= 4 KiB or 4 KiB multiple).
+                    ptr = Mi.mi_umalloc(block, &usable);
+                }
+                else
+                {
+                    // Aligned size <= 1 KiB for small-page peeks; raw size above 1 KiB.
+                    nuint req = (nuint)alignedSize <= Mi.MI_SMALL_SIZE_MAX ? (nuint)alignedSize : (nuint)size;
+                    ptr = Mi.mi_umalloc_aligned(req, (nuint)alignment, &usable);
+                }
+            }
+            else if ((nuint)alignment <= Mi.MI_PAGE_MAX_OVERALLOC_ALIGN)
+            {
+                nuint rawReq = (nuint)Math.Max(size, Mi.MI_MAX_ALIGN_SIZE);
+                if (MimallocBlockSize(rawReq + (nuint)alignment - 1) > int.MaxValue)
+                {
+                    throw new ArgumentOutOfRangeException(sizeParamName);
+                }
+                ptr = Mi.mi_umalloc_aligned((nuint)size, (nuint)alignment, &usable);
+            }
+            else
+            {
+                // Huge-singleton path for alignments > 64 KiB.
+                nuint singletonReq = (nuint)size <= Mi.MI_SMALL_SIZE_MAX ? Mi.MI_SMALL_SIZE_MAX + 1 : (nuint)size;
+                if (MimallocOsGoodAllocSize(singletonReq) > int.MaxValue)
+                {
+                    throw new ArgumentOutOfRangeException(sizeParamName);
+                }
+                ptr = Mi.mi_umalloc_aligned((nuint)size, (nuint)alignment, &usable);
+            }
 
             if (ptr == GlobalMemoryManager.NullPtr)
             {
                 throw new InvalidOperationException("Could not allocate memory");
             }
-            return new FlowtideAllocatedMemory { ptr = ptr, length = (int)goodSize };
+            Debug.Assert(((nuint)ptr & ((nuint)alignment - 1)) == 0);
+            int length = usable > int.MaxValue ? int.MaxValue : (int)usable;
+            return new FlowtideAllocatedMemory { ptr = ptr, length = length };
         }
 
         public static void Collect()
