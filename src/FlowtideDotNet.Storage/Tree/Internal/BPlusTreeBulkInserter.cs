@@ -1169,7 +1169,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 if (mapping.ParentId == -1)
                 {
                     var newRootId = _tree.m_stateClient.GetNewPageId();
-                    var emptyKeys = _tree.m_options.KeySerializer.CreateEmpty();
+                    var emptyKeys = _tree.NewInternalKeys();
                     bool rootCreated = false;
                     try
                     {

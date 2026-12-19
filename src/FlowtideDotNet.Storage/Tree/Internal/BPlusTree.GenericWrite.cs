@@ -82,7 +82,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 {
 
                     var nextId = m_stateClient.GetNewPageId();
-                    var emptyKeys = m_options.KeySerializer.CreateEmpty();
+                    var emptyKeys = NewInternalKeys();
                     var newParentNode = new InternalNode<K, V, TKeyContainer>(nextId, emptyKeys, m_options.MemoryAllocator);
 
                     // No lock required
@@ -170,7 +170,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             try
             {
                 var nextId = m_stateClient.GetNewPageId();
-                var emptyKeys = m_options.KeySerializer.CreateEmpty();
+                var emptyKeys = NewInternalKeys();
                 var newParentNode = new InternalNode<K, V, TKeyContainer>(nextId, emptyKeys, m_options.MemoryAllocator);
                 // No lock requireds
                 newParentNode.children.InsertAt(0, internalNode.Id);
@@ -1104,7 +1104,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
                 leftNode.children.AddRangeFrom(rightNode.children, 0, remainder);
                 var rightNodeSize = rightNode.keys.Count - remainder;
-                var rightKeys = m_options.KeySerializer.CreateEmpty(); //new List<K>(rightNodeSize);
+                var rightKeys = NewInternalKeys(); //new List<K>(rightNodeSize);
                 var rightChildren = new PrimitiveList<long>(m_options.MemoryAllocator);
 
                 rightKeys.AddRangeFrom(rightNode.keys, remainder, rightNodeSize);
@@ -1119,7 +1119,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             // Left has more values
             else
             {
-                var rightKeys = m_options.KeySerializer.CreateEmpty(); // new List<K>(half);
+                var rightKeys = NewInternalKeys(); // new List<K>(half);
                 var rightChildren = new PrimitiveList<long>(m_options.MemoryAllocator);
 
                 var remainder = half - rightNode.keys.Count;
@@ -1170,7 +1170,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         {
             Debug.Assert(m_stateClient.Metadata != null);
             var newNodeId = m_stateClient.GetNewPageId(); // _metadata.GetNextId();
-            var emptyKeys = m_options.KeySerializer.CreateEmpty();
+            var emptyKeys = NewInternalKeys();
             var newNode = new InternalNode<K, V, TKeyContainer>(newNodeId, emptyKeys, m_options.MemoryAllocator);
 
             newNode.keys.AddRangeFrom(child.keys, m_stateClient.Metadata.BucketLength / 2, child.keys.Count - m_stateClient.Metadata.BucketLength / 2);

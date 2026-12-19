@@ -93,7 +93,7 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
                 else
                 {
                     // Create an internal node that has no keys and only one child
-                    var newInternalNode = new InternalNode<K, V, TKeyContainer>(m_stateClient.GetNewPageId(), m_options.KeySerializer.CreateEmpty(), m_options.MemoryAllocator);
+                    var newInternalNode = new InternalNode<K, V, TKeyContainer>(m_stateClient.GetNewPageId(), NewInternalKeys(), m_options.MemoryAllocator);
                     newInternalNode.children.Add(newNode.Id);
 
                     // Replace the most right node at this level
@@ -137,8 +137,8 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
                 else
                 {
                     // Create a new root node
-                    var newRoot = new InternalNode<K, V, TKeyContainer>(m_stateClient.GetNewPageId(), m_options.KeySerializer.CreateEmpty(), m_options.MemoryAllocator);
-                    var intermediateNode = new InternalNode<K, V, TKeyContainer>(m_stateClient.GetNewPageId(), m_options.KeySerializer.CreateEmpty(), m_options.MemoryAllocator);
+                    var newRoot = new InternalNode<K, V, TKeyContainer>(m_stateClient.GetNewPageId(), NewInternalKeys(), m_options.MemoryAllocator);
+                    var intermediateNode = new InternalNode<K, V, TKeyContainer>(m_stateClient.GetNewPageId(), NewInternalKeys(), m_options.MemoryAllocator);
                     intermediateNode.children.Add(newNode.Id);
                     m_rightInternalNodes[0] = intermediateNode.Id;
 
@@ -158,7 +158,7 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
             else if (m_rightInternalNodes.Count == 0)
             {
                 // Create new root node
-                var newRootNode = new InternalNode<K, V, TKeyContainer>(m_stateClient.GetNewPageId(), m_options.KeySerializer.CreateEmpty(), m_options.MemoryAllocator);
+                var newRootNode = new InternalNode<K, V, TKeyContainer>(m_stateClient.GetNewPageId(), NewInternalKeys(), m_options.MemoryAllocator);
                 newRootNode.keys.Add(parentKey);
                 newRootNode.children.Add(node.Id);
                 newRootNode.children.Add(newNode.Id);

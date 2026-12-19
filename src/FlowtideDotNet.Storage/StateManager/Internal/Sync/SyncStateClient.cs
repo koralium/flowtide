@@ -464,6 +464,8 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
 
         internal IStateSerializer<V>? ValueSerializerForTests => options.ValueSerializer;
 
+        internal IStateSerializer<V>? PageSerializer => options.ValueSerializer;
+
         private bool OwesCheckpointWrite_NoLock(long key)
         {
             Debug.Assert(Monitor.IsEntered(m_lock));

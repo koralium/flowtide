@@ -76,6 +76,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             m_separatorMode = mode;
             m_separatorFingerprint = fingerprint;
             m_separatorComparer = mode == SeparatorMode.Truncated ? separators : null;
+            // Told at every open: the mode may differ after a restore
+            m_internalKeySerializer?.UseSeparators(mode, mode == SeparatorMode.FullKeys ? null : separators);
         }
 
         // Recorded again after a restore to an older checkpoint
