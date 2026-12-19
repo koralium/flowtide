@@ -170,7 +170,7 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             Assert.True(misses > 2000, misses.ToString());
         }
 
-        // From any miss every row below it is read, in falling order
+        // From any miss every row below it is read
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
@@ -180,7 +180,7 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             var model = await StaleSeparatorTree.Fill(tree, 300, 10);
             var leaves = await LeafRows(tree);
 
-            // Below a leaf's first row, inside a leaf, past the last row
+            // Before a leaf's first row, inside one, past the end
             foreach (long probe in new long[] { -5, leaves[2][0] - 1, leaves[2][1] + 1, leaves[^1][0] - 1, 3005 })
             {
                 Assert.DoesNotContain(probe, model);

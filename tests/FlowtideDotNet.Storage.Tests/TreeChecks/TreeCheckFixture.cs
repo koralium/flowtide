@@ -80,12 +80,12 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             return stateManager.GetOrCreateClient("node1");
         }
 
-        public async Task<IBPlusTree<long, string, ListKeyContainer<long>, ListValueContainer<string>>> CountTree(string name, int bucketSize = 8)
+        public async Task<IBPlusTree<long, string, ListKeyContainer<long>, ListValueContainer<string>>> CountTree(string name, int bucketSize = 8, IBplusTreeComparer<long, ListKeyContainer<long>>? comparer = null)
         {
             return await (await Client(name)).GetOrCreateTree("tree", new BPlusTreeOptions<long, string, ListKeyContainer<long>, ListValueContainer<string>>()
             {
                 BucketSize = bucketSize,
-                Comparer = new BPlusTreeListComparer<long>(new LongComparer()),
+                Comparer = comparer ?? new BPlusTreeListComparer<long>(new LongComparer()),
                 KeySerializer = new KeyListSerializer<long>(new LongSerializer()),
                 ValueSerializer = new ValueListSerializer<string>(new StringSerializer()),
                 MemoryAllocator = GlobalMemoryManager.Instance,
@@ -94,18 +94,18 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
         }
 
         // Long keys of 32 bytes each, pages sized by bytes
-        public async Task<IBPlusTree<long, string, ListKeyContainer<long>, ListValueContainer<string>>> LongTree(string name, bool byteSized, int pageSizeBytes = 512, IBplusTreeComparer<long, ListKeyContainer<long>>? comparer = null)
+        public async Task<IBPlusTree<long, string, ListKeyContainer<long>, ListValueContainer<string>>> LongTree(string name, bool byteSized, int pageSizeBytes = 512, IBplusTreeComparer<long, ListKeyContainer<long>>? comparer = null, IBPlusTreeKeySerializer<long, ListKeyContainer<long>>? keySerializer = null)
         {
             if (!byteSized)
             {
-                return await CountTree(name);
+                return await CountTree(name, comparer: comparer);
             }
             return await (await Client(name)).GetOrCreateTree("tree", new BPlusTreeOptions<long, string, ListKeyContainer<long>, ListValueContainer<string>>()
             {
                 BucketSize = 8,
                 PageSizeBytes = pageSizeBytes,
                 Comparer = comparer ?? new LongGroupComparer(1),
-                KeySerializer = new SizedLongKeySerializer(),
+                KeySerializer = keySerializer ?? new SizedLongKeySerializer(),
                 ValueSerializer = new ValueListSerializer<string>(new StringSerializer()),
                 UseByteBasedPageSizes = true,
                 MemoryAllocator = GlobalMemoryManager.Instance,
@@ -145,13 +145,13 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
         }
 
         // Primitive lists, the containers batch writes work on
-        public async Task<IBPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>> PrimitiveTree(string name, int pageSizeBytes)
+        public async Task<IBPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>> PrimitiveTree(string name, int pageSizeBytes, IBplusTreeComparer<long, PrimitiveListKeyContainer<long>>? comparer = null)
         {
             return await (await Client(name)).GetOrCreateTree("tree", new BPlusTreeOptions<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>()
             {
                 PageSizeBytes = pageSizeBytes,
                 UseByteBasedPageSizes = true,
-                Comparer = new PrimitiveListComparer<long>(),
+                Comparer = comparer ?? new PrimitiveListComparer<long>(),
                 KeySerializer = new PrimitiveListKeyContainerSerializer<long>(GlobalMemoryManager.Instance),
                 ValueSerializer = new PrimitiveListValueContainerSerializer<long>(GlobalMemoryManager.Instance),
                 MemoryAllocator = GlobalMemoryManager.Instance,

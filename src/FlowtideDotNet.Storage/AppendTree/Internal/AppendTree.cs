@@ -32,6 +32,11 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
         public AppendTree(IStateClient<IBPlusTreeNode, AppendTreeMetadata> stateClient, BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options)
         {
             Debug.Assert(options.BucketSize.HasValue);
+            if (options.Comparer is IBPlusTreeSeparatorComparer<K, TKeyContainer>)
+            {
+                // It appends full keys only
+                throw new NotSupportedException("An append tree does not take a comparer that builds separators.");
+            }
             this.m_stateClient = stateClient;
             this.m_options = options;
             m_bucketSize = options.BucketSize.Value;
