@@ -77,13 +77,6 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         [JsonIgnore]
         public bool Updated { get; set; }
 
-        public BPlusTreeMetadata UpdateRoot(long newRoot)
-        {
-            var newMetadata = new BPlusTreeMetadata(BucketLength, newRoot, Left, PageSizeBytes, KeyMetadataPages, ValueMetadataPages, Depth);
-            newMetadata.Updated = true;
-            return newMetadata;
-        }
-
         public BPlusTreeMetadata UpdateRootAndDepth(long newRoot, int depth)
         {
             var newMetadata = new BPlusTreeMetadata(BucketLength, newRoot, Left, PageSizeBytes, KeyMetadataPages, ValueMetadataPages, depth);

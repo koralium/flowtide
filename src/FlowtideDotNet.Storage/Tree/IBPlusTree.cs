@@ -111,6 +111,8 @@ namespace FlowtideDotNet.Storage.Tree
 
         /// <summary>
         /// Creates an iterator that walks the tree in descending key order.
+        /// Its seek starts at or below the key, with the tree's comparer.
+        /// Throws for a tree made without previous pointers.
         /// </summary>
         IBPlusTreeIterator<K, V, TKeyContainer, TValueContainer> CreateBackwardIterator();
 

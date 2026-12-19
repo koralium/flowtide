@@ -75,8 +75,10 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 {
                     return MoveNextAsync_Slow(getNextPageTask);
                 }
+                // Read first: a failed fetch leaves the old leaf held
+                var nextPage = (getNextPageTask.Result as LeafNode<K, V, TKeyContainer, TValueContainer>)!;
                 leafNode.Return();
-                leafNode = (getNextPageTask.Result as LeafNode<K, V, TKeyContainer, TValueContainer>)!;
+                leafNode = nextPage;
                 index = 0;
                 pageIterator.Reset(leafNode, index);
                 return ValueTask.FromResult(true);
@@ -117,6 +119,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 enumerator.leafNode.Return();
                 enumerator.leafNode = null;
             }
+            leafNode = null;
             var comparer = searchComparer == null ? tree.m_keyComparer : searchComparer;
             var searchTask = tree.SearchRoot(key, comparer);
             if (!searchTask.IsCompleted)
@@ -136,7 +139,18 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         private ValueTask AfterSeekTask(in K key, IBplusTreeComparer<K, TKeyContainer> searchComparer)
         {
             Debug.Assert(leafNode != null);
-            var i = searchComparer.FindIndex(key, leafNode.keys);
+            int i;
+            try
+            {
+                i = searchComparer.FindIndex(key, leafNode.keys);
+            }
+            catch
+            {
+                // Nothing else holds the leaf yet
+                leafNode.Return();
+                leafNode = null;
+                throw;
+            }
             if (i < 0)
             {
                 i = ~i;
@@ -153,6 +167,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 {
                     var nextPage = tree.m_stateClient.GetValue(leafNode.next);
                     leafNode.Return();
+                    leafNode = null;
                     if (!nextPage.IsCompleted)
                     {
                         return AfterSeekTask_Slow(nextPage, key, searchComparer);
@@ -203,6 +218,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 enumerator.leafNode.Return();
                 enumerator.leafNode = null;
             }
+            // A disposed iterator has no seek result to clone
+            leafNode = null;
         }
 
         public void Reset()
@@ -220,11 +237,12 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         {
             if (other is BPlusTreeIterator<K, V, TKeyContainer, TValueContainer> otherIterator)
             {
-                otherIterator.leafNode = leafNode;
-                if (otherIterator.leafNode == null || !otherIterator.leafNode.TryRent())
+                // Rented before the other iterator is touched
+                if (leafNode != null && !leafNode.TryRent())
                 {
                     throw new InvalidOperationException("Cannot rent leaf node");
                 }
+                otherIterator.leafNode = leafNode;
                 otherIterator.index = index;
                 otherIterator.enumerator.Reset(leafNode, index);
             }

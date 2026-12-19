@@ -32,9 +32,10 @@ namespace FlowtideDotNet.Storage.Tree
 
         /// <summary>
         /// Positions the cursor at the first entry whose key matches the given key.
+        /// A backward iterator starts at or below the key.
         /// </summary>
         /// <param name="key">The key to seek to.</param>
-        /// <param name="searchComparer">An optional comparer used to locate the key, separate from the tree's key comparer.</param>
+        /// <param name="searchComparer">An optional comparer used to locate the key, separate from the tree's key comparer. A backward iterator refuses one.</param>
         ValueTask Seek(in K key, in IBplusTreeComparer<K, TKeyContainer>? searchComparer = null);
 
         /// <summary>
@@ -43,7 +44,7 @@ namespace FlowtideDotNet.Storage.Tree
         void Reset();
 
         /// <summary>
-        /// Copies the current seek position into another iterator, letting it continue from the same place.
+        /// Copies the last seek's position into another iterator.
         /// </summary>
         /// <param name="other">The iterator to copy the current position into.</param>
         void CloneSeekResultTo(IBPlusTreeIterator<K, V, TKeyContainer, TValueContainer> other);
