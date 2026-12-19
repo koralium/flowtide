@@ -37,10 +37,10 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             return deserializer.DeserializeBatch(ref reader, padForMutation);
         }
 
-        internal EventBatchDeserializeResult DeserializeInto(ref SequenceReader<byte> reader, IMemoryAllocator memoryAllocator, Column[] reusableColumns)
+        internal EventBatchDeserializeResult DeserializeInto(ref SequenceReader<byte> reader, IMemoryAllocator memoryAllocator, Column[] reusableColumns, bool padForMutation = true)
         {
             var deserializer = new EventBatchDeserializer(memoryAllocator);
-            return deserializer.DeserializeBatchInto(ref reader, reusableColumns);
+            return deserializer.DeserializeBatchInto(ref reader, reusableColumns, padForMutation);
         }
 
         public void Serialize(IBufferWriter<byte> bufferWriter, EventBatchData eventBatch, int count)

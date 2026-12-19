@@ -34,10 +34,10 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
     internal sealed class MultiJoinSecondaryStage : IAsyncDisposable
     {
         private const long DefaultRootFlushBytes = 16L * 1024 * 1024;
-        private const long DefaultL1FlushBytes = 48L * 1024 * 1024;
-        private const long DefaultMaxGroupFlushBytes = 96L * 1024 * 1024;
+        private const long DefaultL1FlushBytes = 64L * 1024 * 1024;
+        private const long DefaultMaxGroupFlushBytes = 128L * 1024 * 1024;
         private const long DefaultMaxBufferedBytes = 1024L * 1024 * 1024;
-        private const int DefaultBufferPageTargetBytes = 240 * 1024;
+        private const int DefaultBufferPageTargetBytes = 60 * 1024;
         private const int DefaultEmitChunkRows = 4096;
         private const int DefaultEmitChunkTargetBytes = 512 * 1024;
         private const int ConsecutiveMissBatchesToEscalate = 3;

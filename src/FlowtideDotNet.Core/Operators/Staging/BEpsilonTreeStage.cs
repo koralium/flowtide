@@ -35,7 +35,7 @@ namespace FlowtideDotNet.Core.Operators
     /// Tier-3 B-epsilon staging engine for bulk stateful operators:
     /// 1. Zero-copy incoming batch buffering with L1-cache permutation sorting.
     /// 2. Key-only top-down routing against the operator's main B+ tree internal nodes into split-immune sibling buckets.
-    /// 3. Direct temp FileCache 240 KB buffer pages (bypassing S3-FIFO).
+    /// 3. Direct temp FileCache buffer pages (bypassing S3-FIFO).
     /// 4. Continuous left-to-right elevator-sweep drain with deadlock-proof backpressure and key-aligned chunking.
     /// </summary>
     internal sealed class BEpsilonTreeStage : IAsyncDisposable
@@ -48,10 +48,33 @@ namespace FlowtideDotNet.Core.Operators
         private const int BufferStoreCount = 2;
         private const int ContinuousChunkChannelCapacity = 2;
         internal const int MaxMergeRamPages = 32;
-        internal const int ProductionMaxMergeRamPages = 1024;
+        internal const int ProductionMaxMergeRamPages = 4096;
         internal const long ProductionMaxDirectMergeBytes = 128L * 1024 * 1024;
-        internal const int MinProductionDirectMergePageTargetBytes = 128 * 1024;
+        internal const int MinProductionDirectMergePageTargetBytes = 32 * 1024;
         internal const long MinEstimatedDirectPageBytes = 16L * 1024;
+        internal const long PageNativeOverheadBytes = 4096;
+
+        internal static long EstimatePageNativeBytes(long byteSize)
+        {
+            long raw = Math.Max(0, byteSize);
+            // Account for slab header + per-column 64-byte alignment slack before allocator size-class rounding.
+            long slabRequest = raw + 2048;
+            long slabAlloc;
+            if (slabRequest <= 512L * 1024)
+            {
+                // Mimalloc rounds allocations <= 512 KiB into 4 sub-bins per power-of-two bracket (step = 2^(floor(log2(n)) - 2)).
+                int bit = BitOperations.Log2((ulong)Math.Max(64L, slabRequest));
+                long step = 1L << Math.Max(6, bit - 2);
+                slabAlloc = (slabRequest + step - 1) & ~(step - 1);
+            }
+            else
+            {
+                // Above 512 KiB mimalloc allocates OS-page/slice-aligned large blocks (conservatively 64 KiB step).
+                const long largeStep = 64L * 1024;
+                slabAlloc = (slabRequest + largeStep - 1) & ~(largeStep - 1);
+            }
+            return Math.Max(MinEstimatedDirectPageBytes, slabAlloc + PageNativeOverheadBytes);
+        }
         private static readonly SpillWorkerBudget s_globalSpillWorkerBudget = new(Math.Clamp(Environment.ProcessorCount, 2, 8));
 
         internal int? EmitChunkMaxBytesOverrideForTests;
@@ -111,6 +134,7 @@ namespace FlowtideDotNet.Core.Operators
         private readonly int _emitChunkRows;
         private readonly int _emitChunkTargetBytes;
         private readonly int _keyBoundPrefixLength;
+        private readonly int _effectiveMinMultiLevelChildren;
         private readonly TaskScheduler _scheduler;
         private readonly MergeJoinInsertComparer _comparer;
         private readonly int _keyCol0;
@@ -120,6 +144,8 @@ namespace FlowtideDotNet.Core.Operators
         private int _pass1Compactions;
         private long _pass1PagesWritten;
         private int _hybridPass1Compactions;
+        private int _runAwareStreamingMerges;
+        private int _buildRunsCalls;
         private long _internalCascades;
         private long _parallelSpillCount;
         private int _lastSpillWorkCount;
@@ -129,6 +155,8 @@ namespace FlowtideDotNet.Core.Operators
         internal int Pass1CompactionCountForTests => Volatile.Read(ref _pass1Compactions);
         internal long Pass1PagesWrittenForTests => Volatile.Read(ref _pass1PagesWritten);
         internal int HybridPass1CompactionCountForTests => Volatile.Read(ref _hybridPass1Compactions);
+        internal int RunAwareStreamingMergeCountForTests => Volatile.Read(ref _runAwareStreamingMerges);
+        internal int BuildRunsCallCountForTests => Volatile.Read(ref _buildRunsCalls);
         internal long InternalCascadesForTests => Volatile.Read(ref _internalCascades);
 
         internal int MaxCascadeChunkRowsForTests => Volatile.Read(ref _maxCascadeChunkRowsForTests);
@@ -188,6 +216,10 @@ namespace FlowtideDotNet.Core.Operators
             _emitChunkRows = Math.Max(1, emitChunkRows);
             _emitChunkTargetBytes = Math.Max(0, emitChunkTargetBytes);
             _keyBoundPrefixLength = Math.Max(0, keyBoundPrefixLength);
+            _effectiveMinMultiLevelChildren =
+                _rootFlushBytes >= 4L * 1024 * 1024 && _bufferPageTargetBytes >= MinProductionDirectMergePageTargetBytes
+                    ? (int)Math.Clamp(_rootFlushBytes / (180L * 1024), MinRootChildrenForMultiLevelBuffering, 512)
+                    : MinRootChildrenForMultiLevelBuffering;
             _scheduler = scheduler;
             _comparer = new MergeJoinInsertComparer(keyOrder, columnCount);
             var order = _comparer.ColumnOrder;
@@ -239,6 +271,7 @@ namespace FlowtideDotNet.Core.Operators
         public bool HasBufferedData => _buckets.HasBufferedData;
         internal BEpsilonTelemetrySnapshot GetTelemetrySnapshot() => _buckets.GetTelemetrySnapshot();
         private const int MinRootChildrenForMultiLevelBuffering = 32;
+        internal int EffectiveMinMultiLevelChildren => _effectiveMinMultiLevelChildren;
 
         public bool HasKeyRouter => _keyRouter != null;
         internal IBPlusTreeKeyRouter<ColumnRowReference>? KeyRouter => _keyRouter;
@@ -396,7 +429,7 @@ namespace FlowtideDotNet.Core.Operators
                 }
                 else if (IsMultiLevelBufferingActive &&
                          (_multiLevelOverrideForTests ||
-                          rootChildCount >= MinRootChildrenForMultiLevelBuffering ||
+                          rootChildCount >= EffectiveMinMultiLevelChildren ||
                           _buckets.ShouldBufferAtInternalLevel(routedDepth - 1)))
                 {
                     int currentHeight = routedDepth - 1;
@@ -419,7 +452,7 @@ namespace FlowtideDotNet.Core.Operators
                     while (currentHeight > 1 && frontier.Count > 0)
                     {
                         if (IsMultiLevelBufferingActive &&
-                            (frontier.Count >= MinRootChildrenForMultiLevelBuffering ||
+                            (frontier.Count >= EffectiveMinMultiLevelChildren ||
                              (currentHeight < routedDepth - 1 && _buckets.ShouldBufferAtInternalLevel(currentHeight))))
                         {
                             break;
@@ -763,7 +796,7 @@ namespace FlowtideDotNet.Core.Operators
                 }
                 else if (IsMultiLevelBufferingActive &&
                          (_multiLevelOverrideForTests ||
-                          rootChildCount >= MinRootChildrenForMultiLevelBuffering ||
+                          rootChildCount >= EffectiveMinMultiLevelChildren ||
                           _buckets.ShouldBufferAtInternalLevel(routedDepth - 1)))
                 {
                     // Buffer at height (routedDepth - 1) on disk when root fanout or L1 saturation requires multi-level staging.
@@ -787,7 +820,7 @@ namespace FlowtideDotNet.Core.Operators
                     while (currentHeight > 1 && frontier.Count > 0)
                     {
                         if (IsMultiLevelBufferingActive &&
-                            (frontier.Count >= MinRootChildrenForMultiLevelBuffering ||
+                            (frontier.Count >= EffectiveMinMultiLevelChildren ||
                              (currentHeight < routedDepth - 1 && _buckets.ShouldBufferAtInternalLevel(currentHeight))))
                         {
                             // Stop descending at currentHeight >= 2 once fanout or live internal buckets require multi-level buffering.
@@ -1383,6 +1416,7 @@ namespace FlowtideDotNet.Core.Operators
             public readonly long ReleaseBytes;
             public readonly BEpsilonWorkItem WorkItem;
             public readonly long LeasedMergeBytes;
+            public readonly long MaxPrefetchBytes;
 
             public PreparedBucket(
                 List<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>>? directPages,
@@ -1390,7 +1424,8 @@ namespace FlowtideDotNet.Core.Operators
                 long pass1Canceled,
                 long releaseBytes,
                 BEpsilonWorkItem workItem,
-                long leasedMergeBytes = 0)
+                long leasedMergeBytes = 0,
+                long maxPrefetchBytes = -1)
             {
                 DirectPages = directPages;
                 Runs = runs;
@@ -1398,6 +1433,7 @@ namespace FlowtideDotNet.Core.Operators
                 ReleaseBytes = releaseBytes;
                 WorkItem = workItem;
                 LeasedMergeBytes = leasedMergeBytes;
+                MaxPrefetchBytes = maxPrefetchBytes;
             }
         }
 
@@ -1503,6 +1539,213 @@ namespace FlowtideDotNet.Core.Operators
             }
         }
 
+        private static long ComputeStreamingRamBytes(
+            long runMaxSum,
+            int multiPageRuns,
+            long continuationPages,
+            long totalContinuationBytes)
+        {
+            if (multiPageRuns == 0)
+            {
+                return 0;
+            }
+            long maxLookahead = multiPageRuns > 8
+                ? Math.Min(BEpsilonPageMerger.WavePrefetchMaxBufferedPages, multiPageRuns)
+                : (long)multiPageRuns * Math.Clamp(BEpsilonPageMerger.MaxBatchLookaheadPagesTotal / multiPageRuns, 2, 8);
+            long wavePrefetchPages = Math.Min(continuationPages, maxLookahead);
+            long avgContBytes = continuationPages > 0
+                ? EstimatePageNativeBytes((totalContinuationBytes + continuationPages - 1) / continuationPages)
+                : MinEstimatedDirectPageBytes;
+            return runMaxSum + wavePrefetchPages * avgContBytes;
+        }
+
+        private static List<List<BEpsilonBufferPageRef>>? ScanRunsFromPages(
+            List<BEpsilonBufferPageRef> pages,
+            bool buildRuns,
+            int knownRunCount,
+            out int runCount,
+            out int multiPageRuns,
+            out long runMaxSum,
+            out long streamingRamBytes,
+            out long[]? runMaxPageBytes,
+            out long[]? runTotalBytes)
+        {
+            int n = pages.Count;
+            if (n == 0)
+            {
+                runCount = 0;
+                multiPageRuns = 0;
+                runMaxSum = 0;
+                streamingRamBytes = 0;
+                runMaxPageBytes = buildRuns ? Array.Empty<long>() : null;
+                runTotalBytes = buildRuns ? Array.Empty<long>() : null;
+                return buildRuns ? new List<List<BEpsilonBufferPageRef>>(0) : null;
+            }
+
+            List<List<BEpsilonBufferPageRef>>? runs = null;
+            runMaxPageBytes = null;
+            runTotalBytes = null;
+            if (buildRuns)
+            {
+                int cap = knownRunCount;
+                if (cap < 0)
+                {
+                    cap = 0;
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (i == 0 || !pages[i].ContinuesPreviousRun)
+                        {
+                            cap++;
+                        }
+                    }
+                }
+                runs = new List<List<BEpsilonBufferPageRef>>(cap);
+                runMaxPageBytes = new long[cap];
+                runTotalBytes = new long[cap];
+            }
+
+            int rCount = 0;
+            int mpRuns = 0;
+            int curRunLen = 0;
+            long curRunMax = 0;
+            long maxSum = 0;
+            long continuationPages = 0;
+            long totalContinuationBytes = 0;
+            List<BEpsilonBufferPageRef>? curRun = null;
+
+            for (int i = 0; i < n; i++)
+            {
+                var pr = pages[i];
+                long pb = Math.Max(0, pr.ByteSize);
+                if (i == 0 || !pr.ContinuesPreviousRun)
+                {
+                    if (curRunLen > 0)
+                    {
+                        maxSum += EstimatePageNativeBytes(curRunMax);
+                        if (curRunLen > 1)
+                        {
+                            mpRuns++;
+                        }
+                    }
+                    int rIdx = rCount++;
+                    curRunLen = 1;
+                    curRunMax = pb;
+                    if (buildRuns)
+                    {
+                        curRun = new List<BEpsilonBufferPageRef>(4) { pr };
+                        runs!.Add(curRun);
+                        runMaxPageBytes![rIdx] = pb;
+                        runTotalBytes![rIdx] = pb;
+                    }
+                }
+                else
+                {
+                    curRunLen++;
+                    if (pb > curRunMax)
+                    {
+                        curRunMax = pb;
+                    }
+                    if (buildRuns)
+                    {
+                        int rIdx = rCount - 1;
+                        curRun!.Add(pr);
+                        runMaxPageBytes![rIdx] = curRunMax;
+                        runTotalBytes![rIdx] += pb;
+                    }
+                    continuationPages++;
+                    totalContinuationBytes += pb;
+                }
+            }
+            if (curRunLen > 0)
+            {
+                maxSum += EstimatePageNativeBytes(curRunMax);
+                if (curRunLen > 1)
+                {
+                    mpRuns++;
+                }
+            }
+
+            runCount = rCount;
+            multiPageRuns = mpRuns;
+            runMaxSum = maxSum;
+            streamingRamBytes = ComputeStreamingRamBytes(maxSum, mpRuns, continuationPages, totalContinuationBytes);
+            return runs;
+        }
+
+        internal static void MeasureRunStreamingRequirements(
+            List<BEpsilonBufferPageRef> pages,
+            out int runCount,
+            out long streamingRamBytes)
+        {
+            if (pages.Count <= 1)
+            {
+                runCount = pages.Count;
+                streamingRamBytes = 0;
+                return;
+            }
+            ScanRunsFromPages(
+                pages,
+                buildRuns: false,
+                knownRunCount: -1,
+                out runCount,
+                out _,
+                out _,
+                out streamingRamBytes,
+                out _,
+                out _);
+        }
+
+        internal static List<List<BEpsilonBufferPageRef>> BuildRunsFromPages(
+            List<BEpsilonBufferPageRef> pages,
+            out long[] runMaxPageBytes,
+            out long[] runTotalBytes,
+            out int multiPageRuns,
+            out long streamingRamBytes,
+            int knownRunCount = -1)
+        {
+            var runs = ScanRunsFromPages(
+                pages,
+                buildRuns: true,
+                knownRunCount: knownRunCount,
+                out _,
+                out multiPageRuns,
+                out _,
+                out streamingRamBytes,
+                out var maxArr,
+                out var totalArr);
+            runMaxPageBytes = maxArr!;
+            runTotalBytes = totalArr!;
+            return runs!;
+        }
+
+        private long ComputePass2PrefetchBudget(List<List<BEpsilonBufferPageRef>> runs, long totalBudgetBytes)
+        {
+            long mergerOverhead = Math.Min(totalBudgetBytes / 16, 64L * 1024);
+            long activeBytes = 0;
+            int multiPageRuns = 0;
+            long maxMultiPageRunBytes = 0;
+            for (int r = 0; r < runs.Count; r++)
+            {
+                long runEst = EstimatePageNativeBytes(ComputeRunMaxPageBytes(runs[r]));
+                activeBytes += runEst;
+                if (runs[r].Count > 1)
+                {
+                    multiPageRuns++;
+                    if (runEst > maxMultiPageRunBytes)
+                    {
+                        maxMultiPageRunBytes = runEst;
+                    }
+                }
+            }
+            long remaining = Math.Max(0, totalBudgetBytes - mergerOverhead - activeBytes);
+            // Preserve base Pass-2 read-ahead parity (up to 4 continuation pages) when 28..32 compacted runs fill baseDirectBytes.
+            long maxBaseParityPage = EstimatePageNativeBytes(_bufferPageTargetBytes * 2L);
+            long baseParityFloor = multiPageRuns > 0
+                ? Math.Min(4, multiPageRuns) * Math.Min(maxMultiPageRunBytes, maxBaseParityPage)
+                : 0;
+            return Math.Max(remaining, baseParityFloor);
+        }
+
         private async Task<PreparedBucket> PrepareBucketAsync(
             MultiJoinTreeWriter[] stores,
             BEpsilonWorkItem item,
@@ -1515,6 +1758,18 @@ namespace FlowtideDotNet.Core.Operators
                 var loaded = await ReadPagesAsync(stores, item.Pages, ct);
                 return new PreparedBucket(loaded, null, 0, item.ByteSize, item, leasedMergeBytes: 0);
             }
+
+            // Scan run boundaries without allocating so 1-page-run and direct-with-lease paths stay allocation-free.
+            ScanRunsFromPages(
+                item.Pages,
+                buildRuns: false,
+                knownRunCount: -1,
+                out int runCount,
+                out int multiPageRuns,
+                out long runMaxSum,
+                out long streamingRamBytes,
+                out _,
+                out _);
 
             // Gate >32-page direct merge by byte size (with per-page overhead floor) and merge budget.
             long estimatedDirectBytes = Math.Max(item.ByteSize, (long)item.Pages.Count * MinEstimatedDirectPageBytes);
@@ -1529,7 +1784,8 @@ namespace FlowtideDotNet.Core.Operators
                     return new PreparedBucket(loaded, null, 0, item.ByteSize, item, leasedMergeBytes: 0);
                 }
 
-                if (_client is IStreamMergeMemoryBudget mergeBudget)
+                if ((multiPageRuns == 0 || estimatedDirectBytes <= streamingRamBytes) &&
+                    _client is IStreamMergeMemoryBudget mergeBudget)
                 {
                     long extraBytes = estimatedDirectBytes - baseDirectBytes;
                     if (mergeBudget.TryAcquireMergeMemory(extraBytes))
@@ -1548,10 +1804,191 @@ namespace FlowtideDotNet.Core.Operators
                 }
             }
 
+            // Run-aware single-pass streaming merge holds one active page per run plus bounded lookahead prefetch with zero Pass-1 I/O.
+            List<List<BEpsilonBufferPageRef>>? reconstructedRuns = null;
+            long[]? runMaxPageBytes = null;
+            long[]? runTotalBytes = null;
+            if (multiPageRuns > 0)
+            {
+                Interlocked.Increment(ref _buildRunsCalls);
+                reconstructedRuns = BuildRunsFromPages(
+                    item.Pages,
+                    out runMaxPageBytes,
+                    out runTotalBytes,
+                    out _,
+                    out _,
+                    knownRunCount: runCount);
+                long streamingPrefetchBytes = Math.Max(0, streamingRamBytes - runMaxSum);
+                if (reconstructedRuns.Count <= MaxMergeRamPages && streamingRamBytes <= baseDirectBytes)
+                {
+                    Interlocked.Increment(ref _runAwareStreamingMerges);
+                    return new PreparedBucket(null, reconstructedRuns, 0, item.ByteSize, item, leasedMergeBytes: 0, maxPrefetchBytes: streamingPrefetchBytes);
+                }
+                if (_bufferPageTargetBytes >= MinProductionDirectMergePageTargetBytes &&
+                    reconstructedRuns.Count <= ProductionMaxMergeRamPages &&
+                    streamingRamBytes <= ProductionMaxDirectMergeBytes)
+                {
+                    if (streamingRamBytes <= baseDirectBytes)
+                    {
+                        Interlocked.Increment(ref _runAwareStreamingMerges);
+                        return new PreparedBucket(null, reconstructedRuns, 0, item.ByteSize, item, leasedMergeBytes: 0, maxPrefetchBytes: streamingPrefetchBytes);
+                    }
+                    if (_client is IStreamMergeMemoryBudget streamBudget)
+                    {
+                        long extraBytes = streamingRamBytes - baseDirectBytes;
+                        if (streamBudget.TryAcquireMergeMemory(extraBytes))
+                        {
+                            Interlocked.Increment(ref _runAwareStreamingMerges);
+                            return new PreparedBucket(null, reconstructedRuns, 0, item.ByteSize, item, leasedMergeBytes: extraBytes, maxPrefetchBytes: streamingPrefetchBytes);
+                        }
+                    }
+                }
+            }
+
             int maxRowsPerPage = ComputeMaxRowsPerPage(item.ByteSize, item.RowCount);
 
-            // Hybrid Partial Pass-1: keep pages within the hybrid budget ceiling (<50% when budget > 2*base, <= base otherwise) as 1-page direct runs and compact only the excess tail.
-            if (_bufferPageTargetBytes >= MinProductionDirectMergePageTargetBytes &&
+            // Run-aware largest-runs-first Hybrid Pass-1 keeps the largest runs directly and compacts only excess runs into super-runs.
+            if (reconstructedRuns != null &&
+                _bufferPageTargetBytes >= MinProductionDirectMergePageTargetBytes &&
+                reconstructedRuns.Count > MaxMergeRamPages + 2 &&
+                _client is IStreamMergeMemoryBudget runHybridBudget)
+            {
+                long budgetLimit = runHybridBudget.MergeMemoryBudgetBytes;
+                long hybridCeiling = ComputeHybridBudgetCeiling(budgetLimit, baseDirectBytes);
+                long hybridPerOpCap = Math.Min(
+                    ProductionMaxDirectMergeBytes - baseDirectBytes,
+                    Math.Max(baseDirectBytes, (budgetLimit - 1) / 2));
+                long availBudget = Math.Min(
+                    hybridPerOpCap,
+                    hybridCeiling - runHybridBudget.MergeMemoryInUseBytes);
+                int maxKeepRuns = Math.Min(reconstructedRuns.Count - 2, ProductionMaxMergeRamPages - MaxMergeRamPages);
+                const int minKeepMultiPageRuns = MaxMergeRamPages / 2;
+                if (availBudget >= baseDirectBytes && maxKeepRuns >= minKeepMultiPageRuns)
+                {
+                    var order = new int[reconstructedRuns.Count];
+                    for (int i = 0; i < order.Length; i++)
+                    {
+                        order[i] = i;
+                    }
+                    Array.Sort(order, (a, b) =>
+                    {
+                        int cmp = runTotalBytes![b].CompareTo(runTotalBytes[a]);
+                        return cmp != 0 ? cmp : a.CompareTo(b);
+                    });
+
+                    long waveReserve = Math.Min(
+                        availBudget / 8,
+                        (long)BEpsilonPageMerger.WavePrefetchMaxBufferedPages * EstimatePageNativeBytes(_bufferPageTargetBytes));
+                    long keepCap = Math.Max(0, availBudget - waveReserve);
+                    long minKeepPageBytes = Math.Max(_bufferPageTargetBytes / 4, MinEstimatedDirectPageBytes);
+                    int keepCount = 0;
+                    long keepBytes = 0;
+                    for (int i = 0; i < maxKeepRuns; i++)
+                    {
+                        int r = order[i];
+                        long pb = Math.Max(minKeepPageBytes, EstimatePageNativeBytes(runMaxPageBytes![r]));
+                        if (keepBytes + pb > keepCap)
+                        {
+                            break;
+                        }
+                        keepBytes += pb;
+                        keepCount++;
+                    }
+
+                    long leaseBytes = keepBytes + waveReserve;
+                    if (keepCount >= minKeepMultiPageRuns && leaseBytes > 0 && runHybridBudget.TryAcquireMergeMemory(leaseBytes))
+                    {
+                        if (budgetLimit > baseDirectBytes * 2 && runHybridBudget.MergeMemoryInUseBytes > hybridCeiling)
+                        {
+                            runHybridBudget.ReleaseMergeMemory(leaseBytes);
+                        }
+                        else
+                        {
+                            List<List<BEpsilonBufferPageRef>>? keptRuns = null;
+                            List<List<BEpsilonBufferPageRef>>? compactedRuns = null;
+                            bool handedToCompaction = false;
+                            try
+                            {
+                                keptRuns = new List<List<BEpsilonBufferPageRef>>(keepCount);
+                                int excessCount = reconstructedRuns.Count - keepCount;
+                                var excessRuns = new List<List<BEpsilonBufferPageRef>>(excessCount);
+                                var excessRunMaxBytes = new long[excessCount];
+                                for (int i = 0; i < keepCount; i++)
+                                {
+                                    keptRuns.Add(reconstructedRuns[order[i]]);
+                                }
+                                for (int i = 0; i < excessCount; i++)
+                                {
+                                    int r = order[keepCount + i];
+                                    excessRuns.Add(reconstructedRuns[r]);
+                                    excessRunMaxBytes[i] = runMaxPageBytes![r];
+                                }
+                                handedToCompaction = true;
+                                long hybridCanceled;
+                                (compactedRuns, hybridCanceled) = await CompactRunsToSuperRunsAsync(
+                                    stores,
+                                    excessRuns,
+                                    excessRunMaxBytes,
+                                    maxRowsPerPage,
+                                    allocator,
+                                    ct,
+                                    maxPass1BatchBytes: leaseBytes);
+                                Interlocked.Increment(ref _hybridPass1Compactions);
+                                var hybridRuns = new List<List<BEpsilonBufferPageRef>>(keptRuns.Count + compactedRuns.Count);
+                                hybridRuns.AddRange(keptRuns);
+                                hybridRuns.AddRange(compactedRuns);
+                                return new PreparedBucket(
+                                    null,
+                                    hybridRuns,
+                                    hybridCanceled,
+                                    item.ByteSize,
+                                    item,
+                                    leasedMergeBytes: leaseBytes,
+                                    maxPrefetchBytes: waveReserve);
+                            }
+                            catch
+                            {
+                                try
+                                {
+                                    if (!handedToCompaction)
+                                    {
+                                        for (int r = 0; r < reconstructedRuns.Count; r++)
+                                        {
+                                            try { FreeRunPages(stores, reconstructedRuns[r]); } catch { }
+                                        }
+                                    }
+                                    else
+                                    {
+                                        if (compactedRuns != null)
+                                        {
+                                            for (int r = 0; r < compactedRuns.Count; r++)
+                                            {
+                                                try { FreeRunPages(stores, compactedRuns[r]); } catch { }
+                                            }
+                                        }
+                                        if (keptRuns != null)
+                                        {
+                                            for (int r = 0; r < keptRuns.Count; r++)
+                                            {
+                                                try { FreeRunPages(stores, keptRuns[r]); } catch { }
+                                            }
+                                        }
+                                    }
+                                }
+                                finally
+                                {
+                                    runHybridBudget.ReleaseMergeMemory(leaseBytes);
+                                }
+                                throw;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Hybrid Partial Pass-1 (1-page runs): keep pages within the hybrid budget ceiling (<50% when budget > 2*base, <= base otherwise) as 1-page direct runs and compact only the excess tail.
+            if (multiPageRuns == 0 &&
+                _bufferPageTargetBytes >= MinProductionDirectMergePageTargetBytes &&
                 item.Pages.Count > MaxMergeRamPages + 2 &&
                 _client is IStreamMergeMemoryBudget hybridBudget)
             {
@@ -1614,7 +2051,15 @@ namespace FlowtideDotNet.Core.Operators
                                     hybridRuns.Add(new List<BEpsilonBufferPageRef>(1) { item.Pages[i] });
                                 }
                                 hybridRuns.AddRange(compactedRuns);
-                                return new PreparedBucket(null, hybridRuns, hybridCanceled, item.ByteSize, item, leasedMergeBytes: keepBytes);
+                                long pass2PrefetchBytes = ComputePass2PrefetchBudget(compactedRuns, baseDirectBytes);
+                                return new PreparedBucket(
+                                    null,
+                                    hybridRuns,
+                                    hybridCanceled,
+                                    item.ByteSize,
+                                    item,
+                                    leasedMergeBytes: keepBytes,
+                                    maxPrefetchBytes: pass2PrefetchBytes);
                             }
                             catch
                             {
@@ -1658,8 +2103,23 @@ namespace FlowtideDotNet.Core.Operators
                 }
             }
 
+            if (reconstructedRuns != null)
+            {
+                var (superRuns, superCanceled) = await CompactRunsToSuperRunsAsync(
+                    stores,
+                    reconstructedRuns,
+                    runMaxPageBytes!,
+                    maxRowsPerPage,
+                    allocator,
+                    ct,
+                    maxPass1BatchBytes: baseDirectBytes);
+                long pass2PrefetchBytes = ComputePass2PrefetchBudget(superRuns, baseDirectBytes);
+                return new PreparedBucket(null, superRuns, superCanceled, item.ByteSize, item, leasedMergeBytes: 0, maxPrefetchBytes: pass2PrefetchBytes);
+            }
+
             var (runs, pass1Canceled) = await CompactPagesToRunsAsync(stores, item.Pages, item.ByteSize, maxRowsPerPage, allocator, ct);
-            return new PreparedBucket(null, runs, pass1Canceled, item.ByteSize, item, leasedMergeBytes: 0);
+            long fallbackPrefetchBytes = ComputePass2PrefetchBudget(runs, baseDirectBytes);
+            return new PreparedBucket(null, runs, pass1Canceled, item.ByteSize, item, leasedMergeBytes: 0, maxPrefetchBytes: fallbackPrefetchBytes);
         }
 
         public bool TryStealOverlappingBuckets(
@@ -1758,7 +2218,8 @@ namespace FlowtideDotNet.Core.Operators
                         allocator,
                         ct,
                         _scheduler,
-                        _spillWorkerBudget);
+                        _spillWorkerBudget,
+                        prepared.MaxPrefetchBytes);
                     preparedOwned = false;
                     int emitMaxBytes = EffectiveEmitChunkMaxBytes;
                     while (true)
@@ -1885,7 +2346,7 @@ namespace FlowtideDotNet.Core.Operators
                 int itemMaxRows = item.RowCount > 0
                     ? (int)Math.Min(maxCascadeRows, item.RowCount)
                     : maxCascadeRows;
-                int unleasedCascadeRows = _bufferPageTargetBytes >= 128 * 1024
+                int unleasedCascadeRows = _bufferPageTargetBytes >= MinProductionDirectMergePageTargetBytes
                     ? (int)Math.Clamp((long)emitMaxBytes / rowCost, baseCascadeRows, Math.Max(baseCascadeRows, itemMaxRows))
                     : baseCascadeRows;
                 int cascadeChunkRows = unleasedCascadeRows;
@@ -1981,7 +2442,8 @@ namespace FlowtideDotNet.Core.Operators
                         allocator,
                         ct,
                         _scheduler,
-                        _spillWorkerBudget);
+                        _spillWorkerBudget,
+                        prepared.MaxPrefetchBytes);
                     while (true)
                     {
                         ct.ThrowIfCancellationRequested();
@@ -2707,7 +3169,8 @@ namespace FlowtideDotNet.Core.Operators
                                 allocator,
                                 ct,
                                 _scheduler,
-                                _spillWorkerBudget);
+                                _spillWorkerBudget,
+                                current.MaxPrefetchBytes);
                             while (true)
                             {
                                 ct.ThrowIfCancellationRequested();
@@ -3067,7 +3530,8 @@ namespace FlowtideDotNet.Core.Operators
                                 allocator,
                                 ct,
                                 _scheduler,
-                                _spillWorkerBudget);
+                                _spillWorkerBudget,
+                                current.MaxPrefetchBytes);
                             while (true)
                             {
                                 ct.ThrowIfCancellationRequested();
@@ -3244,6 +3708,343 @@ namespace FlowtideDotNet.Core.Operators
             }
         }
 
+        private static long ComputeRunMaxPageBytes(List<BEpsilonBufferPageRef> run)
+        {
+            long maxBytes = 0;
+            for (int i = 0; i < run.Count; i++)
+            {
+                long pb = Math.Max(0, run[i].ByteSize);
+                if (pb > maxBytes)
+                {
+                    maxBytes = pb;
+                }
+            }
+            return maxBytes;
+        }
+
+        private void ComputeCompactionBudgets(
+            long baseDirectBytes,
+            long maxPass1BatchBytes,
+            out bool useDynamicByteSlicing,
+            out long effectiveBatchBytes,
+            out long usableBatchBytes,
+            out long activeBatchBudget,
+            out int maxBatchRunsLimit)
+        {
+            useDynamicByteSlicing = maxPass1BatchBytes > baseDirectBytes;
+            effectiveBatchBytes = useDynamicByteSlicing
+                ? Math.Min(ProductionMaxDirectMergeBytes, maxPass1BatchBytes)
+                : baseDirectBytes;
+            long mergerOverhead = Math.Min(effectiveBatchBytes / 16, 64L * 1024);
+            usableBatchBytes = Math.Max(MinEstimatedDirectPageBytes * 2L, effectiveBatchBytes - mergerOverhead);
+            long waveReserve = Math.Min(
+                usableBatchBytes / 8,
+                (long)BEpsilonPageMerger.WavePrefetchMaxBufferedPages * EstimatePageNativeBytes(_bufferPageTargetBytes));
+            activeBatchBudget = Math.Max(MinEstimatedDirectPageBytes * 2L, usableBatchBytes - waveReserve);
+            maxBatchRunsLimit = useDynamicByteSlicing
+                ? Math.Min(ProductionMaxMergeRamPages, (int)Math.Max(MaxMergeRamPages, activeBatchBudget / MinEstimatedDirectPageBytes))
+                : MaxMergeRamPages;
+        }
+
+        private async Task<(List<List<BEpsilonBufferPageRef>> Runs, long Canceled)> ReduceSuperRunsAsync(
+            MultiJoinTreeWriter[] stores,
+            List<List<BEpsilonBufferPageRef>> runs,
+            List<long> runMaxBytes,
+            int mergeRamPages,
+            int maxBatchRunsLimit,
+            long usableBatchBytes,
+            long activeBatchBudget,
+            int maxRowsPerPage,
+            IMemoryAllocator allocator,
+            CancellationToken ct)
+        {
+            long totalCanceled = 0;
+            while (runs.Count > mergeRamPages)
+            {
+                List<List<BEpsilonBufferPageRef>>? nextRuns = null;
+                int rIdx = 0;
+                int nextRunOutIdx = 0;
+                try
+                {
+                    int nextCap = Math.Max(4, (runs.Count + mergeRamPages - 1) / mergeRamPages);
+                    nextRuns = new List<List<BEpsilonBufferPageRef>>(nextCap);
+                    var nextRunMaxBytes = new List<long>(nextCap);
+                    while (rIdx < runs.Count)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        int take = 0;
+                        long sliceBytes = 0;
+                        while (rIdx + take < runs.Count && take < maxBatchRunsLimit)
+                        {
+                            long pb = EstimatePageNativeBytes(runMaxBytes[rIdx + take]);
+                            if (take >= 2 && sliceBytes + pb > activeBatchBudget)
+                            {
+                                break;
+                            }
+                            sliceBytes += pb;
+                            take++;
+                        }
+
+                        var group = runs.GetRange(rIdx, take);
+                        long singleMax = take == 1 ? runMaxBytes[rIdx] : 0;
+                        rIdx += take;
+
+                        if (group.Count == 1)
+                        {
+                            if (group[0].Count > 0)
+                            {
+                                nextRuns.Add(group[0]);
+                                nextRunMaxBytes.Add(singleMax);
+                            }
+                            continue;
+                        }
+
+                        byte storeIdx = (byte)(nextRunOutIdx++ & 1);
+                        var outRun = new List<BEpsilonBufferPageRef>(take * 4);
+                        long slicePrefetchBytes = Math.Max(0, usableBatchBytes - sliceBytes);
+                        long tWrite = Stopwatch.GetTimestamp();
+                        try
+                        {
+                            await using (var merger = await BEpsilonPageMerger.CreateStreamingAsync(
+                                group,
+                                stores,
+                                _columnCount,
+                                _keyCol0,
+                                _remainingCols,
+                                _keepZeroWeightTombstones,
+                                allocator,
+                                ct,
+                                _scheduler,
+                                _spillWorkerBudget,
+                                slicePrefetchBytes))
+                            {
+                                var (writtenCount, canceledCount) = await merger.WriteSortedDiskPagesStreamingAsync(
+                                    stores[storeIdx],
+                                    storeIdx,
+                                    maxRowsPerPage,
+                                    _bufferPageTargetBytes,
+                                    outRun,
+                                    ct);
+                                totalCanceled += canceledCount;
+                                Interlocked.Add(ref _pass1PagesWritten, writtenCount);
+                                BEpsilonStats.Add(ref BEpsilonStats.BufferPagesWritten, writtenCount);
+                            }
+                        }
+                        catch
+                        {
+                            try { FreeRunPages(stores, outRun); } catch { }
+                            throw;
+                        }
+                        BEpsilonStats.Add(ref BEpsilonStats.BufferWriteTicks, Stopwatch.GetTimestamp() - tWrite);
+                        if (outRun.Count > 0)
+                        {
+                            nextRuns.Add(outRun);
+                            nextRunMaxBytes.Add(ComputeRunMaxPageBytes(outRun));
+                        }
+                    }
+                    runs = nextRuns;
+                    runMaxBytes = nextRunMaxBytes;
+                }
+                catch
+                {
+                    for (int i = rIdx; i < runs.Count; i++)
+                    {
+                        try { FreeRunPages(stores, runs[i]); } catch { }
+                    }
+                    if (nextRuns != null)
+                    {
+                        for (int i = 0; i < nextRuns.Count; i++)
+                        {
+                            try { FreeRunPages(stores, nextRuns[i]); } catch { }
+                        }
+                    }
+                    runs.Clear();
+                    throw;
+                }
+            }
+
+            return (runs, totalCanceled);
+        }
+
+        private async Task<(List<List<BEpsilonBufferPageRef>> Runs, long Canceled)> CompactRunsToSuperRunsAsync(
+            MultiJoinTreeWriter[] stores,
+            List<List<BEpsilonBufferPageRef>> inputRuns,
+            long[] inputRunMaxPageBytes,
+            int maxRowsPerPage,
+            IMemoryAllocator allocator,
+            CancellationToken ct,
+            long maxPass1BatchBytes = 0)
+        {
+            Interlocked.Increment(ref _pass1Compactions);
+            BEpsilonStats.Increment(ref BEpsilonStats.Pass1Compactions);
+            int mergeRamPages = MaxMergeRamPages;
+            long baseDirectBytes = (long)MaxMergeRamPages * _bufferPageTargetBytes;
+            ComputeCompactionBudgets(
+                baseDirectBytes,
+                maxPass1BatchBytes,
+                out _,
+                out _,
+                out long usableBatchBytes,
+                out long activeBatchBudget,
+                out int maxBatchRunsLimit);
+
+            int initCap = Math.Max(4, (inputRuns.Count + mergeRamPages - 1) / mergeRamPages);
+            var runs = new List<List<BEpsilonBufferPageRef>>(initCap);
+            var runMaxBytes = new List<long>(initCap);
+            long totalCanceled = 0;
+            int consumed = 0;
+            try
+            {
+                int outRunIdx = 0;
+                while (consumed < inputRuns.Count)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    int take = 0;
+                    long sliceBytes = 0;
+                    bool anyMultiPageInSlice = false;
+                    while (consumed + take < inputRuns.Count && take < maxBatchRunsLimit)
+                    {
+                        long pb = EstimatePageNativeBytes(inputRunMaxPageBytes[consumed + take]);
+                        if (take >= 2 && sliceBytes + pb > activeBatchBudget)
+                        {
+                            break;
+                        }
+                        if (inputRuns[consumed + take].Count > 1)
+                        {
+                            anyMultiPageInSlice = true;
+                        }
+                        sliceBytes += pb;
+                        take++;
+                    }
+
+                    var sliceRuns = inputRuns.GetRange(consumed, take);
+                    long singleRunMax = take == 1 ? inputRunMaxPageBytes[consumed] : 0;
+                    consumed += take;
+
+                    if (sliceRuns.Count == 1)
+                    {
+                        if (sliceRuns[0].Count > 0)
+                        {
+                            runs.Add(sliceRuns[0]);
+                            runMaxBytes.Add(singleRunMax);
+                        }
+                        continue;
+                    }
+
+                    byte storeIdx = (byte)(outRunIdx++ & 1);
+                    var outRun = new List<BEpsilonBufferPageRef>(take * 2);
+                    long tWrite = Stopwatch.GetTimestamp();
+                    int written;
+                    long canceled;
+
+                    if (!anyMultiPageInSlice)
+                    {
+                        var singlePages = new List<BEpsilonBufferPageRef>(take);
+                        for (int k = 0; k < sliceRuns.Count; k++)
+                        {
+                            if (sliceRuns[k].Count > 0)
+                            {
+                                singlePages.Add(sliceRuns[k][0]);
+                            }
+                        }
+                        if (singlePages.Count == 0)
+                        {
+                            continue;
+                        }
+                        var loaded = await ReadPagesAsync(stores, singlePages, ct);
+                        try
+                        {
+                            using (var merger = new BEpsilonPageMerger(
+                                loaded,
+                                null,
+                                _columnCount,
+                                _keyCol0,
+                                _remainingCols,
+                                _keepZeroWeightTombstones,
+                                allocator))
+                            {
+                                written = merger.WriteSortedDiskPages(stores[storeIdx], storeIdx, maxRowsPerPage, _bufferPageTargetBytes, outRun, out canceled, out _, ct);
+                            }
+                        }
+                        catch
+                        {
+                            try { FreeRunPages(stores, outRun); } catch { }
+                            throw;
+                        }
+                    }
+                    else
+                    {
+                        long slicePrefetchBytes = Math.Max(0, usableBatchBytes - sliceBytes);
+                        try
+                        {
+                            await using (var merger = await BEpsilonPageMerger.CreateStreamingAsync(
+                                sliceRuns,
+                                stores,
+                                _columnCount,
+                                _keyCol0,
+                                _remainingCols,
+                                _keepZeroWeightTombstones,
+                                allocator,
+                                ct,
+                                _scheduler,
+                                _spillWorkerBudget,
+                                slicePrefetchBytes))
+                            {
+                                (written, canceled) = await merger.WriteSortedDiskPagesStreamingAsync(
+                                    stores[storeIdx],
+                                    storeIdx,
+                                    maxRowsPerPage,
+                                    _bufferPageTargetBytes,
+                                    outRun,
+                                    ct);
+                            }
+                        }
+                        catch
+                        {
+                            try { FreeRunPages(stores, outRun); } catch { }
+                            throw;
+                        }
+                    }
+
+                    Interlocked.Add(ref _pass1PagesWritten, written);
+                    BEpsilonStats.Add(ref BEpsilonStats.BufferPagesWritten, written);
+                    BEpsilonStats.Add(ref BEpsilonStats.BufferWriteTicks, Stopwatch.GetTimestamp() - tWrite);
+                    totalCanceled += canceled;
+                    if (outRun.Count > 0)
+                    {
+                        runs.Add(outRun);
+                        runMaxBytes.Add(ComputeRunMaxPageBytes(outRun));
+                    }
+                }
+
+                // Multi-pass reduction if extreme input still produced > MaxMergeRamPages super-runs, sliced by activeBatchBudget.
+                var (reducedRuns, reducedCanceled) = await ReduceSuperRunsAsync(
+                    stores,
+                    runs,
+                    runMaxBytes,
+                    mergeRamPages,
+                    maxBatchRunsLimit,
+                    usableBatchBytes,
+                    activeBatchBudget,
+                    maxRowsPerPage,
+                    allocator,
+                    ct);
+                return (reducedRuns, totalCanceled + reducedCanceled);
+            }
+            catch
+            {
+                for (int i = consumed; i < inputRuns.Count; i++)
+                {
+                    try { FreeRunPages(stores, inputRuns[i]); } catch { }
+                }
+                for (int i = 0; i < runs.Count; i++)
+                {
+                    try { FreeRunPages(stores, runs[i]); } catch { }
+                }
+                throw;
+            }
+        }
+
         private async Task<(List<List<BEpsilonBufferPageRef>> Runs, long Canceled)> CompactPagesToRunsAsync(
             MultiJoinTreeWriter[] stores,
             List<BEpsilonBufferPageRef> inputPages,
@@ -3257,10 +4058,14 @@ namespace FlowtideDotNet.Core.Operators
             BEpsilonStats.Increment(ref BEpsilonStats.Pass1Compactions);
             int mergeRamPages = MaxMergeRamPages;
             long baseDirectBytes = (long)MaxMergeRamPages * _bufferPageTargetBytes;
-            bool useDynamicByteSlicing = maxPass1BatchBytes > baseDirectBytes;
-            long effectiveBatchBytes = useDynamicByteSlicing
-                ? Math.Min(ProductionMaxDirectMergeBytes, maxPass1BatchBytes)
-                : baseDirectBytes;
+            ComputeCompactionBudgets(
+                baseDirectBytes,
+                maxPass1BatchBytes,
+                out bool useDynamicByteSlicing,
+                out long effectiveBatchBytes,
+                out long usableBatchBytes,
+                out long activeBatchBudget,
+                out int maxBatchRunsLimit);
             int maxBatchPagesLimit = useDynamicByteSlicing
                 ? Math.Min(ProductionMaxMergeRamPages, (int)Math.Max(mergeRamPages, effectiveBatchBytes / MinEstimatedDirectPageBytes))
                 : mergeRamPages;
@@ -3270,7 +4075,9 @@ namespace FlowtideDotNet.Core.Operators
                 long avgPageBytes = Math.Max(1, itemByteSize / inputPages.Count);
                 maxBatchPages = (int)Math.Clamp(baseDirectBytes / avgPageBytes, 2, mergeRamPages);
             }
-            var runs = new List<List<BEpsilonBufferPageRef>>((inputPages.Count + Math.Max(1, maxBatchPages) - 1) / Math.Max(1, maxBatchPages));
+            int initCap = Math.Max(4, (inputPages.Count + Math.Max(1, maxBatchPages) - 1) / Math.Max(1, maxBatchPages));
+            var runs = new List<List<BEpsilonBufferPageRef>>(initCap);
+            var runMaxBytes = new List<long>(initCap);
             long totalCanceled = 0;
             int consumed = 0;
             try
@@ -3324,7 +4131,7 @@ namespace FlowtideDotNet.Core.Operators
                     }
                     catch
                     {
-                        FreeRunPages(stores, outRun);
+                        try { FreeRunPages(stores, outRun); } catch { }
                         throw;
                     }
                     Interlocked.Add(ref _pass1PagesWritten, written);
@@ -3334,93 +4141,34 @@ namespace FlowtideDotNet.Core.Operators
                     if (outRun.Count > 0)
                     {
                         runs.Add(outRun);
+                        runMaxBytes.Add(ComputeRunMaxPageBytes(outRun));
                     }
                 }
 
-                // If an extreme bucket still has > MaxMergeRamPages runs,
-                // compact groups of MaxMergeRamPages runs down so Pass 2 always stays bounded.
-                while (runs.Count > mergeRamPages)
-                {
-                    var nextRuns = new List<List<BEpsilonBufferPageRef>>((runs.Count + mergeRamPages - 1) / mergeRamPages);
-                    int rIdx = 0;
-                    int nextRunOutIdx = 0;
-                    try
-                    {
-                        while (rIdx < runs.Count)
-                        {
-                            ct.ThrowIfCancellationRequested();
-                            int take = Math.Min(mergeRamPages, runs.Count - rIdx);
-                            var group = runs.GetRange(rIdx, take);
-                            rIdx += take;
-
-                            byte storeIdx = (byte)(nextRunOutIdx++ & 1);
-                            var outRun = new List<BEpsilonBufferPageRef>(take * 4);
-                            long tWrite = Stopwatch.GetTimestamp();
-                            try
-                            {
-                                await using (var merger = await BEpsilonPageMerger.CreateStreamingAsync(
-                                    group,
-                                    stores,
-                                    _columnCount,
-                                    _keyCol0,
-                                    _remainingCols,
-                                    _keepZeroWeightTombstones,
-                                    allocator,
-                                    ct,
-                                    _scheduler,
-                                    _spillWorkerBudget))
-                                {
-                                    var (writtenCount, canceledCount) = await merger.WriteSortedDiskPagesStreamingAsync(
-                                        stores[storeIdx],
-                                        storeIdx,
-                                        maxRowsPerPage,
-                                        _bufferPageTargetBytes,
-                                        outRun,
-                                        ct);
-                                    totalCanceled += canceledCount;
-                                    Interlocked.Add(ref _pass1PagesWritten, writtenCount);
-                                    BEpsilonStats.Add(ref BEpsilonStats.BufferPagesWritten, writtenCount);
-                                }
-                            }
-                            catch
-                            {
-                                FreeRunPages(stores, outRun);
-                                throw;
-                            }
-                            BEpsilonStats.Add(ref BEpsilonStats.BufferWriteTicks, Stopwatch.GetTimestamp() - tWrite);
-                            if (outRun.Count > 0)
-                            {
-                                nextRuns.Add(outRun);
-                            }
-                        }
-                        runs = nextRuns;
-                    }
-                    catch
-                    {
-                        for (int i = rIdx; i < runs.Count; i++)
-                        {
-                            FreeRunPages(stores, runs[i]);
-                        }
-                        for (int i = 0; i < nextRuns.Count; i++)
-                        {
-                            FreeRunPages(stores, nextRuns[i]);
-                        }
-                        throw;
-                    }
-                }
-
-                return (runs, totalCanceled);
+                // Multi-pass reduction if extreme input still produced > MaxMergeRamPages runs.
+                var (reducedRuns, reducedCanceled) = await ReduceSuperRunsAsync(
+                    stores,
+                    runs,
+                    runMaxBytes,
+                    mergeRamPages,
+                    maxBatchRunsLimit,
+                    usableBatchBytes,
+                    activeBatchBudget,
+                    maxRowsPerPage,
+                    allocator,
+                    ct);
+                return (reducedRuns, totalCanceled + reducedCanceled);
             }
             catch
             {
                 for (int i = consumed; i < inputPages.Count; i++)
                 {
                     var pr = inputPages[i];
-                    stores[pr.StoreIdx].Staging.FreeBufferPageDirect(pr.PageId);
+                    try { stores[pr.StoreIdx].Staging.FreeBufferPageDirect(pr.PageId); } catch { }
                 }
                 for (int i = 0; i < runs.Count; i++)
                 {
-                    FreeRunPages(stores, runs[i]);
+                    try { FreeRunPages(stores, runs[i]); } catch { }
                 }
                 throw;
             }
@@ -3557,7 +4305,8 @@ namespace FlowtideDotNet.Core.Operators
                 allocator,
                 ephemeral: true,
                 pageSizeBytes: pageSizeBytes,
-                useOverlappedBufferReads: true);
+                useOverlappedBufferReads: true,
+                padForMutation: false);
         }
 
         private async ValueTask<MultiJoinTreeWriter[]> EnsureBufferStoresAsync(IMemoryAllocator allocator)

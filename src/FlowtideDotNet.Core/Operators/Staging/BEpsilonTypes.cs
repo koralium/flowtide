@@ -254,16 +254,28 @@ namespace FlowtideDotNet.Core.Operators
     {
         public readonly long PageId;
         public readonly byte StoreIdx;
+        public readonly bool ContinuesPreviousRun;
         public readonly long ByteSize;
         public readonly int RowCount;
 
-        public BEpsilonBufferPageRef(long pageId, byte storeIdx, long byteSize = 0, int rowCount = 0)
+        public BEpsilonBufferPageRef(
+            long pageId,
+            byte storeIdx,
+            long byteSize = 0,
+            int rowCount = 0,
+            bool continuesPreviousRun = false)
         {
             PageId = pageId;
             StoreIdx = storeIdx;
+            ContinuesPreviousRun = continuesPreviousRun;
             ByteSize = byteSize;
             RowCount = rowCount;
         }
+
+        public BEpsilonBufferPageRef WithContinuesPreviousRun(bool continuesPreviousRun)
+            => ContinuesPreviousRun == continuesPreviousRun
+                ? this
+                : new BEpsilonBufferPageRef(PageId, StoreIdx, ByteSize, RowCount, continuesPreviousRun);
     }
 
     internal readonly struct BEpsilonTelemetrySnapshot

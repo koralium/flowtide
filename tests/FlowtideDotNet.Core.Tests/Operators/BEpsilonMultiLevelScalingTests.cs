@@ -424,7 +424,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
         }
 
         [Fact]
-        public void SafeDirectL1Bytes_ClampsAtProductionMaxDirectMergeBytes_Respects128KiBGate_AndHandlesBudgetEdges()
+        public void SafeDirectL1Bytes_ClampsAtProductionMaxDirectMergeBytes_Respects32KiBGate_AndHandlesBudgetEdges()
         {
             const long mb = 1024L * 1024L;
 
@@ -432,13 +432,15 @@ namespace FlowtideDotNet.Core.Tests.Operators
             var b15k = new BEpsilonSiblingBuckets(4 * mb, 0, 240 * 1024, mergeBudgetProvider: () => 114_688_000L);
             Assert.Equal(((32L * 240 * 1024 + 114_688_000L) * 3L) / 4L, b15k.GetSafeDirectL1Bytes());
 
-            // Large 256 MiB budget with 240 KiB pages clamps maxDirectBytes at 128 MiB -> 75% = 96 MiB.
+            // Large 256 MiB budget with 240 KiB or 60 KiB pages clamps maxDirectBytes at 128 MiB -> 75% = 96 MiB.
             var b256 = new BEpsilonSiblingBuckets(4 * mb, 0, 240 * 1024, mergeBudgetProvider: () => 256 * mb);
             Assert.Equal(96 * mb, b256.GetSafeDirectL1Bytes());
+            var b60k = new BEpsilonSiblingBuckets(4 * mb, 0, 60 * 1024, mergeBudgetProvider: () => 256 * mb);
+            Assert.Equal(96 * mb, b60k.GetSafeDirectL1Bytes());
 
-            // Small page target (< 128 KiB) mirrors PrepareBucketAsync by capping maxDirectBytes at 32 * pageTarget (2 MiB -> floor 2 * l1Flush = 2 MiB, not 48 MiB).
-            var bSub128k = new BEpsilonSiblingBuckets(1 * mb, 0, 64 * 1024, mergeBudgetProvider: () => 256 * mb);
-            Assert.Equal(2 * mb, bSub128k.GetSafeDirectL1Bytes());
+            // Small page target (< 32 KiB) mirrors PrepareBucketAsync by capping maxDirectBytes at 32 * pageTarget (512 KiB -> floor 2 * l1Flush = 2 MiB).
+            var bSub32k = new BEpsilonSiblingBuckets(1 * mb, 0, 16 * 1024, mergeBudgetProvider: () => 256 * mb);
+            Assert.Equal(2 * mb, bSub32k.GetSafeDirectL1Bytes());
 
             // Overflow guard: long.MaxValue mergeBudget saturates cleanly.
             var bMax = new BEpsilonSiblingBuckets(4 * mb, 0, 240 * 1024, mergeBudgetProvider: () => long.MaxValue);
@@ -3506,8 +3508,8 @@ namespace FlowtideDotNet.Core.Tests.Operators
         {
             const long mb = 1024L * 1024L;
             using var env = await TrackedStageEnv.CreateAsync(_directory, $"skew_pass1_{mergeBudgetMiB}");
-            // Tight merge budget at production 128 KiB page target forces full Pass-1 (1 MiB) or Hybrid Partial Pass-1 (5 MiB)
-            // for BOTH the skewed source L2 and the oversized coalesced destination child L1.
+            // Tight merge budget at production 128 KiB page target forces full Pass-1 (1 MiB) for both levels,
+            // or Run-Aware Hybrid Partial Pass-1 on source L2 and Run-Aware Single-Pass Streaming on coalesced child L1 (5 MiB).
             var budgetClient = new SyntheticBudgetClient(env.StateManager.GetOrCreateClient($"skew_p1_{mergeBudgetMiB}"), mergeBudgetMiB * mb);
 
             var children = new Dictionary<long, List<long>>
@@ -3539,19 +3541,37 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 stage.SetUpperLevelCascadeGuard(upperLock, router);
                 stage.EmitChunkMaxBytesOverrideForTests = 256 * 1024;
 
-                // Spill 40 batches (~270 KiB each, ~10.8 MiB total, >34 pages) into one L2 bucket so both source L2
-                // and coalesced single child L1 exceed direct-merge budget (baseDirect = 4 MiB, extra ~6.8 MiB > budget).
+                // Spill 40 batches (~270 KiB each, ~10.8 MiB total, >34 pages) with unique, duplicate, and canceling keys
+                // into one L2 bucket so both source L2 and coalesced single child L1 exceed direct-merge budget.
                 const int pageBatches = 40;
                 const int rowsPerBatch = 128;
                 string pad = new string('x', 2000);
                 var allPages = new List<BEpsilonBufferPageRef>();
+                var expectedWeights = new Dictionary<(long Key, string Val), int>();
                 long totalBytes = 0;
                 long totalRows = 0;
                 for (int b = 0; b < pageBatches; b++)
                 {
-                    var rows = Enumerable.Range(0, rowsPerBatch)
-                        .Select(r => ((long)(b * rowsPerBatch + r), $"s{b:D2}_{r:D3}_{pad}", 1))
-                        .ToList();
+                    var rows = new List<(long, string, int)>(rowsPerBatch);
+                    for (int r = 0; r < 96; r++)
+                    {
+                        rows.Add(((long)(b * 100 + r), $"s{b:D2}_{r:D3}_{pad}", 1));
+                    }
+                    for (int r = 0; r < 16; r++)
+                    {
+                        // Shared duplicate keys across batches with mixed +/- weights to verify exact cross-run folding.
+                        rows.Add((10_000L + r, $"dup_{r:D2}_{pad}", (b % 3 == 0) ? -1 : 1));
+                    }
+                    for (int r = 0; r < 16; r++)
+                    {
+                        // Canceling key pairs across even/odd batches to verify zero-weight tombstones disappear cleanly.
+                        rows.Add((20_000L + (b / 2) * 16 + r, $"cancel_{r:D2}_{pad}", (b & 1) == 0 ? 1 : -1));
+                    }
+                    foreach (var row in rows)
+                    {
+                        var key = (row.Item1, row.Item2);
+                        expectedWeights[key] = expectedWeights.TryGetValue(key, out int w) ? w + row.Item3 : row.Item3;
+                    }
                     var wb = CreateIntStringBatch(rows, env.Allocator);
                     try
                     {
@@ -3572,6 +3592,13 @@ namespace FlowtideDotNet.Core.Tests.Operators
                     stage.ReleaseInFlightBytes(backing.ByteSize);
                 }
 
+                var expectedRows = expectedWeights
+                    .Where(kv => kv.Value != 0)
+                    .Select(kv => (kv.Key.Key, kv.Key.Val, kv.Value))
+                    .OrderBy(x => x.Key)
+                    .ThenBy(x => x.Val, StringComparer.Ordinal)
+                    .ToList();
+
                 Assert.True(allPages.Count > BEpsilonTreeStage.MaxMergeRamPages + 2, $"Expected >34 L2 pages, got {allPages.Count}.");
                 var l2Item = new BEpsilonInternalWorkItem(allPages, totalRows, totalBytes, heightAboveLeaves: 2);
                 stage.BucketsForTests.EnqueueDirectItem(l2Item, isFinalWatermarkFlush: false);
@@ -3580,14 +3607,22 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 var producer = stage.RunContinuousElevatorProducerAsync(ch.Writer, env.Allocator, CancellationToken.None);
                 stage.MarkDrainingToWatermark();
 
-                int emittedRows = 0;
+                var actualRows = new List<(long Key, string Val, int Weight)>(expectedRows.Count);
+                var dvKey = new DataValueContainer();
+                var dvVal = new DataValueContainer();
                 var drainTask = Task.Run(async () =>
                 {
                     await foreach (var res in ch.Reader.ReadAllAsync())
                     {
                         if (res.Chunk != null)
                         {
-                            emittedRows += res.Chunk.Count;
+                            var cols = res.Chunk.EventBatchData.Columns;
+                            for (int i = 0; i < res.Chunk.Count; i++)
+                            {
+                                cols[0].GetValueAt(i, dvKey, default);
+                                cols[1].GetValueAt(i, dvVal, default);
+                                actualRows.Add((dvKey.AsLong, dvVal.AsString.ToString(), res.Chunk.Weights[i]));
+                            }
                             res.Chunk.Return();
                         }
                         if (res.ReleaseBytes > 0)
@@ -3598,7 +3633,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 });
                 await Task.WhenAll(producer, drainTask).WaitAsync(TimeSpan.FromSeconds(60));
 
-                Assert.Equal(pageBatches * rowsPerBatch, emittedRows);
+                Assert.Equal(expectedRows, actualRows);
                 Assert.Equal(1L, stage.InternalCascadesForTests);
                 if (mergeBudgetMiB == 1)
                 {
@@ -3608,8 +3643,12 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 }
                 else
                 {
-                    Assert.True(stage.HybridPass1CompactionCountForTests >= 2,
-                        $"Expected Hybrid Partial Pass-1 for both source L2 and oversized child L1; actual: {stage.HybridPass1CompactionCountForTests}.");
+                    // Source L2 uses Run-Aware Hybrid Partial Pass-1, while the coalesced child L1 preserves multi-page
+                    // sorted runs from L2 cascade chunks and streams directly in a single pass with zero redundant Pass-1 I/O.
+                    Assert.True(stage.HybridPass1CompactionCountForTests >= 1,
+                        $"Expected Run-Aware Hybrid Partial Pass-1 for source L2; actual: {stage.HybridPass1CompactionCountForTests}.");
+                    Assert.True(stage.RunAwareStreamingMergeCountForTests >= 1,
+                        $"Expected Run-Aware Single-Pass Streaming Merge for coalesced child L1; actual: {stage.RunAwareStreamingMergeCountForTests}.");
                     Assert.True(budgetClient.PeakMergeMemoryInUseBytes > 0,
                         "Expected non-zero merge-memory lease during Hybrid Partial Pass-1.");
                 }

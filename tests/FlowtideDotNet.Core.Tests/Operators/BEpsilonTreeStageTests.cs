@@ -1974,6 +1974,8 @@ namespace FlowtideDotNet.Core.Tests.Operators
             BEpsilonWorkItem? wideItem = null;
             List<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>>? loaded = null;
             List<List<BEpsilonBufferPageRef>>? runs = null;
+            bool runsConsumed = false;
+            long leasedMergeBytes = 0;
             try
             {
                 for (int f = 0; f < flushes; f++)
@@ -2013,29 +2015,67 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 var prepared = prepareTask.GetType().GetProperty("Result")!.GetValue(prepareTask)!;
                 loaded = (List<BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>>?)prepared.GetType().GetField("DirectPages")!.GetValue(prepared);
                 runs = (List<List<BEpsilonBufferPageRef>>?)prepared.GetType().GetField("Runs")!.GetValue(prepared);
-                Assert.True(loaded != null || (runs != null && runs.Count > 0));
-                if (loaded != null)
+                leasedMergeBytes = (long)prepared.GetType().GetField("LeasedMergeBytes")!.GetValue(prepared)!;
+                long maxPrefetchBytes = (long)prepared.GetType().GetField("MaxPrefetchBytes")!.GetValue(prepared)!;
+                Assert.Null(loaded);
+                Assert.NotNull(runs);
+                Assert.Equal(flushes, runs!.Count);
+                Assert.Equal(1, stage.RunAwareStreamingMergeCountForTests);
+                Assert.Equal(0, stage.Pass1CompactionCountForTests);
+
+                BEpsilonTreeStage.MeasureRunStreamingRequirements(wideItem.Pages, out int measuredRunCount, out long streamingRamBytes);
+                Assert.Equal(flushes, measuredRunCount);
+
+                // Drain the entire run-aware streaming merge under peakAlloc so active, wave, and retired pages are measured.
+                var drainRuns = runs;
+                runs = null;
+                runsConsumed = true;
+                int drainedRows = 0;
+                long firstKey = 0;
+                await using (var merger = await BEpsilonPageMerger.CreateStreamingAsync(
+                    drainRuns,
+                    stores,
+                    columnCount: 2,
+                    keyCol0: 0,
+                    remainingCols: new[] { 1 },
+                    keepZeroWeightTombstones: false,
+                    allocator: peakAlloc,
+                    ct: CancellationToken.None,
+                    scheduler: TaskScheduler.Default,
+                    maxPrefetchBytes: maxPrefetchBytes))
                 {
-                    Assert.Equal(-1L, loaded[0].Keys._data.Columns[0].GetValueAt(0, default).AsLong);
-                }
-                else
-                {
-                    Assert.True(stage.Pass1CompactionCountForTests >= 1);
-                    var firstRef = runs![0][0];
-                    var firstPage = await stores[firstRef.StoreIdx].Staging.ReadAndFreeBufferPageDirectAsync(firstRef.PageId);
-                    runs[0].RemoveAt(0);
-                    try
+                    while (true)
                     {
-                        Assert.Equal(-1L, firstPage.Keys._data.Columns[0].GetValueAt(0, default).AsLong);
-                    }
-                    finally
-                    {
-                        firstPage.Dispose();
+                        var nextChunk = await merger.ReadNextChunkAsync(64, false, new[] { 0 }, CancellationToken.None, maxPageBytes: 256 * 1024);
+                        if (nextChunk.Chunk == null && nextChunk.CanceledRows == 0)
+                        {
+                            break;
+                        }
+                        if (nextChunk.Chunk != null)
+                        {
+                            try
+                            {
+                                if (drainedRows == 0)
+                                {
+                                    firstKey = nextChunk.Chunk.EventBatchData.Columns[0].GetValueAt(0, default).AsLong;
+                                }
+                                drainedRows += nextChunk.Chunk.Count;
+                            }
+                            finally
+                            {
+                                nextChunk.Chunk.Return();
+                            }
+                        }
                     }
                 }
+                Assert.Equal(-1L, firstKey);
+                Assert.Equal(flushes * 64, drainedRows);
+
                 long extraNativeBytes = peakAlloc.PeakBytes - baseline;
-                Assert.True(extraNativeBytes <= 2L * flushes * targetPageBytes,
-                    $"Preparing {wideItem.Pages.Count} pages retained {extraNativeBytes} extra native bytes against a {flushes * targetPageBytes}-byte merge budget; reported bucket bytes were {wideItem.ByteSize}.");
+                long allowedDrainBytes = streamingRamBytes + (long)flushes * targetPageBytes;
+                Assert.True(extraNativeBytes > targetPageBytes, $"Expected non-trivial streaming native peak, got {extraNativeBytes} B.");
+                Assert.True(extraNativeBytes <= allowedDrainBytes,
+                    $"Draining {wideItem.Pages.Count} pages across {flushes} runs peaked at {extraNativeBytes} extra native bytes against streamingRamBytes={streamingRamBytes} + base={flushes * targetPageBytes} (total {allowedDrainBytes}); bucket bytes were {wideItem.ByteSize}.");
             }
             finally
             {
@@ -2047,9 +2087,13 @@ namespace FlowtideDotNet.Core.Tests.Operators
                         foreach (var page in run) stores[page.StoreIdx].Staging.FreeBufferPageDirect(page.PageId);
                     }
                 }
+                if (leasedMergeBytes > 0 && client is IStreamMergeMemoryBudget leaseClient)
+                {
+                    leaseClient.ReleaseMergeMemory(leasedMergeBytes);
+                }
                 if (wideItem != null)
                 {
-                    if (stores != null && loaded == null && runs == null)
+                    if (stores != null && loaded == null && runs == null && !runsConsumed)
                     {
                         foreach (var page in wideItem.Pages) stores[page.StoreIdx].Staging.FreeBufferPageDirect(page.PageId);
                     }
@@ -5399,7 +5443,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 emitChunkRows: 4096,
                 emitChunkTargetBytes: 512 * 1024);
 
-            // 16 KiB pages with 45k narrow rows spill > 32 pages (Pass-1 + streaming Runs); 64 KiB pages with 10k rows stay DirectPages.
+            // 16 KiB pages with 45k narrow rows spill > 32 pages as 1 multi-page run (Run-Aware Streaming); 64 KiB pages with 10k rows stay DirectPages.
             int narrowRowCount = forceStreamingRuns ? 45_000 : 10_000;
             var narrowRows = Enumerable.Range(0, narrowRowCount).Select(i => ((long)i, "x", 1)).ToList();
             var narrowBatch = CreateIntStringBatch(narrowRows, _allocator!);
@@ -5457,10 +5501,12 @@ namespace FlowtideDotNet.Core.Tests.Operators
             Assert.Equal(0L, stage.InFlightBytes);
             if (forceStreamingRuns)
             {
-                Assert.True(stage.Pass1CompactionCountForTests > 0, "Expected > 32 buffer pages to exercise Pass-1 and streaming ReadNextChunkAsync.");
+                Assert.Equal(1, stage.RunAwareStreamingMergeCountForTests);
+                Assert.Equal(0, stage.Pass1CompactionCountForTests);
             }
             else
             {
+                Assert.Equal(0, stage.RunAwareStreamingMergeCountForTests);
                 Assert.Equal(0, stage.Pass1CompactionCountForTests);
             }
             Assert.True(emittedChunkSizes.Max() > 4096, $"Expected narrow-row adaptive emit chunk > 4096 rows, observed [{string.Join(", ", emittedChunkSizes)}].");
@@ -5469,10 +5515,10 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 Assert.Single(emittedChunkSizes);
             }
 
-            // Wide-row hard byte-cap check: 32 KiB cap sits below MaxRetiredStreamingPages (~120 KiB) so all 4 paths enforce emitMaxBytes.
+            // Wide-row hard byte-cap check: 32 KiB cap sits well below the streaming retired-page limit so all 4 paths enforce emitMaxBytes.
             stage.ResetForNextWatermark();
             stage.EmitChunkMaxBytesOverrideForTests = 32 * 1024;
-            int compactionsBeforeWide = stage.Pass1CompactionCountForTests;
+            int streamingBeforeWide = stage.RunAwareStreamingMergeCountForTests;
             const int wideRowCount = 512;
             var wideVal = new string('W', 1024);
             var wideRows = Enumerable.Range(0, wideRowCount).Select(i => ((long)i, wideVal, 1)).ToList();
@@ -5528,7 +5574,8 @@ namespace FlowtideDotNet.Core.Tests.Operators
 
             Assert.Equal(wideRowCount, wideChunkSizes.Sum());
             Assert.Equal(0L, stage.InFlightBytes);
-            Assert.Equal(forceStreamingRuns, stage.Pass1CompactionCountForTests > compactionsBeforeWide);
+            Assert.Equal(forceStreamingRuns ? streamingBeforeWide + 1 : streamingBeforeWide, stage.RunAwareStreamingMergeCountForTests);
+            Assert.Equal(0, stage.Pass1CompactionCountForTests);
             Assert.True(wideChunkSizes.Count >= 8, $"Expected 32 KiB hard byte cap to split ~512 KiB of wide rows into >= 8 chunks, got {wideChunkSizes.Count}.");
             Assert.True(maxWideChunkBytes <= 64 * 1024, $"Expected emitted chunk bytes bounded near 32 KiB cap, got {maxWideChunkBytes} B.");
         }

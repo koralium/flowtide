@@ -40,9 +40,9 @@ namespace FlowtideDotNet.Core.Operators
             bool checkMergeBudget = false,
             long baseDirectBytes = 0,
             long minEstimatedDirectPageBytes = 0,
-            int maxDirectMergePages = 1024,
-            long maxDirectMergeBytes = 128L * 1024 * 1024,
-            int minHybridPages = 34,
+            int maxDirectMergePages = BEpsilonTreeStage.ProductionMaxMergeRamPages,
+            long maxDirectMergeBytes = BEpsilonTreeStage.ProductionMaxDirectMergeBytes,
+            int minHybridPages = BEpsilonTreeStage.MaxMergeRamPages + 2,
             long availableNowBytes = 0,
             long availableAfterCurrentBytes = 0,
             long hybridAvailableNowBytes = -1,
@@ -62,6 +62,9 @@ namespace FlowtideDotNet.Core.Operators
         }
 
         public bool CanAccept(int heightAboveLeaves, int pageCount, long byteSize)
+            => CanAccept(heightAboveLeaves, pageCount, byteSize, runCount: 0, streamingRamBytes: 0);
+
+        public bool CanAccept(int heightAboveLeaves, int pageCount, long byteSize, int runCount, long streamingRamBytes)
         {
             if (RejectInternalCascades && heightAboveLeaves >= 2)
             {
@@ -71,13 +74,17 @@ namespace FlowtideDotNet.Core.Operators
             {
                 return true;
             }
-            long estimatedDirectBytes = Math.Max(byteSize, (long)pageCount * MinEstimatedDirectPageBytes);
+            int effectiveRuns = runCount > 0 ? runCount : pageCount;
+            long rawDirectBytes = Math.Max(byteSize, (long)pageCount * MinEstimatedDirectPageBytes);
+            long estimatedDirectBytes = streamingRamBytes > 0
+                ? (pageCount <= MaxDirectMergePages ? Math.Min(streamingRamBytes, rawDirectBytes) : streamingRamBytes)
+                : rawDirectBytes;
             if (estimatedDirectBytes <= BaseDirectBytes)
             {
                 return true;
             }
-            // Defer when releasing current unblocks a full direct merge that is currently blocked.
-            bool fullDirectEligible = pageCount <= MaxDirectMergePages && estimatedDirectBytes <= MaxDirectMergeBytes;
+            // Defer when releasing current unblocks a single-pass direct or streaming merge that is currently blocked.
+            bool fullDirectEligible = effectiveRuns <= MaxDirectMergePages && estimatedDirectBytes <= MaxDirectMergeBytes;
             if (fullDirectEligible)
             {
                 long directExtra = estimatedDirectBytes - BaseDirectBytes;
@@ -90,11 +97,12 @@ namespace FlowtideDotNet.Core.Operators
                     return false;
                 }
             }
-            // When full direct cannot succeed even after current releases, defer if releasing current enables Hybrid Partial Pass-1.
-            if (pageCount > MinHybridPages &&
-                HybridAvailableNowBytes < BaseDirectBytes &&
+            // When single-pass cannot succeed even after current releases, defer if releasing current enables
+            // Hybrid Partial Pass-1 or more than doubles its keep/compaction budget.
+            if (effectiveRuns > MinHybridPages &&
+                MaxDirectMergeBytes - BaseDirectBytes >= BaseDirectBytes &&
                 HybridAvailableAfterCurrentBytes >= BaseDirectBytes &&
-                MaxDirectMergeBytes - BaseDirectBytes >= BaseDirectBytes)
+                (HybridAvailableNowBytes < BaseDirectBytes || HybridAvailableNowBytes < HybridAvailableAfterCurrentBytes - HybridAvailableNowBytes))
             {
                 return false;
             }
@@ -260,7 +268,8 @@ namespace FlowtideDotNet.Core.Operators
             if (_l1FlushBytes >= 1L * 1024 * 1024)
             {
                 long target = (maxDirectBytes * 3L) / 4L;
-                return Math.Max(_l1FlushBytes * 2L, target);
+                long floor = Math.Min(_l1FlushBytes * 2L, (BEpsilonTreeStage.ProductionMaxDirectMergeBytes * 3L) / 4L);
+                return Math.Max(floor, target);
             }
             return Math.Max(_l1FlushBytes * 2L, _maxGroupFlushBytes * 2L);
         }
@@ -1131,12 +1140,23 @@ namespace FlowtideDotNet.Core.Operators
                                 var pr = newPages[p];
                                 long pb = baseBytes + (p == pc - 1 ? remBytes : 0);
                                 int prRows = (int)Math.Clamp(baseRows + (p == pc - 1 ? remRows : 0), 0, int.MaxValue);
-                                target.Pages.Add(new BEpsilonBufferPageRef(pr.PageId, pr.StoreIdx, pb, prRows));
+                                target.Pages.Add(new BEpsilonBufferPageRef(pr.PageId, pr.StoreIdx, pb, prRows, continuesPreviousRun: p > 0 && pr.ContinuesPreviousRun));
                             }
                         }
                         else
                         {
-                            target.Pages.AddRange(newPages);
+                            if (newPages[0].ContinuesPreviousRun)
+                            {
+                                target.Pages.Add(newPages[0].WithContinuesPreviousRun(false));
+                                for (int p = 1; p < newPages.Count; p++)
+                                {
+                                    target.Pages.Add(newPages[p]);
+                                }
+                            }
+                            else
+                            {
+                                target.Pages.AddRange(newPages);
+                            }
                         }
                         target.DiskBytes += actualBytes;
                         target.DiskRows += addedRows;
@@ -3462,6 +3482,10 @@ namespace FlowtideDotNet.Core.Operators
                             bool curHadPages = cur.Pages.Count > 0;
                             if (curHadPages)
                             {
+                                if (cur.Pages[0].ContinuesPreviousRun)
+                                {
+                                    cur.Pages[0] = cur.Pages[0].WithContinuesPreviousRun(false);
+                                }
                                 prevGroup!.Pages.AddRange(cur.Pages);
                                 cur.Pages.Clear();
                             }
@@ -3796,10 +3820,19 @@ namespace FlowtideDotNet.Core.Operators
             int orderedCount = 0,
             bool underBackpressure = false)
         {
-            if (useFilter && !filter.CanAccept(nb.HeightAboveLeaves, nb.Pages.Count, nb.DiskBytes))
+            if (useFilter)
             {
-                deferredByFilter = true;
-                return null;
+                int runCount = 0;
+                long streamingRamBytes = 0;
+                if (filter.CheckMergeBudget && nb.Pages.Count > 1)
+                {
+                    BEpsilonTreeStage.MeasureRunStreamingRequirements(nb.Pages, out runCount, out streamingRamBytes);
+                }
+                if (!filter.CanAccept(nb.HeightAboveLeaves, nb.Pages.Count, nb.DiskBytes, runCount, streamingRamBytes))
+                {
+                    deferredByFilter = true;
+                    return null;
+                }
             }
             deferredByFilter = false;
             if (nextCursorIdx >= 0 && orderedCount > 0)
@@ -3833,7 +3866,13 @@ namespace FlowtideDotNet.Core.Operators
                 if (useFilter)
                 {
                     var peek = _directQueue.Peek();
-                    if (!filter.CanAccept(peek.HeightAboveLeaves, peek.Pages.Count, peek.ByteSize))
+                    int peekRunCount = 0;
+                    long peekStreamingRam = 0;
+                    if (filter.CheckMergeBudget && peek.Pages.Count > 1)
+                    {
+                        BEpsilonTreeStage.MeasureRunStreamingRequirements(peek.Pages, out peekRunCount, out peekStreamingRam);
+                    }
+                    if (!filter.CanAccept(peek.HeightAboveLeaves, peek.Pages.Count, peek.ByteSize, peekRunCount, peekStreamingRam))
                     {
                         deferredByFilter = true;
                         return null;
@@ -4265,10 +4304,9 @@ namespace FlowtideDotNet.Core.Operators
                 int fallbackIntHeight = int.MaxValue;
                 long fallbackIntDisk = 0;
                 // Only prefer a lower internal level (e.g. L2 over L3) once it has accumulated enough data
-                // to produce meaningful child buckets (min(internalFlush / 2, 2 * l1Flush): 8 MB on sinks,
-                // 16 MB on MultiJoin); otherwise cascade a capped slice from a higher level first, concentrating
-                // slices on the pinned upper bucket so its children fill rapidly instead of spreading across
-                // every upper bucket in the tree.
+                // to produce meaningful child buckets (min(internalFlush / 2, 2 * l1Flush)); otherwise cascade
+                // a capped slice from a higher level first, concentrating slices on the pinned upper bucket so
+                // its children fill rapidly instead of spreading across every upper bucket in the tree.
                 long minReadyInternalBytes = Math.Max(1, Math.Min(_internalFlushBytes / 2, _l1FlushBytes * 2));
                 BEpsilonBucket? pinnedCandidate = null;
                 if (_pinnedInternalCascadeBucketId != 0 &&
@@ -4411,6 +4449,14 @@ namespace FlowtideDotNet.Core.Operators
                 }
                 stolen = nb.Pages.GetRange(0, takePages);
                 nb.Pages.RemoveRange(0, takePages);
+                if (stolen.Count > 0 && stolen[0].ContinuesPreviousRun)
+                {
+                    stolen[0] = stolen[0].WithContinuesPreviousRun(false);
+                }
+                if (nb.Pages.Count > 0 && nb.Pages[0].ContinuesPreviousRun)
+                {
+                    nb.Pages[0] = nb.Pages[0].WithContinuesPreviousRun(false);
+                }
                 stolenBytes = Math.Clamp(stolenBytesSum, 0, nb.DiskBytes);
                 stolenRows = Math.Clamp(stolenRowsSum, 0, nb.DiskRows);
                 nb.DiskBytes -= stolenBytes;
@@ -4434,6 +4480,10 @@ namespace FlowtideDotNet.Core.Operators
             {
                 stolen = nb.Pages;
                 nb.Pages = new List<BEpsilonBufferPageRef>();
+                if (stolen.Count > 0 && stolen[0].ContinuesPreviousRun)
+                {
+                    stolen[0] = stolen[0].WithContinuesPreviousRun(false);
+                }
                 stolenBytes = nb.DiskBytes;
                 stolenRows = nb.DiskRows;
                 nb.DiskBytes = 0;

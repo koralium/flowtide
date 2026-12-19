@@ -1207,7 +1207,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 msg1.Data.Data.Return();
             }
 
-            // Also verify 0-secondary MultiJoin keeps default 4MB/12MB sizing, registers staged metrics on its own meter,
+            // Also verify 0-secondary MultiJoin keeps default 32/128 MiB + 60 KiB sizing, registers staged metrics on its own meter,
             // and does not register secondary metrics.
             lock (registeredMetrics)
             {
@@ -1215,8 +1215,9 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             }
             Volatile.Write(ref activeMeterPrefix, "flowtide.stream.");
             var threeWay = await Start(ThreeWayNoSecondaries(), new OperatorConfig { Buffering = true, StageEvery = false });
-            Assert.Equal(4L * 1024 * 1024, MultiJoinOperator.StagedDefaults.L1FlushBytes);
-            Assert.Equal(12L * 1024 * 1024, MultiJoinOperator.StagedDefaults.MaxGroupFlushBytes);
+            Assert.Equal(32L * 1024 * 1024, MultiJoinOperator.StagedDefaults.L1FlushBytes);
+            Assert.Equal(128L * 1024 * 1024, MultiJoinOperator.StagedDefaults.MaxGroupFlushBytes);
+            Assert.Equal(60 * 1024, MultiJoinOperator.StagedDefaults.BufferPageBytes);
             Assert.Equal(0, threeWay.WaveSwitchesForTests);
             lock (registeredMetrics)
             {
@@ -4666,7 +4667,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                     stage.MaybeArmNextSampleFromLeafHits(rows: 1_000_000_000, leafHits: 200_000_000);
                     Assert.True(stage.ShouldSampleNextDirectApply(trackedPrimaryContext: false));
 
-                    // 7. Verify production 48/96 MiB + 512 KiB wiring, EmitChunkRowsOverrideForTests disable, and L1Flush override scaling.
+                    // 7. Verify production 64/128 MiB + 60 KiB wiring, EmitChunkRowsOverrideForTests disable, and L1Flush override scaling.
                     var ensureBeps = typeof(MultiJoinSecondaryStage).GetMethod("EnsureBEpsilon", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
                     var beps = (BEpsilonTreeStage)ensureBeps.Invoke(stage, null)!;
                     Assert.Equal(32768, beps.ComputeEffectiveEmitChunkRows(byteSize: 12L * 100_000, rowCount: 100_000));
@@ -4676,8 +4677,8 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                         .GetValue(beps)!;
                     var l1FlushField = typeof(BEpsilonSiblingBuckets).GetField("_l1FlushBytes", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
                     var maxGroupField = typeof(BEpsilonSiblingBuckets).GetField("_maxGroupFlushBytes", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-                    Assert.Equal(48L * 1024 * 1024, (long)l1FlushField.GetValue(buckets)!);
-                    Assert.Equal(96L * 1024 * 1024, (long)maxGroupField.GetValue(buckets)!);
+                    Assert.Equal(64L * 1024 * 1024, (long)l1FlushField.GetValue(buckets)!);
+                    Assert.Equal(128L * 1024 * 1024, (long)maxGroupField.GetValue(buckets)!);
 
                     await stage.AbortAsync();
                     stage.EmitChunkRowsOverrideForTests = 512;

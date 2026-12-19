@@ -370,8 +370,6 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 shouldCoalesceTier2ForPeer: hasSecondaries ? HasAnyActiveProbedSecondary : null,
                 enableWaveScheduling: hasSecondaries,
                 rootFlushL1WaitMs: hasSecondaries ? 100 : -1,
-                l1FlushBytesOverride: hasSecondaries ? 16L * 1024 * 1024 : 0,
-                maxGroupFlushBytesOverride: hasSecondaries ? 48L * 1024 * 1024 : 0,
                 outerInputPlan: outerInputPlan,
                 timeProvider: timeProvider,
                 hasExtraStagedDataForInput: isOuter && hasSecondaries ? HasStagedSecondaryDataForInput : null,
