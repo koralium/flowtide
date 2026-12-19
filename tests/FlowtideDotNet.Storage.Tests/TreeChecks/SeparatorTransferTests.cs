@@ -165,6 +165,14 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
 
             public FindBoundriesResult FindBoundries(in long key, in ListKeyContainer<long> keyContainer, int startIndex, int endIndex) => _inner.FindBoundries(in key, in keyContainer, startIndex, endIndex);
 
+            public string SeparatorFingerprint => "test";
+
+            public bool TryValidateSeparatorSearch(IBplusTreeComparer<long, ListKeyContainer<long>> searchComparer, SeparatorSearchPath path, out string reason)
+            {
+                reason = "";
+                return true;
+            }
+
             public void InsertSeparator(ListKeyContainer<long> destination, int destinationIndex, in long leftMax, in long rightMin)
             {
                 Assert.True(leftMax < rightMin, $"{leftMax} {rightMin}");
@@ -272,6 +280,14 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
         private sealed class GapPrimitiveComparer : PrimitiveListComparer<long>, IBPlusTreeSeparatorComparer<long, PrimitiveListKeyContainer<long>>
         {
             public int Built { get; private set; }
+
+            public string SeparatorFingerprint => "test";
+
+            public bool TryValidateSeparatorSearch(IBplusTreeComparer<long, PrimitiveListKeyContainer<long>> searchComparer, SeparatorSearchPath path, out string reason)
+            {
+                reason = "";
+                return true;
+            }
 
             public void InsertSeparator(PrimitiveListKeyContainer<long> destination, int destinationIndex, in long leftMax, in long rightMin)
             {
@@ -412,6 +428,8 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             Assert.True(deepest >= 2, deepest.ToString());
             Assert.True(comparer.Built > 10, comparer.Built.ToString());
             Assert.True(onSeparator > 100, onSeparator.ToString());
+            // Batches grew the tree: the layout is still recorded
+            Assert.Equal("test", ((BPlusTree<long, long, PrimitiveListKeyContainer<long>, PrimitiveListValueContainer<long>>)tree).m_stateClient.Metadata!.SeparatorFingerprint);
         }
     }
 }

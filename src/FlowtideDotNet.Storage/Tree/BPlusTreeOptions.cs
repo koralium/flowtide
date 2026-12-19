@@ -50,5 +50,16 @@ namespace FlowtideDotNet.Storage.Tree
         /// Opts this tree's temporary file cache into a Windows overlapped read handle (used exclusively by B-epsilon buffer stores).
         /// </summary>
         internal bool UseOverlappedFileCacheReads { get; set; }
+
+        /// <summary>
+        /// The separator mode; an unsupported one is refused.
+        /// Null: full keys, or the state manager's mode.
+        /// </summary>
+        public SeparatorMode? SeparatorMode { get; set; }
+
+        /// <summary>
+        /// True when the state manager's mode may apply.
+        /// </summary>
+        public bool SeparatorEligible { get; set; }
     }
 }
