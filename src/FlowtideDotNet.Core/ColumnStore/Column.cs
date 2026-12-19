@@ -2126,11 +2126,13 @@ namespace FlowtideDotNet.Core.ColumnStore
             return false;
         }
 
+        /// <summary>Gathers rows from batches; exactCapacity sizes buffers tightly on the non-null String/Binary fast path.</summary>
         internal unsafe void AppendGatheredFromBatches(
             IReadOnlyList<EventBatchData> batches,
             int colIndex,
             ReadOnlySpan<int> batchIds,
-            ReadOnlySpan<int> rowIndices)
+            ReadOnlySpan<int> rowIndices,
+            bool exactCapacity = false)
         {
             ThrowIfSealed();
             int count = batchIds.Length;
@@ -2280,7 +2282,7 @@ namespace FlowtideDotNet.Core.ColumnStore
                                     }
                                     if (ok)
                                     {
-                                        dstStr.AppendGathered(dPtrs, oPtrs, batchIds, effectiveRows, _memoryAllocator!);
+                                        dstStr.AppendGathered(dPtrs, oPtrs, batchIds, effectiveRows, _memoryAllocator!, exactCapacity);
                                         return;
                                     }
                                 }
@@ -2312,7 +2314,7 @@ namespace FlowtideDotNet.Core.ColumnStore
                                     }
                                     if (ok)
                                     {
-                                        dstBin.AppendGathered(dPtrs, oPtrs, batchIds, effectiveRows, _memoryAllocator!);
+                                        dstBin.AppendGathered(dPtrs, oPtrs, batchIds, effectiveRows, _memoryAllocator!, exactCapacity);
                                         return;
                                     }
                                 }

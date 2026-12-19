@@ -88,6 +88,20 @@ namespace FlowtideDotNet.Core.ColumnStore.Utils
             }
         }
 
+        internal void EnsureExactCapacity(int length, IMemoryAllocator memoryAllocator)
+        {
+            if ((uint)DataLength < (uint)length)
+            {
+                const int maxElements = int.MaxValue / sizeof(int);
+                if (length < 0 || length > maxElements)
+                {
+                    throw new OverflowException("IntList capacity exceeded maximum allocatable byte size.");
+                }
+                int newLength = length < 64 ? 64 : length;
+                memoryAllocator.Realloc(ref _memory, newLength * sizeof(int));
+            }
+        }
+
         private void CheckSizeReduction(IMemoryAllocator memoryAllocator)
         {
             var multipleid = (_length << 1) + (_length >> 1);

@@ -25,7 +25,9 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         {
             private readonly IMemoryAllocator _inner = GlobalMemoryManager.Instance;
             private long _bytes;
+            private int _reallocCount;
             public long AllocatedBytes => Volatile.Read(ref _bytes);
+            public int ReallocCount => Volatile.Read(ref _reallocCount);
 
             public System.Buffers.IMemoryOwner<byte> Allocate(int size, int alignment) => _inner.Allocate(size, alignment);
             public System.Buffers.IMemoryOwner<byte> Realloc(System.Buffers.IMemoryOwner<byte> memory, int size, int alignment) => _inner.Realloc(memory, size, alignment);
@@ -51,6 +53,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 int oldLen = memory.Length;
                 _inner.Realloc(ref memory, size);
                 Interlocked.Add(ref _bytes, memory.Length - oldLen);
+                Interlocked.Increment(ref _reallocCount);
             }
         }
 
@@ -477,6 +480,390 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 batches[1].Dispose();
             }
             Assert.Equal(0L, alloc.AllocatedBytes);
+        }
+
+        [Fact]
+        public void AppendGatheredFromBatches_ExactCapacity_AvoidsDoublingStringAndBinaryBuffers_AndRetainsGeometricGrowthOnAdd()
+        {
+            const int oneMiB = 1024 * 1024;
+            var srcAlloc = new TrackingAllocator();
+            var exactAlloc = new TrackingAllocator();
+            var growAlloc = new TrackingAllocator();
+
+            string s0 = new string('A', oneMiB);
+            string s1 = new string('B', oneMiB);
+            string s2 = new string('C', oneMiB);
+            byte[] b0 = Enumerable.Repeat((byte)0x11, oneMiB).ToArray();
+            byte[] b1 = Enumerable.Repeat((byte)0x22, oneMiB).ToArray();
+            byte[] b2 = Enumerable.Repeat((byte)0x33, oneMiB).ToArray();
+
+            var srcStr = Column.Create(srcAlloc);
+            var srcBin = Column.Create(srcAlloc);
+            var batches = new[] { new EventBatchData(new IColumn[] { srcStr, srcBin }) };
+            try
+            {
+                srcStr.Add(new StringValue(s0));
+                srcStr.Add(new StringValue(s1));
+                srcStr.Add(new StringValue(s2));
+                srcBin.Add(new BinaryValue(b0));
+                srcBin.Add(new BinaryValue(b1));
+                srcBin.Add(new BinaryValue(b2));
+                ReadOnlySpan<int> batchIds = stackalloc int[] { 0, 0, 0 };
+                ReadOnlySpan<int> rowIndices = stackalloc int[] { 2, 0, 1 };
+
+                using (var exactStr = Column.Create(exactAlloc))
+                using (var exactBin = Column.Create(exactAlloc))
+                using (var growStr = Column.Create(growAlloc))
+                using (var growBin = Column.Create(growAlloc))
+                {
+                    exactStr.AppendGatheredFromBatches(batches, 0, batchIds, rowIndices, exactCapacity: true);
+                    exactBin.AppendGatheredFromBatches(batches, 1, batchIds, rowIndices, exactCapacity: true);
+                    growStr.AppendGatheredFromBatches(batches, 0, batchIds, rowIndices);
+                    growBin.AppendGatheredFromBatches(batches, 1, batchIds, rowIndices);
+
+                    // Exact sizing allocates ~6 MiB (3 MiB string + 3 MiB binary) instead of doubling to ~12 MiB.
+                    Assert.InRange(exactAlloc.AllocatedBytes, 6L * oneMiB, 7L * oneMiB);
+                    Assert.True(growAlloc.AllocatedBytes >= 12L * oneMiB,
+                        $"Expected default gather to double (~12 MiB), observed {growAlloc.AllocatedBytes}.");
+
+                    var dv = new DataValueContainer();
+                    exactStr.GetValueAt(0, dv, default);
+                    Assert.Equal(s2, dv.AsString.ToString());
+                    exactStr.GetValueAt(1, dv, default);
+                    Assert.Equal(s0, dv.AsString.ToString());
+                    exactStr.GetValueAt(2, dv, default);
+                    Assert.Equal(s1, dv.AsString.ToString());
+
+                    exactBin.GetValueAt(0, dv, default);
+                    Assert.True(dv.AsBinary.SequenceEqual(b2));
+                    exactBin.GetValueAt(1, dv, default);
+                    Assert.True(dv.AsBinary.SequenceEqual(b0));
+                    exactBin.GetValueAt(2, dv, default);
+                    Assert.True(dv.AsBinary.SequenceEqual(b1));
+
+                    // Subsequent Add retains geometric 2x growth, absorbing a second small Add without reallocating.
+                    exactStr.Add(new StringValue("tail"));
+                    exactBin.Add(new BinaryValue(new byte[] { 0x44, 0x55 }));
+                    long bytesAfterFirstAdd = exactAlloc.AllocatedBytes;
+                    int reallocsAfterFirstAdd = exactAlloc.ReallocCount;
+                    Assert.True(bytesAfterFirstAdd >= 12L * oneMiB,
+                        $"Expected post-gather Add to double capacity (~12 MiB), observed {bytesAfterFirstAdd}.");
+
+                    exactStr.Add(new StringValue("tail2"));
+                    exactBin.Add(new BinaryValue(new byte[] { 0x66 }));
+                    Assert.Equal(bytesAfterFirstAdd, exactAlloc.AllocatedBytes);
+                    Assert.Equal(reallocsAfterFirstAdd, exactAlloc.ReallocCount);
+                    Assert.Equal(5, exactStr.Count);
+                    Assert.Equal(5, exactBin.Count);
+                    exactStr.GetValueAt(3, dv, default);
+                    Assert.Equal("tail", dv.AsString.ToString());
+                    exactStr.GetValueAt(4, dv, default);
+                    Assert.Equal("tail2", dv.AsString.ToString());
+                    exactBin.GetValueAt(3, dv, default);
+                    Assert.True(dv.AsBinary.SequenceEqual(new byte[] { 0x44, 0x55 }));
+                    exactBin.GetValueAt(4, dv, default);
+                    Assert.True(dv.AsBinary.SequenceEqual(new byte[] { 0x66 }));
+                }
+            }
+            finally
+            {
+                batches[0].Dispose();
+            }
+
+            Assert.Equal(0L, srcAlloc.AllocatedBytes);
+            Assert.Equal(0L, exactAlloc.AllocatedBytes);
+            Assert.Equal(0L, growAlloc.AllocatedBytes);
+        }
+
+        [Fact]
+        public void AppendGatheredFromBatches_ExactCapacity_SizesOffsetListExactlyForManyRows_AndGrowsGeometricallyOnAdd()
+        {
+            // 1023 rows => 1024 offsets (4096 B) and 1024 data bytes: exact mimalloc bin boundaries with zero slack.
+            const int rows = 1023;
+            var srcAlloc = new TrackingAllocator();
+            var exactAlloc = new TrackingAllocator();
+            var growAlloc = new TrackingAllocator();
+
+            var srcStr = Column.Create(srcAlloc);
+            var srcBin = Column.Create(srcAlloc);
+            var batches = new[] { new EventBatchData(new IColumn[] { srcStr, srcBin }) };
+            try
+            {
+                srcStr.Add(new StringValue("xx"));
+                srcBin.Add(new BinaryValue(new byte[] { 0x00, 0x01 }));
+                for (int i = 1; i < rows; i++)
+                {
+                    srcStr.Add(new StringValue("x"));
+                    srcBin.Add(new BinaryValue(new byte[] { (byte)(i & 0xFF) }));
+                }
+                var bIds = new int[rows];
+                var rIds = new int[rows];
+                for (int i = 0; i < rows; i++)
+                {
+                    rIds[i] = rows - 1 - i;
+                }
+
+                using (var exactStr = Column.Create(exactAlloc))
+                using (var exactBin = Column.Create(exactAlloc))
+                using (var growStr = Column.Create(growAlloc))
+                using (var growBin = Column.Create(growAlloc))
+                {
+                    exactStr.AppendGatheredFromBatches(batches, 0, bIds, rIds, exactCapacity: true);
+                    exactBin.AppendGatheredFromBatches(batches, 1, bIds, rIds, exactCapacity: true);
+                    growStr.AppendGatheredFromBatches(batches, 0, bIds, rIds);
+                    growBin.AppendGatheredFromBatches(batches, 1, bIds, rIds);
+
+                    // Tight: 2 * (4096 offsets + 1024 data) = 10,240 B; doubling either offsets or data exceeds tight + 1024.
+                    long tight = 2L * ((rows + 1) * sizeof(int) + (rows + 1));
+                    Assert.InRange(exactAlloc.AllocatedBytes, tight, tight + 1024);
+                    Assert.True(growAlloc.AllocatedBytes >= tight * 3 / 2,
+                        $"Expected default many-row gather to double offsets and data, observed {growAlloc.AllocatedBytes}.");
+                    Assert.Equal(rows, exactStr.Count);
+                    Assert.Equal(rows, exactBin.Count);
+
+                    // Appending past the exact 4096 B offset and 1024 B data boundaries triggers geometric 2x growth.
+                    exactStr.Add(new StringValue("y"));
+                    exactBin.Add(new BinaryValue(new byte[] { 0x7F }));
+                    long bytesAfterGrowth = exactAlloc.AllocatedBytes;
+                    int reallocsAfterGrowth = exactAlloc.ReallocCount;
+                    Assert.True(bytesAfterGrowth >= tight * 3 / 2,
+                        $"Expected post-gather Add to grow offsets and data geometrically, observed {bytesAfterGrowth}.");
+
+                    // A second append uses the doubled headroom without reallocating.
+                    exactStr.Add(new StringValue("z"));
+                    exactBin.Add(new BinaryValue(new byte[] { 0x7E }));
+                    Assert.Equal(bytesAfterGrowth, exactAlloc.AllocatedBytes);
+                    Assert.Equal(reallocsAfterGrowth, exactAlloc.ReallocCount);
+
+                    var dv = new DataValueContainer();
+                    exactBin.GetValueAt(0, dv, default);
+                    Assert.Equal((byte)((rows - 1) & 0xFF), dv.AsBinary[0]);
+                    exactStr.GetValueAt(rows, dv, default);
+                    Assert.Equal("y", dv.AsString.ToString());
+                    exactStr.GetValueAt(rows + 1, dv, default);
+                    Assert.Equal("z", dv.AsString.ToString());
+                }
+            }
+            finally
+            {
+                batches[0].Dispose();
+            }
+
+            Assert.Equal(0L, srcAlloc.AllocatedBytes);
+            Assert.Equal(0L, exactAlloc.AllocatedBytes);
+            Assert.Equal(0L, growAlloc.AllocatedBytes);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void AppendGatheredFromBatches_ExactCapacity_EmptyValuesRetainGeometricOffsetGrowthOnAdd(bool binary)
+        {
+            const int rows = 1023;
+            var srcAlloc = new TrackingAllocator();
+            var dstAlloc = new TrackingAllocator();
+            var source = Column.Create(srcAlloc);
+            var batches = new[] { new EventBatchData(new IColumn[] { source }) };
+            try
+            {
+                for (int i = 0; i < rows; i++)
+                {
+                    if (binary)
+                    {
+                        source.Add(new BinaryValue(Array.Empty<byte>()));
+                    }
+                    else
+                    {
+                        source.Add(new StringValue(string.Empty));
+                    }
+                }
+
+                var batchIds = new int[rows];
+                var rowIndices = Enumerable.Range(0, rows).ToArray();
+                using (var destination = Column.Create(dstAlloc))
+                {
+                    destination.AppendGatheredFromBatches(batches, 0, batchIds, rowIndices, exactCapacity: true);
+                    Assert.Equal((rows + 1L) * sizeof(int), dstAlloc.AllocatedBytes);
+                    int reallocsAfterGather = dstAlloc.ReallocCount;
+
+                    if (binary)
+                    {
+                        destination.Add(new BinaryValue(Array.Empty<byte>()));
+                    }
+                    else
+                    {
+                        destination.Add(new StringValue(string.Empty));
+                    }
+
+                    long bytesAfterFirstAdd = dstAlloc.AllocatedBytes;
+                    int reallocsAfterFirstAdd = dstAlloc.ReallocCount;
+                    Assert.True(bytesAfterFirstAdd >= 2L * (rows + 2) * sizeof(int),
+                        $"Expected the offset buffer alone to grow geometrically, observed {bytesAfterFirstAdd}.");
+                    Assert.Equal(reallocsAfterGather + 1, reallocsAfterFirstAdd);
+
+                    if (binary)
+                    {
+                        destination.Add(new BinaryValue(Array.Empty<byte>()));
+                    }
+                    else
+                    {
+                        destination.Add(new StringValue(string.Empty));
+                    }
+
+                    Assert.Equal(bytesAfterFirstAdd, dstAlloc.AllocatedBytes);
+                    Assert.Equal(reallocsAfterFirstAdd, dstAlloc.ReallocCount);
+                    Assert.Equal(rows + 2, destination.Count);
+                    var value = new DataValueContainer();
+                    for (int i = 0; i < destination.Count; i++)
+                    {
+                        destination.GetValueAt(i, value, default);
+                        if (binary)
+                        {
+                            Assert.True(value.AsBinary.IsEmpty);
+                        }
+                        else
+                        {
+                            Assert.Equal(string.Empty, value.AsString.ToString());
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                batches[0].Dispose();
+            }
+
+            Assert.Equal(0L, srcAlloc.AllocatedBytes);
+            Assert.Equal(0L, dstAlloc.AllocatedBytes);
+        }
+
+        [Fact]
+        public void AppendGatheredFromBatches_ExactCapacity_HandlesColumnWithOffsetZeroByteAndRepeatedDefaultGrowth()
+        {
+            const int oneMiB = 1024 * 1024;
+            var srcAlloc = new TrackingAllocator();
+            var exactAlloc = new TrackingAllocator();
+            var zeroAlloc = new TrackingAllocator();
+            var repeatAlloc = new TrackingAllocator();
+
+            // 1. ColumnWithOffset indirect gather with exactCapacity: true.
+            var backingStr = Column.Create(srcAlloc);
+            var backingBin = Column.Create(srcAlloc);
+            var viewOffsets = new PrimitiveList<int>(srcAlloc);
+            try
+            {
+                for (int i = 0; i < 10; i++)
+                {
+                    backingStr.Add(new StringValue(new string((char)('a' + i), oneMiB)));
+                    backingBin.Add(new BinaryValue(Enumerable.Repeat((byte)(0x10 + i), oneMiB).ToArray()));
+                }
+                viewOffsets.Add(7);
+                viewOffsets.Add(2);
+                viewOffsets.Add(9);
+                var strView = new ColumnWithOffset(backingStr, viewOffsets);
+                var binView = new ColumnWithOffset(backingBin, viewOffsets);
+                var viewBatches = new[] { new EventBatchData(new IColumn[] { strView, binView }) };
+                ReadOnlySpan<int> bIds = stackalloc int[] { 0, 0, 0 };
+                ReadOnlySpan<int> rIds = stackalloc int[] { 0, 1, 2 };
+
+                using (var dstStr = Column.Create(exactAlloc))
+                using (var dstBin = Column.Create(exactAlloc))
+                {
+                    long fbBefore = Column.GatherFallbackCallsForTests;
+                    dstStr.AppendGatheredFromBatches(viewBatches, 0, bIds, rIds, exactCapacity: true);
+                    dstBin.AppendGatheredFromBatches(viewBatches, 1, bIds, rIds, exactCapacity: true);
+                    Assert.Equal(fbBefore, Column.GatherFallbackCallsForTests);
+                    Assert.InRange(exactAlloc.AllocatedBytes, 6L * oneMiB, 7L * oneMiB);
+
+                    var dv = new DataValueContainer();
+                    dstStr.GetValueAt(0, dv, default);
+                    Assert.Equal('h', dv.AsString.ToString()[0]);
+                    dstStr.GetValueAt(1, dv, default);
+                    Assert.Equal('c', dv.AsString.ToString()[0]);
+                    dstStr.GetValueAt(2, dv, default);
+                    Assert.Equal('j', dv.AsString.ToString()[0]);
+                    dstBin.GetValueAt(0, dv, default);
+                    Assert.Equal((byte)0x17, dv.AsBinary[0]);
+                    dstBin.GetValueAt(1, dv, default);
+                    Assert.Equal((byte)0x12, dv.AsBinary[0]);
+                    dstBin.GetValueAt(2, dv, default);
+                    Assert.Equal((byte)0x19, dv.AsBinary[0]);
+                }
+            }
+            finally
+            {
+                backingStr.Dispose();
+                backingBin.Dispose();
+                viewOffsets.Dispose();
+            }
+
+            // 2. All-empty many-row gather with exactCapacity: true (zero data bytes, tight offsets).
+            const int emptyRows = 1000;
+            var emptySrcStr = Column.Create(srcAlloc);
+            var emptySrcBin = Column.Create(srcAlloc);
+            var emptyBatches = new[] { new EventBatchData(new IColumn[] { emptySrcStr, emptySrcBin }) };
+            try
+            {
+                for (int i = 0; i < emptyRows; i++)
+                {
+                    emptySrcStr.Add(new StringValue(string.Empty));
+                    emptySrcBin.Add(new BinaryValue(Array.Empty<byte>()));
+                }
+                var bIds = new int[emptyRows];
+                var rIds = new int[emptyRows];
+                for (int i = 0; i < emptyRows; i++) rIds[i] = i;
+
+                using var dstStr = Column.Create(zeroAlloc);
+                using var dstBin = Column.Create(zeroAlloc);
+                dstStr.AppendGatheredFromBatches(emptyBatches, 0, bIds, rIds, exactCapacity: true);
+                dstBin.AppendGatheredFromBatches(emptyBatches, 1, bIds, rIds, exactCapacity: true);
+
+                long tightOffsetsOnly = 2L * (emptyRows + 1) * sizeof(int);
+                Assert.InRange(zeroAlloc.AllocatedBytes, tightOffsetsOnly, tightOffsetsOnly + 1024);
+                Assert.Equal(emptyRows, dstStr.Count);
+                Assert.Equal(emptyRows, dstBin.Count);
+                var dv = new DataValueContainer();
+                dstStr.GetValueAt(emptyRows - 1, dv, default);
+                Assert.Equal(string.Empty, dv.AsString.ToString());
+                dstBin.GetValueAt(emptyRows - 1, dv, default);
+                Assert.True(dv.AsBinary.IsEmpty);
+            }
+            finally
+            {
+                emptyBatches[0].Dispose();
+            }
+
+            // 3. Repeated default AppendGatheredFromBatches calls retain amortized 2x headroom.
+            var repSrcStr = Column.Create(srcAlloc);
+            var repBatches = new[] { new EventBatchData(new IColumn[] { repSrcStr }) };
+            try
+            {
+                string chunkStr = new string('R', 1024);
+                for (int i = 0; i < 100; i++) repSrcStr.Add(new StringValue(chunkStr));
+                var bIds1 = new int[100];
+                var rIds1 = Enumerable.Range(0, 100).ToArray();
+                var bIds2 = new int[50];
+                var rIds2 = Enumerable.Range(0, 50).ToArray();
+
+                using var dst = Column.Create(repeatAlloc);
+                dst.AppendGatheredFromBatches(repBatches, 0, bIds1, rIds1);
+                long bytesAfterFirst = repeatAlloc.AllocatedBytes;
+                int reallocsAfterFirst = repeatAlloc.ReallocCount;
+
+                dst.AppendGatheredFromBatches(repBatches, 0, bIds2, rIds2);
+                Assert.Equal(150, dst.Count);
+                Assert.Equal(bytesAfterFirst, repeatAlloc.AllocatedBytes);
+                Assert.Equal(reallocsAfterFirst, repeatAlloc.ReallocCount);
+            }
+            finally
+            {
+                repBatches[0].Dispose();
+            }
+
+            Assert.Equal(0L, srcAlloc.AllocatedBytes);
+            Assert.Equal(0L, exactAlloc.AllocatedBytes);
+            Assert.Equal(0L, zeroAlloc.AllocatedBytes);
+            Assert.Equal(0L, repeatAlloc.AllocatedBytes);
         }
     }
 }

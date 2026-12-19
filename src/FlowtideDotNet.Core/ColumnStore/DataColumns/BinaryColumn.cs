@@ -401,9 +401,10 @@ namespace FlowtideDotNet.Core.ColumnStore
             ReadOnlySpan<nint> srcOffsetPtrs,
             ReadOnlySpan<int> batchIds,
             ReadOnlySpan<int> rowIndices,
-            IMemoryAllocator memoryAllocator)
+            IMemoryAllocator memoryAllocator,
+            bool exactCapacity = false)
         {
-            _data.AppendGathered(srcDataPtrs, srcOffsetPtrs, batchIds, rowIndices, memoryAllocator);
+            _data.AppendGathered(srcDataPtrs, srcOffsetPtrs, batchIds, rowIndices, memoryAllocator, exactCapacity);
         }
     }
 }

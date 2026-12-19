@@ -1819,6 +1819,10 @@ namespace FlowtideDotNet.Core.Tests.Operators
             var realStores = await (ValueTask<MultiJoinTreeWriter[]>)ensureStores.Invoke(stage, new object[] { env.Allocator })!;
             var realWriter = realStores[0];
             Assert.True(realWriter.Staging.SupportsBatchBufferPageRead);
+            var wrapper = new FaultingStagingTree(realWriter);
+            var wrappedWriter = WrapWriter(realWriter, wrapper);
+            realStores[0] = wrappedWriter;
+
             var pages = new List<BEpsilonBufferPageRef>();
             string largePayload = new string('L', (int)mb);
             string smallPayload = new string('s', pageTarget);
@@ -1828,7 +1832,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 for (int p = 0; p < 66; p++)
                 {
                     var page = StoreIntStringPage(
-                        realWriter, 0,
+                        wrappedWriter, 0,
                         new[] { ((long?)(p * 16 + r), p < 2 ? largePayload : smallPayload, 1) },
                         env.Allocator, continuesPreviousRun: p > 0);
                     pages.Add(page);
@@ -1838,18 +1842,32 @@ namespace FlowtideDotNet.Core.Tests.Operators
 
             var waveLoaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var releaseWave = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var wrapper = new FaultingStagingTree(realWriter);
-            int batchReads = 0;
+            int readCalls = 0;
+            int initialWavePageCount = 0;
+            long initialWaveSinglePageId = -1;
             wrapper.OnBatchRead = async (ids, results, ct) =>
             {
-                await realWriter.Staging.ReadAndFreeBufferPagesDirectBatchAsync(ids, results, ct);
-                if (Interlocked.Increment(ref batchReads) == 2)
+                await realWriter.Staging.ReadAndFreeBufferPagesDirectBatchAsync(ids, results, ct).ConfigureAwait(false);
+                // Read #1 is the initial run[0] batch; read #2 is the initial wave (batch or single read).
+                if (Interlocked.Increment(ref readCalls) == 2)
                 {
+                    Volatile.Write(ref initialWavePageCount, ids.Length);
                     waveLoaded.TrySetResult();
-                    await releaseWave.Task;
+                    await releaseWave.Task.ConfigureAwait(false);
                 }
             };
-            realStores[0] = WrapWriter(realWriter, wrapper);
+            wrapper.OnSingleRead = async id =>
+            {
+                var page = await realWriter.Staging.ReadAndFreeBufferPageDirectAsync(id).ConfigureAwait(false);
+                if (Interlocked.Increment(ref readCalls) == 2)
+                {
+                    Volatile.Write(ref initialWavePageCount, 1);
+                    Volatile.Write(ref initialWaveSinglePageId, id);
+                    waveLoaded.TrySetResult();
+                    await releaseWave.Task.ConfigureAwait(false);
+                }
+                return page;
+            };
 
             var item = new BEpsilonWorkItem(pages, pages.Count, totalBytes);
             stage.BucketsForTests.EnqueueDirectItem(item, isFinalWatermarkFlush: true);
@@ -1863,12 +1881,17 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 await waveLoaded.Task.WaitAsync(TimeSpan.FromSeconds(30));
                 Assert.Equal(1, stage.RunAwareStreamingMergeCountForTests);
                 Assert.Equal(0, stage.Pass1CompactionCountForTests);
+                Assert.Equal(1, wrapper.BatchReadCallCount);
+                Assert.Equal(1, wrapper.SingleReadCallCount);
+                Assert.Equal(1, Volatile.Read(ref initialWavePageCount));
+                Assert.Equal(pages[1].PageId, Volatile.Read(ref initialWaveSinglePageId));
                 Assert.InRange(budgetClient.MergeMemoryInUseBytes, 1L, budgetBytes);
+                long admittedAllowance = baseBytes + budgetClient.MergeMemoryInUseBytes;
                 long liveMergeBytes = env.OperatorMemory.GetAllocatedMemory() - beforeDrainBytes;
-                Assert.True(liveMergeBytes <= baseBytes + budgetBytes,
+                Assert.True(liveMergeBytes <= admittedAllowance,
                     $"Admitted {budgetClient.MergeMemoryInUseBytes} lease bytes plus {baseBytes} base bytes, " +
                     $"but active pages and the gated initial wave hold {liveMergeBytes} native bytes " +
-                    $"against a total allowance of {baseBytes + budgetBytes}.");
+                    $"against an admitted allowance of {admittedAllowance}.");
             }
             finally
             {
@@ -1879,6 +1902,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 }
             }
             Assert.Equal(0L, budgetClient.MergeMemoryInUseBytes);
+            wrapper.AssertAllStoredPagesReleasedExactlyOnce();
             Assert.Equal(0L, env.OperatorMemory.GetAllocatedMemory());
         }
 
@@ -2950,6 +2974,118 @@ namespace FlowtideDotNet.Core.Tests.Operators
             Assert.Equal(0L, budgetClient.MergeMemoryInUseBytes);
             stage.ResetForNextWatermark();
             Assert.Equal(0L, env.OperatorMemory.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task BEpsilonPageMerger_GatherAndCopyPicked_EmitsTightStringChunk()
+        {
+            const int oneMiB = 1024 * 1024;
+            using var env = await TestEnv.CreateAsync(_rootDir, "merger_tight_chunk");
+            var stores = await OpenPairOfBufferStoresAsync(env.StateManager.GetOrCreateClient("mtc"), "mtc", env.Allocator);
+            string p0 = new string('A', oneMiB);
+            string p1 = new string('B', oneMiB);
+            string p2 = new string('C', oneMiB);
+            var runs = new List<List<BEpsilonBufferPageRef>>
+            {
+                new() { StoreIntStringPage(stores[0], 0, new[] { ((long?)0L, p0, 1) }, env.Allocator) },
+                new() { StoreIntStringPage(stores[0], 0, new[] { ((long?)1L, p1, 1) }, env.Allocator) },
+                new() { StoreIntStringPage(stores[0], 0, new[] { ((long?)2L, p2, 1) }, env.Allocator) }
+            };
+
+            long chunkNativeBytes;
+            await using (var merger = await BEpsilonPageMerger.CreateStreamingAsync(
+                runs, stores, columnCount: 2, keyCol0: 0, remainingCols: new[] { 1 },
+                keepZeroWeightTombstones: false, env.Allocator, CancellationToken.None))
+            {
+                var result = await merger.ReadNextChunkAsync(
+                    targetRows: 16, alignChunksToKeyOrder: false, alignKeyOrder: null,
+                    CancellationToken.None, maxPageBytes: 4 * oneMiB);
+                Assert.NotNull(result.Chunk);
+                try
+                {
+                    Assert.Equal(3, result.Chunk!.Count);
+                    var dv = new DataValueContainer();
+                    result.Chunk.EventBatchData.Columns[1].GetValueAt(0, dv, default);
+                    Assert.Equal(p0, dv.AsString.ToString());
+                    result.Chunk.EventBatchData.Columns[1].GetValueAt(1, dv, default);
+                    Assert.Equal(p1, dv.AsString.ToString());
+                    result.Chunk.EventBatchData.Columns[1].GetValueAt(2, dv, default);
+                    Assert.Equal(p2, dv.AsString.ToString());
+                }
+                finally
+                {
+                    long beforeReturn = env.OperatorMemory.GetAllocatedMemory();
+                    result.Chunk!.Return();
+                    long afterReturn = env.OperatorMemory.GetAllocatedMemory();
+                    chunkNativeBytes = beforeReturn - afterReturn;
+                }
+            }
+
+            // 3 x 1 MiB string chunk must stay ~3 MiB instead of doubling to ~6 MiB.
+            Assert.InRange(chunkNativeBytes, 3L * oneMiB, 4L * oneMiB);
+            Assert.Equal(0L, env.OperatorMemory.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task BEpsilonTreeStage_CompactFoldedRows_SizesCompactedSparseViewTightly()
+        {
+            const long mb = 1024L * 1024L;
+            using var env = await TestEnv.CreateAsync(_rootDir, "stage_compact_tight");
+            using var srcMeter = new Meter($"compact_src_{Guid.NewGuid():N}");
+            using var srcMem = new StreamMemoryManager($"compact_src_{Guid.NewGuid():N}");
+            var srcAlloc = new OperatorMemoryManager("compact_src", "op", srcMeter, srcMem);
+
+            await using (var stage = new BEpsilonTreeStage(
+                env.StateManager.GetOrCreateClient("sct"), env.Allocator, new List<int> { 0 }, 2, "sct",
+                keepZeroWeightTombstones: false, alignChunksToKeyOrder: false,
+                rootFlushBytes: 32 * mb, l1FlushBytes: 64 * mb, globalMaxBufferedBytes: 192 * mb,
+                bufferPageTargetBytes: 64 * 1024, TaskScheduler.Default))
+            {
+                // Backing batch holds 10 x 1 MiB strings; sparse view selects 3 rows (10 MiB > 2 * 3 MiB triggers CompactFoldedRows).
+                var kCol = Column.Create(srcAlloc);
+                var vCol = Column.Create(srcAlloc);
+                using var viewOffsets = new PrimitiveList<int>(srcAlloc);
+                var weights = new PrimitiveList<int>(srcAlloc);
+                var iters = new PrimitiveList<uint>(srcAlloc);
+                for (int i = 0; i < 10; i++)
+                {
+                    kCol.Add(new Int64Value(i));
+                    vCol.Add(new StringValue(new string((char)('a' + i), (int)mb)));
+                }
+                viewOffsets.Add(8);
+                viewOffsets.Add(2);
+                viewOffsets.Add(5);
+                for (int i = 0; i < 3; i++)
+                {
+                    weights.Add(1);
+                    iters.Add(0);
+                }
+                var sparseBatch = new EventBatchWeighted(
+                    weights,
+                    iters,
+                    new EventBatchData(new IColumn[]
+                    {
+                        new ColumnWithOffset(kCol, viewOffsets),
+                        new ColumnWithOffset(vCol, viewOffsets)
+                    }));
+                sparseBatch.Rent(1);
+                try
+                {
+                    long beforeAdd = env.OperatorMemory.GetAllocatedMemory();
+                    stage.AddBatch(sparseBatch, 3 * mb);
+                    long retainedBytes = env.OperatorMemory.GetAllocatedMemory() - beforeAdd;
+
+                    // Compacted 3 x 1 MiB string batch must stay ~3 MiB instead of doubling to ~6 MiB.
+                    Assert.InRange(retainedBytes, 3L * mb, 4L * mb);
+                }
+                finally
+                {
+                    sparseBatch.Return();
+                }
+            }
+
+            Assert.Equal(0L, env.OperatorMemory.GetAllocatedMemory());
+            Assert.Equal(0L, srcMem.GetAllocatedMemory());
         }
     }
 }
