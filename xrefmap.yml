@@ -53300,6 +53300,51 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreePageIterator(Of K, V, TKeyContainer, TValueContainer).Values
   nameWithType: IBPlusTreePageIterator<K, V, TKeyContainer, TValueContainer>.Values
   nameWithType.vb: IBPlusTreePageIterator(Of K, V, TKeyContainer, TValueContainer).Values
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2
+  name: IBPlusTreeSeparatorComparer<K, TKeyContainer>
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer-2.html
+  commentId: T:FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2
+  name.vb: IBPlusTreeSeparatorComparer(Of K, TKeyContainer)
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer<K, TKeyContainer>
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer(Of K, TKeyContainer)
+  nameWithType: IBPlusTreeSeparatorComparer<K, TKeyContainer>
+  nameWithType.vb: IBPlusTreeSeparatorComparer(Of K, TKeyContainer)
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.InsertSeparator(`1,System.Int32,`0@,`0@)
+  name: InsertSeparator(TKeyContainer, int, in K, in K)
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer_2_InsertSeparator__1_System_Int32__0___0__
+  commentId: M:FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.InsertSeparator(`1,System.Int32,`0@,`0@)
+  name.vb: InsertSeparator(TKeyContainer, Integer, K, K)
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer<K, TKeyContainer>.InsertSeparator(TKeyContainer, int, in K, in K)
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer(Of K, TKeyContainer).InsertSeparator(TKeyContainer, Integer, K, K)
+  nameWithType: IBPlusTreeSeparatorComparer<K, TKeyContainer>.InsertSeparator(TKeyContainer, int, in K, in K)
+  nameWithType.vb: IBPlusTreeSeparatorComparer(Of K, TKeyContainer).InsertSeparator(TKeyContainer, Integer, K, K)
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.InsertSeparator*
+  name: InsertSeparator
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer_2_InsertSeparator_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.InsertSeparator
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer<K, TKeyContainer>.InsertSeparator
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer(Of K, TKeyContainer).InsertSeparator
+  nameWithType: IBPlusTreeSeparatorComparer<K, TKeyContainer>.InsertSeparator
+  nameWithType.vb: IBPlusTreeSeparatorComparer(Of K, TKeyContainer).InsertSeparator
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.UpdateSeparator(`1,System.Int32,`0@,`0@)
+  name: UpdateSeparator(TKeyContainer, int, in K, in K)
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer_2_UpdateSeparator__1_System_Int32__0___0__
+  commentId: M:FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.UpdateSeparator(`1,System.Int32,`0@,`0@)
+  name.vb: UpdateSeparator(TKeyContainer, Integer, K, K)
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer<K, TKeyContainer>.UpdateSeparator(TKeyContainer, int, in K, in K)
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer(Of K, TKeyContainer).UpdateSeparator(TKeyContainer, Integer, K, K)
+  nameWithType: IBPlusTreeSeparatorComparer<K, TKeyContainer>.UpdateSeparator(TKeyContainer, int, in K, in K)
+  nameWithType.vb: IBPlusTreeSeparatorComparer(Of K, TKeyContainer).UpdateSeparator(TKeyContainer, Integer, K, K)
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.UpdateSeparator*
+  name: UpdateSeparator
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer_2_UpdateSeparator_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.UpdateSeparator
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer<K, TKeyContainer>.UpdateSeparator
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer(Of K, TKeyContainer).UpdateSeparator
+  nameWithType: IBPlusTreeSeparatorComparer<K, TKeyContainer>.UpdateSeparator
+  nameWithType.vb: IBPlusTreeSeparatorComparer(Of K, TKeyContainer).UpdateSeparator
 - uid: FlowtideDotNet.Storage.Tree.IBPlusTreeSerializerCheckpointContext
   name: IBPlusTreeSerializerCheckpointContext
   href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeSerializerCheckpointContext.html
@@ -54303,6 +54348,87 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.IRowMutator(Of K, V).Process
   nameWithType: IRowMutator<K, V>.Process
   nameWithType.vb: IRowMutator(Of K, V).Process
+- uid: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer`1
+  name: ISeparatorKeyContainer<K>
+  href: api/FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer-1.html
+  commentId: T:FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer`1
+  name.vb: ISeparatorKeyContainer(Of K)
+  fullName: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer<K>
+  fullName.vb: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer(Of K)
+  nameWithType: ISeparatorKeyContainer<K>
+  nameWithType.vb: ISeparatorKeyContainer(Of K)
+- uid: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer`1.AddSeparatorFrom(FlowtideDotNet.Storage.Tree.IKeyContainer{`0},System.Int32)
+  name: AddSeparatorFrom(IKeyContainer<K>, int)
+  href: api/FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer-1.html#FlowtideDotNet_Storage_Tree_ISeparatorKeyContainer_1_AddSeparatorFrom_FlowtideDotNet_Storage_Tree_IKeyContainer__0__System_Int32_
+  commentId: M:FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer`1.AddSeparatorFrom(FlowtideDotNet.Storage.Tree.IKeyContainer{`0},System.Int32)
+  name.vb: AddSeparatorFrom(IKeyContainer(Of K), Integer)
+  fullName: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer<K>.AddSeparatorFrom(FlowtideDotNet.Storage.Tree.IKeyContainer<K>, int)
+  fullName.vb: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer(Of K).AddSeparatorFrom(FlowtideDotNet.Storage.Tree.IKeyContainer(Of K), Integer)
+  nameWithType: ISeparatorKeyContainer<K>.AddSeparatorFrom(IKeyContainer<K>, int)
+  nameWithType.vb: ISeparatorKeyContainer(Of K).AddSeparatorFrom(IKeyContainer(Of K), Integer)
+- uid: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer`1.AddSeparatorFrom*
+  name: AddSeparatorFrom
+  href: api/FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer-1.html#FlowtideDotNet_Storage_Tree_ISeparatorKeyContainer_1_AddSeparatorFrom_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer`1.AddSeparatorFrom
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer<K>.AddSeparatorFrom
+  fullName.vb: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer(Of K).AddSeparatorFrom
+  nameWithType: ISeparatorKeyContainer<K>.AddSeparatorFrom
+  nameWithType.vb: ISeparatorKeyContainer(Of K).AddSeparatorFrom
+- uid: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer`1.AddSeparatorRangeFrom(FlowtideDotNet.Storage.Tree.IKeyContainer{`0},System.Int32,System.Int32)
+  name: AddSeparatorRangeFrom(IKeyContainer<K>, int, int)
+  href: api/FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer-1.html#FlowtideDotNet_Storage_Tree_ISeparatorKeyContainer_1_AddSeparatorRangeFrom_FlowtideDotNet_Storage_Tree_IKeyContainer__0__System_Int32_System_Int32_
+  commentId: M:FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer`1.AddSeparatorRangeFrom(FlowtideDotNet.Storage.Tree.IKeyContainer{`0},System.Int32,System.Int32)
+  name.vb: AddSeparatorRangeFrom(IKeyContainer(Of K), Integer, Integer)
+  fullName: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer<K>.AddSeparatorRangeFrom(FlowtideDotNet.Storage.Tree.IKeyContainer<K>, int, int)
+  fullName.vb: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer(Of K).AddSeparatorRangeFrom(FlowtideDotNet.Storage.Tree.IKeyContainer(Of K), Integer, Integer)
+  nameWithType: ISeparatorKeyContainer<K>.AddSeparatorRangeFrom(IKeyContainer<K>, int, int)
+  nameWithType.vb: ISeparatorKeyContainer(Of K).AddSeparatorRangeFrom(IKeyContainer(Of K), Integer, Integer)
+- uid: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer`1.AddSeparatorRangeFrom*
+  name: AddSeparatorRangeFrom
+  href: api/FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer-1.html#FlowtideDotNet_Storage_Tree_ISeparatorKeyContainer_1_AddSeparatorRangeFrom_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer`1.AddSeparatorRangeFrom
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer<K>.AddSeparatorRangeFrom
+  fullName.vb: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer(Of K).AddSeparatorRangeFrom
+  nameWithType: ISeparatorKeyContainer<K>.AddSeparatorRangeFrom
+  nameWithType.vb: ISeparatorKeyContainer(Of K).AddSeparatorRangeFrom
+- uid: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer`1.InsertSeparatorFrom(System.Int32,FlowtideDotNet.Storage.Tree.IKeyContainer{`0},System.Int32)
+  name: InsertSeparatorFrom(int, IKeyContainer<K>, int)
+  href: api/FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer-1.html#FlowtideDotNet_Storage_Tree_ISeparatorKeyContainer_1_InsertSeparatorFrom_System_Int32_FlowtideDotNet_Storage_Tree_IKeyContainer__0__System_Int32_
+  commentId: M:FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer`1.InsertSeparatorFrom(System.Int32,FlowtideDotNet.Storage.Tree.IKeyContainer{`0},System.Int32)
+  name.vb: InsertSeparatorFrom(Integer, IKeyContainer(Of K), Integer)
+  fullName: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer<K>.InsertSeparatorFrom(int, FlowtideDotNet.Storage.Tree.IKeyContainer<K>, int)
+  fullName.vb: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer(Of K).InsertSeparatorFrom(Integer, FlowtideDotNet.Storage.Tree.IKeyContainer(Of K), Integer)
+  nameWithType: ISeparatorKeyContainer<K>.InsertSeparatorFrom(int, IKeyContainer<K>, int)
+  nameWithType.vb: ISeparatorKeyContainer(Of K).InsertSeparatorFrom(Integer, IKeyContainer(Of K), Integer)
+- uid: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer`1.InsertSeparatorFrom*
+  name: InsertSeparatorFrom
+  href: api/FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer-1.html#FlowtideDotNet_Storage_Tree_ISeparatorKeyContainer_1_InsertSeparatorFrom_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer`1.InsertSeparatorFrom
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer<K>.InsertSeparatorFrom
+  fullName.vb: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer(Of K).InsertSeparatorFrom
+  nameWithType: ISeparatorKeyContainer<K>.InsertSeparatorFrom
+  nameWithType.vb: ISeparatorKeyContainer(Of K).InsertSeparatorFrom
+- uid: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer`1.UpdateSeparatorFrom(System.Int32,FlowtideDotNet.Storage.Tree.IKeyContainer{`0},System.Int32)
+  name: UpdateSeparatorFrom(int, IKeyContainer<K>, int)
+  href: api/FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer-1.html#FlowtideDotNet_Storage_Tree_ISeparatorKeyContainer_1_UpdateSeparatorFrom_System_Int32_FlowtideDotNet_Storage_Tree_IKeyContainer__0__System_Int32_
+  commentId: M:FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer`1.UpdateSeparatorFrom(System.Int32,FlowtideDotNet.Storage.Tree.IKeyContainer{`0},System.Int32)
+  name.vb: UpdateSeparatorFrom(Integer, IKeyContainer(Of K), Integer)
+  fullName: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer<K>.UpdateSeparatorFrom(int, FlowtideDotNet.Storage.Tree.IKeyContainer<K>, int)
+  fullName.vb: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer(Of K).UpdateSeparatorFrom(Integer, FlowtideDotNet.Storage.Tree.IKeyContainer(Of K), Integer)
+  nameWithType: ISeparatorKeyContainer<K>.UpdateSeparatorFrom(int, IKeyContainer<K>, int)
+  nameWithType.vb: ISeparatorKeyContainer(Of K).UpdateSeparatorFrom(Integer, IKeyContainer(Of K), Integer)
+- uid: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer`1.UpdateSeparatorFrom*
+  name: UpdateSeparatorFrom
+  href: api/FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer-1.html#FlowtideDotNet_Storage_Tree_ISeparatorKeyContainer_1_UpdateSeparatorFrom_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer`1.UpdateSeparatorFrom
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer<K>.UpdateSeparatorFrom
+  fullName.vb: FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer(Of K).UpdateSeparatorFrom
+  nameWithType: ISeparatorKeyContainer<K>.UpdateSeparatorFrom
+  nameWithType.vb: ISeparatorKeyContainer(Of K).UpdateSeparatorFrom
 - uid: FlowtideDotNet.Storage.Tree.IValueContainer`1
   name: IValueContainer<V>
   href: api/FlowtideDotNet.Storage.Tree.IValueContainer-1.html

@@ -202,6 +202,19 @@ in-place edits through <a class="xref" href="FlowtideDotNet.Storage.Tree.IBPlusT
 </dd>
     </dl>
     <dl class="jumplist">
+      <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer-2.html">IBPlusTreeSeparatorComparer&lt;K, TKeyContainer&gt;</a></dt>
+      <dd><p>A tree comparer that builds its internal pages' separators.
+Without it a separator is the left page's last key.
+A separator bounds its left subtree inclusively and its right strictly.
+A builder must not throw: the tree would be left damaged.
+It runs inside the parent page's lock.
+The key container must be a class.
+The two keys are the leaves' own, valid during the call.
+It runs on the writer, beside routing reads of the comparer.
+A separator must sort between them under every search comparer.</p>
+</dd>
+    </dl>
+    <dl class="jumplist">
       <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeSerializer-1.html">IBplusTreeSerializer&lt;T&gt;</a></dt>
       <dd></dd>
     </dl>
@@ -232,6 +245,14 @@ within a node. Keys within a container are kept in sorted order.</p>
       <dd><p>Decides, per row, how a bulk insert applies an incoming row to a B+ tree. The bulk inserter calls
 <a class="xref" href="FlowtideDotNet.Storage.Tree.IRowMutator-2.html#FlowtideDotNet_Storage_Tree_IRowMutator_2_Process__0_System_Boolean__1___1__System_Int32_">Process(K, bool, in V, ref V, int)</a> for each row to merge the incoming value with any existing value and choose the operation
 to perform, and <a class="xref" href="FlowtideDotNet.Storage.Tree.IRowMutator-2.html#FlowtideDotNet_Storage_Tree_IRowMutator_2_GetSizePrefixSum__0___System_ReadOnlySpan_System_Int32__System_Span_System_Int32__">GetSizePrefixSum(K[], ReadOnlySpan&lt;int&gt;, Span&lt;int&gt;)</a> to estimate the serialized size of a run of rows for split planning.</p>
+</dd>
+    </dl>
+    <dl class="jumplist">
+      <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.ISeparatorKeyContainer-1.html">ISeparatorKeyContainer&lt;K&gt;</a></dt>
+      <dd><p>A key container that moves separators between internal pages itself.
+Without it a separator moves as a key.
+For classes: a struct moves separators as keys.
+The source is never the destination.</p>
 </dd>
     </dl>
     <dl class="jumplist">
