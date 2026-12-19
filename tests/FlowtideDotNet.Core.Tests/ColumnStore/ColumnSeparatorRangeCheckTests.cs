@@ -20,6 +20,12 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
 {
     public class ColumnSeparatorRangeCheckTests
     {
+        // The key's first columns in order, as many positions as asked
+        private static ColumnSeparatorLayout TestLayout(int positions, int columns)
+        {
+            return new ColumnSeparatorLayout("test", Enumerable.Range(0, positions).Select(p => p % columns).ToArray(), columns);
+        }
+
         [Theory]
         [InlineData(-1, 1)]
         [InlineData(64, 1)]
@@ -43,7 +49,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
 
         private static ColumnSeparatorKeyContainer NullKeys(int count)
         {
-            var keys = new ColumnSeparatorKeyContainer(1, 2, GlobalMemoryManager.Instance);
+            var keys = new ColumnSeparatorKeyContainer(1, TestLayout(2, 1), GlobalMemoryManager.Instance);
             var column = new Column(GlobalMemoryManager.Instance);
             for (int i = 0; i < count; i++)
             {

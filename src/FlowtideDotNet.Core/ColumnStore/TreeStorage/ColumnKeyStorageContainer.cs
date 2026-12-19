@@ -26,11 +26,11 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
         private readonly Column[]? _pooledShells;
         private readonly ColumnShellPool? _pool;
         private int _disposed;
-        private int _count;
+        private protected int _count;
 
         public EventBatchData Data => _data;
 
-        private DataValueContainer DataValue => _dataValueContainer ?? CreateDataValueContainer();
+        private protected DataValueContainer DataValue => _dataValueContainer ?? CreateDataValueContainer();
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         private DataValueContainer CreateDataValueContainer() => _dataValueContainer = new DataValueContainer();
