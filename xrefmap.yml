@@ -51572,6 +51572,19 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Storage.StateManager.StateManagerOptions.RecoveryCommitWaitTimeout
   nameWithType: StateManagerOptions.RecoveryCommitWaitTimeout
+- uid: FlowtideDotNet.Storage.StateManager.StateManagerOptions.SeparatorModeOverride
+  name: SeparatorModeOverride
+  href: api/FlowtideDotNet.Storage.StateManager.StateManagerOptions.html#FlowtideDotNet_Storage_StateManager_StateManagerOptions_SeparatorModeOverride
+  commentId: P:FlowtideDotNet.Storage.StateManager.StateManagerOptions.SeparatorModeOverride
+  fullName: FlowtideDotNet.Storage.StateManager.StateManagerOptions.SeparatorModeOverride
+  nameWithType: StateManagerOptions.SeparatorModeOverride
+- uid: FlowtideDotNet.Storage.StateManager.StateManagerOptions.SeparatorModeOverride*
+  name: SeparatorModeOverride
+  href: api/FlowtideDotNet.Storage.StateManager.StateManagerOptions.html#FlowtideDotNet_Storage_StateManager_StateManagerOptions_SeparatorModeOverride_
+  commentId: Overload:FlowtideDotNet.Storage.StateManager.StateManagerOptions.SeparatorModeOverride
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.StateManager.StateManagerOptions.SeparatorModeOverride
+  nameWithType: StateManagerOptions.SeparatorModeOverride
 - uid: FlowtideDotNet.Storage.StateManager.StateManagerOptions.SerializeOptions
   name: SerializeOptions
   href: api/FlowtideDotNet.Storage.StateManager.StateManagerOptions.html#FlowtideDotNet_Storage_StateManager_StateManagerOptions_SerializeOptions
@@ -52201,6 +52214,40 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.BPlusTreeOptions(Of K, V, TKeyContainer, TValueContainer).PageSizeBytes
   nameWithType: BPlusTreeOptions<K, V, TKeyContainer, TValueContainer>.PageSizeBytes
   nameWithType.vb: BPlusTreeOptions(Of K, V, TKeyContainer, TValueContainer).PageSizeBytes
+- uid: FlowtideDotNet.Storage.Tree.BPlusTreeOptions`4.SeparatorEligible
+  name: SeparatorEligible
+  href: api/FlowtideDotNet.Storage.Tree.BPlusTreeOptions-4.html#FlowtideDotNet_Storage_Tree_BPlusTreeOptions_4_SeparatorEligible
+  commentId: P:FlowtideDotNet.Storage.Tree.BPlusTreeOptions`4.SeparatorEligible
+  fullName: FlowtideDotNet.Storage.Tree.BPlusTreeOptions<K, V, TKeyContainer, TValueContainer>.SeparatorEligible
+  fullName.vb: FlowtideDotNet.Storage.Tree.BPlusTreeOptions(Of K, V, TKeyContainer, TValueContainer).SeparatorEligible
+  nameWithType: BPlusTreeOptions<K, V, TKeyContainer, TValueContainer>.SeparatorEligible
+  nameWithType.vb: BPlusTreeOptions(Of K, V, TKeyContainer, TValueContainer).SeparatorEligible
+- uid: FlowtideDotNet.Storage.Tree.BPlusTreeOptions`4.SeparatorEligible*
+  name: SeparatorEligible
+  href: api/FlowtideDotNet.Storage.Tree.BPlusTreeOptions-4.html#FlowtideDotNet_Storage_Tree_BPlusTreeOptions_4_SeparatorEligible_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.BPlusTreeOptions`4.SeparatorEligible
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.BPlusTreeOptions<K, V, TKeyContainer, TValueContainer>.SeparatorEligible
+  fullName.vb: FlowtideDotNet.Storage.Tree.BPlusTreeOptions(Of K, V, TKeyContainer, TValueContainer).SeparatorEligible
+  nameWithType: BPlusTreeOptions<K, V, TKeyContainer, TValueContainer>.SeparatorEligible
+  nameWithType.vb: BPlusTreeOptions(Of K, V, TKeyContainer, TValueContainer).SeparatorEligible
+- uid: FlowtideDotNet.Storage.Tree.BPlusTreeOptions`4.SeparatorMode
+  name: SeparatorMode
+  href: api/FlowtideDotNet.Storage.Tree.BPlusTreeOptions-4.html#FlowtideDotNet_Storage_Tree_BPlusTreeOptions_4_SeparatorMode
+  commentId: P:FlowtideDotNet.Storage.Tree.BPlusTreeOptions`4.SeparatorMode
+  fullName: FlowtideDotNet.Storage.Tree.BPlusTreeOptions<K, V, TKeyContainer, TValueContainer>.SeparatorMode
+  fullName.vb: FlowtideDotNet.Storage.Tree.BPlusTreeOptions(Of K, V, TKeyContainer, TValueContainer).SeparatorMode
+  nameWithType: BPlusTreeOptions<K, V, TKeyContainer, TValueContainer>.SeparatorMode
+  nameWithType.vb: BPlusTreeOptions(Of K, V, TKeyContainer, TValueContainer).SeparatorMode
+- uid: FlowtideDotNet.Storage.Tree.BPlusTreeOptions`4.SeparatorMode*
+  name: SeparatorMode
+  href: api/FlowtideDotNet.Storage.Tree.BPlusTreeOptions-4.html#FlowtideDotNet_Storage_Tree_BPlusTreeOptions_4_SeparatorMode_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.BPlusTreeOptions`4.SeparatorMode
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.BPlusTreeOptions<K, V, TKeyContainer, TValueContainer>.SeparatorMode
+  fullName.vb: FlowtideDotNet.Storage.Tree.BPlusTreeOptions(Of K, V, TKeyContainer, TValueContainer).SeparatorMode
+  nameWithType: BPlusTreeOptions<K, V, TKeyContainer, TValueContainer>.SeparatorMode
+  nameWithType.vb: BPlusTreeOptions(Of K, V, TKeyContainer, TValueContainer).SeparatorMode
 - uid: FlowtideDotNet.Storage.Tree.BPlusTreeOptions`4.UseByteBasedPageSizes
   name: UseByteBasedPageSizes
   href: api/FlowtideDotNet.Storage.Tree.BPlusTreeOptions-4.html#FlowtideDotNet_Storage_Tree_BPlusTreeOptions_4_UseByteBasedPageSizes
@@ -53327,6 +53374,41 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer(Of K, TKeyContainer).InsertSeparator
   nameWithType: IBPlusTreeSeparatorComparer<K, TKeyContainer>.InsertSeparator
   nameWithType.vb: IBPlusTreeSeparatorComparer(Of K, TKeyContainer).InsertSeparator
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.SeparatorFingerprint
+  name: SeparatorFingerprint
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer_2_SeparatorFingerprint
+  commentId: P:FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.SeparatorFingerprint
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer<K, TKeyContainer>.SeparatorFingerprint
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer(Of K, TKeyContainer).SeparatorFingerprint
+  nameWithType: IBPlusTreeSeparatorComparer<K, TKeyContainer>.SeparatorFingerprint
+  nameWithType.vb: IBPlusTreeSeparatorComparer(Of K, TKeyContainer).SeparatorFingerprint
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.SeparatorFingerprint*
+  name: SeparatorFingerprint
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer_2_SeparatorFingerprint_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.SeparatorFingerprint
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer<K, TKeyContainer>.SeparatorFingerprint
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer(Of K, TKeyContainer).SeparatorFingerprint
+  nameWithType: IBPlusTreeSeparatorComparer<K, TKeyContainer>.SeparatorFingerprint
+  nameWithType.vb: IBPlusTreeSeparatorComparer(Of K, TKeyContainer).SeparatorFingerprint
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.TryValidateSeparatorSearch(FlowtideDotNet.Storage.Tree.IBplusTreeComparer{`0,`1},FlowtideDotNet.Storage.Tree.SeparatorSearchPath,System.String@)
+  name: TryValidateSeparatorSearch(IBplusTreeComparer<K, TKeyContainer>, SeparatorSearchPath, out string)
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer_2_TryValidateSeparatorSearch_FlowtideDotNet_Storage_Tree_IBplusTreeComparer__0__1__FlowtideDotNet_Storage_Tree_SeparatorSearchPath_System_String__
+  commentId: M:FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.TryValidateSeparatorSearch(FlowtideDotNet.Storage.Tree.IBplusTreeComparer{`0,`1},FlowtideDotNet.Storage.Tree.SeparatorSearchPath,System.String@)
+  name.vb: TryValidateSeparatorSearch(IBplusTreeComparer(Of K, TKeyContainer), SeparatorSearchPath, String)
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer<K, TKeyContainer>.TryValidateSeparatorSearch(FlowtideDotNet.Storage.Tree.IBplusTreeComparer<K, TKeyContainer>, FlowtideDotNet.Storage.Tree.SeparatorSearchPath, out string)
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer(Of K, TKeyContainer).TryValidateSeparatorSearch(FlowtideDotNet.Storage.Tree.IBplusTreeComparer(Of K, TKeyContainer), FlowtideDotNet.Storage.Tree.SeparatorSearchPath, String)
+  nameWithType: IBPlusTreeSeparatorComparer<K, TKeyContainer>.TryValidateSeparatorSearch(IBplusTreeComparer<K, TKeyContainer>, SeparatorSearchPath, out string)
+  nameWithType.vb: IBPlusTreeSeparatorComparer(Of K, TKeyContainer).TryValidateSeparatorSearch(IBplusTreeComparer(Of K, TKeyContainer), SeparatorSearchPath, String)
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.TryValidateSeparatorSearch*
+  name: TryValidateSeparatorSearch
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer_2_TryValidateSeparatorSearch_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.TryValidateSeparatorSearch
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer<K, TKeyContainer>.TryValidateSeparatorSearch
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer(Of K, TKeyContainer).TryValidateSeparatorSearch
+  nameWithType: IBPlusTreeSeparatorComparer<K, TKeyContainer>.TryValidateSeparatorSearch
+  nameWithType.vb: IBPlusTreeSeparatorComparer(Of K, TKeyContainer).TryValidateSeparatorSearch
 - uid: FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.UpdateSeparator(`1,System.Int32,`0@,`0@)
   name: UpdateSeparator(TKeyContainer, int, in K, in K)
   href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer_2_UpdateSeparator__1_System_Int32__0___0__
@@ -56282,6 +56364,48 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.PrimitiveListValueContainer(Of T).Update
   nameWithType: PrimitiveListValueContainer<T>.Update
   nameWithType.vb: PrimitiveListValueContainer(Of T).Update
+- uid: FlowtideDotNet.Storage.Tree.SeparatorMode
+  name: SeparatorMode
+  href: api/FlowtideDotNet.Storage.Tree.SeparatorMode.html
+  commentId: T:FlowtideDotNet.Storage.Tree.SeparatorMode
+  fullName: FlowtideDotNet.Storage.Tree.SeparatorMode
+  nameWithType: SeparatorMode
+- uid: FlowtideDotNet.Storage.Tree.SeparatorMode.FullKeys
+  name: FullKeys
+  href: api/FlowtideDotNet.Storage.Tree.SeparatorMode.html#FlowtideDotNet_Storage_Tree_SeparatorMode_FullKeys
+  commentId: F:FlowtideDotNet.Storage.Tree.SeparatorMode.FullKeys
+  fullName: FlowtideDotNet.Storage.Tree.SeparatorMode.FullKeys
+  nameWithType: SeparatorMode.FullKeys
+- uid: FlowtideDotNet.Storage.Tree.SeparatorMode.Lengths
+  name: Lengths
+  href: api/FlowtideDotNet.Storage.Tree.SeparatorMode.html#FlowtideDotNet_Storage_Tree_SeparatorMode_Lengths
+  commentId: F:FlowtideDotNet.Storage.Tree.SeparatorMode.Lengths
+  fullName: FlowtideDotNet.Storage.Tree.SeparatorMode.Lengths
+  nameWithType: SeparatorMode.Lengths
+- uid: FlowtideDotNet.Storage.Tree.SeparatorMode.Truncated
+  name: Truncated
+  href: api/FlowtideDotNet.Storage.Tree.SeparatorMode.html#FlowtideDotNet_Storage_Tree_SeparatorMode_Truncated
+  commentId: F:FlowtideDotNet.Storage.Tree.SeparatorMode.Truncated
+  fullName: FlowtideDotNet.Storage.Tree.SeparatorMode.Truncated
+  nameWithType: SeparatorMode.Truncated
+- uid: FlowtideDotNet.Storage.Tree.SeparatorSearchPath
+  name: SeparatorSearchPath
+  href: api/FlowtideDotNet.Storage.Tree.SeparatorSearchPath.html
+  commentId: T:FlowtideDotNet.Storage.Tree.SeparatorSearchPath
+  fullName: FlowtideDotNet.Storage.Tree.SeparatorSearchPath
+  nameWithType: SeparatorSearchPath
+- uid: FlowtideDotNet.Storage.Tree.SeparatorSearchPath.BulkBoundary
+  name: BulkBoundary
+  href: api/FlowtideDotNet.Storage.Tree.SeparatorSearchPath.html#FlowtideDotNet_Storage_Tree_SeparatorSearchPath_BulkBoundary
+  commentId: F:FlowtideDotNet.Storage.Tree.SeparatorSearchPath.BulkBoundary
+  fullName: FlowtideDotNet.Storage.Tree.SeparatorSearchPath.BulkBoundary
+  nameWithType: SeparatorSearchPath.BulkBoundary
+- uid: FlowtideDotNet.Storage.Tree.SeparatorSearchPath.ScalarSeek
+  name: ScalarSeek
+  href: api/FlowtideDotNet.Storage.Tree.SeparatorSearchPath.html#FlowtideDotNet_Storage_Tree_SeparatorSearchPath_ScalarSeek
+  commentId: F:FlowtideDotNet.Storage.Tree.SeparatorSearchPath.ScalarSeek
+  fullName: FlowtideDotNet.Storage.Tree.SeparatorSearchPath.ScalarSeek
+  nameWithType: SeparatorSearchPath.ScalarSeek
 - uid: FlowtideDotNet.Storage.Utils
   name: FlowtideDotNet.Storage.Utils
   href: api/FlowtideDotNet.Storage.Utils.html

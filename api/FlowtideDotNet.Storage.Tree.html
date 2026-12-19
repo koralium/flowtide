@@ -204,7 +204,8 @@ in-place edits through <a class="xref" href="FlowtideDotNet.Storage.Tree.IBPlusT
     <dl class="jumplist">
       <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer-2.html">IBPlusTreeSeparatorComparer&lt;K, TKeyContainer&gt;</a></dt>
       <dd><p>A tree comparer that builds its internal pages' separators.
-Without it a separator is the left page's last key.
+It builds them only in a tree with the mode Truncated.
+Otherwise a separator is the left page's last key.
 A separator bounds its left subtree inclusively and its right strictly.
 A builder must not throw: the tree would be left damaged.
 It runs inside the parent page's lock.
@@ -268,6 +269,16 @@ Enums
     <dl class="jumplist">
       <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.GenericWriteOperation.html">GenericWriteOperation</a></dt>
       <dd><p>The change a read-modify-write applied to a key.</p>
+</dd>
+    </dl>
+    <dl class="jumplist">
+      <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.SeparatorMode.html">SeparatorMode</a></dt>
+      <dd><p>How a tree stores the separators of its internal pages.</p>
+</dd>
+    </dl>
+    <dl class="jumplist">
+      <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.SeparatorSearchPath.html">SeparatorSearchPath</a></dt>
+      <dd><p>The search that reads a tree's separators.</p>
 </dd>
     </dl>
     <h3 id="delegates">

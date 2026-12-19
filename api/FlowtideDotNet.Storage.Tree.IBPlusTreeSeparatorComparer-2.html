@@ -6,7 +6,7 @@
       <meta name="viewport" content="width=device-width, initial-scale=1.0">
       <meta name="title" content="Interface IBPlusTreeSeparatorComparer&lt;K, TKeyContainer&gt; | Flowtide.NET ">
       
-      <meta name="description" content="A tree comparer that builds its internal pages&#39; separators. Without it a separator is the left page&#39;s last key. A separator bounds its left subtree inclusively and its right strictly. A builder must not throw: the tree would be left damaged. It runs inside the parent page&#39;s lock. The key container must be a class. The two keys are the leaves&#39; own, valid during the call. It runs on the writer, beside routing reads of the comparer. A separator must sort between them under every search comparer.">
+      <meta name="description" content="A tree comparer that builds its internal pages&#39; separators. It builds them only in a tree with the mode Truncated. Otherwise a separator is the left page&#39;s last key. A separator bounds its left subtree inclusively and its right strictly. A builder must not throw: the tree would be left damaged. It runs inside the parent page&#39;s lock. The key container must be a class. The two keys are the leaves&#39; own, valid during the call. It runs on the writer, beside routing reads of the comparer. A separator must sort between them under every search comparer.">
       <link rel="icon" href="../images/favicon.ico">
       <link rel="describedby" href="../llms.txt">
       
@@ -92,7 +92,7 @@
 
   <h1 id="FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer_2" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2" class="text-break">
     <span dir="auto">Interface IBPlusTreeSeparatorComparer&lt;K, TKeyContainer&gt;</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTreeSeparatorComparer.cs/#L26"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTreeSeparatorComparer.cs/#L27"><i class="bi bi-code-slash"></i></a>
   </h1>
 
   <div class="facts text-secondary">
@@ -101,7 +101,8 @@
   </div>
 
   <div class="markdown summary"><p>A tree comparer that builds its internal pages' separators.
-Without it a separator is the left page's last key.
+It builds them only in a tree with the mode Truncated.
+Otherwise a separator is the left page's last key.
 A separator bounds its left subtree inclusively and its right strictly.
 A builder must not throw: the tree would be left damaged.
 It runs inside the parent page's lock.
@@ -135,6 +136,43 @@ A separator must sort between them under every search comparer.</p>
 
 
 
+  <h2 class="section" id="properties">Properties
+</h2>
+
+
+  <a id="FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer_2_SeparatorFingerprint_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.SeparatorFingerprint*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer_2_SeparatorFingerprint" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.SeparatorFingerprint">
+    <span dir="auto">SeparatorFingerprint</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTreeSeparatorComparer.cs/#L34"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>Names the separator layout; stored and checked when opened.
+It must not change with the data or between processes.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">string SeparatorFingerprint { get; }</code></pre>
+  </div>
+
+
+
+
+
+  <h4 class="section">Property Value</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
   <h2 class="section" id="methods">Methods
 </h2>
 
@@ -143,7 +181,7 @@ A separator must sort between them under every search comparer.</p>
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer_2_InsertSeparator__1_System_Int32__0___0__" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.InsertSeparator(`1,System.Int32,`0@,`0@)">
     <span dir="auto">InsertSeparator(TKeyContainer, int, in K, in K)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTreeSeparatorComparer.cs/#L32"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTreeSeparatorComparer.cs/#L47"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Writes the separator between two leaves into the destination.</p>
@@ -177,11 +215,55 @@ A separator must sort between them under every search comparer.</p>
 
 
 
+  <a id="FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer_2_TryValidateSeparatorSearch_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.TryValidateSeparatorSearch*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer_2_TryValidateSeparatorSearch_FlowtideDotNet_Storage_Tree_IBplusTreeComparer__0__1__FlowtideDotNet_Storage_Tree_SeparatorSearchPath_System_String__" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.TryValidateSeparatorSearch(FlowtideDotNet.Storage.Tree.IBplusTreeComparer{`0,`1},FlowtideDotNet.Storage.Tree.SeparatorSearchPath,System.String@)">
+    <span dir="auto">TryValidateSeparatorSearch(IBplusTreeComparer&lt;K, TKeyContainer&gt;, SeparatorSearchPath, out string)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTreeSeparatorComparer.cs/#L42"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>False when a search with this comparer may misread built separators.
+An accepted comparer is not asked again: it must not change.
+Asked about the tree's own comparer when the tree is opened.
+May be called from several threads.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">bool TryValidateSeparatorSearch(IBplusTreeComparer&lt;K, TKeyContainer&gt; searchComparer, SeparatorSearchPath path, out string reason)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>searchComparer</code> <a class="xref" href="FlowtideDotNet.Storage.Tree.IBplusTreeComparer-2.html">IBplusTreeComparer</a>&lt;K, TKeyContainer&gt;</dt>
+    <dd></dd>
+    <dt><code>path</code> <a class="xref" href="FlowtideDotNet.Storage.Tree.SeparatorSearchPath.html">SeparatorSearchPath</a></dt>
+    <dd></dd>
+    <dt><code>reason</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></dt>
+    <dd></dd>
+  </dl>
+
+  <h4 class="section">Returns</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
   <a id="FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer_2_UpdateSeparator_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.UpdateSeparator*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer_2_UpdateSeparator__1_System_Int32__0___0__" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer`2.UpdateSeparator(`1,System.Int32,`0@,`0@)">
     <span dir="auto">UpdateSeparator(TKeyContainer, int, in K, in K)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTreeSeparatorComparer.cs/#L37"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTreeSeparatorComparer.cs/#L52"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Replaces a separator with the one between two leaves.</p>
@@ -219,7 +301,7 @@ A separator must sort between them under every search comparer.</p>
 </article>
 
         <div class="contribution d-print-none">
-          <a href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTreeSeparatorComparer.cs/#L26" class="edit-link">Edit this page</a>
+          <a href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTreeSeparatorComparer.cs/#L27" class="edit-link">Edit this page</a>
         </div>
 
 
