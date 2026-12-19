@@ -181,6 +181,13 @@ search strategy tailored to how the keys are stored, for example a binary search
 </dd>
     </dl>
     <dl class="jumplist">
+      <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer-2.html">IBPlusTreeInternalKeySerializer&lt;K, TKeyContainer&gt;</a></dt>
+      <dd><p>A key serializer with its own operations for internal pages.
+Without it an internal page's keys are handled as a leaf's.
+Until UseSeparators names a mode they act as the plain ones.</p>
+</dd>
+    </dl>
+    <dl class="jumplist">
       <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.IBPlusTreeIterator-4.html">IBPlusTreeIterator&lt;K, V, TKeyContainer, TValueContainer&gt;</a></dt>
       <dd><p>A cursor over a B+ tree that enumerates the tree one leaf page at a time. Position it first with
 <a class="xref" href="FlowtideDotNet.Storage.Tree.IBPlusTreeIterator-4.html#FlowtideDotNet_Storage_Tree_IBPlusTreeIterator_4_SeekFirst">SeekFirst()</a> or <a class="xref" href="FlowtideDotNet.Storage.Tree.IBPlusTreeIterator-4.html#FlowtideDotNet_Storage_Tree_IBPlusTreeIterator_4_Seek__0__FlowtideDotNet_Storage_Tree_IBplusTreeComparer__0__2___">Seek(in K, in IBplusTreeComparer&lt;K, TKeyContainer&gt;?)</a>, then enumerate it to walk the pages from that position onward;

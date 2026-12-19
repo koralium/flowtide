@@ -53076,6 +53076,86 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeBulkInserter(Of K, V, TKeyContainer, TValueContainer).SortAndGetIndices
   nameWithType: IBPlusTreeBulkInserter<K, V, TKeyContainer, TValueContainer>.SortAndGetIndices
   nameWithType.vb: IBPlusTreeBulkInserter(Of K, V, TKeyContainer, TValueContainer).SortAndGetIndices
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2
+  name: IBPlusTreeInternalKeySerializer<K, TKeyContainer>
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer-2.html
+  commentId: T:FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2
+  name.vb: IBPlusTreeInternalKeySerializer(Of K, TKeyContainer)
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer<K, TKeyContainer>
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer(Of K, TKeyContainer)
+  nameWithType: IBPlusTreeInternalKeySerializer<K, TKeyContainer>
+  nameWithType.vb: IBPlusTreeInternalKeySerializer(Of K, TKeyContainer)
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.CreateEmptyInternal
+  name: CreateEmptyInternal()
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_CreateEmptyInternal
+  commentId: M:FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.CreateEmptyInternal
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer<K, TKeyContainer>.CreateEmptyInternal()
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).CreateEmptyInternal()
+  nameWithType: IBPlusTreeInternalKeySerializer<K, TKeyContainer>.CreateEmptyInternal()
+  nameWithType.vb: IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).CreateEmptyInternal()
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.CreateEmptyInternal*
+  name: CreateEmptyInternal
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_CreateEmptyInternal_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.CreateEmptyInternal
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer<K, TKeyContainer>.CreateEmptyInternal
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).CreateEmptyInternal
+  nameWithType: IBPlusTreeInternalKeySerializer<K, TKeyContainer>.CreateEmptyInternal
+  nameWithType.vb: IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).CreateEmptyInternal
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.DeserializeInternal(System.Buffers.SequenceReader{System.Byte}@)
+  name: DeserializeInternal(ref SequenceReader<byte>)
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_DeserializeInternal_System_Buffers_SequenceReader_System_Byte___
+  commentId: M:FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.DeserializeInternal(System.Buffers.SequenceReader{System.Byte}@)
+  name.vb: DeserializeInternal(SequenceReader(Of Byte))
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer<K, TKeyContainer>.DeserializeInternal(ref System.Buffers.SequenceReader<byte>)
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).DeserializeInternal(System.Buffers.SequenceReader(Of Byte))
+  nameWithType: IBPlusTreeInternalKeySerializer<K, TKeyContainer>.DeserializeInternal(ref SequenceReader<byte>)
+  nameWithType.vb: IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).DeserializeInternal(SequenceReader(Of Byte))
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.DeserializeInternal*
+  name: DeserializeInternal
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_DeserializeInternal_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.DeserializeInternal
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer<K, TKeyContainer>.DeserializeInternal
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).DeserializeInternal
+  nameWithType: IBPlusTreeInternalKeySerializer<K, TKeyContainer>.DeserializeInternal
+  nameWithType.vb: IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).DeserializeInternal
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.SerializeInternal(System.Buffers.IBufferWriter{System.Byte}@,`1@)
+  name: SerializeInternal(in IBufferWriter<byte>, in TKeyContainer)
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_SerializeInternal_System_Buffers_IBufferWriter_System_Byte____1__
+  commentId: M:FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.SerializeInternal(System.Buffers.IBufferWriter{System.Byte}@,`1@)
+  name.vb: SerializeInternal(IBufferWriter(Of Byte), TKeyContainer)
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer<K, TKeyContainer>.SerializeInternal(in System.Buffers.IBufferWriter<byte>, in TKeyContainer)
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).SerializeInternal(System.Buffers.IBufferWriter(Of Byte), TKeyContainer)
+  nameWithType: IBPlusTreeInternalKeySerializer<K, TKeyContainer>.SerializeInternal(in IBufferWriter<byte>, in TKeyContainer)
+  nameWithType.vb: IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).SerializeInternal(IBufferWriter(Of Byte), TKeyContainer)
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.SerializeInternal*
+  name: SerializeInternal
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_SerializeInternal_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.SerializeInternal
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer<K, TKeyContainer>.SerializeInternal
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).SerializeInternal
+  nameWithType: IBPlusTreeInternalKeySerializer<K, TKeyContainer>.SerializeInternal
+  nameWithType.vb: IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).SerializeInternal
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.UseSeparators(FlowtideDotNet.Storage.Tree.SeparatorMode,FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer{`0,`1})
+  name: UseSeparators(SeparatorMode, IBPlusTreeSeparatorComparer<K, TKeyContainer>?)
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_UseSeparators_FlowtideDotNet_Storage_Tree_SeparatorMode_FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer__0__1__
+  commentId: M:FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.UseSeparators(FlowtideDotNet.Storage.Tree.SeparatorMode,FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer{`0,`1})
+  name.vb: UseSeparators(SeparatorMode, IBPlusTreeSeparatorComparer(Of K, TKeyContainer))
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer<K, TKeyContainer>.UseSeparators(FlowtideDotNet.Storage.Tree.SeparatorMode, FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer<K, TKeyContainer>?)
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).UseSeparators(FlowtideDotNet.Storage.Tree.SeparatorMode, FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer(Of K, TKeyContainer))
+  nameWithType: IBPlusTreeInternalKeySerializer<K, TKeyContainer>.UseSeparators(SeparatorMode, IBPlusTreeSeparatorComparer<K, TKeyContainer>?)
+  nameWithType.vb: IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).UseSeparators(SeparatorMode, IBPlusTreeSeparatorComparer(Of K, TKeyContainer))
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.UseSeparators*
+  name: UseSeparators
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_UseSeparators_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.UseSeparators
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer<K, TKeyContainer>.UseSeparators
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).UseSeparators
+  nameWithType: IBPlusTreeInternalKeySerializer<K, TKeyContainer>.UseSeparators
+  nameWithType.vb: IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).UseSeparators
 - uid: FlowtideDotNet.Storage.Tree.IBPlusTreeIterator`4
   name: IBPlusTreeIterator<K, V, TKeyContainer, TValueContainer>
   href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeIterator-4.html
