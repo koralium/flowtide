@@ -43,13 +43,13 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             stackPointers = t_stackPointers!;
         }
 
-        public SerializationEstimation GetSerializationEstimation(EventBatchData eventBatchData)
+        public SerializationEstimation GetSerializationEstimation(ReadOnlySpan<IColumn> columns)
         {
             SerializationEstimation serializationEstimation = new SerializationEstimation();
 
-            for (int i = 0; i < eventBatchData.Columns.Count; i++)
+            for (int i = 0; i < columns.Length; i++)
             {
-                var estimate = eventBatchData.Columns[i].GetSerializationEstimate();
+                var estimate = columns[i].GetSerializationEstimate();
                 serializationEstimation.fieldNodeCount += estimate.fieldNodeCount;
                 serializationEstimation.bodyLength += estimate.bodyLength;
                 serializationEstimation.bufferCount += estimate.bufferCount;
@@ -81,13 +81,13 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
         /// Serializes an event batch data to an IBufferWriter
         /// </summary>
         /// <param name="bufferWriter">The writer to serialize to</param>
-        /// <param name="eventBatchData">The data to serialize</param>
-        public void SerializeEventBatch(IBufferWriter<byte> bufferWriter, EventBatchData eventBatchData, int count, IBatchCompressor? compressor = default)
+        /// <param name="columns">The data to serialize</param>
+        public void SerializeEventBatch(IBufferWriter<byte> bufferWriter, ReadOnlySpan<IColumn> columns, int count, IBatchCompressor? compressor = default)
         {
-            var estimation = GetSerializationEstimation(eventBatchData);
+            var estimation = GetSerializationEstimation(columns);
             var size = GetEstimatedBufferSize(estimation);
             var buffer = bufferWriter.GetSpan(size);
-            var writtenData = SerializeEventBatch(buffer, estimation, eventBatchData, count, compressor);
+            var writtenData = SerializeEventBatch(buffer, estimation, columns, count, compressor);
             bufferWriter.Advance(writtenData);
         }
 
@@ -114,21 +114,21 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
         /// </summary>
         /// <param name="destination"></param>
         /// <param name="serializationEstimation"></param>
-        /// <param name="eventBatchData"></param>
+        /// <param name="columns"></param>
         /// <param name="count"></param>
         /// <returns>The amount of bytes written to the destination</returns>
         public int SerializeEventBatch(
             Span<byte> destination,
             SerializationEstimation serializationEstimation,
-            EventBatchData eventBatchData,
+            ReadOnlySpan<IColumn> columns,
             int count,
             IBatchCompressor? compressor = default)
         {
-            var schemaSpan = SerializeSchemaHeader(destination, eventBatchData, serializationEstimation);
-            var recordBatchHeader = SerializeRecordBatchHeader(destination.Slice(schemaSpan.Length), eventBatchData, count, serializationEstimation, compressor != null);
+            var schemaSpan = SerializeSchemaHeader(destination, columns, serializationEstimation);
+            var recordBatchHeader = SerializeRecordBatchHeader(destination.Slice(schemaSpan.Length), columns, count, serializationEstimation, compressor != null);
 
             // Get the buffer span from the record batch to update lengths and offsets
-            var writtenDataLength = SerializeRecordBatchData(destination.Slice(schemaSpan.Length + recordBatchHeader.Length), recordBatchHeader, eventBatchData, compressor);
+            var writtenDataLength = SerializeRecordBatchData(destination.Slice(schemaSpan.Length + recordBatchHeader.Length), recordBatchHeader, columns, compressor);
 
             return schemaSpan.Length + recordBatchHeader.Length + writtenDataLength;
         }
@@ -149,14 +149,14 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             return schemaSpan.Length + recordBatchHeader.Length + writtenDataLength;
         }
 
-        public int SerializeRecordBatchData(Span<byte> destination, Span<byte> recordBatchHeader, EventBatchData eventBatchData, IBatchCompressor? compressor = default)
+        public int SerializeRecordBatchData(Span<byte> destination, Span<byte> recordBatchHeader, ReadOnlySpan<IColumn> columns, IBatchCompressor? compressor = default)
         {
             ReadOnlySpan<byte> readOnlyHeaderSpan = recordBatchHeader;
             var message = MessageStruct.ReadMessage(in readOnlyHeaderSpan);
             var recordBatch = message.RecordBatch();
             var bufferSpan = recordBatchHeader.Slice(recordBatch.BuffersStartIndex, recordBatch.BuffersLength * 16);
 
-            var writtenDataLength = SerializeBufferData(destination, bufferSpan, eventBatchData, compressor);
+            var writtenDataLength = SerializeBufferData(destination, bufferSpan, columns, compressor);
 
             // Write new body length since compression can have reduced it, but only if there is data, otherwise this value will not be written in the flatbuffer table
             if (writtenDataLength != 0)
@@ -185,17 +185,17 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             return writtenDataLength;
         }
 
-        private int SerializeBufferData(Span<byte> destinationSpan, Span<byte> bufferSpan, EventBatchData eventBatchData, IBatchCompressor? compressor = default)
+        private int SerializeBufferData(Span<byte> destinationSpan, Span<byte> bufferSpan, ReadOnlySpan<IColumn> columns, IBatchCompressor? compressor = default)
         {
             var arrowDataWriter = new ArrowDataWriter(destinationSpan, bufferSpan, compressor);
-            for (int i = 0; i < eventBatchData.Columns.Count; i++)
+            for (int i = 0; i < columns.Length; i++)
             {
                 if (compressor != null)
                 {
                     // Notify compressor that we changed column, this allows it to change dictionaries if needed/in use
                     compressor.ColumnChange(i);
                 }
-                eventBatchData.Columns[i].WriteDataToBuffer(ref arrowDataWriter);
+                columns[i].WriteDataToBuffer(ref arrowDataWriter);
             }
             return arrowDataWriter.BodyLength;
         }
@@ -215,11 +215,11 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             return arrowDataWriter.BodyLength;
         }
 
-        public void SerializeRecordBatchHeader(IBufferWriter<byte> bufferWriter, EventBatchData eventBatchData, int count, SerializationEstimation serializationEstimation)
+        public void SerializeRecordBatchHeader(IBufferWriter<byte> bufferWriter, ReadOnlySpan<IColumn> columns, int count, SerializationEstimation serializationEstimation)
         {
             var overhead = 200 + (serializationEstimation.fieldNodeCount * 100) + (serializationEstimation.bufferCount * 16);
             var span = bufferWriter.GetSpan(overhead);
-            var recordBatchSpan = SerializeRecordBatchHeader(span, eventBatchData, count, serializationEstimation, false);
+            var recordBatchSpan = SerializeRecordBatchHeader(span, columns, count, serializationEstimation, false);
             bufferWriter.Advance(recordBatchSpan.Length);
         }
 
@@ -233,7 +233,7 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
 
         public Span<byte> SerializeRecordBatchHeader(
             Span<byte> destination,
-            EventBatchData eventBatchData,
+            ReadOnlySpan<IColumn> columns,
             int count,
             SerializationEstimation serializationEstimation,
             bool compressed)
@@ -250,9 +250,9 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             ArrowSerializer arrowSerializer = new ArrowSerializer(destination, vtable, vtables);
 
             arrowSerializer.RecordBatchStartNodesVector(serializationEstimation.fieldNodeCount);
-            for (int i = eventBatchData.Columns.Count - 1; i >= 0; i--)
+            for (int i = columns.Length - 1; i >= 0; i--)
             {
-                eventBatchData.Columns[i].AddFieldNodes(ref arrowSerializer);
+                columns[i].AddFieldNodes(ref arrowSerializer);
             }
             var nodesPointer = arrowSerializer.EndVector();
 
@@ -260,9 +260,9 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             // Which is much easier to calculate in forward mode
             arrowSerializer.RecordBatchStartBuffersVectorForward(serializationEstimation.bufferCount);
 
-            for (int i = 0; i < eventBatchData.Columns.Count; i++)
+            for (int i = 0; i < columns.Length; i++)
             {
-                eventBatchData.Columns[i].AddBuffers(ref arrowSerializer);
+                columns[i].AddBuffers(ref arrowSerializer);
             }
 
             var buffersPointer = arrowSerializer.EndVector();
@@ -341,13 +341,13 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
         /// Serialize the schema to a buffer writer
         /// </summary>
         /// <param name="bufferWriter"></param>
-        /// <param name="eventBatchData"></param>
+        /// <param name="columns"></param>
         /// <param name="serializationEstimation"></param>
-        public void SerializeSchemaHeader(IBufferWriter<byte> bufferWriter, EventBatchData eventBatchData, SerializationEstimation serializationEstimation)
+        public void SerializeSchemaHeader(IBufferWriter<byte> bufferWriter, ReadOnlySpan<IColumn> columns, SerializationEstimation serializationEstimation)
         {
             // Struct field names are counted in the estimate's size
             var span = bufferWriter.GetSpan(GetEstimatedBufferSize(serializationEstimation));
-            var resultSpan = SerializeSchemaHeader(span, eventBatchData, serializationEstimation);
+            var resultSpan = SerializeSchemaHeader(span, columns, serializationEstimation);
             bufferWriter.Advance(resultSpan.Length);
         }
 
@@ -359,7 +359,7 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             bufferWriter.Advance(resultSpan.Length);
         }
 
-        public Span<byte> SerializeSchemaHeader(Span<byte> destination, EventBatchData eventBatchData, SerializationEstimation serializationEstimation)
+        public Span<byte> SerializeSchemaHeader(Span<byte> destination, ReadOnlySpan<IColumn> columns, SerializationEstimation serializationEstimation)
         {
             var overhead = 200 + (serializationEstimation.fieldNodeCount * 100);
 
@@ -373,15 +373,15 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             ArrowSerializer arrowSerializer = new ArrowSerializer(destination, vtable, vtables);
 
             var stack = stackPointers.AsSpan();
-            var childrenStack = stack.Slice(eventBatchData.Columns.Count);
+            var childrenStack = stack.Slice(columns.Length);
 
             var emptyStringPos = arrowSerializer.CreateEmptyString();
-            for (int i = 0; i < eventBatchData.Columns.Count; i++)
+            for (int i = 0; i < columns.Length; i++)
             {
-                stack[i] = eventBatchData.Columns[i].CreateSchemaField(ref arrowSerializer, emptyStringPos, childrenStack);
+                stack[i] = columns[i].CreateSchemaField(ref arrowSerializer, emptyStringPos, childrenStack);
             }
 
-            var fieldsPointer = arrowSerializer.SchemaCreateFieldsVector(stack.Slice(0, eventBatchData.Columns.Count));
+            var fieldsPointer = arrowSerializer.SchemaCreateFieldsVector(stack.Slice(0, columns.Length));
 
             var schemaPointer = arrowSerializer.CreateSchema(0, fieldsPointer);
 
@@ -426,5 +426,29 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             var resultSpan = arrowSerializer.CopyToStart(schemaPadding);
             return resultSpan;
         }
+        // The batch forms: the batch's own columns
+        public SerializationEstimation GetSerializationEstimation(EventBatchData eventBatchData)
+            => GetSerializationEstimation(new ReadOnlySpan<IColumn>(eventBatchData.GetColumns_Unsafe()));
+
+        public void SerializeEventBatch(IBufferWriter<byte> bufferWriter, EventBatchData eventBatchData, int count, IBatchCompressor? compressor = default)
+            => SerializeEventBatch(bufferWriter, new ReadOnlySpan<IColumn>(eventBatchData.GetColumns_Unsafe()), count, compressor);
+
+        public int SerializeEventBatch(Span<byte> destination, SerializationEstimation serializationEstimation, EventBatchData eventBatchData, int count, IBatchCompressor? compressor = default)
+            => SerializeEventBatch(destination, serializationEstimation, new ReadOnlySpan<IColumn>(eventBatchData.GetColumns_Unsafe()), count, compressor);
+
+        public int SerializeRecordBatchData(Span<byte> destination, Span<byte> recordBatchHeader, EventBatchData eventBatchData, IBatchCompressor? compressor = default)
+            => SerializeRecordBatchData(destination, recordBatchHeader, new ReadOnlySpan<IColumn>(eventBatchData.GetColumns_Unsafe()), compressor);
+
+        public void SerializeRecordBatchHeader(IBufferWriter<byte> bufferWriter, EventBatchData eventBatchData, int count, SerializationEstimation serializationEstimation)
+            => SerializeRecordBatchHeader(bufferWriter, new ReadOnlySpan<IColumn>(eventBatchData.GetColumns_Unsafe()), count, serializationEstimation);
+
+        public Span<byte> SerializeRecordBatchHeader(Span<byte> destination, EventBatchData eventBatchData, int count, SerializationEstimation serializationEstimation, bool compressed)
+            => SerializeRecordBatchHeader(destination, new ReadOnlySpan<IColumn>(eventBatchData.GetColumns_Unsafe()), count, serializationEstimation, compressed);
+
+        public void SerializeSchemaHeader(IBufferWriter<byte> bufferWriter, EventBatchData eventBatchData, SerializationEstimation serializationEstimation)
+            => SerializeSchemaHeader(bufferWriter, new ReadOnlySpan<IColumn>(eventBatchData.GetColumns_Unsafe()), serializationEstimation);
+
+        public Span<byte> SerializeSchemaHeader(Span<byte> destination, EventBatchData eventBatchData, SerializationEstimation serializationEstimation)
+            => SerializeSchemaHeader(destination, new ReadOnlySpan<IColumn>(eventBatchData.GetColumns_Unsafe()), serializationEstimation);
     }
 }

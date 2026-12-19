@@ -164,6 +164,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
         public ValueTask Commit()
         {
+            // Pages written since a restore need the layout recorded
+            RecordSeparatorLayout();
             return m_stateClient.Commit();
         }
 

@@ -74,6 +74,45 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
         }
 
         /// <summary>
+        /// The separators that are full keys.
+        /// </summary>
+        public int FullCount => _counts[0];
+
+        /// <summary>
+        /// Appends raw lengths read from a page, checked first.
+        /// </summary>
+        public void AddRange(ReadOnlySpan<byte> raws)
+        {
+            for (int i = 0; i < raws.Length; i++)
+            {
+                CheckRaw(raws[i]);
+            }
+            if (raws.Length == 0)
+            {
+                return;
+            }
+            // One growth, then nothing here can fail
+            int start = _lengths.Count;
+            _lengths.MoveAtIndex(start, raws.Length);
+            raws.CopyTo(System.Runtime.InteropServices.MemoryMarshal.CreateSpan(ref _lengths.GetRef(start), raws.Length));
+            for (int i = 0; i < raws.Length; i++)
+            {
+                Counted(raws[i]);
+            }
+        }
+
+        /// <summary>
+        /// Copies the raw lengths out, one byte per separator.
+        /// </summary>
+        public void CopyTo(Span<byte> destination)
+        {
+            if (_lengths.Count > 0)
+            {
+                System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpan(ref _lengths.GetRef(0), _lengths.Count).CopyTo(destination);
+            }
+        }
+
+        /// <summary>
         /// The separators that are not full keys.
         /// </summary>
         public int ShortenedCount => _lengths.Count - _counts[0];

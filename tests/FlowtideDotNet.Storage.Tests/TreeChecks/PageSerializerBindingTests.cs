@@ -77,7 +77,9 @@ public sealed class PageSerializerBindingTests : IDisposable
 
         public PrimitiveListKeyContainer<long> Deserialize(ref SequenceReader<byte> reader) => _inner.Deserialize(ref reader);
 
-        public PrimitiveListKeyContainer<long> DeserializeInternal(ref SequenceReader<byte> reader)
+        public byte InternalPageType => 3;
+
+        public PrimitiveListKeyContainer<long> DeserializeInternal(ref SequenceReader<byte> reader, byte pageType)
         {
             RequireBinding();
             InternalReads++;
@@ -87,7 +89,7 @@ public sealed class PageSerializerBindingTests : IDisposable
         public void Serialize(in IBufferWriter<byte> writer, in PrimitiveListKeyContainer<long> values)
             => _inner.Serialize(in writer, in values);
 
-        public void SerializeInternal(in IBufferWriter<byte> writer, in PrimitiveListKeyContainer<long> values)
+        public void SerializeInternal(in IBufferWriter<byte> writer, in PrimitiveListKeyContainer<long> values, byte pageType)
         {
             RequireBinding();
             _inner.Serialize(in writer, in values);
@@ -135,7 +137,9 @@ public sealed class PageSerializerBindingTests : IDisposable
 
         public PrimitiveListKeyContainer<long> Deserialize(ref SequenceReader<byte> reader) => _inner.Deserialize(ref reader);
 
-        public PrimitiveListKeyContainer<long> DeserializeInternal(ref SequenceReader<byte> reader)
+        public byte InternalPageType => 3;
+
+        public PrimitiveListKeyContainer<long> DeserializeInternal(ref SequenceReader<byte> reader, byte pageType)
         {
             var read = _inner.Deserialize(ref reader);
             if (!_bound)
@@ -156,7 +160,7 @@ public sealed class PageSerializerBindingTests : IDisposable
             _inner.Serialize(in writer, in values);
         }
 
-        public void SerializeInternal(in IBufferWriter<byte> writer, in PrimitiveListKeyContainer<long> values)
+        public void SerializeInternal(in IBufferWriter<byte> writer, in PrimitiveListKeyContainer<long> values, byte pageType)
         {
             if (_bound)
             {

@@ -90,7 +90,9 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
                 return _inner.Deserialize(ref reader);
             }
 
-            public PrimitiveListKeyContainer<long> DeserializeInternal(ref SequenceReader<byte> reader)
+            public byte InternalPageType => 3;
+
+            public PrimitiveListKeyContainer<long> DeserializeInternal(ref SequenceReader<byte> reader, byte pageType)
             {
                 ReadInternal++;
                 using var read = _inner.Deserialize(ref reader);
@@ -106,7 +108,7 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
                 _inner.Serialize(in writer, in values);
             }
 
-            public void SerializeInternal(in IBufferWriter<byte> writer, in PrimitiveListKeyContainer<long> values)
+            public void SerializeInternal(in IBufferWriter<byte> writer, in PrimitiveListKeyContainer<long> values, byte pageType)
             {
                 Assert.IsType<InternalKeys>(values);
                 WrittenInternal++;
@@ -480,7 +482,7 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
         // Internal keys only once told a mode
         private sealed class ModeSerializer : IBPlusTreeKeySerializer<long, PrimitiveListKeyContainer<long>>, IBPlusTreeInternalKeySerializer<long, PrimitiveListKeyContainer<long>>
         {
-            public void SerializeInternal(in IBufferWriter<byte> writer, in PrimitiveListKeyContainer<long> values) => _inner.Serialize(in writer, in values);
+            public void SerializeInternal(in IBufferWriter<byte> writer, in PrimitiveListKeyContainer<long> values, byte pageType) => _inner.Serialize(in writer, in values);
 
             private readonly PrimitiveListKeyContainerSerializer<long> _inner = new(GlobalMemoryManager.Instance);
 
@@ -492,7 +494,9 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
 
             public PrimitiveListKeyContainer<long> Deserialize(ref SequenceReader<byte> reader) => _inner.Deserialize(ref reader);
 
-            public PrimitiveListKeyContainer<long> DeserializeInternal(ref SequenceReader<byte> reader)
+            public byte InternalPageType => 3;
+
+            public PrimitiveListKeyContainer<long> DeserializeInternal(ref SequenceReader<byte> reader, byte pageType)
             {
                 var read = _inner.Deserialize(ref reader);
                 if (Told == null)

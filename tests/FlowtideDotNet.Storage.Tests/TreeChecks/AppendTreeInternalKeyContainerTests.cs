@@ -27,7 +27,9 @@ public class AppendTreeInternalKeyContainerTests
         public PrimitiveListKeyContainer<long> CreateEmptyInternal() => new InternalKeys();
         public PrimitiveListKeyContainer<long> Deserialize(ref SequenceReader<byte> reader) => _inner.Deserialize(ref reader);
 
-        public PrimitiveListKeyContainer<long> DeserializeInternal(ref SequenceReader<byte> reader)
+        public byte InternalPageType => 3;
+
+        public PrimitiveListKeyContainer<long> DeserializeInternal(ref SequenceReader<byte> reader, byte pageType)
         {
             using var read = _inner.Deserialize(ref reader);
             var keys = new InternalKeys();
@@ -38,7 +40,7 @@ public class AppendTreeInternalKeyContainerTests
         public void Serialize(in IBufferWriter<byte> writer, in PrimitiveListKeyContainer<long> values)
             => _inner.Serialize(in writer, in values);
 
-        public void SerializeInternal(in IBufferWriter<byte> writer, in PrimitiveListKeyContainer<long> values)
+        public void SerializeInternal(in IBufferWriter<byte> writer, in PrimitiveListKeyContainer<long> values, byte pageType)
         {
             Assert.IsType<InternalKeys>(values);
             _inner.Serialize(in writer, in values);

@@ -40,9 +40,45 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
         public ColumnSeparatorKeyContainer(int columnCount, EventBatchData data, int count, ColumnSeparatorLayout layout, IMemoryAllocator memoryAllocator)
             : base(columnCount, data, count)
         {
-            _layout = CheckLayout(layout, columnCount);
-            _lengths = new ColumnSeparatorLengths(layout.PositionCount, memoryAllocator);
-            _lengths.InsertRangeFrom(0, null, 0, count);
+            try
+            {
+                _layout = CheckLayout(layout, columnCount);
+                _lengths = new ColumnSeparatorLengths(layout.PositionCount, memoryAllocator);
+                _lengths.InsertRangeFrom(0, null, 0, count);
+            }
+            catch
+            {
+                FailedToAttach();
+                throw;
+            }
+        }
+
+        // Read from a page that stores lengths
+        public ColumnSeparatorKeyContainer(int columnCount, EventBatchData data, int count, ColumnSeparatorLayout layout, IMemoryAllocator memoryAllocator, ReadOnlySpan<byte> rawLengths)
+            : base(columnCount, data, count)
+        {
+            try
+            {
+                _layout = CheckLayout(layout, columnCount);
+                _lengths = new ColumnSeparatorLengths(layout.PositionCount, memoryAllocator);
+                if (rawLengths.Length != count)
+                {
+                    throw new ArgumentException("One length per separator.", nameof(rawLengths));
+                }
+                _lengths.AddRange(rawLengths);
+            }
+            catch
+            {
+                FailedToAttach();
+                throw;
+            }
+        }
+
+        // The caller keeps the columns it passed and gives them back
+        private void FailedToAttach()
+        {
+            _lengths?.Dispose();
+            GC.SuppressFinalize(this);
         }
 
         private static ColumnSeparatorLayout CheckLayout(ColumnSeparatorLayout layout, int columnCount)
