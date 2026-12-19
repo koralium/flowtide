@@ -67,14 +67,21 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
         private readonly IMemoryAllocator memoryAllocator;
         private readonly EventBatchBPlusTreeSerializer _batchSerializer;
         private readonly ColumnShellPool _pool;
+        private readonly bool _padForMutation;
 
 
         public ColumnStoreSerializer(int columnCount, IMemoryAllocator memoryAllocator)
+            : this(columnCount, memoryAllocator, padForMutation: true)
+        {
+        }
+
+        internal ColumnStoreSerializer(int columnCount, IMemoryAllocator memoryAllocator, bool padForMutation)
         {
             this.columnCount = columnCount;
             this.memoryAllocator = memoryAllocator;
             _batchSerializer = new EventBatchBPlusTreeSerializer();
             _pool = new ColumnShellPool(columnCount);
+            _padForMutation = padForMutation;
         }
 
         private struct SplitColumnPlan
@@ -718,7 +725,7 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
             EventBatchData? fallbackBatch = null;
             try
             {
-                var batchResult = _batchSerializer.DeserializeInto(ref reader, memoryAllocator, shells);
+                var batchResult = _batchSerializer.DeserializeInto(ref reader, memoryAllocator, shells, _padForMutation);
                 if (ReferenceEquals(batchResult.EventBatch, null))
                 {
                     shellsPopulated = true;

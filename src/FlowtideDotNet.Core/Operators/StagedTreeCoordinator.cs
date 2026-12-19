@@ -39,9 +39,9 @@ namespace FlowtideDotNet.Core.Operators
         public long MinSwapBytes = 32L * 1024 * 1024;
         public long MaxBytes;
         public int DrainPages = 32;
-        public long L1FlushBytes = 4L * 1024 * 1024;
-        public long MaxGroupFlushBytes = 12L * 1024 * 1024;
-        public int BufferPageBytes = 240 * 1024;
+        public long L1FlushBytes = 32L * 1024 * 1024;
+        public long MaxGroupFlushBytes = 128L * 1024 * 1024;
+        public int BufferPageBytes = 60 * 1024;
         public int RootFlushL1WaitMs = 500;
         public bool UpperLevelLocking = true;
         public bool EnableWaveScheduling;
@@ -192,8 +192,6 @@ namespace FlowtideDotNet.Core.Operators
         private readonly long[] _peerCoalesceStartTicks;
         private readonly bool _waveSchedulingEnabled;
         private readonly int _rootFlushL1WaitMs;
-        private readonly long _l1FlushBytesOverride;
-        private readonly long _maxGroupFlushBytesOverride;
         private readonly StagedProcessDirectDelegate _processDirect;
         private readonly StagedProcessChunkDelegate _processChunk;
         private readonly Action? _abandonLookups;
@@ -569,8 +567,6 @@ namespace FlowtideDotNet.Core.Operators
             Func<int, bool>? shouldCoalesceTier2ForPeer = null,
             bool enableWaveScheduling = false,
             int rootFlushL1WaitMs = -1,
-            long l1FlushBytesOverride = 0,
-            long maxGroupFlushBytesOverride = 0,
             OuterInputPlan? outerInputPlan = null,
             TimeProvider? timeProvider = null,
             Func<int, bool>? hasExtraStagedDataForInput = null,
@@ -585,8 +581,6 @@ namespace FlowtideDotNet.Core.Operators
             _pendingIterations = separateTier2Iterations ? new uint[inputs.Count] : null;
             _waveSchedulingEnabled = enableWaveScheduling || defaults.EnableWaveScheduling;
             _rootFlushL1WaitMs = rootFlushL1WaitMs >= 0 ? rootFlushL1WaitMs : defaults.RootFlushL1WaitMs;
-            _l1FlushBytesOverride = l1FlushBytesOverride;
-            _maxGroupFlushBytesOverride = maxGroupFlushBytesOverride;
             _processDirect = processDirect;
             _processChunk = processChunk;
             _abandonLookups = abandonLookups;
@@ -1452,12 +1446,12 @@ namespace FlowtideDotNet.Core.Operators
                 staged.KeepZeroWeightTombstones,
                 _alignChunksToKeyOrder[targetId],
                 rootFlushBytes: EffectiveMinSwapBytes,
-                l1FlushBytes: _l1FlushBytesOverride > 0 ? _l1FlushBytesOverride : _defaults.L1FlushBytes,
+                l1FlushBytes: _defaults.L1FlushBytes,
                 globalMaxBufferedBytes: EffectiveMaxBytes,
                 bufferPageTargetBytes: _defaults.BufferPageBytes,
                 scheduler: _scheduler,
                 emitChunkRows: EffectiveEmitChunkRows,
-                maxGroupFlushBytes: _maxGroupFlushBytesOverride > 0 ? _maxGroupFlushBytesOverride : _defaults.MaxGroupFlushBytes);
+                maxGroupFlushBytes: _defaults.MaxGroupFlushBytes);
             if (_keyRouters[targetId] != null)
             {
                 created.SetKeyRouter(_keyRouters[targetId], _projectRoutingBatches[targetId]);

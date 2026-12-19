@@ -1107,7 +1107,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
                     availableAfterCurrentBytes: 3L * mb);
                 Assert.False(floorFilter.CanAccept(heightAboveLeaves: 1, pageCount: 400, byteSize: 400 * 64));
 
-                // F13 gate 1: pageCount > 1024 cannot full-direct merge; Hybrid already feasible (availNow=20 MiB >= 4 MiB) -> accept.
+                // F13 gate 1: pageCount > ProductionMaxMergeRamPages cannot full-direct merge; Hybrid already feasible (availNow=20 MiB >= 4 MiB) -> accept.
                 var overPagesFilter = new BEpsilonLookaheadFilter(
                     rejectInternalCascades: true,
                     checkMergeBudget: true,
@@ -1115,7 +1115,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
                     minEstimatedDirectPageBytes: minPageFloor,
                     availableNowBytes: 20L * mb,
                     availableAfterCurrentBytes: 30L * mb);
-                Assert.True(overPagesFilter.CanAccept(heightAboveLeaves: 1, pageCount: 1200, byteSize: 30L * mb));
+                Assert.True(overPagesFilter.CanAccept(heightAboveLeaves: 1, pageCount: BEpsilonTreeStage.ProductionMaxMergeRamPages + 100, byteSize: 30L * mb));
 
                 // F13 gate 2: est > 128 MiB cannot full-direct merge; Hybrid already feasible -> accept.
                 var overBytesFilter = new BEpsilonLookaheadFilter(
@@ -1905,11 +1905,48 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 }
             }
 
-            // Initial run[0] used batch reads (1 batch call per store), while >8 multi-page runs fell back to single-page prefetch (20 single reads total).
-            Assert.Equal(1, f0.BatchReadCallCount);
-            Assert.Equal(1, f1.BatchReadCallCount);
-            Assert.Equal(runCount * (pagesPerRun - 1), f0.SingleReadCallCount + f1.SingleReadCallCount);
+            // >8 multi-page runs on batch-capable stores use SharedWavePrefetch (batched wave reads, far fewer single reads than fallback).
+            Assert.True(f0.BatchReadCallCount >= 2, $"Expected wave prefetch batch calls on store 0, got {f0.BatchReadCallCount}.");
+            Assert.True(f1.BatchReadCallCount >= 2, $"Expected wave prefetch batch calls on store 1, got {f1.BatchReadCallCount}.");
+            Assert.True(
+                f0.SingleReadCallCount + f1.SingleReadCallCount < runCount * (pagesPerRun - 1) / 2,
+                $"Expected wave prefetch to batch follow-up reads, got {f0.SingleReadCallCount + f1.SingleReadCallCount} single reads.");
             Assert.Equal(expected, actual);
+
+            // When batch reads are unsupported, >8 multi-page runs fall back to single-page prefetch cleanly.
+            var fb0 = new FaultingStagingTree(realStores[0]) { SupportsBatchOverride = false };
+            var fb1 = new FaultingStagingTree(realStores[1]) { SupportsBatchOverride = false };
+            var fallbackStores = new[] { WrapWriter(realStores[0], fb0), WrapWriter(realStores[1], fb1) };
+            var fallbackRuns = new List<List<BEpsilonBufferPageRef>>(runCount);
+            for (int r = 0; r < runCount; r++)
+            {
+                byte si = (byte)(r & 1);
+                var run = new List<BEpsilonBufferPageRef>(pagesPerRun);
+                for (int p = 0; p < pagesPerRun; p++)
+                {
+                    long k = p * 100L + r;
+                    run.Add(StoreSortedPage(fallbackStores[si], si, new[] { (k, $"run{r}-p{p}", 1) }, env.Allocator));
+                }
+                fallbackRuns.Add(run);
+            }
+            var fallbackActual = new List<(long Key, string Payload, int Weight)>();
+            await using (var merger = await BEpsilonPageMerger.CreateStreamingAsync(
+                fallbackRuns, fallbackStores, 2, 0, new[] { 1 }, false, env.Allocator, CancellationToken.None))
+            {
+                while (true)
+                {
+                    var res = await merger.ReadNextChunkAsync(targetRows: 4, alignChunksToKeyOrder: false, alignKeyOrder: new[] { 0 }, CancellationToken.None);
+                    if (res.Chunk == null && res.CanceledRows == 0) break;
+                    if (res.Chunk != null)
+                    {
+                        try { CollectChunkRows(res.Chunk, fallbackActual); }
+                        finally { res.Chunk.Return(); }
+                    }
+                }
+            }
+            Assert.Equal(0, fb0.BatchReadCallCount + fb1.BatchReadCallCount);
+            Assert.Equal(runCount * pagesPerRun, fb0.SingleReadCallCount + fb1.SingleReadCallCount);
+            Assert.Equal(expected, fallbackActual);
 
             ClearTempAllocations(realStores);
             Assert.Equal(0L, env.OperatorMemory.GetAllocatedMemory());
@@ -2175,8 +2212,8 @@ namespace FlowtideDotNet.Core.Tests.Operators
         {
             using var env = await SpillTestEnv.CreateAsync(_rootDir, $"fallback_fault_{failPrefetch}", useSpillStore: true);
             var realStores = await OpenPairOfBufferStoresAsync(env.StateManager.GetOrCreateClient("fallback"), "buf", env.Allocator);
-            var f0 = new FaultingStagingTree(realStores[0]);
-            var f1 = new FaultingStagingTree(realStores[1]);
+            var f0 = new FaultingStagingTree(realStores[0]) { SupportsBatchOverride = false };
+            var f1 = new FaultingStagingTree(realStores[1]) { SupportsBatchOverride = false };
             var stores = new[] { WrapWriter(realStores[0], f0), WrapWriter(realStores[1], f1) };
 
             var runs = new List<List<BEpsilonBufferPageRef>>(9);
@@ -3278,7 +3315,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
 
             // Peer holds 22 MiB; Bucket 0 leases ~8 MiB -> inUse = 30 MiB < 32 MiB (50% gate allows lookahead!),
             // hybridAvailNow = ~2 MiB < 4 MiB, hybridAvailAfter = ~10 MiB >= 4 MiB.
-            // Bucket 1 has 1050 tiny pages (> 1024 so full-direct ineligible, > 34 so hybrid eligible) -> must defer via hybridAvailableNowBytes wiring!
+            // Bucket 1 has > ProductionMaxMergeRamPages tiny pages (full-direct ineligible, hybrid eligible) -> must defer via hybridAvailableNowBytes wiring!
             long peerHold = 22L * mb;
             Assert.True(sharedBudget.TryAcquireMergeMemory(peerHold));
             try
@@ -3312,9 +3349,10 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 }
                 var bucket0 = new BEpsilonWorkItem(b0Pages, b0Rows, b0Bytes);
 
-                var b1Pages = new List<BEpsilonBufferPageRef>(1050);
+                int b1Count = BEpsilonTreeStage.ProductionMaxMergeRamPages + 50;
+                var b1Pages = new List<BEpsilonBufferPageRef>(b1Count);
                 long b1Bytes = 0;
-                for (int p = 0; p < 1050; p++)
+                for (int p = 0; p < b1Count; p++)
                 {
                     var wb = CreateIntStringBatch(new[] { (1_000_000L + p, $"t{p}", 1) }, env.Allocator);
                     try { stage.AddBatch(wb, wb.EventBatchData.GetByteSize() + sizeof(int)); }
@@ -3328,7 +3366,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
                     b1Bytes += stolen.ByteSize;
                     stage.ReleaseInFlightBytes(stolen.ByteSize);
                 }
-                var bucket1 = new BEpsilonWorkItem(b1Pages, 1050, b1Bytes);
+                var bucket1 = new BEpsilonWorkItem(b1Pages, b1Count, b1Bytes);
 
                 stage.BucketsForTests.EnqueueDirectItem(bucket0, isFinalWatermarkFlush: false);
                 stage.BucketsForTests.EnqueueDirectItem(bucket1, isFinalWatermarkFlush: false);
@@ -3352,7 +3390,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 }
                 await producer;
 
-                Assert.Equal(b0Rows + 1050, drainedRows);
+                Assert.Equal(b0Rows + b1Count, drainedRows);
                 Assert.Equal(1, stage.HybridPass1CompactionCountForTests);
                 stage.ResetForNextWatermark();
             }
@@ -3523,7 +3561,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
             var client = env.StateManager.GetOrCreateClient("sb_b");
             var realStores = await OpenPairOfBufferStoresAsync(client, "buf", env.Allocator);
 
-            // 1. Exact boundary multiPageRuns == 8 (uses batch prefetch with zero 1-page ReadSync stalls on even tails) vs multiPageRuns == 9 (uses single-page fallback).
+            // 1. Exact boundary multiPageRuns == 8 (uses per-run batch prefetch with zero 1-page ReadSync stalls on even tails) vs multiPageRuns == 9 (uses shared wave prefetch).
             foreach (int runCount in new[] { 8, 9 })
             {
                 var f0 = new FaultingStagingTree(realStores[0]);
@@ -3565,9 +3603,11 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 }
                 else
                 {
-                    // 9 multi-page runs: only initial run[0] uses batch reads (1 per store); all 36 follow-up pages use single reads.
-                    Assert.Equal(2, f0.BatchReadCallCount + f1.BatchReadCallCount);
-                    Assert.Equal(36, f0.SingleReadCallCount + f1.SingleReadCallCount);
+                    // 9 multi-page runs on batch-capable stores use SharedWavePrefetch (batched wave reads, far fewer calls than 36 single reads).
+                    Assert.True(f0.BatchReadCallCount + f1.BatchReadCallCount > 2);
+                    Assert.True(
+                        f0.SingleReadCallCount + f1.SingleReadCallCount < 18,
+                        $"Expected batched wave prefetch to avoid per-page fallback (36 single reads), got {f0.SingleReadCallCount + f1.SingleReadCallCount}.");
                 }
             }
 

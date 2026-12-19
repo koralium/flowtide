@@ -2050,8 +2050,8 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 await prod;
                 Assert.Equal(120, total);
                 Assert.True(stage.InternalCascadesForTests > 0);
-                Assert.True(stage.MaxCascadeChunkRowsForTests > 16,
-                    $"Expected leased cascade to scale above base emitChunkRows (16), got {stage.MaxCascadeChunkRowsForTests}.");
+                Assert.True(stage.MaxCascadeChunkRowsForTests > 40,
+                    $"Expected leased cascade to scale well above unleased emitMaxBytes rows (~28), got {stage.MaxCascadeChunkRowsForTests}.");
                 Assert.True(leaseClient.MaxAcquiredBytes > 0, "Expected cascade above emitMaxBytes with available budget to acquire a positive lease.");
                 Assert.Equal(0L, rawBudget.MergeMemoryInUseBytes);
                 stage.ResetForNextWatermark();
@@ -2063,7 +2063,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 streamLeaseClient, opAlloc, new List<int> { 0 }, 2, $"casc_stream_{Guid.NewGuid():N}",
                 keepZeroWeightTombstones: false, alignChunksToKeyOrder: false,
                 rootFlushBytes: 8 * 1024, l1FlushBytes: 4 * 1024,
-                globalMaxBufferedBytes: 64L * 1024 * 1024, bufferPageTargetBytes: 64 * 1024,
+                globalMaxBufferedBytes: 64L * 1024 * 1024, bufferPageTargetBytes: 16 * 1024,
                 scheduler: TaskScheduler.Default, emitChunkRows: 16)
             {
                 EmitChunkMaxBytesOverrideForTests = 32 * 1024

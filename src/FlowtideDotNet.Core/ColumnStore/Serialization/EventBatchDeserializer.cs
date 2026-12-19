@@ -312,9 +312,9 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             return DeserializeBatchCore(ref data, includeColumns: null, reusableColumns: null, padForMutation);
         }
 
-        internal EventBatchDeserializeResult DeserializeBatchInto(ref SequenceReader<byte> data, Column[] reusableColumns)
+        internal EventBatchDeserializeResult DeserializeBatchInto(ref SequenceReader<byte> data, Column[] reusableColumns, bool padForMutation = true)
         {
-            return DeserializeBatchCore(ref data, includeColumns: null, reusableColumns, padForMutation: true);
+            return DeserializeBatchCore(ref data, includeColumns: null, reusableColumns, padForMutation);
         }
 
         private EventBatchDeserializeResult DeserializeBatchCore(ref SequenceReader<byte> data, System.Collections.Generic.IReadOnlyList<int>? includeColumns, Column[]? reusableColumns, bool padForMutation)
