@@ -27,7 +27,7 @@ namespace FlowtideDotNet.Core.ColumnStore.BoundarySearching
         private readonly int _columnCount;
         private readonly IReadOnlyList<int> _treeColumnOrder;
         private readonly IReadOnlyList<int> _incomingColumnOrder;
-        private readonly List<JoinComparisonType>? _comparisonTypes;
+        private readonly IReadOnlyList<JoinComparisonType>? _comparisonTypes;
         private readonly IReadOnlyList<SortColumnDirection>? _directions;
 
         // Containers here are for fallback where we skip heap allocation on GetValue
@@ -36,7 +36,7 @@ namespace FlowtideDotNet.Core.ColumnStore.BoundarySearching
         private readonly DataValueContainer _yContainer;
 
 
-        public ColumnBoundarySearch(IReadOnlyList<int> treeColumnOrder, IReadOnlyList<int> incomingColumnOrder, List<JoinComparisonType>? comparisonTypes = null)
+        public ColumnBoundarySearch(IReadOnlyList<int> treeColumnOrder, IReadOnlyList<int> incomingColumnOrder, IReadOnlyList<JoinComparisonType>? comparisonTypes = null)
             : this(treeColumnOrder, incomingColumnOrder, null, comparisonTypes)
         {
         }
@@ -45,7 +45,7 @@ namespace FlowtideDotNet.Core.ColumnStore.BoundarySearching
             IReadOnlyList<int> treeColumnOrder,
             IReadOnlyList<int> incomingColumnOrder,
             IReadOnlyList<SortColumnDirection>? directions,
-            List<JoinComparisonType>? comparisonTypes = null)
+            IReadOnlyList<JoinComparisonType>? comparisonTypes = null)
         {
             this._columnCount = treeColumnOrder.Count;
             _treeColumnOrder = treeColumnOrder;

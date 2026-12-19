@@ -5067,10 +5067,11 @@ namespace FlowtideDotNet.Core.Operators
             Span<int> foldedW,
             out int outCount)
         {
-            var sortCols = new IColumn[_comparer.ColumnOrder.Count];
+            var order = _comparer.Order;
+            var sortCols = new IColumn[order.Length];
             for (int i = 0; i < sortCols.Length; i++)
             {
-                sortCols[i] = batch.Columns[_comparer.ColumnOrder[i]];
+                sortCols[i] = batch.Columns[order[i]];
             }
             for (int i = 0; i < count; i++)
             {

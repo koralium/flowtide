@@ -62,6 +62,8 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
         private IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>? _treeInserter;
         private IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>? _stagedTreeInserter;
         private MergeJoinInsertComparer? _treeInsertComparer;
+        // One for the operator: the tree accepts it once
+        private WriteTreeBulkSearchComparer? _treeBulkSearchComparer;
         private BatchSorter? _treeSorter;
         private IColumn[] _treeSortColumns = [];
         private ColumnRowReference[] _batchKeys = [];
@@ -330,6 +332,7 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             m_primaryKeyColumns = await GetPrimaryKeyColumns();
             var treeKeyColumns = TreeKeyColumns(m_primaryKeyColumns);
             _treeKeyColumns = treeKeyColumns;
+            _treeBulkSearchComparer = null;
             await CheckTreeLayout(stateManagerClient);
             CreateFetchers();
 
@@ -641,7 +644,7 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
                 await modifiedIterator.SeekFirst();
                 // A page's changed keys are looked up leaf by leaf
                 // One row a key is sent, its first
-                using var searcher = m_tree.CreateFirstMatchBulkSearcher(new WriteTreeBulkSearchComparer(_treeKeyColumns!));
+                using var searcher = m_tree.CreateFirstMatchBulkSearcher(_treeBulkSearchComparer ??= new WriteTreeBulkSearchComparer(_treeKeyColumns!));
                 try
                 {
                     await foreach (var page in modifiedIterator)
@@ -1231,7 +1234,7 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
                 {
                     for (int i = 0; i < _treeSortColumns.Length; i++)
                     {
-                        _treeSortColumns[i] = batch.Columns[_treeInsertComparer!.ColumnOrder[i]];
+                        _treeSortColumns[i] = batch.Columns[_treeInsertComparer!.Order[i]];
                     }
                     Sort(_treeSorter!, _treeSortColumns, _batchSorted, _batchTags, treeActive);
                 }
