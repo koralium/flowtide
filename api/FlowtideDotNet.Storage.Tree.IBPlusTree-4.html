@@ -145,7 +145,7 @@ Reads and writes are asynchronous because a lookup may need to load pages from s
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_CacheMisses" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.CacheMisses">
     <span dir="auto">CacheMisses</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L141"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L143"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>The number of reads that missed the in-memory cache and had to load a page from storage.</p>
@@ -181,7 +181,7 @@ Reads and writes are asynchronous because a lookup may need to load pages from s
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_Clear" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.Clear">
     <span dir="auto">Clear()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L136"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L138"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Clears the tree and returns a blank new tree.</p>
@@ -214,7 +214,7 @@ Reads and writes are asynchronous because a lookup may need to load pages from s
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_Commit" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.Commit">
     <span dir="auto">Commit()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L128"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L130"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Captures pending changes for the next checkpoint. With background commits enabled,
@@ -248,10 +248,12 @@ page writes may continue after this returns. Durability requires
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_CreateBackwardIterator" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.CreateBackwardIterator">
     <span dir="auto">CreateBackwardIterator()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L115"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L117"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Creates an iterator that walks the tree in descending key order.</p>
+  <div class="markdown level1 summary"><p>Creates an iterator that walks the tree in descending key order.
+Its seek starts at or below the key, with the tree's comparer.
+Throws for a tree made without previous pointers.</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
@@ -280,7 +282,7 @@ page writes may continue after this returns. Durability requires
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_CreateBulkInserter" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.CreateBulkInserter">
     <span dir="auto">CreateBulkInserter()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L159"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L161"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Creates an inserter that applies a batch of rows in one pass, more efficiently than inserting each row on its own.</p>
@@ -312,7 +314,7 @@ page writes may continue after this returns. Durability requires
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_CreateBulkSearcher__1___0_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.CreateBulkSearcher``1(``0)">
     <span dir="auto">CreateBulkSearcher&lt;TComparer&gt;(TComparer)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L149"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L151"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Creates a searcher that looks up many keys in one pass across the leaves, using the given comparer.
@@ -357,7 +359,7 @@ More efficient than calling <a class="xref" href="FlowtideDotNet.Storage.Tree.IB
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_CreateFirstMatchBulkSearcher__1___0_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.CreateFirstMatchBulkSearcher``1(``0)">
     <span dir="auto">CreateFirstMatchBulkSearcher&lt;TComparer&gt;(TComparer)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L153"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L155"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>A bulk searcher that answers each key by its first row.</p>
