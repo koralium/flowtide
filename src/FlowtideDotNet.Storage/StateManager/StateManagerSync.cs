@@ -105,6 +105,21 @@ namespace FlowtideDotNet.Storage.StateManager
         //private ClientSession<long, SpanByte, SpanByte, byte[], long, Functions> m_adminSession;
         readonly Dictionary<string, IStateManagerClient> _clients = new Dictionary<string, IStateManagerClient>();
         private readonly Dictionary<string, StateClient> _stateClients = new Dictionary<string, StateClient>();
+        // The state each key serializer with internal operations serves
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, SerializerOwner> s_internalKeySerializers = new();
+        // Raised when this manager drops its states
+        private int _serializerGeneration;
+
+        private sealed class SerializerOwner(WeakReference<StateManagerSync> manager, string client, int generation)
+        {
+            public WeakReference<StateManagerSync> Manager { get; } = manager;
+            public string Client { get; } = client;
+            public int Generation { get; } = generation;
+            // Opens that reserved it and have not ended
+            public int PendingOpens;
+            // A state client was made with it
+            public bool Kept;
+        }
         private Task? m_pendingDisposals;
         // Where a stream without a storage keeps its temporary state
         internal const string DefaultStorageDirectory = "./data/temporaryState";
@@ -195,6 +210,56 @@ namespace FlowtideDotNet.Storage.StateManager
             {
                 return _stateClients.TryGetValue(client, out var found) ? found : null;
             }
+        }
+
+        // A key serializer with internal operations serves one state
+        internal object ReserveInternalKeySerializer(string client, object keySerializer)
+        {
+            // Checked and kept in one step, across the process's managers
+            lock (s_internalKeySerializers)
+            {
+                int generation = Volatile.Read(ref _serializerGeneration);
+                if (s_internalKeySerializers.TryGetValue(keySerializer, out var owner) &&
+                    owner.Manager.TryGetTarget(out var manager) &&
+                    Volatile.Read(ref manager._serializerGeneration) == owner.Generation)
+                {
+                    if (ReferenceEquals(manager, this) && string.Equals(owner.Client, client, StringComparison.Ordinal))
+                    {
+                        // Another open of the same state is under way
+                        owner.PendingOpens++;
+                        return owner;
+                    }
+                    throw new InvalidOperationException($"The key serializer of the state '{client}' already serves the state '{owner.Client}'. A key serializer that holds a separator layout serves one tree.");
+                }
+                var mine = new SerializerOwner(new WeakReference<StateManagerSync>(this), client, generation) { PendingOpens = 1 };
+                s_internalKeySerializers.AddOrUpdate(keySerializer, mine);
+                return mine;
+            }
+        }
+
+        // Ends one open's hold; the last frees an unkept serializer
+        internal void EndInternalKeySerializerOpen(object reservation, object keySerializer, bool kept)
+        {
+            lock (s_internalKeySerializers)
+            {
+                // Only the entry this open took, not a later run's
+                if (!s_internalKeySerializers.TryGetValue(keySerializer, out var owner) || !ReferenceEquals(owner, reservation))
+                {
+                    return;
+                }
+                owner.PendingOpens--;
+                owner.Kept |= kept;
+                if (owner.PendingOpens <= 0 && !owner.Kept)
+                {
+                    s_internalKeySerializers.Remove(keySerializer);
+                }
+            }
+        }
+
+        // Its states were dropped: the serializers they held are free
+        private void ReleaseInternalKeySerializers()
+        {
+            Interlocked.Increment(ref _serializerGeneration);
         }
 
         internal bool HasStateClient(string client)
@@ -1338,6 +1403,7 @@ namespace FlowtideDotNet.Storage.StateManager
                     lock (m_lock)
                     {
                         _stateClients.Clear();
+                        ReleaseInternalKeySerializers();
                     }
                     options?.TreeDiagnostics?.Clear();
 

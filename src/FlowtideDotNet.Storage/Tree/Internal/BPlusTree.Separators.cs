@@ -84,9 +84,10 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void RecordSeparatorLayout()
         {
-            if (m_separatorFingerprint != null && m_stateClient.Metadata!.SeparatorFingerprint == null)
+            // No metadata: restored to before the tree existed
+            if (m_separatorFingerprint != null && m_stateClient.Metadata is { SeparatorFingerprint: null } metadata)
             {
-                PublishMetadata(m_stateClient.Metadata.WithSeparatorFingerprint(m_separatorFingerprint));
+                PublishMetadata(metadata.WithSeparatorFingerprint(m_separatorFingerprint));
             }
         }
 

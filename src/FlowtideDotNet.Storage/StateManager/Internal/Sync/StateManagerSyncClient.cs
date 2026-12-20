@@ -66,10 +66,28 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 // Refused before the live handles' serializer is initialized again
                 SeparatorModes.CheckBound(open, requested, requested == SeparatorMode.FullKeys ? null : (options.Comparer as IBPlusTreeSeparatorComparer<K, TKeyContainer>)?.SeparatorFingerprint);
             }
-            var serializer = new BPlusTreeSerializer<K, V, TKeyContainer, TValueContainer>(options.KeySerializer, options.ValueSerializer, options.MemoryAllocator);
-            var stateClient = await CreateStateClient<IBPlusTreeNode, BPlusTreeMetadata>(name, serializer, options.MemoryAllocator, ephemeral, options.UseOverlappedFileCacheReads);
+            object? reservation = null;
+            if (open == null && options.KeySerializer is IBPlusTreeInternalKeySerializer<K, TKeyContainer>)
+            {
+                // It holds one tree's mode: refused before it is kept
+                reservation = stateManager.ReserveInternalKeySerializer($"{m_name}_{name}", options.KeySerializer);
+            }
+            IStateClient<IBPlusTreeNode, BPlusTreeMetadata> stateClient;
+            try
+            {
+                var serializer = new BPlusTreeSerializer<K, V, TKeyContainer, TValueContainer>(options.KeySerializer, options.ValueSerializer, options.MemoryAllocator);
+                stateClient = await CreateStateClient<IBPlusTreeNode, BPlusTreeMetadata>(name, serializer, options.MemoryAllocator, ephemeral, options.UseOverlappedFileCacheReads);
+            }
+            catch
+            {
+                // Kept only when a registered state reads with it
+                EndReservation<K, V, TKeyContainer, TValueContainer, BPlusTreeMetadata>(reservation, name, options.KeySerializer);
+                throw;
+            }
+            EndReservation<K, V, TKeyContainer, TValueContainer, BPlusTreeMetadata>(reservation, name, options.KeySerializer);
             // A state opened again keeps its page serializer
-            var pageKeySerializer = PageKeySerializer<K, V, TKeyContainer, TValueContainer>(stateClient) ?? options.KeySerializer;
+            var pageSerializer = PageSerializer<K, V, TKeyContainer, TValueContainer>(stateClient);
+            var pageKeySerializer = pageSerializer?.KeySerializer ?? options.KeySerializer;
 
             if (options.BucketSize == null)
             {
@@ -95,7 +113,28 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             {
                 throw new NotSupportedException("An append tree stores full keys only.");
             }
-            var stateClient = await CreateStateClient<IBPlusTreeNode, AppendTreeMetadata>(name, new BPlusTreeSerializer<K, V, TKeyContainer, TValueContainer>(options.KeySerializer, options.ValueSerializer, options.MemoryAllocator), options.MemoryAllocator);
+            var internalKeys = options.KeySerializer as IBPlusTreeInternalKeySerializer<K, TKeyContainer>;
+            object? reservation = null;
+            if (internalKeys != null && stateManager.FindStateClient($"{m_name}_{name}") == null)
+            {
+                // Not one that another tree tells its mode
+                reservation = stateManager.ReserveInternalKeySerializer($"{m_name}_{name}", options.KeySerializer);
+            }
+            IStateClient<IBPlusTreeNode, AppendTreeMetadata> stateClient;
+            try
+            {
+                stateClient = await CreateStateClient<IBPlusTreeNode, AppendTreeMetadata>(name, new BPlusTreeSerializer<K, V, TKeyContainer, TValueContainer>(options.KeySerializer, options.ValueSerializer, options.MemoryAllocator), options.MemoryAllocator);
+            }
+            catch
+            {
+                EndReservation<K, V, TKeyContainer, TValueContainer, AppendTreeMetadata>(reservation, name, options.KeySerializer);
+                throw;
+            }
+            if (EndReservation<K, V, TKeyContainer, TValueContainer, AppendTreeMetadata>(reservation, name, options.KeySerializer) && internalKeys!.InternalPageType != 3)
+            {
+                // No live tree holds it: an earlier owner's mode is dropped
+                internalKeys.UseSeparators(SeparatorMode.FullKeys, null);
+            }
 
             if (options.BucketSize == null)
             {
@@ -108,8 +147,33 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         }
 
 
-        // The key serializer inside the client's own page serializer
-        private static IBPlusTreeKeySerializer<K, TKeyContainer>? PageKeySerializer<K, V, TKeyContainer, TValueContainer>(IStateClient<IBPlusTreeNode, BPlusTreeMetadata> stateClient)
+        // Ends an open's hold; true when the state keeps it
+        private bool EndReservation<K, V, TKeyContainer, TValueContainer, TMetadata>(object? reservation, string name, object keySerializer)
+            where TKeyContainer : IKeyContainer<K>
+            where TValueContainer : IValueContainer<V>
+            where TMetadata : class, IStorageMetadata
+        {
+            if (reservation == null)
+            {
+                return false;
+            }
+            bool kept = false;
+            if (stateManager.FindStateClient($"{m_name}_{name}") is SyncStateClient<IBPlusTreeNode, TMetadata> registered)
+            {
+                var pages = registered.PageSerializer;
+                if (pages is CompressedStateSerializer<IBPlusTreeNode> compressed)
+                {
+                    pages = compressed.Inner;
+                }
+                // A state made with another serializer does not keep this one
+                kept = pages is BPlusTreeSerializer<K, V, TKeyContainer, TValueContainer> own && ReferenceEquals(own.KeySerializer, keySerializer);
+            }
+            stateManager.EndInternalKeySerializerOpen(reservation, keySerializer, kept);
+            return kept;
+        }
+
+        // The client's own page serializer, under its compression wrapper
+        private static BPlusTreeSerializer<K, V, TKeyContainer, TValueContainer>? PageSerializer<K, V, TKeyContainer, TValueContainer>(IStateClient<IBPlusTreeNode, BPlusTreeMetadata> stateClient)
             where TKeyContainer : IKeyContainer<K>
             where TValueContainer : IValueContainer<V>
         {
@@ -118,7 +182,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             {
                 pages = compressed.Inner;
             }
-            return (pages as BPlusTreeSerializer<K, V, TKeyContainer, TValueContainer>)?.KeySerializer;
+            return pages as BPlusTreeSerializer<K, V, TKeyContainer, TValueContainer>;
         }
 
         private async ValueTask<IStateClient<V, TMetadata>> CreateStateClient<V, TMetadata>(string name, IStateSerializer<V> serializer, IMemoryAllocator memoryAllocator, bool ephemeral = false, bool useOverlappedFileCacheReads = false)

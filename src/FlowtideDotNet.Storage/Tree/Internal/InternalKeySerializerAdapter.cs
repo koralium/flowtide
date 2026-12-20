@@ -38,9 +38,9 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
         public TKeyContainer CreateEmpty() => _internal.CreateEmptyInternal();
 
-        public TKeyContainer Deserialize(ref SequenceReader<byte> reader) => _internal.DeserializeInternal(ref reader);
+        public TKeyContainer Deserialize(ref SequenceReader<byte> reader) => _internal.DeserializeInternal(ref reader, 3);
 
-        public void Serialize(in IBufferWriter<byte> writer, in TKeyContainer values) => _internal.SerializeInternal(in writer, in values);
+        public void Serialize(in IBufferWriter<byte> writer, in TKeyContainer values) => _internal.SerializeInternal(in writer, in values, 3);
 
         // The serializer it wraps is checkpointed and initialized itself
         public Task CheckpointAsync(IBPlusTreeSerializerCheckpointContext context) => throw new NotSupportedException();

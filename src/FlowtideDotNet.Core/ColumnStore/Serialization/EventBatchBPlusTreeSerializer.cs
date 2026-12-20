@@ -43,6 +43,12 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             return deserializer.DeserializeBatchInto(ref reader, reusableColumns, padForMutation);
         }
 
+        // Columns that are not one batch's own; it owns none
+        public void Serialize(IBufferWriter<byte> bufferWriter, ReadOnlySpan<IColumn> columns, int count)
+        {
+            _batchSerializer.SerializeEventBatch(bufferWriter, columns, count);
+        }
+
         public void Serialize(IBufferWriter<byte> bufferWriter, EventBatchData eventBatch, int count)
         {
             // EventBatchSerializer is stateless with [ThreadStatic] build scratch, so concurrent callers serialize lock-free.

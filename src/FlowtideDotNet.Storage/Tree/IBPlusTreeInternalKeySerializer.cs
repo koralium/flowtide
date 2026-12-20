@@ -28,21 +28,29 @@ namespace FlowtideDotNet.Storage.Tree
         TKeyContainer CreateEmptyInternal();
 
         /// <summary>
-        /// Reads the key container of an internal page.
-        /// It must still read a page written by the plain operation.
+        /// The type its internal pages are written as.
+        /// 3: keys written as a leaf's. 4: its own format.
         /// </summary>
-        TKeyContainer DeserializeInternal(ref SequenceReader<byte> reader);
+        byte InternalPageType { get; }
 
         /// <summary>
-        /// Writes the key container of an internal page.
+        /// Reads an internal page's keys, of the given type.
+        /// Type 3 holds keys as the plain operation writes them.
         /// </summary>
-        void SerializeInternal(in IBufferWriter<byte> writer, in TKeyContainer values);
+        TKeyContainer DeserializeInternal(ref SequenceReader<byte> reader, byte pageType);
+
+        /// <summary>
+        /// Writes an internal page's keys as the given type.
+        /// The type is what InternalPageType said for this page.
+        /// </summary>
+        void SerializeInternal(in IBufferWriter<byte> writer, in TKeyContainer values, byte pageType);
 
         /// <summary>
         /// Tells the mode its tree runs as, at every open.
         /// The comparer is null for full keys.
         /// Called after InitializeAsync, on the serializer that reads the pages.
         /// It must not throw. InitializeAsync keeps what it told.
+        /// One serializer serves one tree at a time.
         /// </summary>
         void UseSeparators(SeparatorMode mode, IBPlusTreeSeparatorComparer<K, TKeyContainer>? comparer);
     }

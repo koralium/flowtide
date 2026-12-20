@@ -358,7 +358,7 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
                 isCompressed = true;
             }
 
-            var batchLength = (int)recordBatchHeader.Length;
+            var batchLength = checked((int)recordBatchHeader.Length);
             bufferStart = recordBatchHeader.BuffersStartIndex;
             _buffersLength = recordBatchHeader.BuffersLength;
             // We size an array from this before reading anything.
@@ -601,7 +601,7 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
                         }
                     }
                     var fieldNode = ReadNextFieldNode(in recordBatchHeader);
-                    var dataColumnResult = DeserializeDataColumn(ref data, in field, in recordBatchHeader, (int)fieldNode.Length);
+                    var dataColumnResult = DeserializeDataColumn(ref data, in field, in recordBatchHeader, checked((int)fieldNode.Length));
                     columns[i] = dataColumnResult.dataColumn;
                     builtColumns = i + 1;
                 }
@@ -631,7 +631,7 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
                 }
 
                 // This read can throw on a corrupt header.
-                batchLength = (int)recordBatchHeader.Length;
+                batchLength = checked((int)recordBatchHeader.Length);
             }
             catch
             {
@@ -672,8 +672,8 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             var fieldNode = ReadNextFieldNode(in recordBatchStruct);
 
             // We read this before allocating, it can throw.
-            var nodeLength = (int)fieldNode.Length;
-            var nodeNullCount = (int)fieldNode.NullCount;
+            var nodeLength = checked((int)fieldNode.Length);
+            var nodeNullCount = checked((int)fieldNode.NullCount);
 
             BitmapList validityList = default;
             var typeType = fieldStruct.TypeType;
@@ -690,7 +690,7 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
 
             if (typeType != ArrowType.Union)
             {
-                if (TryReadNextBuffer(ref data, out var validityMemory, out var validityByteCount))
+                if (ReadSizedBuffer(ref data, out var validityMemory, out var validityByteCount, ((long)nodeLength + 7) / 8, required: nodeNullCount > 0))
                 {
                     if (validityMemory.Length > validityByteCount)
                     {
@@ -792,26 +792,26 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             ref readonly RecordBatchStruct recordBatchStruct,
             int length)
         {
-            bool hasTypeMemory = TryReadNextBuffer(ref data, out var typeMemory);
+            bool hasTypeMemory = ReadSizedBuffer(ref data, out var typeMemory, length);
             bool hasOffsetMemory = false;
             FlowtideMemory offsetMemory = default;
 
             List<IDataColumn> children = new List<IDataColumn>();
             try
             {
-                hasOffsetMemory = TryReadNextBuffer(ref data, out offsetMemory);
+                hasOffsetMemory = ReadSizedBuffer(ref data, out offsetMemory, (long)length * sizeof(int));
 
                 var childrenCount = fieldStruct.ChildrenLength;
 
                 var nullFieldNode = ReadNextFieldNode(in recordBatchStruct);
-                children.Add(new NullColumn((int)nullFieldNode.Length));
+                children.Add(new NullColumn(checked((int)nullFieldNode.Length)));
 
                 for (int i = 1; i < childrenCount; i++)
                 {
                     var child = fieldStruct.Children(i);
                     var fieldNode = ReadNextFieldNode(in recordBatchStruct);
                     ExceptEmptyBuffer(ref data);
-                    children.Add(DeserializeDataColumn(ref data, in child, in recordBatchStruct, (int)fieldNode.Length).dataColumn);
+                    children.Add(DeserializeDataColumn(ref data, in child, in recordBatchStruct, checked((int)fieldNode.Length)).dataColumn);
                 }
 
                 if (hasTypeMemory != hasOffsetMemory)
@@ -867,7 +867,7 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             var keyField = structField.Children(0);
             var valueField = structField.Children(1);
 
-            bool readOffsets = TryReadNextBuffer(ref data, out var offsetMemory);
+            bool readOffsets = ReadSizedBuffer(ref data, out var offsetMemory, ((long)length + 1) * sizeof(int), required: length > 0);
 
             Column? keyColumn = null;
             Column valueColumn;
@@ -888,6 +888,16 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
 
             if (readOffsets)
             {
+                int lastOffset = LastOffset(in offsetMemory, length);
+                if (keyColumn.Count != valueColumn.Count || lastOffset < 0 || lastOffset > keyColumn.Count)
+                {
+                    int keys = keyColumn.Count;
+                    int values = valueColumn.Count;
+                    memoryAllocator.Free(ref offsetMemory);
+                    keyColumn.Dispose();
+                    valueColumn.Dispose();
+                    throw new InvalidOperationException($"The offsets of a map end at {lastOffset}; it holds {keys} keys and {values} values.");
+                }
                 return new MapColumn(keyColumn, valueColumn, offsetMemory, length + 1, memoryAllocator);
             }
 
@@ -911,7 +921,7 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
 
             var child = fieldStruct.Children(0);
 
-            bool readOffsets = TryReadNextBuffer(ref data, out var offsetMemory);
+            bool readOffsets = ReadSizedBuffer(ref data, out var offsetMemory, ((long)length + 1) * sizeof(int), required: length > 0);
 
             Column internalColumn;
             try
@@ -926,6 +936,14 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
 
             if (readOffsets)
             {
+                int lastOffset = LastOffset(in offsetMemory, length);
+                if (lastOffset < 0 || lastOffset > internalColumn.Count)
+                {
+                    int elements = internalColumn.Count;
+                    memoryAllocator.Free(ref offsetMemory);
+                    internalColumn.Dispose();
+                    throw new InvalidOperationException($"The offsets of a list end at {lastOffset}; it holds {elements} elements.");
+                }
                 return new ListColumn(internalColumn, offsetMemory, length + 1, memoryAllocator);
             }
             // If there was no offsets, ignore the read internal column since the column is empty
@@ -941,7 +959,7 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             int length,
             IDataColumn? reusable = null)
         {
-            if (TryReadNextBuffer(ref data, out var memory))
+            if (ReadSizedBuffer(ref data, out var memory, (long)length * sizeof(double)))
             {
                 if (reusable is DoubleColumn existing)
                 {
@@ -1016,7 +1034,7 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             int length,
             IDataColumn? reusable = null)
         {
-            if (TryReadNextBuffer(ref data, out var memory))
+            if (ReadSizedBuffer(ref data, out var memory, (long)length * System.Runtime.CompilerServices.Unsafe.SizeOf<TimestampTzValue>()))
             {
                 if (reusable is TimestampTzColumn existing)
                 {
@@ -1068,7 +1086,7 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             int length,
             IDataColumn? reusable = null)
         {
-            if (TryReadNextBuffer(ref data, out var memory))
+            if (ReadSizedBuffer(ref data, out var memory, (long)length * sizeof(decimal)))
             {
                 if (reusable is DecimalColumn existing)
                 {
@@ -1092,16 +1110,28 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             int length,
             IDataColumn? reusable = null)
         {
-            bool haveOffsetBuffer = TryReadNextBuffer(ref data, out var offsetMemory);
+            bool haveOffsetBuffer = ReadSizedBuffer(ref data, out var offsetMemory, ((long)length + 1) * sizeof(int), required: length > 0);
             bool haveDataBuffer;
             FlowtideMemory dataMemory;
             try
             {
-                haveDataBuffer = TryReadNextBuffer(ref data, out dataMemory);
+                haveDataBuffer = TryReadNextBuffer(ref data, out dataMemory, out var dataBytes);
                 if (haveDataBuffer && !haveOffsetBuffer)
                 {
                     memoryAllocator.Free(ref dataMemory);
                     throw new InvalidOperationException("Data buffer found without offset buffer");
+                }
+                if (haveOffsetBuffer)
+                {
+                    int lastOffset = LastOffset(in offsetMemory, length);
+                    if (lastOffset < 0 || lastOffset > (haveDataBuffer ? dataBytes : 0))
+                    {
+                        if (haveDataBuffer)
+                        {
+                            memoryAllocator.Free(ref dataMemory);
+                        }
+                        throw new InvalidOperationException($"The offsets of a column end at {lastOffset}; its data holds {(haveDataBuffer ? dataBytes : 0)} bytes.");
+                    }
                 }
             }
             catch
@@ -1136,7 +1166,7 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             var intType = fieldStruct.TypeAsInt();
             // We read this before allocating, it can throw.
             var bitWidth = intType.BitWidth;
-            if (TryReadNextBuffer(ref data, out var memory))
+            if (ReadSizedBuffer(ref data, out var memory, (long)length * (bitWidth / 8)))
             {
                 if (reusable is IntegerColumn existing)
                 {
@@ -1160,7 +1190,7 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             int length,
             IDataColumn? reusable = null)
         {
-            if (TryReadNextBuffer(ref data, out var memory, out var byteCount))
+            if (ReadSizedBuffer(ref data, out var memory, out var byteCount, ((long)length + 7) / 8))
             {
                 if (memory.Length > byteCount)
                 {
@@ -1188,16 +1218,28 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             int length,
             IDataColumn? reusable = null)
         {
-            bool haveOffsetBuffer = TryReadNextBuffer(ref data, out var offsetMemory);
+            bool haveOffsetBuffer = ReadSizedBuffer(ref data, out var offsetMemory, ((long)length + 1) * sizeof(int), required: length > 0);
             bool haveDataBuffer;
             FlowtideMemory dataMemory;
             try
             {
-                haveDataBuffer = TryReadNextBuffer(ref data, out dataMemory);
+                haveDataBuffer = TryReadNextBuffer(ref data, out dataMemory, out var dataBytes);
                 if (haveDataBuffer && !haveOffsetBuffer)
                 {
                     memoryAllocator.Free(ref dataMemory);
                     throw new InvalidOperationException("Data buffer found without offset buffer");
+                }
+                if (haveOffsetBuffer)
+                {
+                    int lastOffset = LastOffset(in offsetMemory, length);
+                    if (lastOffset < 0 || lastOffset > (haveDataBuffer ? dataBytes : 0))
+                    {
+                        if (haveDataBuffer)
+                        {
+                            memoryAllocator.Free(ref dataMemory);
+                        }
+                        throw new InvalidOperationException($"The offsets of a column end at {lastOffset}; its data holds {(haveDataBuffer ? dataBytes : 0)} bytes.");
+                    }
                 }
             }
             catch
@@ -1245,6 +1287,10 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
                     fieldNames[i] = Encoding.UTF8.GetString(field.GetNameBytes());
                     children[i] = DeserializeColumn(ref data, ref field, in recordBatchStruct);
                     builtChildren = i + 1;
+                    if (children[i].Count != length)
+                    {
+                        throw new InvalidOperationException($"A field of a struct of {length} rows holds {children[i].Count}.");
+                    }
                 }
             }
             catch
@@ -1267,8 +1313,8 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
                 throw new InvalidOperationException("Record batch does not contain the requested buffer");
             }
             var bufferInfoSpan = _recordBatchHeaderBytes.Slice(bufferStart + (bufferIndex * 16));
-            var bufferOffset = (int)BinaryPrimitives.ReadInt64LittleEndian(bufferInfoSpan);
-            var bufferLength = (int)BinaryPrimitives.ReadInt64LittleEndian(bufferInfoSpan.Slice(8));
+            var bufferOffset = checked((int)BinaryPrimitives.ReadInt64LittleEndian(bufferInfoSpan));
+            var bufferLength = checked((int)BinaryPrimitives.ReadInt64LittleEndian(bufferInfoSpan.Slice(8)));
             bufferIndex++;
 
             var difference = bufferOffset - readDataIndex;
@@ -1285,6 +1331,37 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
             {
                 throw new InvalidOperationException("Expected empty buffer");
             }
+        }
+
+        // A buffer too small for its rows, or missing, is refused
+        private bool ReadSizedBuffer(ref SequenceReader<byte> data, out FlowtideMemory memory, long neededBytes, bool required = true)
+        {
+            return ReadSizedBuffer(ref data, out memory, out _, neededBytes, required);
+        }
+
+        private bool ReadSizedBuffer(ref SequenceReader<byte> data, out FlowtideMemory memory, out int byteCount, long neededBytes, bool required = true)
+        {
+            bool hasBuffer = TryReadNextBuffer(ref data, out memory, out byteCount);
+            if (hasBuffer ? byteCount < neededBytes : (required && neededBytes > 0))
+            {
+                if (hasBuffer)
+                {
+                    memoryAllocator.Free(ref memory);
+                }
+                throw new InvalidOperationException($"A buffer of {byteCount} bytes cannot hold its column's rows, which need {neededBytes}.");
+            }
+            return hasBuffer;
+        }
+
+        // A column's last offset; -1 when it has none
+        private static int LastOffset(in FlowtideMemory offsetMemory, int length)
+        {
+            var offsets = offsetMemory.Span;
+            if (length < 0 || ((long)length + 1) * sizeof(int) > offsets.Length)
+            {
+                return -1;
+            }
+            return BinaryPrimitives.ReadInt32LittleEndian(offsets.Slice(length * sizeof(int)));
         }
 
         /// <summary>
@@ -1337,8 +1414,8 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
                 byteCount = len;
                 return true;
             }
-            var bufferOffset = (int)BinaryPrimitives.ReadInt64LittleEndian(bufferInfoSpan);
-            var bufferLength = (int)BinaryPrimitives.ReadInt64LittleEndian(bufferInfoSpan.Slice(8));
+            var bufferOffset = checked((int)BinaryPrimitives.ReadInt64LittleEndian(bufferInfoSpan));
+            var bufferLength = checked((int)BinaryPrimitives.ReadInt64LittleEndian(bufferInfoSpan.Slice(8)));
             bufferIndex++;
 
             // A negative length makes the guards below always false.

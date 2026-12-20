@@ -338,6 +338,35 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             await Walk(again, true, model);
         }
 
+        // Plain pages first, then pages with lengths beside them
+        [Theory]
+        [InlineData(SeparatorMode.Lengths)]
+        [InlineData(SeparatorMode.Truncated)]
+        public async Task ATreeOfFullKeysReopenedWithAModeReadsBothPageTypes(SeparatorMode mode)
+        {
+            var first = await Manager();
+            var plain = await Open(first, SeparatorMode.FullKeys);
+            var model = await Churn(plain, 5);
+            Assert.True(await Walk(plain, false, model) > 1);
+            await plain.Commit();
+            await first.CheckpointAsync();
+            first.Dispose();
+            _managers.Remove(first);
+
+            var second = await Manager();
+            var moded = await Open(second, mode);
+            Assert.True(await Walk(moded, true, model) > 1);
+            model = await Churn(moded, 6, model, ops: 3000);
+            await Walk(moded, true, model);
+            await moded.Commit();
+            await second.CheckpointAsync();
+            second.Dispose();
+            _managers.Remove(second);
+
+            var third = await Open(await Manager(20), mode);
+            Assert.True(await Walk(third, true, model) > 1);
+        }
+
         [Theory]
         [InlineData(SeparatorMode.Lengths)]
         [InlineData(SeparatorMode.Truncated)]
@@ -492,23 +521,18 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         }
 
         [Fact]
-        public void AShortenedSeparatorIsNotWrittenInThisPageFormat()
+        public void ASerializerToldFullKeysMakesPlainInternalPages()
         {
             var serializer = new ColumnSeparatorStoreSerializer(2, GlobalMemoryManager.Instance);
+            Assert.Equal(3, serializer.InternalPageType);
             serializer.UseSeparators(SeparatorMode.Truncated, new MergeJoinInsertComparer(new List<int> { 1 }, 2));
+            Assert.Equal(4, serializer.InternalPageType);
             using var keys = serializer.CreateEmptyInternal();
-            using var rows = Rows(10, 20);
-            keys.Add(new ColumnRowReference() { referenceBatch = rows, RowIndex = 0 });
-            keys.Add(new ColumnRowReference() { referenceBatch = rows, RowIndex = 1 });
-            var writer = new ArrayBufferWriter<byte>();
-            serializer.SerializeInternal(writer, keys);
-            Assert.True(writer.WrittenCount > 0);
-
-            keys.SeparatorLengths!.Update(1, 1);
-            Assert.Throws<NotSupportedException>(() => serializer.SerializeInternal(new ArrayBufferWriter<byte>(), keys));
+            Assert.NotNull(keys.SeparatorLengths);
 
             // Told full keys again: internal pages are plain
             serializer.UseSeparators(SeparatorMode.FullKeys, null);
+            Assert.Equal(3, serializer.InternalPageType);
             using var plain = serializer.CreateEmptyInternal();
             Assert.Null(plain.SeparatorLengths);
         }
@@ -551,9 +575,9 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 var serializer = new ColumnSeparatorStoreSerializer(2, allocator);
                 serializer.UseSeparators(SeparatorMode.Lengths, new MergeJoinInsertComparer(new List<int> { 1 }, 2));
                 var writer = new ArrayBufferWriter<byte>();
-                serializer.SerializeInternal(writer, source);
+                serializer.SerializeInternal(writer, source, serializer.InternalPageType);
                 var reader = new SequenceReader<byte>(new ReadOnlySequence<byte>(writer.WrittenMemory));
-                var read = serializer.DeserializeInternal(ref reader);
+                var read = serializer.DeserializeInternal(ref reader, serializer.InternalPageType);
                 Assert.Equal(150, read.SeparatorLengths!.Count);
                 read.Dispose();
                 source.Dispose();
@@ -585,7 +609,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             var thrown = Assert.Throws<InsufficientMemoryException>(() =>
             {
                 var reader = new SequenceReader<byte>(new ReadOnlySequence<byte>(bytes));
-                serializer.DeserializeInternal(ref reader);
+                // The page was written as full keys, the older format
+                serializer.DeserializeInternal(ref reader, 3);
             });
             Assert.Contains(nameof(ColumnSeparatorLengths), thrown.StackTrace);
             Assert.Equal(0, failing.ActiveBytes);
@@ -594,6 +619,45 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             GC.Collect();
             GC.WaitForPendingFinalizers();
             GC.Collect();
+            Assert.Equal(0, failing.ActiveBytes);
+        }
+
+        // OOM during type-4 lengths growth must not leak earlier lengths allocation
+        [Fact]
+        public void AFailedTypeFourLengthsAttachGivesBackAllAllocatedMemory()
+        {
+            var comparer = new MergeJoinInsertComparer(new List<int> { 1 }, 2);
+            var writerSerializer = new ColumnSeparatorStoreSerializer(2, GlobalMemoryManager.Instance);
+            writerSerializer.UseSeparators(SeparatorMode.Truncated, comparer);
+            var writer = new ArrayBufferWriter<byte>();
+            using (var keys = (ColumnSeparatorKeyContainer)writerSerializer.CreateEmptyInternal())
+            using (var rows = Rows(Enumerable.Range(0, 100).ToArray()))
+            {
+                for (int i = 0; i < 100; i++)
+                {
+                    keys.InsertShortened(i, new ColumnRowReference() { referenceBatch = rows, RowIndex = i }, 1);
+                }
+                writerSerializer.SerializeInternal(writer, keys, writerSerializer.InternalPageType);
+            }
+            var bytes = writer.WrittenMemory.ToArray();
+
+            var counting = new TrackingAllocator();
+            var countSerializer = new ColumnSeparatorStoreSerializer(2, counting);
+            countSerializer.UseSeparators(SeparatorMode.Truncated, comparer);
+            var countReader = new SequenceReader<byte>(new ReadOnlySequence<byte>(bytes));
+            countSerializer.DeserializeInternal(ref countReader, 4).Dispose();
+            Assert.Equal(0, counting.ActiveBytes);
+
+            // Fail on the last allocation, in the lengths
+            var failing = new TrackingAllocator() { FailAt = counting.Calls };
+            var serializer = new ColumnSeparatorStoreSerializer(2, failing);
+            serializer.UseSeparators(SeparatorMode.Truncated, comparer);
+            var thrown = Assert.Throws<InsufficientMemoryException>(() =>
+            {
+                var reader = new SequenceReader<byte>(new ReadOnlySequence<byte>(bytes));
+                serializer.DeserializeInternal(ref reader, 4);
+            });
+            Assert.Contains(nameof(ColumnSeparatorLengths), thrown.StackTrace);
             Assert.Equal(0, failing.ActiveBytes);
         }
 
