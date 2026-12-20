@@ -19,6 +19,7 @@ using FlowtideDotNet.Connector.DeltaLake.Internal.Delta;
 using FlowtideDotNet.Connector.DeltaLake.Internal.Delta.Actions;
 using FlowtideDotNet.Connector.DeltaLake.Internal.Delta.Stats;
 using FlowtideDotNet.Core.ColumnStore;
+using FlowtideDotNet.Storage.Tree.Diagnostics;
 using Stowage;
 using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
@@ -295,16 +296,17 @@ namespace FlowtideDotNet.Connector.DeltaLake.Tests
             var storage = new HookFileStorage(Files.Of.InternalMemory($"./{table}"));
             var check = new CatalogCheck(storage, table);
             using var registration = check.Register();
+            var diagnostics = new TreeDiagnosticsRecorder();
             await using var stream = new DeltaLakeSinkStream(table, storage, options => options.MaxFileSizeBytes = 256);
             stream.CachePageCount = 4;
             stream.MinCachePageCount = 1;
+            stream.TreeDiagnostics = diagnostics;
             stream.WaitForUpdateDoesNotRequireDataChange();
             stream.Generate(3000);
             await stream.StartStream(Insert(table));
             await WaitForVersion(storage, table, stream, 0);
 
             var random = new Random(23);
-            long peakSpill = 0;
             for (int round = 0; round < 6; round++)
             {
                 foreach (var user in stream.Users.OrderBy(_ => random.Next()).Take(30).ToList())
@@ -312,27 +314,15 @@ namespace FlowtideDotNet.Connector.DeltaLake.Tests
                     stream.DeleteUser(user);
                 }
                 await RunCheckpoints(stream, 2);
-                peakSpill = Math.Max(peakSpill, CatalogSpillBytes(table));
             }
 
+            long catalogSpillReads = diagnostics.GetFetches()
+                .Where(x => x.Name.Contains("catalog_", StringComparison.Ordinal))
+                .Sum(x => x.Leaf.SpillReads + x.Internal.SpillReads + x.Other.SpillReads);
             check.AssertClean(minimumChecks: 5);
             Assert.True(check.MaxLiveFiles > 40, $"{check.MaxLiveFiles} files");
-            Assert.True(peakSpill > 0, "the catalog never spilled");
+            Assert.True(catalogSpillReads > 0, "the catalog never spilled");
             await AssertTableHolds(table, storage, stream);
-        }
-
-        // Catalog trees are never committed, evicted pages go to the client's temporary file cache
-        private static long CatalogSpillBytes(string testName)
-        {
-            try
-            {
-                var directory = new DirectoryInfo($"./data/tempFiles/{testName}/tmp");
-                return directory.Exists ? directory.EnumerateFiles("*catalog_*").Sum(x => x.Length) : 0;
-            }
-            catch (IOException)
-            {
-                return 0;
-            }
         }
 
         [Fact]
@@ -745,6 +735,7 @@ namespace FlowtideDotNet.Connector.DeltaLake.Tests
             // Reported, not asserted, the allocation figure is process wide so run it alone
             var table = $"catalog_churn_{cachePages}";
             var storage = new HookFileStorage(Files.Of.InternalMemory($"./{table}"));
+            var diagnostics = new TreeDiagnosticsRecorder();
             var stream = new DeltaLakeSinkStream(table, storage, options =>
             {
                 options.MaxFileSizeBytes = 1024;
@@ -755,6 +746,7 @@ namespace FlowtideDotNet.Connector.DeltaLake.Tests
             {
                 stream.CachePageCount = cachePages;
                 stream.MinCachePageCount = 1;
+                stream.TreeDiagnostics = diagnostics;
                 stream.WaitForUpdateDoesNotRequireDataChange();
                 stream.Generate(2000);
                 await stream.StartStream(Insert(table));
@@ -763,7 +755,6 @@ namespace FlowtideDotNet.Connector.DeltaLake.Tests
                 var random = new Random(26);
                 var worstRound = TimeSpan.Zero;
                 var total = TimeSpan.Zero;
-                long peakSpill = 0;
                 var progress = new RoundProgress();
                 var allocatedBefore = GC.GetTotalAllocatedBytes(true);
                 storage.ClearRequests();
@@ -778,10 +769,12 @@ namespace FlowtideDotNet.Connector.DeltaLake.Tests
                     await WaitForRound(storage, table, stream, progress, stream.Users.Max(x => x.UserKey));
                     worstRound = watch.Elapsed > worstRound ? watch.Elapsed : worstRound;
                     total += watch.Elapsed;
-                    peakSpill = Math.Max(peakSpill, CatalogSpillBytes(table));
                 }
                 // Everything generated is published before the counters are read
                 await SettlePublications(stream);
+                long catalogSpillReads = diagnostics.GetFetches()
+                    .Where(x => x.Name.Contains("catalog_", StringComparison.Ordinal))
+                    .Sum(x => x.Leaf.SpillReads + x.Internal.SpillReads + x.Other.SpillReads);
                 var allocated = GC.GetTotalAllocatedBytes(true) - allocatedBefore;
                 var requests = storage.Requests;
                 var measuredHead = requests.Select(CommitWritten).Max();
@@ -799,7 +792,7 @@ namespace FlowtideDotNet.Connector.DeltaLake.Tests
                     files = (await DeltaTransactionReader.ReadTable(storage, table))!.AddFiles.Count;
                 }
                 _output.WriteLine($"catalog cache {cachePages}: files {files}, " +
-                    $"worst round {worstRound.TotalMilliseconds:F0} ms, total {total.TotalMilliseconds:F0} ms, allocated {allocated / 1024 / 1024} MiB, peak catalog spill {peakSpill / 1024} KiB, requests {requests.Count}, " +
+                    $"worst round {worstRound.TotalMilliseconds:F0} ms, total {total.TotalMilliseconds:F0} ms, allocated {allocated / 1024 / 1024} MiB, catalog spill reads {catalogSpillReads}, requests {requests.Count}, " +
                     $"listings {requests.Count(x => x.StartsWith("Ls "))}, log reads {requests.Count(x => x.StartsWith("OpenRead ") && x.Contains("_delta_log"))}, " +
                     $"data reads {requests.Count(x => x.StartsWith("OpenRead ") && x.EndsWith(".parquet") && !x.Contains("_delta_log"))}");
                 await AssertTableEquals(table, storage, stream.Users);

@@ -64,6 +64,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
             private readonly Meter _meter;
             private readonly StreamMemoryManager _stateManagerMemory;
             public StateManagerSync<object> StateManager { get; }
+            public StreamMemoryManager StateManagerMemory => _stateManagerMemory;
             public StreamMemoryManager OperatorMemory { get; }
             public OperatorMemoryManager Allocator { get; }
 
@@ -1293,10 +1294,13 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 try
                 {
                     await waveStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    // Start the read before canceling so HarvestWaveInFlightAsync blocks on WaitAsync(ct).
+                    var readTask = merger.ReadNextChunkAsync(16, false, new[] { 0 }, cts.Token).AsTask();
+                    Assert.False(readTask.IsCompleted);
                     cts.Cancel();
                     await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
                     {
-                        var res = await merger.ReadNextChunkAsync(16, false, new[] { 0 }, cts.Token);
+                        var res = await readTask.WaitAsync(TimeSpan.FromSeconds(10));
                         res.Chunk?.Return();
                     });
                 }
@@ -3086,6 +3090,194 @@ namespace FlowtideDotNet.Core.Tests.Operators
 
             Assert.Equal(0L, env.OperatorMemory.GetAllocatedMemory());
             Assert.Equal(0L, srcMem.GetAllocatedMemory());
+        }
+
+        private sealed class CancelOnNthQueueTaskScheduler : TaskScheduler
+        {
+            private readonly int _cancelOnCall;
+            private readonly Action _onCancel;
+            private int _queued;
+
+            public CancelOnNthQueueTaskScheduler(int cancelOnCall, Action onCancel)
+            {
+                _cancelOnCall = cancelOnCall;
+                _onCancel = onCancel;
+            }
+
+            public int QueuedCount => Volatile.Read(ref _queued);
+
+            protected override IEnumerable<Task>? GetScheduledTasks() => null;
+
+            protected override void QueueTask(Task task)
+            {
+                if (Interlocked.Increment(ref _queued) == _cancelOnCall)
+                {
+                    _onCancel();
+                }
+                ThreadPool.UnsafeQueueUserWorkItem(static state =>
+                {
+                    var (sched, t) = ((CancelOnNthQueueTaskScheduler, Task))state!;
+                    sched.TryExecuteTask(t);
+                }, (this, task));
+            }
+
+            protected override bool TryExecuteTaskInline(Task task, bool taskWasPreviouslyQueued) => false;
+        }
+
+        [Theory]
+        [InlineData(2, 12, 3, 14)]  // RunBatchPrefetch: initial 2 batches ready, 3rd queue cancels while ReadyPages still holds pages.
+        [InlineData(10, 3, 2, 10)]  // SharedWavePrefetch: initial wave 1 ready, wave 2 queue cancels while ReadyPages still holds pages.
+        public async Task BufferedMidReadCancellation_AtPageBoundary_ThrowsAndLeaksZeroNativeBytes(
+            int runCount,
+            int pagesPerRun,
+            int cancelOnQueueCall,
+            int targetRows)
+        {
+            StreamMemoryManager smMem;
+            using (var env = await TestEnv.CreateAsync(_rootDir, $"mid_cancel_{runCount}"))
+            {
+                smMem = env.StateManagerMemory;
+                var client = env.StateManager.GetOrCreateClient("mc");
+                var realStores = new[]
+                {
+                    await MultiJoinInputState.CreateWriter(client, "mc_0", new List<int> { 0 }, 2, env.Allocator, ephemeral: true, pageSizeBytes: 64 * 1024),
+                    await MultiJoinInputState.CreateWriter(client, "mc_1", new List<int> { 0 }, 2, env.Allocator, ephemeral: true, pageSizeBytes: 64 * 1024)
+                };
+
+                var followUpGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var cts = new CancellationTokenSource();
+                var scheduler = new CancelOnNthQueueTaskScheduler(cancelOnQueueCall, () => cts.Cancel());
+
+                var f0 = new FaultingStagingTree(realStores[0]);
+                var f1 = new FaultingStagingTree(realStores[1]);
+                Func<ReadOnlyMemory<long>, BPlusTreeBufferPage<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>?[], CancellationToken, ValueTask> gateAfterCancel =
+                    async (pageIds, results, ct) =>
+                    {
+                        if (cts.IsCancellationRequested)
+                        {
+                            await followUpGate.Task.ConfigureAwait(false);
+                        }
+                    };
+                f0.OnBatchRead = async (ids, res, ct) =>
+                {
+                    await gateAfterCancel(ids, res, ct).ConfigureAwait(false);
+                    await realStores[0].Staging.ReadAndFreeBufferPagesDirectBatchAsync(ids, res, ct).ConfigureAwait(false);
+                };
+                f1.OnBatchRead = async (ids, res, ct) =>
+                {
+                    await gateAfterCancel(ids, res, ct).ConfigureAwait(false);
+                    await realStores[1].Staging.ReadAndFreeBufferPagesDirectBatchAsync(ids, res, ct).ConfigureAwait(false);
+                };
+                var stores = new[] { WrapWriter(realStores[0], f0), WrapWriter(realStores[1], f1) };
+
+                var runs = new List<List<BEpsilonBufferPageRef>>(runCount);
+                for (int r = 0; r < runCount; r++)
+                {
+                    byte si = (byte)(r & 1);
+                    var run = new List<BEpsilonBufferPageRef>(pagesPerRun);
+                    for (int p = 0; p < pagesPerRun; p++)
+                    {
+                        long key = (long)p * 100L + r;
+                        run.Add(StoreIntStringPage(stores[si], si, new[] { ((long?)key, $"r{r}_p{p}", 1) }, env.Allocator, continuesPreviousRun: p > 0));
+                    }
+                    runs.Add(run);
+                }
+
+                var merger = await BEpsilonPageMerger.CreateStreamingAsync(
+                    runs, stores, 2, 0, new[] { 1 }, false, env.Allocator, CancellationToken.None, scheduler);
+                try
+                {
+                    Assert.False(cts.IsCancellationRequested);
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                    {
+                        var res = await merger.ReadNextChunkAsync(targetRows, false, new[] { 0 }, cts.Token);
+                        res.Chunk?.Return();
+                    });
+                    Assert.True(cts.IsCancellationRequested);
+                }
+                finally
+                {
+                    followUpGate.TrySetResult();
+                    await merger.DisposeAsync();
+                    await realStores[0].Tree.Clear();
+                    await realStores[1].Tree.Clear();
+                }
+
+                f0.AssertAllStoredPagesReleasedExactlyOnce();
+                f1.AssertAllStoredPagesReleasedExactlyOnce();
+                Assert.Equal(0L, env.OperatorMemory.GetAllocatedMemory());
+            }
+
+            Assert.Equal(0L, smMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task ReadNextChunkAsync_PreCanceledToken_ThrowsOnInMemoryAndExhaustedMergers()
+        {
+            using var env = await TestEnv.CreateAsync(_rootDir, "precanceled");
+            using var canceledCts = new CancellationTokenSource();
+            canceledCts.Cancel();
+
+            // 1. In-memory (_runs == null) merger throws immediately on pre-canceled token.
+            var kCol = Column.Create(env.Allocator);
+            var vCol = Column.Create(env.Allocator);
+            var w = new PrimitiveList<int>(env.Allocator, 1);
+            var it = new PrimitiveList<uint>(env.Allocator, 1);
+            kCol.Add(new Int64Value(1L));
+            vCol.Add(new StringValue("a"));
+            w.Add(1);
+            it.Add(0);
+            var batch = new EventBatchWeighted(w, it, new EventBatchData(new IColumn[] { kCol, vCol }));
+            batch.Rent(1);
+            try
+            {
+                var idx = new PrimitiveList<int>(env.Allocator, 1);
+                var outW = new PrimitiveList<int>(env.Allocator, 1);
+                idx.Add(0);
+                outW.Add(1);
+                batch.Rent(1);
+                using var incoming = new BEpsilonIncomingBatch(batch, batch.EventBatchData, idx, outW, 1, 64);
+                using var memMerger = new BEpsilonPageMerger(
+                    null, new List<BEpsilonMemSlice> { new(incoming, 0, 1) }, 2, 0, new[] { 1 }, false, env.Allocator);
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                {
+                    var res = await memMerger.ReadNextChunkAsync(16, false, new[] { 0 }, canceledCts.Token);
+                    res.Chunk?.Return();
+                });
+            }
+            finally
+            {
+                batch.Return();
+            }
+
+            // 2. Exhausted streaming merger also honors pre-canceled token.
+            var client = env.StateManager.GetOrCreateClient("exh");
+            var store = await MultiJoinInputState.CreateWriter(client, "exh_0", new List<int> { 0 }, 2, env.Allocator, ephemeral: true, pageSizeBytes: 64 * 1024);
+            try
+            {
+                var run = new List<BEpsilonBufferPageRef>
+                {
+                    StoreIntStringPage(store, 0, new[] { ((long?)1L, "only", 1) }, env.Allocator)
+                };
+                await using var streamMerger = await BEpsilonPageMerger.CreateStreamingAsync(
+                    new List<List<BEpsilonBufferPageRef>> { run }, new[] { store }, 2, 0, new[] { 1 }, false, env.Allocator, CancellationToken.None);
+                var first = await streamMerger.ReadNextChunkAsync(16, false, new[] { 0 }, CancellationToken.None);
+                first.Chunk?.Return();
+                var eof = await streamMerger.ReadNextChunkAsync(16, false, new[] { 0 }, CancellationToken.None);
+                Assert.Null(eof.Chunk);
+
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                {
+                    var res = await streamMerger.ReadNextChunkAsync(16, false, new[] { 0 }, canceledCts.Token);
+                    res.Chunk?.Return();
+                });
+            }
+            finally
+            {
+                await store.Tree.Clear();
+            }
+
+            Assert.Equal(0L, env.OperatorMemory.GetAllocatedMemory());
         }
     }
 }

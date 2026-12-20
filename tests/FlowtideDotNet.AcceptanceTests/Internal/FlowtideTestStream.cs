@@ -114,6 +114,8 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
         /// </summary>
         public int MinCachePageCount { get; set; } = 1000;
 
+        public Storage.Tree.Diagnostics.TreeDiagnosticsRecorder? TreeDiagnostics { get; set; }
+
         /// <summary>
         /// Enables the stream option that takes a checkpoint right after initial data, which
         /// installs a checkpoint placeholder during startup. Set before starting the stream.
@@ -494,6 +496,7 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
                     PersistentStorage = _persistentStorage,
                     DefaultBPlusTreePageSize = pageSize,
                     DefaultBPlusTreePageSizeBytes = BPlusTreePageSizeBytes,
+                    TreeDiagnostics = TreeDiagnostics,
                     TemporaryStorageOptions = new Storage.FileCacheOptions()
                     {
                         DirectoryPath = $"./data/tempFiles/{testName}/tmp"

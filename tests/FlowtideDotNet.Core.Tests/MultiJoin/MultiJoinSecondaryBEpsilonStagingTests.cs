@@ -28,6 +28,7 @@ using FlowtideDotNet.Storage.Persistence.Reservoir;
 using FlowtideDotNet.Storage.Persistence.Reservoir.Internal;
 using FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk;
 using FlowtideDotNet.Storage.Serializers;
+using FlowtideDotNet.Storage.Spill;
 using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Storage.StateManager.Internal;
 using FlowtideDotNet.Storage.Tree;
@@ -4343,7 +4344,9 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             {
                 PersistentStorage = persistent,
                 TemporaryStorageOptions = new FileCacheOptions() { DirectoryPath = $"{_directory}/sec_sel_t_{Guid.NewGuid():N}" },
-                DefaultBPlusTreePageSizeBytes = 1024
+                DefaultBPlusTreePageSizeBytes = 1024,
+                // Legacy FileCacheBufferWriter temporary-buffer retention path.
+                SpillStoreOptions = new SpillStoreOptions { UseSpillStore = false }
             };
             using (var meter = new Meter("sec_sel_sm"))
             using (var stateManager = new StateManagerSync<StreamState>(smOpts, NullLoggerFactory.Instance, meter, "stream", GlobalMemoryManager.Instance))

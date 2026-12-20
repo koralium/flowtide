@@ -17,6 +17,7 @@ using FlowtideDotNet.Storage.FileCache.Internal.Unix;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Persistence.CacheStorage;
 using FlowtideDotNet.Storage.Serializers;
+using FlowtideDotNet.Storage.Spill;
 using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Storage.StateManager.Internal;
 using FlowtideDotNet.Storage.StateManager.Internal.Sync;
@@ -409,7 +410,9 @@ namespace FlowtideDotNet.Storage.Tests
                     PersistentStorage = persist,
                     CachePageCount = 16,
                     MinCachePageCount = 16,
-                    TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = Path.Combine(baseDir, "tmp") }
+                    TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = Path.Combine(baseDir, "tmp") },
+                    // Legacy FileCache fault-injection path via FileCacheForTests.Free.
+                    SpillStoreOptions = new SpillStoreOptions { UseSpillStore = false }
                 };
                 using var stateManager = new StateManagerSync<StateManagerMetadata>(options, NullLoggerFactory.Instance, meter, "dup_test", GlobalMemoryManager.Instance);
                 await stateManager.InitializeAsync();

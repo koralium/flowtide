@@ -785,42 +785,45 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             try
             {
                 var hook = stateManager.PageWriteHookForTests;
-                using var commitWalk = m_spillTree.BeginCommitWalk(generation.Keys.AsMemory(0, generation.Count));
-                var orderedKeys = commitWalk.OrderedKeys;
-                for (int i = 0; i < orderedKeys.Length; i++)
+                if (generation.Count > 0)
                 {
-                    var key = orderedKeys.Span[i];
-                    ThrowIfStopRequested();
-                    if (hook != null)
+                    using var commitWalk = m_spillTree.BeginCommitWalk(generation.Keys.AsMemory(0, generation.Count));
+                    var orderedKeys = commitWalk.OrderedKeys;
+                    for (int i = 0; i < orderedKeys.Length; i++)
                     {
-                        await hook(name, key);
-                    }
-                    if (!lockHeld)
-                    {
-                        await m_commitEvictLock.WaitAsync();
-                    }
-                    try
-                    {
-                        // Waited for the lock past a dispose, the table it reads from is gone.
+                        var key = orderedKeys.Span[i];
                         ThrowIfStopRequested();
-                        ThrowIfFailed(generation);
-                        // Already written by a fetch or at Commit.
-                        if (!await WritePendingPage(key, generation, commitWalk))
+                        if (hook != null)
                         {
-                            continue;
+                            await hook(name, key);
                         }
-                    }
-                    finally
-                    {
                         if (!lockHeld)
                         {
-                            m_commitEvictLock.Release();
+                            await m_commitEvictLock.WaitAsync();
                         }
-                    }
-                    if (!lockHeld && (i & 255) == 255)
-                    {
-                        // Session writes mostly complete synchronously, hand the pool thread back now and then.
-                        await Task.Yield();
+                        try
+                        {
+                            // Waited for the lock past a dispose, the table it reads from is gone.
+                            ThrowIfStopRequested();
+                            ThrowIfFailed(generation);
+                            // Already written by a fetch or at Commit.
+                            if (!await WritePendingPage(key, generation, commitWalk))
+                            {
+                                continue;
+                            }
+                        }
+                        finally
+                        {
+                            if (!lockHeld)
+                            {
+                                m_commitEvictLock.Release();
+                            }
+                        }
+                        if (!lockHeld && (i & 255) == 255)
+                        {
+                            // Session writes mostly complete synchronously, hand the pool thread back now and then.
+                            await Task.Yield();
+                        }
                     }
                 }
                 ThrowIfStopRequested();

@@ -11,17 +11,20 @@
 // limitations under the License.
 
 using FlowtideDotNet.Storage.Comparers;
+using FlowtideDotNet.Storage.FileCache;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Persistence.CacheStorage;
 using FlowtideDotNet.Storage.Persistence.Reservoir;
 using FlowtideDotNet.Storage.Persistence.Reservoir.Internal;
 using FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk;
+using FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk;
 using FlowtideDotNet.Storage.Serializers;
 using FlowtideDotNet.Storage.Spill;
 using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Storage.StateManager.Internal;
 using FlowtideDotNet.Storage.Tree;
 using Microsoft.Extensions.Logging.Abstractions;
+using System.Diagnostics;
 using System.Diagnostics.Metrics;
 
 namespace FlowtideDotNet.Storage.Tests.Spill
@@ -431,6 +434,400 @@ namespace FlowtideDotNet.Storage.Tests.Spill
 
                         // Verify IdleDeepClean runs cleanly after recovery.
                         sm.SpillStoreForTests?.IdleDeepClean();
+                    }
+                }
+
+                Assert.Equal(0L, streamMem.GetAllocatedMemory());
+            }
+            finally
+            {
+                try { Directory.Delete(runDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void SpillStoreOptions_ResolveUseSpillStore_DefaultsTrueAndRespectsExplicitValues()
+        {
+            Assert.Equal("Flowtide.UseSpillStore", SpillStoreOptions.UseSpillStoreSwitchName);
+            Assert.True(new SpillStoreOptions().ResolveUseSpillStore());
+            Assert.False(new SpillStoreOptions { UseSpillStore = false }.ResolveUseSpillStore());
+            Assert.True(new SpillStoreOptions { UseSpillStore = true }.ResolveUseSpillStore());
+        }
+
+        [Fact]
+        public async Task StateManagerSync_AppContextSwitchFalse_SelectsLegacyUnlessExplicitTrue()
+        {
+            const string childEnv = "FLOWTIDE_TEST_APPCONTEXT_SWITCH_CHILD";
+            if (Environment.GetEnvironmentVariable(childEnv) == "1")
+            {
+                // Isolated child process: mutate the real process-wide AppContext switch safely.
+                AppContext.SetSwitch(SpillStoreOptions.UseSpillStoreSwitchName, false);
+                Assert.False(new SpillStoreOptions().ResolveUseSpillStore());
+                Assert.True(new SpillStoreOptions { UseSpillStore = true }.ResolveUseSpillStore());
+
+                string runDir = Path.Combine(Path.GetTempPath(), $"ft_spill_sw_{Guid.NewGuid():N}");
+                Directory.CreateDirectory(runDir);
+                try
+                {
+                    await VerifyBackendSelectionAndSpillRoundTripAsync(runDir, "unset", useSpillStore: null, expectSpillStore: false);
+                    await VerifyBackendSelectionAndSpillRoundTripAsync(runDir, "explicit_true", useSpillStore: true, expectSpillStore: true);
+                }
+                finally
+                {
+                    try { Directory.Delete(runDir, recursive: true); } catch { }
+                }
+                return;
+            }
+
+            string assemblyPath = typeof(SpillStoreReclaimTests).Assembly.Location;
+            string fqName = $"{typeof(SpillStoreReclaimTests).FullName}.{nameof(StateManagerSync_AppContextSwitchFalse_SelectsLegacyUnlessExplicitTrue)}";
+            var psi = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            psi.ArgumentList.Add("vstest");
+            psi.ArgumentList.Add(assemblyPath);
+            psi.ArgumentList.Add($"--TestCaseFilter:FullyQualifiedName={fqName}");
+            psi.Environment[childEnv] = "1";
+            psi.Environment["DOTNET_CLI_UI_LANGUAGE"] = "en";
+
+            using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start isolated vstest child process.");
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            bool timedOut = false;
+            try
+            {
+                await proc.WaitForExitAsync(timeout.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                timedOut = true;
+            }
+            finally
+            {
+                if (!proc.HasExited)
+                {
+                    try { proc.Kill(entireProcessTree: true); } catch { }
+                    try { await proc.WaitForExitAsync(); } catch { }
+                }
+            }
+            string stdout = string.Empty;
+            string stderr = string.Empty;
+            try
+            {
+                await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(TimeSpan.FromSeconds(5));
+                stdout = await stdoutTask;
+                stderr = await stderrTask;
+            }
+            catch
+            {
+            }
+            Assert.False(timedOut, $"Isolated AppContext switch child timed out after 60 seconds.\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}");
+            Assert.True(proc.ExitCode == 0, $"Isolated AppContext switch child failed (exit {proc.ExitCode}):\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}");
+            Assert.Contains("Passed!", stdout, StringComparison.Ordinal);
+        }
+
+        private static async Task VerifyBackendSelectionAndSpillRoundTripAsync(string runDir, string label, bool? useSpillStore, bool expectSpillStore)
+        {
+            using var streamMem = new StreamMemoryManager($"sw_{label}_{Guid.NewGuid():N}");
+            using var meter = new Meter($"sw_meter_{label}_{Guid.NewGuid():N}");
+            using var persistent = new ReservoirPersistentStorage(new ReservoirStorageOptions
+            {
+                FileProvider = new MemoryFileProvider()
+            });
+            var diagnostics = new FlowtideDotNet.Storage.Tree.Diagnostics.TreeDiagnosticsRecorder();
+            var options = new StateManagerOptions
+            {
+                PersistentStorage = persistent,
+                TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = Path.Combine(runDir, label, "tmp") },
+                CachePageCount = 0,
+                MinCachePageCount = 0,
+                TreeDiagnostics = diagnostics,
+                SpillStoreOptions = new SpillStoreOptions { UseSpillStore = useSpillStore }
+            };
+
+            using (var sm = new StateManagerSync<int>(options, NullLoggerFactory.Instance, meter, $"sw_{label}", streamMem))
+            {
+                await sm.InitializeAsync();
+                // Pages leave the cache only when the test evicts them.
+                await sm.CacheTable.StopCleanupTask();
+                if (expectSpillStore)
+                {
+                    Assert.NotNull(sm.SpillStoreForTests);
+                }
+                else
+                {
+                    Assert.Null(sm.SpillStoreForTests);
+                }
+
+                var client = sm.GetOrCreateClient("op");
+                var tree = await client.GetOrCreateTree("t", new BPlusTreeOptions<long, string, ListKeyContainer<long>, ListValueContainer<string>>
+                {
+                    BucketSize = 8,
+                    Comparer = new BPlusTreeListComparer<long>(new LongComparer()),
+                    KeySerializer = new KeyListSerializer<long>(new LongSerializer()),
+                    ValueSerializer = new ValueListSerializer<string>(new StringSerializer()),
+                    MemoryAllocator = streamMem.CreateOperatorMemoryManager("op")
+                });
+                string pad = new string('z', 16);
+                for (long k = 0; k < 200; k++)
+                {
+                    await tree.Upsert(k, $"{k}_{pad}");
+                }
+                for (int pass = 0; pass < 20 && sm.CacheTable.Count > 0; pass++)
+                {
+                    await sm.CacheTable.ForceCleanup();
+                }
+                Assert.Equal(0, sm.CacheTable.Count);
+                for (long k = 0; k < 200; k++)
+                {
+                    var (found, val) = await tree.GetValue(k);
+                    Assert.True(found);
+                    Assert.Equal($"{k}_{pad}", val);
+                }
+                Assert.True(diagnostics.GetFetches().Sum(x => x.Leaf.SpillReads + x.Internal.SpillReads + x.Other.SpillReads) > 0, $"{label}: no page was read back from spill");
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Theory]
+        [InlineData(null, false, false, true)]
+        [InlineData(null, false, true, true)]
+        [InlineData(false, false, false, false)]
+        [InlineData(true, false, false, true)]
+        [InlineData(null, true, false, false)]
+        [InlineData(true, true, false, false)]
+        public async Task StateManagerSync_SpillStoreSelection_DefaultOnOptOutAndCustomFactoryPrecedence(
+            bool? useSpillStore,
+            bool useCustomFileCacheFactory,
+            bool nullSpillStoreOptions,
+            bool expectSpillStore)
+        {
+            string runDir = Path.Combine(Path.GetTempPath(), $"ft_spill_sel_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(runDir);
+            try
+            {
+                using var streamMem = new StreamMemoryManager($"sel_{Guid.NewGuid():N}");
+                using var meter = new Meter($"sel_meter_{Guid.NewGuid():N}");
+                using var persistent = new ReservoirPersistentStorage(new ReservoirStorageOptions
+                {
+                    FileProvider = new LocalDiskProvider(Path.Combine(runDir, "p"))
+                });
+                var tmpOpts = new FileCacheOptions { DirectoryPath = Path.Combine(runDir, "tmp") };
+                var options = new StateManagerOptions
+                {
+                    PersistentStorage = persistent,
+                    TemporaryStorageOptions = tmpOpts,
+                    FileCacheFactory = useCustomFileCacheFactory ? new DefaultFileCacheFactory(tmpOpts) : null,
+                    SpillStoreOptions = nullSpillStoreOptions ? null! : new SpillStoreOptions { UseSpillStore = useSpillStore }
+                };
+
+                // Verify both initial startup and same-instance Dispose -> re-InitializeAsync preserve backend selection cleanly.
+                using (var sm = new StateManagerSync<int>(options, NullLoggerFactory.Instance, meter, "sel_stream", streamMem))
+                {
+                    SpillStore? previous = null;
+                    for (int cycle = 0; cycle < 2; cycle++)
+                    {
+                        await sm.InitializeAsync();
+                        if (expectSpillStore)
+                        {
+                            Assert.NotNull(sm.SpillStoreForTests);
+                            Assert.NotSame(previous, sm.SpillStoreForTests);
+                            previous = sm.SpillStoreForTests;
+                        }
+                        else
+                        {
+                            Assert.Null(sm.SpillStoreForTests);
+                        }
+                        sm.Dispose();
+                    }
+                }
+
+                Assert.Equal(0L, streamMem.GetAllocatedMemory());
+            }
+            finally
+            {
+                try { Directory.Delete(runDir, recursive: true); } catch { }
+            }
+        }
+
+        [Theory]
+        [InlineData(null, true)]
+        [InlineData(false, false)]
+        public async Task StateManagerSync_SameInstanceStopStart_RecreatesBackendAndSpillsAfterRestart(bool? useSpillStore, bool expectSpillStore)
+        {
+            string runDir = Path.Combine(Path.GetTempPath(), $"ft_spill_restart_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(runDir);
+            try
+            {
+                using var streamMem = new StreamMemoryManager($"rs_{Guid.NewGuid():N}");
+                using var meter = new Meter($"rs_meter_{Guid.NewGuid():N}");
+                using var persistent = new ReservoirPersistentStorage(new ReservoirStorageOptions
+                {
+                    FileProvider = new MemoryFileProvider()
+                });
+                var diagnostics = new FlowtideDotNet.Storage.Tree.Diagnostics.TreeDiagnosticsRecorder();
+                var options = new StateManagerOptions
+                {
+                    PersistentStorage = persistent,
+                    TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = Path.Combine(runDir, "tmp") },
+                    CachePageCount = 0,
+                    MinCachePageCount = 0,
+                    TreeDiagnostics = diagnostics,
+                    SpillStoreOptions = new SpillStoreOptions { UseSpillStore = useSpillStore }
+                };
+
+                // Stop/start path: Dispose then InitializeAsync on the same instance.
+                using (var sm = new StateManagerSync<int>(options, NullLoggerFactory.Instance, meter, "rs_stream", streamMem))
+                {
+                    SpillStore? previous = null;
+                    for (int cycle = 0; cycle < 2; cycle++)
+                    {
+                        await sm.InitializeAsync();
+                        // Pages leave the cache only when the test evicts them.
+                        await sm.CacheTable.StopCleanupTask();
+                        if (expectSpillStore)
+                        {
+                            Assert.NotNull(sm.SpillStoreForTests);
+                            Assert.NotSame(previous, sm.SpillStoreForTests);
+                            previous = sm.SpillStoreForTests;
+                        }
+                        else
+                        {
+                            Assert.Null(sm.SpillStoreForTests);
+                        }
+
+                        long spillReadsBefore = diagnostics.GetFetches().Sum(x => x.Leaf.SpillReads + x.Internal.SpillReads + x.Other.SpillReads);
+                        var client = sm.GetOrCreateClient("op");
+                        var tree = await client.GetOrCreateTree($"t{cycle}", new BPlusTreeOptions<long, string, ListKeyContainer<long>, ListValueContainer<string>>
+                        {
+                            BucketSize = 8,
+                            Comparer = new BPlusTreeListComparer<long>(new LongComparer()),
+                            KeySerializer = new KeyListSerializer<long>(new LongSerializer()),
+                            ValueSerializer = new ValueListSerializer<string>(new StringSerializer()),
+                            MemoryAllocator = streamMem.CreateOperatorMemoryManager($"op{cycle}")
+                        });
+                        string pad = new string('z', 16);
+                        for (long k = 0; k < 200; k++)
+                        {
+                            await tree.Upsert(k, $"{cycle}_{k}_{pad}");
+                        }
+                        for (int pass = 0; pass < 20 && sm.CacheTable.Count > 0; pass++)
+                        {
+                            await sm.CacheTable.ForceCleanup();
+                        }
+                        Assert.Equal(0, sm.CacheTable.Count);
+                        for (long k = 0; k < 200; k++)
+                        {
+                            var (found, val) = await tree.GetValue(k);
+                            Assert.True(found);
+                            Assert.Equal($"{cycle}_{k}_{pad}", val);
+                        }
+                        long spillReadsAfter = diagnostics.GetFetches().Sum(x => x.Leaf.SpillReads + x.Internal.SpillReads + x.Other.SpillReads);
+                        Assert.True(spillReadsAfter > spillReadsBefore, $"cycle {cycle}: no page was read back from spill");
+
+                        sm.Dispose();
+                    }
+                }
+
+                Assert.Equal(0L, streamMem.GetAllocatedMemory());
+            }
+            finally
+            {
+                try { Directory.Delete(runDir, recursive: true); } catch { }
+            }
+        }
+
+        [Theory]
+        [InlineData(null, false)]
+        [InlineData(false, false)]
+        [InlineData(null, true)]
+        [InlineData(false, true)]
+        public async Task StateManagerSync_LongStreamNameInitializesWithBothBackends(bool? useSpillStore, bool unicode)
+        {
+            string runDir = Path.Combine(Path.GetTempPath(), $"ft_ln_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(runDir);
+            try
+            {
+                string longName = unicode
+                    ? string.Concat(Enumerable.Repeat("αβγ🚀\x1b", 55))
+                    : new string('a', 220);
+                using var streamMem = new StreamMemoryManager($"ln_{Guid.NewGuid():N}");
+                using var meter = new Meter($"ln_meter_{Guid.NewGuid():N}");
+                using var persistent = new ReservoirPersistentStorage(new ReservoirStorageOptions
+                {
+                    FileProvider = new MemoryFileProvider()
+                });
+                var options = new StateManagerOptions
+                {
+                    PersistentStorage = persistent,
+                    TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = Path.Combine(runDir, "t") },
+                    SpillStoreOptions = new SpillStoreOptions { UseSpillStore = useSpillStore }
+                };
+
+                using (var sm = new StateManagerSync<int>(options, NullLoggerFactory.Instance, meter, longName, streamMem))
+                {
+                    await sm.InitializeAsync();
+                    if (useSpillStore == false)
+                    {
+                        Assert.Null(sm.SpillStoreForTests);
+                    }
+                    else
+                    {
+                        Assert.NotNull(sm.SpillStoreForTests);
+                    }
+                }
+
+                Assert.Equal(0L, streamMem.GetAllocatedMemory());
+            }
+            finally
+            {
+                try { Directory.Delete(runDir, recursive: true); } catch { }
+            }
+        }
+
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(null, true)]
+        public async Task StateManagerSync_UncreatableTemporaryDirectory_FailsFastWithSpillStoreAndDefersWithLegacy(
+            bool? useSpillStore,
+            bool expectStartupFailure)
+        {
+            string runDir = Path.Combine(Path.GetTempPath(), $"ft_spill_nodir_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(runDir);
+            try
+            {
+                string blocker = Path.Combine(runDir, "blocker");
+                File.WriteAllText(blocker, string.Empty);
+                using var streamMem = new StreamMemoryManager($"nodir_{Guid.NewGuid():N}");
+                using var meter = new Meter($"nodir_meter_{Guid.NewGuid():N}");
+                using (var persistent = new ReservoirPersistentStorage(new ReservoirStorageOptions
+                {
+                    FileProvider = new MemoryFileProvider()
+                }))
+                {
+                    var options = new StateManagerOptions
+                    {
+                        PersistentStorage = persistent,
+                        TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = Path.Combine(blocker, "tmp") },
+                        SpillStoreOptions = new SpillStoreOptions { UseSpillStore = useSpillStore }
+                    };
+
+                    using (var sm = new StateManagerSync<int>(options, NullLoggerFactory.Instance, meter, "nodir_stream", streamMem))
+                    {
+                        if (expectStartupFailure)
+                        {
+                            await Assert.ThrowsAnyAsync<IOException>(() => sm.InitializeAsync());
+                        }
+                        else
+                        {
+                            await sm.InitializeAsync();
+                            await sm.CheckpointAsync();
+                        }
                     }
                 }
 

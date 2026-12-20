@@ -23,6 +23,7 @@ using FlowtideDotNet.Storage.Persistence;
 using FlowtideDotNet.Storage.Persistence.CacheStorage;
 using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Storage.StateManager.Internal;
+using FlowtideDotNet.Storage.Tree.Diagnostics;
 using FlowtideDotNet.Substrait.Expressions;
 using FlowtideDotNet.Substrait.Relations;
 using FlowtideDotNet.Substrait.Type;
@@ -66,8 +67,10 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             // The operator the host was made for, it goes before the storage
             internal IAsyncDisposable? Operator;
 
-            // What the cache has written out to make room
-            internal long TemporaryBytes => Directory.Exists($"{_directory}/tmp") ? new DirectoryInfo($"{_directory}/tmp").EnumerateFiles("*", SearchOption.AllDirectories).Sum(x => x.Length) : 0;
+            private readonly TreeDiagnosticsRecorder _diagnostics = new();
+
+            // Pages read back from temporary storage on fetches or checkpoint copy-out.
+            internal long SpillActivity => _diagnostics.GetFetches().Sum(x => x.Leaf.SpillReads + x.Internal.SpillReads + x.Other.SpillReads + x.CheckpointCopyReads);
             private FileCachePersistentStorage? _storage;
 
             // Every page read from the persistent storage waits this long, as a read from a blob store does
@@ -150,6 +153,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                     CachePageCount = CachePages ?? 10000,
                     MinCachePageCount = CachePages == null ? 1000 : CachePages.Value / 2,
                     PersistentStorage = _storage,
+                    TreeDiagnostics = CachePages != null ? _diagnostics : null,
                     TemporaryStorageOptions = new FileCacheOptions() { DirectoryPath = $"{_directory}/tmp" }
                 };
             }
@@ -1141,7 +1145,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 var targets = new ITargetBlock<IStreamEvent>[5];
                 Assert.Equal(1, await BuildMulti(ChainOf(5)[3], output, 9, hosts, targets, options));
                 await LoadChain(targets, output);
-                Assert.True(hosts[0].TemporaryBytes > 0, "No page left memory, the cache was not small enough to say anything");
+                Assert.True(hosts[0].SpillActivity > 0, "No page left memory to temporary storage, the cache was not small enough to say anything");
             }
             finally
             {

@@ -24,7 +24,7 @@ namespace FlowtideDotNet.Storage.Spill
         public const long DefaultMaxRecordBytes = 256L * 1024 * 1024;
 
         /// <summary>
-        /// Directory for local spill files.
+        /// Directory for local spill files, opened during <c>InitializeAsync</c>; defaults to <c>&lt;TemporaryStorageOptions.DirectoryPath&gt;/spill</c>.
         /// </summary>
         public string? LocalDirectory { get; set; }
 
@@ -79,9 +79,7 @@ namespace FlowtideDotNet.Storage.Spill
         public bool DisableRemoteSpill { get; set; }
 
         /// <summary>
-        /// Opt-in flag to use the unified native <see cref="SpillStore"/> instead of legacy <see cref="FileCache.FileCache"/>
-        /// when no custom <see cref="FileCache.IFileCacheFactory"/> is configured.
-        /// Can also be enabled globally via the <c>Flowtide.UseSpillStore</c> AppContext switch.
+        /// Uses <see cref="SpillStore"/> by default (fail-fast dir/file open on <c>InitializeAsync</c>) when no custom <see cref="FileCache.IFileCacheFactory"/> is set; overridable via <c>Flowtide.UseSpillStore</c>.
         /// </summary>
         public bool? UseSpillStore { get; set; }
 
@@ -90,13 +88,19 @@ namespace FlowtideDotNet.Storage.Spill
         /// </summary>
         internal Func<string, IRawFileTransport>? TransportFactoryForTests { get; set; }
 
+        internal const string UseSpillStoreSwitchName = "Flowtide.UseSpillStore";
+
         internal bool ResolveUseSpillStore()
         {
             if (UseSpillStore.HasValue)
             {
                 return UseSpillStore.Value;
             }
-            return AppContext.TryGetSwitch("Flowtide.UseSpillStore", out bool enabled) && enabled;
+            if (AppContext.TryGetSwitch(UseSpillStoreSwitchName, out bool enabled))
+            {
+                return enabled;
+            }
+            return true;
         }
 
         internal long ResolveEffectiveCodecPoolBytes(long maxProcessMemory)

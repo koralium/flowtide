@@ -8,6 +8,7 @@ using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Persistence.Reservoir;
 using FlowtideDotNet.Storage.Persistence.Reservoir.Internal;
 using FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk;
+using FlowtideDotNet.Storage.Spill;
 using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Storage.StateManager.Internal.Sync;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -131,7 +132,9 @@ public class BEpsilonHotPathReviewTests
                     PersistentStorage = storage,
                     CachePageCount = 256,
                     MinCachePageCount = 64,
-                    TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = Path.Combine(runDir, "tmp") }
+                    TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = Path.Combine(runDir, "tmp") },
+                    // Legacy FileCache overlapped-handle path.
+                    SpillStoreOptions = new SpillStoreOptions { UseSpillStore = false }
                 },
                 NullLoggerFactory.Instance,
                 meter,

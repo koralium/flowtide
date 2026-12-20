@@ -41,10 +41,11 @@ using FlowtideDotNet.Benchmarks.Stream;
 //bPlusTreeBulkInsertBenchmark.IterationSetup();
 //await bPlusTreeBulkInsertBenchmark.BulkInsert_Batched();
 
-if (string.Equals(Environment.GetEnvironmentVariable("FLOWTIDE_USE_SPILL_STORE"), "1", StringComparison.Ordinal))
+if (FlowtideDotNet.Benchmarks.SpillStoreBenchModule.ConfiguredOverride is bool spillOverride)
 {
-    AppContext.SetSwitch("Flowtide.UseSpillStore", true);
-    Console.WriteLine("[Bench] SpillStore enabled via FLOWTIDE_USE_SPILL_STORE=1");
+    Console.WriteLine(spillOverride
+        ? "[Bench] SpillStore enabled via FLOWTIDE_USE_SPILL_STORE"
+        : "[Bench] SpillStore disabled via FLOWTIDE_USE_SPILL_STORE");
 }
 
 //Console.WriteLine("hello");

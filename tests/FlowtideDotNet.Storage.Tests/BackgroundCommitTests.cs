@@ -1003,6 +1003,7 @@ namespace FlowtideDotNet.Storage.Tests
             using var storageLifetime = storage;
             using (manager)
             {
+                Assert.NotNull(manager.SpillStoreForTests);
                 var (client, _, _) = await CreateClientWithPages(manager, storage, "reusedcommit", 0);
                 for (int i = 0; i < 32; i++)
                 {
@@ -1010,6 +1011,37 @@ namespace FlowtideDotNet.Storage.Tests
                 }
 
                 // Inline idle commits isolate generation bookkeeping from scheduler and page IO.
+                var before = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 256; i++)
+                {
+                    var commit = client.Commit();
+                    Assert.True(commit.IsCompletedSuccessfully);
+                }
+                var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.Equal(0, allocated);
+            }
+        }
+
+        #if DEBUG
+        [Fact(Skip = "Allocation assertions require a Release build; Debug allocates async state machines.")]
+        #else
+        [Fact]
+        #endif
+        public async Task WarmInlineIdleCommitsAllocateNothingLegacyFileCache()
+        {
+            var factory = new DefaultFileCacheFactory(new FileCacheOptions() { DirectoryPath = "./data/bgcommit_reusedcommit_legacy/temp" });
+            var (manager, storage) = await CreateManager("reusedcommit_legacy", backgroundCommit: false, fileCacheFactory: factory);
+            using var storageLifetime = storage;
+            using (manager)
+            {
+                Assert.Null(manager.SpillStoreForTests);
+                var (client, _, _) = await CreateClientWithPages(manager, storage, "reusedcommit_legacy", 0);
+                for (int i = 0; i < 32; i++)
+                {
+                    await client.Commit();
+                }
+
+                // Covers the FileCacheSpillTree path alongside default SpillStore.
                 var before = GC.GetAllocatedBytesForCurrentThread();
                 for (int i = 0; i < 256; i++)
                 {

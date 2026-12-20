@@ -1620,7 +1620,9 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 }
             }
 
-            long singlePagePairEst = rowsPerPage * 2 * 600L; // ~38 KB per pair of pages (80 pages would be ~1.5+ MB)
+            long perPageEst = rowsPerPage * 750L; // ~24 KiB per 32-row page (80 pages would be ~1.9 MiB)
+            long maxExpectedPages = BEpsilonPageMerger.MaxBatchLookaheadPagesTotal + 2 + 4; // 16 lookahead + 2 active + in-flight overlap slack
+            long maxExpectedBytes = maxExpectedPages * perPageEst;
             peakAlloc.ResetPeak();
             using (var merger = await BEpsilonPageMerger.CreateStreamingAsync(
                 new List<List<BEpsilonBufferPageRef>> { runPos, runNeg },
@@ -1636,9 +1638,9 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 try
                 {
                     long peakDuringRead = peakAlloc.PeakBytes;
-                    // Retaining all 80 pages in _retiredPages would spike peakDuringRead > 1.4 MB.
-                    Assert.True(peakDuringRead < singlePagePairEst * 10,
-                        $"Peak native RAM during streaming canceling churn was {peakDuringRead} bytes (expected < {singlePagePairEst * 10})");
+                    // Bounded by lookahead + active pages (~528 KiB); leaking all 80 retired pages spikes > 1.4 MiB.
+                    Assert.True(peakDuringRead < maxExpectedBytes,
+                        $"Peak native RAM during streaming canceling churn was {peakDuringRead} bytes (expected < {maxExpectedBytes})");
                     Assert.NotNull(res.Chunk);
                     Assert.Equal(1, res.Chunk!.Count);
                     Assert.Equal(pagesPerRun * rowsPerPage * 2L, res.CanceledRows);
@@ -1651,6 +1653,11 @@ namespace FlowtideDotNet.Core.Tests.Operators
 
             await store.Tree.Clear();
             Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+            if (_stateManager!.SpillStoreForTests != null)
+            {
+                await _stateManager.SpillStoreForTests.FlushAllAsync();
+                Assert.Equal(0L, _stateManager.SpillStoreForTests.TileAllocator.LivePackedBytes);
+            }
         }
 
         [Fact]
@@ -3879,7 +3886,8 @@ namespace FlowtideDotNet.Core.Tests.Operators
             try
             {
                 using var storage = new FileCachePersistentStorage(new FileCacheOptions { DirectoryPath = Path.Combine(runDir, "p") });
-                var mem = new StreamMemoryManager("casc_inc");
+                using var mem = new StreamMemoryManager("casc_inc");
+                using var opMem = new StreamMemoryManager("casc_inc_op");
                 using var smMeter = new Meter($"sm_casc_inc_{Guid.NewGuid():N}");
                 using var sm = new StateManagerSync<object>(
                     new StateManagerOptions
@@ -3896,7 +3904,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
                     mem);
                 await sm.InitializeAsync();
                 var client = sm.GetOrCreateClient("casc_op");
-                var alloc = new OperatorMemoryManager("casc", "op1", smMeter, mem);
+                var alloc = new OperatorMemoryManager("casc", "op1", smMeter, opMem);
 
                 var mainTree = await MultiJoinInputState.CreateWriter(
                     client,
@@ -4087,6 +4095,8 @@ namespace FlowtideDotNet.Core.Tests.Operators
                     await mainTree.Tree.Clear();
                 }
 
+                Assert.Equal(0L, opMem.GetAllocatedMemory());
+                sm.Dispose();
                 Assert.Equal(0L, mem.GetAllocatedMemory());
             }
             finally
