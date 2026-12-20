@@ -410,7 +410,7 @@
   <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Spill/SpillStoreOptions.cs/#L29"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Directory for local spill files.</p>
+  <div class="markdown level1 summary"><p>Directory for local spill files, opened during <code>InitializeAsync</code>; defaults to <code>&lt;TemporaryStorageOptions.DirectoryPath&gt;/spill</code>.</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
@@ -663,12 +663,10 @@
 
   <h3 id="FlowtideDotNet_Storage_Spill_SpillStoreOptions_UseSpillStore" data-uid="FlowtideDotNet.Storage.Spill.SpillStoreOptions.UseSpillStore">
     <span dir="auto">UseSpillStore</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Spill/SpillStoreOptions.cs/#L86"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Spill/SpillStoreOptions.cs/#L84"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Opt-in flag to use the unified native <span class="xref">FlowtideDotNet.Storage.Spill.SpillStore</span> instead of legacy <span class="xref">FlowtideDotNet.Storage.FileCache.FileCache</span>
-when no custom <a class="xref" href="FlowtideDotNet.Storage.FileCache.IFileCacheFactory.html">IFileCacheFactory</a> is configured.
-Can also be enabled globally via the <code>Flowtide.UseSpillStore</code> AppContext switch.</p>
+  <div class="markdown level1 summary"><p>Uses <span class="xref">FlowtideDotNet.Storage.Spill.SpillStore</span> by default (fail-fast dir/file open on <code>InitializeAsync</code>) when no custom <a class="xref" href="FlowtideDotNet.Storage.FileCache.IFileCacheFactory.html">IFileCacheFactory</a> is set; overridable via <code>Flowtide.UseSpillStore</code>.</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
