@@ -249,6 +249,11 @@ within a node. Keys within a container are kept in sorted order.</p>
 </dd>
     </dl>
     <dl class="jumplist">
+      <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.IKeyContainerPrinter.html">IKeyContainerPrinter</a></dt>
+      <dd><p>Optional: a key container that prints its keys itself.</p>
+</dd>
+    </dl>
+    <dl class="jumplist">
       <dt><a class="xref" href="FlowtideDotNet.Storage.Tree.IRowMutator-2.html">IRowMutator&lt;K, V&gt;</a></dt>
       <dd><p>Decides, per row, how a bulk insert applies an incoming row to a B+ tree. The bulk inserter calls
 <a class="xref" href="FlowtideDotNet.Storage.Tree.IRowMutator-2.html#FlowtideDotNet_Storage_Tree_IRowMutator_2_Process__0_System_Boolean__1___1__System_Int32_">Process(K, bool, in V, ref V, int)</a> for each row to merge the incoming value with any existing value and choose the operation

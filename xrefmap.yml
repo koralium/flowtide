@@ -54413,6 +54413,28 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.IBplusTreeValueSerializer(Of V, TValueContainer).Serialize
   nameWithType: IBplusTreeValueSerializer<V, TValueContainer>.Serialize
   nameWithType.vb: IBplusTreeValueSerializer(Of V, TValueContainer).Serialize
+- uid: FlowtideDotNet.Storage.Tree.IKeyContainerPrinter
+  name: IKeyContainerPrinter
+  href: api/FlowtideDotNet.Storage.Tree.IKeyContainerPrinter.html
+  commentId: T:FlowtideDotNet.Storage.Tree.IKeyContainerPrinter
+  fullName: FlowtideDotNet.Storage.Tree.IKeyContainerPrinter
+  nameWithType: IKeyContainerPrinter
+- uid: FlowtideDotNet.Storage.Tree.IKeyContainerPrinter.PrintKey(System.Int32)
+  name: PrintKey(int)
+  href: api/FlowtideDotNet.Storage.Tree.IKeyContainerPrinter.html#FlowtideDotNet_Storage_Tree_IKeyContainerPrinter_PrintKey_System_Int32_
+  commentId: M:FlowtideDotNet.Storage.Tree.IKeyContainerPrinter.PrintKey(System.Int32)
+  name.vb: PrintKey(Integer)
+  fullName: FlowtideDotNet.Storage.Tree.IKeyContainerPrinter.PrintKey(int)
+  fullName.vb: FlowtideDotNet.Storage.Tree.IKeyContainerPrinter.PrintKey(Integer)
+  nameWithType: IKeyContainerPrinter.PrintKey(int)
+  nameWithType.vb: IKeyContainerPrinter.PrintKey(Integer)
+- uid: FlowtideDotNet.Storage.Tree.IKeyContainerPrinter.PrintKey*
+  name: PrintKey
+  href: api/FlowtideDotNet.Storage.Tree.IKeyContainerPrinter.html#FlowtideDotNet_Storage_Tree_IKeyContainerPrinter_PrintKey_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.IKeyContainerPrinter.PrintKey
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.IKeyContainerPrinter.PrintKey
+  nameWithType: IKeyContainerPrinter.PrintKey
 - uid: FlowtideDotNet.Storage.Tree.IKeyContainer`1
   name: IKeyContainer<K>
   href: api/FlowtideDotNet.Storage.Tree.IKeyContainer-1.html
