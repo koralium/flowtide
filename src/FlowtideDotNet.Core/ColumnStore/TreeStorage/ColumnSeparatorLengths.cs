@@ -117,6 +117,13 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
         /// </summary>
         public int ShortenedCount => _lengths.Count - _counts[0];
 
+        /// <summary>
+        /// The raw lengths, one per separator; valid until the next change.
+        /// </summary>
+        public ReadOnlySpan<byte> RawLengths => _lengths.Count == 0
+            ? default
+            : System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpan(ref _lengths.GetRef(0), _lengths.Count);
+
         public byte GetRaw(int index)
         {
             if ((uint)index >= (uint)_lengths.Count)
