@@ -173,7 +173,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             Assert.Equal(new byte[] { 1, 0, 0, 0, 1, 0 }, Raws(destination));
             // A full key brings its value, a shortened one a placeholder
             Assert.Equal(120, destination._data.Columns[1].GetValueAt(1, default).AsLong);
-            Assert.Equal(0, destination._data.Columns[1].GetValueAt(0, default).AsLong);
+            Assert.Equal(ColumnSeparatorPlaceholders.For(destination._data.Columns[1]).AsLong, destination._data.Columns[1].GetValueAt(0, default).AsLong);
         }
 
         [Fact]
@@ -272,8 +272,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             return model;
         }
 
-        // Internal pages carry full lengths, leaves none
-        private static async Task<int> Walk(ColumnTree tree, bool lengths, SortedSet<int> model)
+        // Internal pages carry lengths, leaves none
+        private static async Task<int> Walk(ColumnTree tree, bool lengths, SortedSet<int> model, bool fullLengths = false)
         {
             int internalPages = 0;
             var read = new List<long>();
@@ -290,10 +290,22 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                         var held = inner.keys.SeparatorLengths;
                         Assert.NotNull(held);
                         Assert.Equal(inner.keys.Count, held.Count);
-                        Assert.Equal(0, held.ShortenedCount);
                         Assert.Equal(2, held.PositionCount);
-                        Assert.Equal(inner.keys.Count == 0 ? 0 : 2, held.MaxLength);
-                        Assert.Equal(0UL, held.LengthMask);
+                        if (fullLengths)
+                        {
+                            Assert.Equal(0, held.ShortenedCount);
+                        }
+                        if (tree.m_separatorMode != SeparatorMode.Truncated && held.ShortenedCount == 0)
+                        {
+                            Assert.Equal(inner.keys.Count == 0 ? 0 : 2, held.MaxLength);
+                            Assert.Equal(0UL, held.LengthMask);
+                        }
+                        else
+                        {
+                            // Cut separators hold the first position alone
+                            Assert.InRange(held.MaxLength, 1, 2);
+                            Assert.Equal(held.ShortenedCount > 0 ? 2UL : 0UL, held.LengthMask);
+                        }
                         Assert.Equal(inner.keys._data.GetByteSize() + inner.keys.Count, inner.keys.GetByteSize());
                     }
                     else
@@ -325,7 +337,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             var first = await Manager();
             var tree = await Open(first, mode);
             var model = await Churn(tree, 3);
-            Assert.True(await Walk(tree, true, model) > 1);
+            Assert.True(await Walk(tree, true, model, fullLengths: mode == SeparatorMode.Lengths) > 1);
             await tree.Commit();
             await first.CheckpointAsync();
             first.Dispose();
@@ -333,9 +345,9 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
 
             // Read back as full keys, with lengths again
             var again = await Open(await Manager(), mode);
-            Assert.True(await Walk(again, true, model) > 1);
+            Assert.True(await Walk(again, true, model, fullLengths: mode == SeparatorMode.Lengths) > 1);
             model = await Churn(again, 4, model);
-            await Walk(again, true, model);
+            await Walk(again, true, model, fullLengths: mode == SeparatorMode.Lengths);
         }
 
         // Plain pages first, then pages with lengths beside them
@@ -508,16 +520,16 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                         model.Remove(picked[i]);
                     }
                 }
-                await Walk(tree, true, model);
+                await Walk(tree, true, model, fullLengths: mode == SeparatorMode.Lengths);
             }
-            Assert.True(await Walk(tree, true, model) > 1);
+            Assert.True(await Walk(tree, true, model, fullLengths: mode == SeparatorMode.Lengths) > 1);
             await tree.Commit();
             await first.CheckpointAsync();
             first.Dispose();
             _managers.Remove(first);
 
             var again = await Open(await Manager(), mode);
-            Assert.True(await Walk(again, true, model) > 1);
+            Assert.True(await Walk(again, true, model, fullLengths: mode == SeparatorMode.Lengths) > 1);
         }
 
         [Fact]

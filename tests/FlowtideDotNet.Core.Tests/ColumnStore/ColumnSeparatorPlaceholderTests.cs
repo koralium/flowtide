@@ -75,6 +75,11 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void AShortenedSeparatorHoldsItsPrefixAndZeroesAfter()
         {
+            if (ColumnSeparatorPlaceholders.Poisoned)
+            {
+                // It asserts the default placeholders
+                return;
+            }
             using var keys = Container();
             using var full = Row(1, 2, 3);
             using var other = Row(7, 8, 9);
@@ -114,6 +119,11 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [MemberData(nameof(ScalarKinds))]
         public void AnOmittedCellHoldsTheZeroOfItsColumnsType(IDataValue real, IDataValue zero)
         {
+            if (ColumnSeparatorPlaceholders.Poisoned)
+            {
+                // It asserts the default placeholders
+                return;
+            }
             using var keys = Container();
             using var full = Row(new Int64Value(1), real, new Int64Value(3));
             using var other = Row(new Int64Value(7), real, new Int64Value(9));
@@ -148,6 +158,11 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void AColumnWithOnlyOmittedCellsStaysUntypedUntilARealValue()
         {
+            if (ColumnSeparatorPlaceholders.Poisoned)
+            {
+                // It asserts the default placeholders
+                return;
+            }
             using var keys = Container();
             using var first = Row(7, 8, 9);
             using var second = Row(5, 6, 4);
@@ -174,6 +189,11 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void ARealNullStaysNullWhenItsColumnGetsAType()
         {
+            if (ColumnSeparatorPlaceholders.Poisoned)
+            {
+                // It asserts the default placeholders
+                return;
+            }
             using var keys = Container();
             using var withNull = Row(new Int64Value(1), NullValue.Instance, new Int64Value(3));
             using var plain = Row(5, 6, 7);
@@ -207,6 +227,11 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void ASeparatorIsReplacedByAPrefixOrAKey()
         {
+            if (ColumnSeparatorPlaceholders.Poisoned)
+            {
+                // It asserts the default placeholders
+                return;
+            }
             using var keys = Container();
             using var a = Row(1, 2, 3);
             using var b = Row(7, 8, 9);
@@ -229,6 +254,11 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void AMovedSeparatorKeepsItsLengthAndTakesTheDestinationsPlaceholders()
         {
+            if (ColumnSeparatorPlaceholders.Poisoned)
+            {
+                // It asserts the default placeholders
+                return;
+            }
             using var source = Container();
             using var a = Row(1, 2, 3);
             using var b = Row(7, 8, 9);

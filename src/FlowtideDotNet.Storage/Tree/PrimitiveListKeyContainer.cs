@@ -108,7 +108,8 @@ namespace FlowtideDotNet.Storage.Tree
 
         public unsafe int GetByteSize(int start, int end)
         {
-            return (end - start) * sizeof(T);
+            // Both ends are inclusive
+            return (end - start + 1) * sizeof(T);
         }
 
         public void Insert(int index, T key)

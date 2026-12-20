@@ -834,7 +834,9 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                 new BPlusTreeOptions<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer>()
                 {
                     Comparer = _leftInsertComparer,
-                    KeySerializer = new ColumnStoreSerializer(_mergeJoinRelation.Left.OutputLength, MemoryAllocator),
+                    // Its own serializer: it may hold the tree's separator layout
+                    KeySerializer = new ColumnSeparatorStoreSerializer(_mergeJoinRelation.Left.OutputLength, MemoryAllocator),
+                    SeparatorEligible = true,
                     ValueSerializer = new JoinWeightsSerializer(MemoryAllocator),
                     UseByteBasedPageSizes = true,
                     MemoryAllocator = MemoryAllocator
@@ -843,7 +845,8 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                 new BPlusTreeOptions<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer>()
                 {
                     Comparer = _rightInsertComparer,
-                    KeySerializer = new ColumnStoreSerializer(_mergeJoinRelation.Right.OutputLength, MemoryAllocator),
+                    KeySerializer = new ColumnSeparatorStoreSerializer(_mergeJoinRelation.Right.OutputLength, MemoryAllocator),
+                    SeparatorEligible = true,
                     ValueSerializer = new JoinWeightsSerializer(MemoryAllocator),
                     UseByteBasedPageSizes = true,
                     MemoryAllocator = MemoryAllocator

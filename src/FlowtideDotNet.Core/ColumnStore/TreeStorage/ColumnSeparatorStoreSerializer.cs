@@ -31,6 +31,11 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
         {
         }
 
+        internal ColumnSeparatorStoreSerializer(int columnCount, IMemoryAllocator memoryAllocator, bool padForMutation)
+            : base(columnCount, memoryAllocator, padForMutation)
+        {
+        }
+
         // Told at every open; kept across InitializeAsync
         public void UseSeparators(SeparatorMode mode, IBPlusTreeSeparatorComparer<ColumnRowReference, ColumnKeyStorageContainer>? comparer)
         {
@@ -108,7 +113,7 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
         {
             try
             {
-                return _batchSerializer.Deserialize(ref reader, memoryAllocator);
+                return _batchSerializer.Deserialize(ref reader, memoryAllocator, _padForMutation);
             }
             catch (OverflowException e)
             {

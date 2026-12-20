@@ -52,6 +52,8 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         private bool _useReservoirStorage;
         private int? _cachePageCount;
         private int? _pageSizeBytes;
+        // Set by tests that need one tree shape
+        private FlowtideDotNet.Storage.Tree.SeparatorMode? _separatorMode;
         private Func<IFileCacheFactory, IFileCacheFactory>? _wrapFileCacheFactory;
 
         private sealed class CountingAllocator : IMemoryAllocator
@@ -282,6 +284,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             {
                 opts.DefaultBPlusTreePageSizeBytes = _pageSizeBytes.Value;
             }
+            opts.SeparatorModeOverride = _separatorMode;
             return opts;
         }
 
@@ -1495,6 +1498,8 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         public async Task SharedSecondaryShorterPrefixProbeOverlapsExactBucketMinBoundary()
         {
             _pageSizeBytes = 1024;
+            // Its buckets need this tree shape
+            _separatorMode = FlowtideDotNet.Storage.Tree.SeparatorMode.FullKeys;
             try
             {
                 var config = new OperatorConfig
@@ -1556,6 +1561,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             finally
             {
                 _pageSizeBytes = null;
+                _separatorMode = null;
             }
         }
 

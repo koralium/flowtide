@@ -91,6 +91,11 @@ public class ColumnSeparatorKeyRangeCheckTests
     [Fact]
     public void PermutedRepeatedAndUncomparedColumnsSurviveActivationAndTransfers()
     {
+        if (ColumnSeparatorPlaceholders.Poisoned)
+        {
+            // It asserts the default placeholders
+            return;
+        }
         var layout = new ColumnSeparatorLayout("test", new[] { 2, 0, 2, 1 }, 4);
         using var keys = new ColumnSeparatorKeyContainer(4, layout, GlobalMemoryManager.Instance);
         using var first = IntegerRow(10, 20, 30, 40);

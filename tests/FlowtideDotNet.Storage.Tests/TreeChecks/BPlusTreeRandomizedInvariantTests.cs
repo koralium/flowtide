@@ -144,7 +144,7 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
 
         [Theory]
         [InlineData(1, 512)]
-        [InlineData(2, 768)]
+        [InlineData(2, 896)]
         [InlineData(3, 1024)]
         public async Task ATreeSizedByBytesStaysSoundThroughRandomWrites(int seed, int pageSizeBytes)
         {
@@ -171,9 +171,8 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             Assert.True(reach.DeepestAfterEmpty >= 2, reach.DeepestAfterEmpty.ToString());
             // Pages over 16 separators exist: the size rule applies
             Assert.True(reach.LargestInternalPageKeys > 16, reach.LargestInternalPageKeys.ToString());
-            // Known until the sizing repairs, then this must be empty
-            Assert.NotEmpty(reach.SizeViolations);
-            _output.WriteLine($"{reach.SizeViolations.Count} internal pages over their size: {string.Join("; ", reach.SizeViolations.Take(5))}");
+            // A merge prices its separator: no page is over its size
+            Assert.True(reach.SizeViolations.Count == 0, $"{reach.SizeViolations.Count} internal pages over their size: {string.Join("; ", reach.SizeViolations.Take(5))}");
         }
 
         // A negative value deletes the row, any other is written

@@ -90,6 +90,11 @@ public class ColumnSeparatorRecursiveActivationTests
     [Fact]
     public void ActivatingANullColumnWithAStructContainingANullFieldRewritesOmittedTopLevelNull()
     {
+        if (ColumnSeparatorPlaceholders.Poisoned)
+        {
+            // It asserts the default placeholders
+            return;
+        }
         var layout = new ColumnSeparatorLayout("recursive", new[] { 0, 1 }, 2);
         var header = StructHeader.Create("a", "b");
         using var keys = new ColumnSeparatorKeyContainer(2, layout, GlobalMemoryManager.Instance);

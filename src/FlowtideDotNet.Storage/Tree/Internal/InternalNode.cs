@@ -21,6 +21,25 @@ namespace FlowtideDotNet.Storage.Tree.Internal
     {
         public PrimitiveList<long> children;
 
+        // The right neighbour it is balanced with, as both were then
+        private (long RightId, int LeftSize, int LeftKeys, int RightSize, int RightKeys) _balancedWith;
+
+        internal void SetBalancedWith(InternalNode<K, V, TKeyContainer> right, int leftSize, int rightSize)
+        {
+            _balancedWith = (right.Id, leftSize, keys.Count, rightSize, right.keys.Count);
+        }
+
+        internal void ForgetBalance()
+        {
+            _balancedWith = default;
+        }
+
+        // Nothing changed size: another try changes nothing
+        internal bool IsBalancedWith(InternalNode<K, V, TKeyContainer> right, int leftSize, int rightSize)
+        {
+            return _balancedWith == (right.Id, leftSize, keys.Count, rightSize, right.keys.Count);
+        }
+
         public InternalNode(long id, TKeyContainer keyContainer, IMemoryAllocator memoryAllocator) : base(id, keyContainer)
         {
             children = new PrimitiveList<long>(memoryAllocator);

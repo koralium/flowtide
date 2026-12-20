@@ -1157,7 +1157,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                 : new StagedTree(new List<int>(), 0, $"stg{index}");
         }
 
-        internal static async Task<MultiJoinTreeWriter> CreateWriter(IStateManagerClient client, string name, List<int> order, int columnCount, IMemoryAllocator allocator, bool ephemeral = false, bool orderIsUnique = false, int? pageSizeBytes = null, bool useOverlappedBufferReads = false, bool padForMutation = true)
+        internal static async Task<MultiJoinTreeWriter> CreateWriter(IStateManagerClient client, string name, List<int> order, int columnCount, IMemoryAllocator allocator, bool ephemeral = false, bool orderIsUnique = false, int? pageSizeBytes = null, bool useOverlappedBufferReads = false, bool padForMutation = true, bool separatorEligible = false)
         {
             var comparer = new MergeJoinInsertComparer(order, columnCount);
             // Columns after an order that is unique are never compared between two rows, and a sort would read them comparing a row with itself
@@ -1165,7 +1165,9 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
             var options = new BPlusTreeOptions<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>()
             {
                 Comparer = comparer,
-                KeySerializer = new ColumnStoreSerializer(columnCount, allocator, padForMutation),
+                // A tree that may cut separators has its own serializer
+                KeySerializer = separatorEligible ? new ColumnSeparatorStoreSerializer(columnCount, allocator, padForMutation) : new ColumnStoreSerializer(columnCount, allocator, padForMutation),
+                SeparatorEligible = separatorEligible,
                 ValueSerializer = new MultiJoinWeightSerializer(allocator),
                 UseByteBasedPageSizes = true,
                 PageSizeBytes = pageSizeBytes,
@@ -1198,7 +1200,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         {
             await DisposeSecondaryStagesAsync();
             ReleaseScratch();
-            _primary = await CreateWriter(client, $"p{_index}", Plan.PrimaryOrder, Plan.ColumnCount, allocator);
+            _primary = await CreateWriter(client, $"p{_index}", Plan.PrimaryOrder, Plan.ColumnCount, allocator, separatorEligible: true);
 
             var secondaries = new MultiJoinSecondaryIndex[Plan.SecondaryLayouts.Count];
             var secondaryStages = new MultiJoinSecondaryStage[Plan.SecondaryLayouts.Count];
@@ -1214,7 +1216,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
                         allColumns.Add(i);
                     }
                     await MultiJoinSecondaryStage.CleanupEphemeralStoresAsync(client, $"stg{_index}_s{s}", allColumns, layout.Length, allocator);
-                    var writer = await CreateWriter(client, $"s{_index}_{s}", allColumns, layout.Length, allocator);
+                    var writer = await CreateWriter(client, $"s{_index}_{s}", allColumns, layout.Length, allocator, separatorEligible: true);
                     var writeColumns = new IColumn[layout.Length];
                     secondaries[s] = new MultiJoinSecondaryIndex()
                     {
