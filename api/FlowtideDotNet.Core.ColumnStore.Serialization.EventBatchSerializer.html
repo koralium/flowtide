@@ -195,7 +195,7 @@
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_GetSerializationEstimation_FlowtideDotNet_Core_ColumnStore_EventBatchData_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.GetSerializationEstimation(FlowtideDotNet.Core.ColumnStore.EventBatchData)">
     <span dir="auto">GetSerializationEstimation(EventBatchData)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L46"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L430"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -244,6 +244,42 @@
   <h4 class="section">Parameters</h4>
   <dl class="parameters">
     <dt><code>dataColumns</code> <a class="xref" href="FlowtideDotNet.Core.ColumnStore.IDataColumn.html">IDataColumn</a>[]</dt>
+    <dd></dd>
+  </dl>
+
+  <h4 class="section">Returns</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="FlowtideDotNet.Core.ColumnStore.SerializationEstimation.html">SerializationEstimation</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
+  <a id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_GetSerializationEstimation_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.GetSerializationEstimation*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_GetSerializationEstimation_System_ReadOnlySpan_FlowtideDotNet_Core_ColumnStore_IColumn__" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.GetSerializationEstimation(System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn})">
+    <span dir="auto">GetSerializationEstimation(ReadOnlySpan&lt;IColumn&gt;)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L46"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"></div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public SerializationEstimation GetSerializationEstimation(ReadOnlySpan&lt;IColumn&gt; columns)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>columns</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.readonlyspan-1">ReadOnlySpan</a>&lt;<a class="xref" href="FlowtideDotNet.Core.ColumnStore.IColumn.html">IColumn</a>&gt;</dt>
     <dd></dd>
   </dl>
 
@@ -349,11 +385,10 @@
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeEventBatch_System_Buffers_IBufferWriter_System_Byte__FlowtideDotNet_Core_ColumnStore_EventBatchData_System_Int32_FlowtideDotNet_Core_ColumnStore_Serialization_IBatchCompressor_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeEventBatch(System.Buffers.IBufferWriter{System.Byte},FlowtideDotNet.Core.ColumnStore.EventBatchData,System.Int32,FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor)">
     <span dir="auto">SerializeEventBatch(IBufferWriter&lt;byte&gt;, EventBatchData, int, IBatchCompressor?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L85"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L433"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Serializes an event batch data to an IBufferWriter</p>
-</div>
+  <div class="markdown level1 summary"></div>
   <div class="markdown level1 conceptual"></div>
 
   <div class="codewrapper">
@@ -363,9 +398,47 @@
   <h4 class="section">Parameters</h4>
   <dl class="parameters">
     <dt><code>bufferWriter</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.buffers.ibufferwriter-1">IBufferWriter</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</dt>
+    <dd></dd>
+    <dt><code>eventBatchData</code> <a class="xref" href="FlowtideDotNet.Core.ColumnStore.EventBatchData.html">EventBatchData</a></dt>
+    <dd></dd>
+    <dt><code>count</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></dt>
+    <dd></dd>
+    <dt><code>compressor</code> <a class="xref" href="FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor.html">IBatchCompressor</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
+
+  <a id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeEventBatch_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeEventBatch*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeEventBatch_System_Buffers_IBufferWriter_System_Byte__System_ReadOnlySpan_FlowtideDotNet_Core_ColumnStore_IColumn__System_Int32_FlowtideDotNet_Core_ColumnStore_Serialization_IBatchCompressor_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeEventBatch(System.Buffers.IBufferWriter{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},System.Int32,FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor)">
+    <span dir="auto">SerializeEventBatch(IBufferWriter&lt;byte&gt;, ReadOnlySpan&lt;IColumn&gt;, int, IBatchCompressor?)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L85"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>Serializes an event batch data to an IBufferWriter</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public void SerializeEventBatch(IBufferWriter&lt;byte&gt; bufferWriter, ReadOnlySpan&lt;IColumn&gt; columns, int count, IBatchCompressor? compressor = null)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>bufferWriter</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.buffers.ibufferwriter-1">IBufferWriter</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</dt>
     <dd><p>The writer to serialize to</p>
 </dd>
-    <dt><code>eventBatchData</code> <a class="xref" href="FlowtideDotNet.Core.ColumnStore.EventBatchData.html">EventBatchData</a></dt>
+    <dt><code>columns</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.readonlyspan-1">ReadOnlySpan</a>&lt;<a class="xref" href="FlowtideDotNet.Core.ColumnStore.IColumn.html">IColumn</a>&gt;</dt>
     <dd><p>The data to serialize</p>
 </dd>
     <dt><code>count</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></dt>
@@ -389,13 +462,10 @@
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeEventBatch_System_Span_System_Byte__FlowtideDotNet_Core_ColumnStore_SerializationEstimation_FlowtideDotNet_Core_ColumnStore_EventBatchData_System_Int32_FlowtideDotNet_Core_ColumnStore_Serialization_IBatchCompressor_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeEventBatch(System.Span{System.Byte},FlowtideDotNet.Core.ColumnStore.SerializationEstimation,FlowtideDotNet.Core.ColumnStore.EventBatchData,System.Int32,FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor)">
     <span dir="auto">SerializeEventBatch(Span&lt;byte&gt;, SerializationEstimation, EventBatchData, int, IBatchCompressor?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L120"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L436"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Serializes a batch directly to a span.
-This method enables writing directly to a span without the need for a buffer writer.
-This is required for flowtide to write compressed buffers since the recordbatch header must be updated when the data is written.</p>
-</div>
+  <div class="markdown level1 summary"></div>
   <div class="markdown level1 conceptual"></div>
 
   <div class="codewrapper">
@@ -409,6 +479,53 @@ This is required for flowtide to write compressed buffers since the recordbatch 
     <dt><code>serializationEstimation</code> <a class="xref" href="FlowtideDotNet.Core.ColumnStore.SerializationEstimation.html">SerializationEstimation</a></dt>
     <dd></dd>
     <dt><code>eventBatchData</code> <a class="xref" href="FlowtideDotNet.Core.ColumnStore.EventBatchData.html">EventBatchData</a></dt>
+    <dd></dd>
+    <dt><code>count</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></dt>
+    <dd></dd>
+    <dt><code>compressor</code> <a class="xref" href="FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor.html">IBatchCompressor</a></dt>
+    <dd></dd>
+  </dl>
+
+  <h4 class="section">Returns</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
+  <a id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeEventBatch_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeEventBatch*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeEventBatch_System_Span_System_Byte__FlowtideDotNet_Core_ColumnStore_SerializationEstimation_System_ReadOnlySpan_FlowtideDotNet_Core_ColumnStore_IColumn__System_Int32_FlowtideDotNet_Core_ColumnStore_Serialization_IBatchCompressor_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeEventBatch(System.Span{System.Byte},FlowtideDotNet.Core.ColumnStore.SerializationEstimation,System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},System.Int32,FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor)">
+    <span dir="auto">SerializeEventBatch(Span&lt;byte&gt;, SerializationEstimation, ReadOnlySpan&lt;IColumn&gt;, int, IBatchCompressor?)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L120"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>Serializes a batch directly to a span.
+This method enables writing directly to a span without the need for a buffer writer.
+This is required for flowtide to write compressed buffers since the recordbatch header must be updated when the data is written.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public int SerializeEventBatch(Span&lt;byte&gt; destination, SerializationEstimation serializationEstimation, ReadOnlySpan&lt;IColumn&gt; columns, int count, IBatchCompressor? compressor = null)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>destination</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.span-1">Span</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</dt>
+    <dd></dd>
+    <dt><code>serializationEstimation</code> <a class="xref" href="FlowtideDotNet.Core.ColumnStore.SerializationEstimation.html">SerializationEstimation</a></dt>
+    <dd></dd>
+    <dt><code>columns</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.readonlyspan-1">ReadOnlySpan</a>&lt;<a class="xref" href="FlowtideDotNet.Core.ColumnStore.IColumn.html">IColumn</a>&gt;</dt>
     <dd></dd>
     <dt><code>count</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></dt>
     <dd></dd>
@@ -437,7 +554,7 @@ This is required for flowtide to write compressed buffers since the recordbatch 
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeRecordBatchData_System_Span_System_Byte__System_Span_System_Byte__FlowtideDotNet_Core_ColumnStore_EventBatchData_FlowtideDotNet_Core_ColumnStore_Serialization_IBatchCompressor_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchData(System.Span{System.Byte},System.Span{System.Byte},FlowtideDotNet.Core.ColumnStore.EventBatchData,FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor)">
     <span dir="auto">SerializeRecordBatchData(Span&lt;byte&gt;, Span&lt;byte&gt;, EventBatchData, IBatchCompressor?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L152"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L439"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -517,11 +634,53 @@ This is required for flowtide to write compressed buffers since the recordbatch 
 
 
 
+  <a id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeRecordBatchData_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchData*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeRecordBatchData_System_Span_System_Byte__System_Span_System_Byte__System_ReadOnlySpan_FlowtideDotNet_Core_ColumnStore_IColumn__FlowtideDotNet_Core_ColumnStore_Serialization_IBatchCompressor_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchData(System.Span{System.Byte},System.Span{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor)">
+    <span dir="auto">SerializeRecordBatchData(Span&lt;byte&gt;, Span&lt;byte&gt;, ReadOnlySpan&lt;IColumn&gt;, IBatchCompressor?)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L152"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"></div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public int SerializeRecordBatchData(Span&lt;byte&gt; destination, Span&lt;byte&gt; recordBatchHeader, ReadOnlySpan&lt;IColumn&gt; columns, IBatchCompressor? compressor = null)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>destination</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.span-1">Span</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</dt>
+    <dd></dd>
+    <dt><code>recordBatchHeader</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.span-1">Span</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</dt>
+    <dd></dd>
+    <dt><code>columns</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.readonlyspan-1">ReadOnlySpan</a>&lt;<a class="xref" href="FlowtideDotNet.Core.ColumnStore.IColumn.html">IColumn</a>&gt;</dt>
+    <dd></dd>
+    <dt><code>compressor</code> <a class="xref" href="FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor.html">IBatchCompressor</a></dt>
+    <dd></dd>
+  </dl>
+
+  <h4 class="section">Returns</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
   <a id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeRecordBatchHeader_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchHeader*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeRecordBatchHeader_System_Buffers_IBufferWriter_System_Byte__FlowtideDotNet_Core_ColumnStore_EventBatchData_System_Int32_FlowtideDotNet_Core_ColumnStore_SerializationEstimation_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchHeader(System.Buffers.IBufferWriter{System.Byte},FlowtideDotNet.Core.ColumnStore.EventBatchData,System.Int32,FlowtideDotNet.Core.ColumnStore.SerializationEstimation)">
     <span dir="auto">SerializeRecordBatchHeader(IBufferWriter&lt;byte&gt;, EventBatchData, int, SerializationEstimation)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L218"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L442"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -593,9 +752,46 @@ This is required for flowtide to write compressed buffers since the recordbatch 
 
   <a id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeRecordBatchHeader_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchHeader*" data-overload></a>
 
+  <h3 id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeRecordBatchHeader_System_Buffers_IBufferWriter_System_Byte__System_ReadOnlySpan_FlowtideDotNet_Core_ColumnStore_IColumn__System_Int32_FlowtideDotNet_Core_ColumnStore_SerializationEstimation_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchHeader(System.Buffers.IBufferWriter{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},System.Int32,FlowtideDotNet.Core.ColumnStore.SerializationEstimation)">
+    <span dir="auto">SerializeRecordBatchHeader(IBufferWriter&lt;byte&gt;, ReadOnlySpan&lt;IColumn&gt;, int, SerializationEstimation)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L218"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"></div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public void SerializeRecordBatchHeader(IBufferWriter&lt;byte&gt; bufferWriter, ReadOnlySpan&lt;IColumn&gt; columns, int count, SerializationEstimation serializationEstimation)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>bufferWriter</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.buffers.ibufferwriter-1">IBufferWriter</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</dt>
+    <dd></dd>
+    <dt><code>columns</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.readonlyspan-1">ReadOnlySpan</a>&lt;<a class="xref" href="FlowtideDotNet.Core.ColumnStore.IColumn.html">IColumn</a>&gt;</dt>
+    <dd></dd>
+    <dt><code>count</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></dt>
+    <dd></dd>
+    <dt><code>serializationEstimation</code> <a class="xref" href="FlowtideDotNet.Core.ColumnStore.SerializationEstimation.html">SerializationEstimation</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
+
+  <a id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeRecordBatchHeader_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchHeader*" data-overload></a>
+
   <h3 id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeRecordBatchHeader_System_Span_System_Byte__FlowtideDotNet_Core_ColumnStore_EventBatchData_System_Int32_FlowtideDotNet_Core_ColumnStore_SerializationEstimation_System_Boolean_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchHeader(System.Span{System.Byte},FlowtideDotNet.Core.ColumnStore.EventBatchData,System.Int32,FlowtideDotNet.Core.ColumnStore.SerializationEstimation,System.Boolean)">
     <span dir="auto">SerializeRecordBatchHeader(Span&lt;byte&gt;, EventBatchData, int, SerializationEstimation, bool)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L234"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L445"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -679,15 +875,58 @@ This is required for flowtide to write compressed buffers since the recordbatch 
 
 
 
+  <a id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeRecordBatchHeader_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchHeader*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeRecordBatchHeader_System_Span_System_Byte__System_ReadOnlySpan_FlowtideDotNet_Core_ColumnStore_IColumn__System_Int32_FlowtideDotNet_Core_ColumnStore_SerializationEstimation_System_Boolean_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchHeader(System.Span{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},System.Int32,FlowtideDotNet.Core.ColumnStore.SerializationEstimation,System.Boolean)">
+    <span dir="auto">SerializeRecordBatchHeader(Span&lt;byte&gt;, ReadOnlySpan&lt;IColumn&gt;, int, SerializationEstimation, bool)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L234"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"></div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public Span&lt;byte&gt; SerializeRecordBatchHeader(Span&lt;byte&gt; destination, ReadOnlySpan&lt;IColumn&gt; columns, int count, SerializationEstimation serializationEstimation, bool compressed)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>destination</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.span-1">Span</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</dt>
+    <dd></dd>
+    <dt><code>columns</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.readonlyspan-1">ReadOnlySpan</a>&lt;<a class="xref" href="FlowtideDotNet.Core.ColumnStore.IColumn.html">IColumn</a>&gt;</dt>
+    <dd></dd>
+    <dt><code>count</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></dt>
+    <dd></dd>
+    <dt><code>serializationEstimation</code> <a class="xref" href="FlowtideDotNet.Core.ColumnStore.SerializationEstimation.html">SerializationEstimation</a></dt>
+    <dd></dd>
+    <dt><code>compressed</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></dt>
+    <dd></dd>
+  </dl>
+
+  <h4 class="section">Returns</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.span-1">Span</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
   <a id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeSchemaHeader_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeSchemaHeader*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeSchemaHeader_System_Buffers_IBufferWriter_System_Byte__FlowtideDotNet_Core_ColumnStore_EventBatchData_FlowtideDotNet_Core_ColumnStore_SerializationEstimation_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeSchemaHeader(System.Buffers.IBufferWriter{System.Byte},FlowtideDotNet.Core.ColumnStore.EventBatchData,FlowtideDotNet.Core.ColumnStore.SerializationEstimation)">
     <span dir="auto">SerializeSchemaHeader(IBufferWriter&lt;byte&gt;, EventBatchData, SerializationEstimation)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L346"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L448"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Serialize the schema to a buffer writer</p>
-</div>
+  <div class="markdown level1 summary"></div>
   <div class="markdown level1 conceptual"></div>
 
   <div class="codewrapper">
@@ -752,9 +991,45 @@ This is required for flowtide to write compressed buffers since the recordbatch 
 
   <a id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeSchemaHeader_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeSchemaHeader*" data-overload></a>
 
+  <h3 id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeSchemaHeader_System_Buffers_IBufferWriter_System_Byte__System_ReadOnlySpan_FlowtideDotNet_Core_ColumnStore_IColumn__FlowtideDotNet_Core_ColumnStore_SerializationEstimation_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeSchemaHeader(System.Buffers.IBufferWriter{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},FlowtideDotNet.Core.ColumnStore.SerializationEstimation)">
+    <span dir="auto">SerializeSchemaHeader(IBufferWriter&lt;byte&gt;, ReadOnlySpan&lt;IColumn&gt;, SerializationEstimation)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L346"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>Serialize the schema to a buffer writer</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public void SerializeSchemaHeader(IBufferWriter&lt;byte&gt; bufferWriter, ReadOnlySpan&lt;IColumn&gt; columns, SerializationEstimation serializationEstimation)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>bufferWriter</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.buffers.ibufferwriter-1">IBufferWriter</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</dt>
+    <dd></dd>
+    <dt><code>columns</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.readonlyspan-1">ReadOnlySpan</a>&lt;<a class="xref" href="FlowtideDotNet.Core.ColumnStore.IColumn.html">IColumn</a>&gt;</dt>
+    <dd></dd>
+    <dt><code>serializationEstimation</code> <a class="xref" href="FlowtideDotNet.Core.ColumnStore.SerializationEstimation.html">SerializationEstimation</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
+
+  <a id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeSchemaHeader_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeSchemaHeader*" data-overload></a>
+
   <h3 id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeSchemaHeader_System_Span_System_Byte__FlowtideDotNet_Core_ColumnStore_EventBatchData_FlowtideDotNet_Core_ColumnStore_SerializationEstimation_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeSchemaHeader(System.Span{System.Byte},FlowtideDotNet.Core.ColumnStore.EventBatchData,FlowtideDotNet.Core.ColumnStore.SerializationEstimation)">
     <span dir="auto">SerializeSchemaHeader(Span&lt;byte&gt;, EventBatchData, SerializationEstimation)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L362"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L451"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -809,6 +1084,46 @@ This is required for flowtide to write compressed buffers since the recordbatch 
     <dt><code>destination</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.span-1">Span</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</dt>
     <dd></dd>
     <dt><code>dataColumns</code> <a class="xref" href="FlowtideDotNet.Core.ColumnStore.IDataColumn.html">IDataColumn</a>[]</dt>
+    <dd></dd>
+    <dt><code>serializationEstimation</code> <a class="xref" href="FlowtideDotNet.Core.ColumnStore.SerializationEstimation.html">SerializationEstimation</a></dt>
+    <dd></dd>
+  </dl>
+
+  <h4 class="section">Returns</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.span-1">Span</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
+  <a id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeSchemaHeader_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeSchemaHeader*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeSchemaHeader_System_Span_System_Byte__System_ReadOnlySpan_FlowtideDotNet_Core_ColumnStore_IColumn__FlowtideDotNet_Core_ColumnStore_SerializationEstimation_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeSchemaHeader(System.Span{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},FlowtideDotNet.Core.ColumnStore.SerializationEstimation)">
+    <span dir="auto">SerializeSchemaHeader(Span&lt;byte&gt;, ReadOnlySpan&lt;IColumn&gt;, SerializationEstimation)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchSerializer.cs/#L362"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"></div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public Span&lt;byte&gt; SerializeSchemaHeader(Span&lt;byte&gt; destination, ReadOnlySpan&lt;IColumn&gt; columns, SerializationEstimation serializationEstimation)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>destination</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.span-1">Span</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</dt>
+    <dd></dd>
+    <dt><code>columns</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.readonlyspan-1">ReadOnlySpan</a>&lt;<a class="xref" href="FlowtideDotNet.Core.ColumnStore.IColumn.html">IColumn</a>&gt;</dt>
     <dd></dd>
     <dt><code>serializationEstimation</code> <a class="xref" href="FlowtideDotNet.Core.ColumnStore.SerializationEstimation.html">SerializationEstimation</a></dt>
     <dd></dd>

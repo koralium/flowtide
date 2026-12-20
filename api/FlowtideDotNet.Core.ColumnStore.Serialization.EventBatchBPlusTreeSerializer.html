@@ -189,7 +189,7 @@
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchBPlusTreeSerializer_CheckpointAsync_FlowtideDotNet_Storage_Tree_IBPlusTreeSerializerCheckpointContext_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchBPlusTreeSerializer.CheckpointAsync(FlowtideDotNet.Storage.Tree.IBPlusTreeSerializerCheckpointContext)">
     <span dir="auto">CheckpointAsync(IBPlusTreeSerializerCheckpointContext)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchBPlusTreeSerializer.cs/#L52"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchBPlusTreeSerializer.cs/#L58"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -263,7 +263,7 @@
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchBPlusTreeSerializer_InitializeAsync_FlowtideDotNet_Storage_Tree_IBPlusTreeSerializerInitializeContext_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchBPlusTreeSerializer.InitializeAsync(FlowtideDotNet.Storage.Tree.IBPlusTreeSerializerInitializeContext)">
     <span dir="auto">InitializeAsync(IBPlusTreeSerializerInitializeContext)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchBPlusTreeSerializer.cs/#L57"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchBPlusTreeSerializer.cs/#L63"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -299,7 +299,7 @@
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchBPlusTreeSerializer_Serialize_System_Buffers_IBufferWriter_System_Byte__FlowtideDotNet_Core_ColumnStore_EventBatchData_System_Int32_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchBPlusTreeSerializer.Serialize(System.Buffers.IBufferWriter{System.Byte},FlowtideDotNet.Core.ColumnStore.EventBatchData,System.Int32)">
     <span dir="auto">Serialize(IBufferWriter&lt;byte&gt;, EventBatchData, int)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchBPlusTreeSerializer.cs/#L46"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchBPlusTreeSerializer.cs/#L52"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -314,6 +314,41 @@
     <dt><code>bufferWriter</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.buffers.ibufferwriter-1">IBufferWriter</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</dt>
     <dd></dd>
     <dt><code>eventBatch</code> <a class="xref" href="FlowtideDotNet.Core.ColumnStore.EventBatchData.html">EventBatchData</a></dt>
+    <dd></dd>
+    <dt><code>count</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
+
+  <a id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchBPlusTreeSerializer_Serialize_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchBPlusTreeSerializer.Serialize*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchBPlusTreeSerializer_Serialize_System_Buffers_IBufferWriter_System_Byte__System_ReadOnlySpan_FlowtideDotNet_Core_ColumnStore_IColumn__System_Int32_" data-uid="FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchBPlusTreeSerializer.Serialize(System.Buffers.IBufferWriter{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},System.Int32)">
+    <span dir="auto">Serialize(IBufferWriter&lt;byte&gt;, ReadOnlySpan&lt;IColumn&gt;, int)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/Serialization/EventBatchBPlusTreeSerializer.cs/#L47"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"></div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public void Serialize(IBufferWriter&lt;byte&gt; bufferWriter, ReadOnlySpan&lt;IColumn&gt; columns, int count)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>bufferWriter</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.buffers.ibufferwriter-1">IBufferWriter</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</dt>
+    <dd></dd>
+    <dt><code>columns</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.readonlyspan-1">ReadOnlySpan</a>&lt;<a class="xref" href="FlowtideDotNet.Core.ColumnStore.IColumn.html">IColumn</a>&gt;</dt>
     <dd></dd>
     <dt><code>count</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int32">int</a></dt>
     <dd></dd>

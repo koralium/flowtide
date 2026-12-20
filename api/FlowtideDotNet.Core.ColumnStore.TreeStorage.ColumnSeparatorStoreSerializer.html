@@ -92,7 +92,7 @@
 
   <h1 id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer" class="text-break">
     <span dir="auto">Class ColumnSeparatorStoreSerializer</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnSeparatorStoreSerializer.cs/#L23"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnSeparatorStoreSerializer.cs/#L24"><i class="bi bi-code-slash"></i></a>
   </h1>
 
   <div class="facts text-secondary">
@@ -187,7 +187,7 @@ Told a mode with a layout, internal pages keep lengths.</p>
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer__ctor_System_Int32_FlowtideDotNet_Storage_Memory_IMemoryAllocator_" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.#ctor(System.Int32,FlowtideDotNet.Storage.Memory.IMemoryAllocator)">
     <span dir="auto">ColumnSeparatorStoreSerializer(int, IMemoryAllocator)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnSeparatorStoreSerializer.cs/#L28"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnSeparatorStoreSerializer.cs/#L29"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -216,6 +216,43 @@ Told a mode with a layout, internal pages keep lengths.</p>
 
 
 
+  <h2 class="section" id="properties">Properties
+</h2>
+
+
+  <a id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_InternalPageType_" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.InternalPageType*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_InternalPageType" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.InternalPageType">
+    <span dir="auto">InternalPageType</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnSeparatorStoreSerializer.cs/#L44"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>The type its internal pages are written as.
+3: keys written as a leaf's. 4: its own format.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public byte InternalPageType { get; }</code></pre>
+  </div>
+
+
+
+
+
+  <h4 class="section">Property Value</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
   <h2 class="section" id="methods">Methods
 </h2>
 
@@ -224,7 +261,7 @@ Told a mode with a layout, internal pages keep lengths.</p>
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_CreateEmptyInternal" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.CreateEmptyInternal">
     <span dir="auto">CreateEmptyInternal()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnSeparatorStoreSerializer.cs/#L42"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnSeparatorStoreSerializer.cs/#L46"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Creates an empty key container for an internal page.</p>
@@ -254,23 +291,25 @@ Told a mode with a layout, internal pages keep lengths.</p>
 
   <a id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_DeserializeInternal_" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.DeserializeInternal*" data-overload></a>
 
-  <h3 id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_DeserializeInternal_System_Buffers_SequenceReader_System_Byte___" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.DeserializeInternal(System.Buffers.SequenceReader{System.Byte}@)">
-    <span dir="auto">DeserializeInternal(ref SequenceReader&lt;byte&gt;)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnSeparatorStoreSerializer.cs/#L49"><i class="bi bi-code-slash"></i></a>
+  <h3 id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_DeserializeInternal_System_Buffers_SequenceReader_System_Byte___System_Byte_" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.DeserializeInternal(System.Buffers.SequenceReader{System.Byte}@,System.Byte)">
+    <span dir="auto">DeserializeInternal(ref SequenceReader&lt;byte&gt;, byte)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnSeparatorStoreSerializer.cs/#L52"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Reads the key container of an internal page.
-It must still read a page written by the plain operation.</p>
+  <div class="markdown level1 summary"><p>Reads an internal page's keys, of the given type.
+Type 3 holds keys as the plain operation writes them.</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
   <div class="codewrapper">
-    <pre><code class="lang-csharp hljs">public ColumnKeyStorageContainer DeserializeInternal(ref SequenceReader&lt;byte&gt; reader)</code></pre>
+    <pre><code class="lang-csharp hljs">public ColumnKeyStorageContainer DeserializeInternal(ref SequenceReader&lt;byte&gt; reader, byte pageType)</code></pre>
   </div>
 
   <h4 class="section">Parameters</h4>
   <dl class="parameters">
     <dt><code>reader</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.buffers.sequencereader-1">SequenceReader</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</dt>
+    <dd></dd>
+    <dt><code>pageType</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a></dt>
     <dd></dd>
   </dl>
 
@@ -292,17 +331,18 @@ It must still read a page written by the plain operation.</p>
 
   <a id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_SerializeInternal_" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.SerializeInternal*" data-overload></a>
 
-  <h3 id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_SerializeInternal_System_Buffers_IBufferWriter_System_Byte___FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnKeyStorageContainer__" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.SerializeInternal(System.Buffers.IBufferWriter{System.Byte}@,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer@)">
-    <span dir="auto">SerializeInternal(in IBufferWriter&lt;byte&gt;, in ColumnKeyStorageContainer)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnSeparatorStoreSerializer.cs/#L68"><i class="bi bi-code-slash"></i></a>
+  <h3 id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_SerializeInternal_System_Buffers_IBufferWriter_System_Byte___FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnKeyStorageContainer__System_Byte_" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.SerializeInternal(System.Buffers.IBufferWriter{System.Byte}@,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer@,System.Byte)">
+    <span dir="auto">SerializeInternal(in IBufferWriter&lt;byte&gt;, in ColumnKeyStorageContainer, byte)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnSeparatorStoreSerializer.cs/#L85"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Writes the key container of an internal page.</p>
+  <div class="markdown level1 summary"><p>Writes an internal page's keys as the given type.
+The type is what InternalPageType said for this page.</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
   <div class="codewrapper">
-    <pre><code class="lang-csharp hljs">public void SerializeInternal(in IBufferWriter&lt;byte&gt; writer, in ColumnKeyStorageContainer values)</code></pre>
+    <pre><code class="lang-csharp hljs">public void SerializeInternal(in IBufferWriter&lt;byte&gt; writer, in ColumnKeyStorageContainer values, byte pageType)</code></pre>
   </div>
 
   <h4 class="section">Parameters</h4>
@@ -310,6 +350,8 @@ It must still read a page written by the plain operation.</p>
     <dt><code>writer</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.buffers.ibufferwriter-1">IBufferWriter</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</dt>
     <dd></dd>
     <dt><code>values</code> <a class="xref" href="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer.html">ColumnKeyStorageContainer</a></dt>
+    <dd></dd>
+    <dt><code>pageType</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a></dt>
     <dd></dd>
   </dl>
 
@@ -328,13 +370,14 @@ It must still read a page written by the plain operation.</p>
 
   <h3 id="FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_UseSeparators_FlowtideDotNet_Storage_Tree_SeparatorMode_FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnRowReference_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnKeyStorageContainer__" data-uid="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.UseSeparators(FlowtideDotNet.Storage.Tree.SeparatorMode,FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer{FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer})">
     <span dir="auto">UseSeparators(SeparatorMode, IBPlusTreeSeparatorComparer&lt;ColumnRowReference, ColumnKeyStorageContainer&gt;?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnSeparatorStoreSerializer.cs/#L34"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnSeparatorStoreSerializer.cs/#L35"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Tells the mode its tree runs as, at every open.
 The comparer is null for full keys.
 Called after InitializeAsync, on the serializer that reads the pages.
-It must not throw. InitializeAsync keeps what it told.</p>
+It must not throw. InitializeAsync keeps what it told.
+One serializer serves one tree at a time.</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
@@ -365,7 +408,7 @@ It must not throw. InitializeAsync keeps what it told.</p>
 </article>
 
         <div class="contribution d-print-none">
-          <a href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnSeparatorStoreSerializer.cs/#L23" class="edit-link">Edit this page</a>
+          <a href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/ColumnStore/TreeStorage/ColumnSeparatorStoreSerializer.cs/#L24" class="edit-link">Edit this page</a>
         </div>
 
 

@@ -129,6 +129,43 @@ Until UseSeparators names a mode they act as the plain ones.</p>
 
 
 
+  <h2 class="section" id="properties">Properties
+</h2>
+
+
+  <a id="FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_InternalPageType_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.InternalPageType*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_InternalPageType" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.InternalPageType">
+    <span dir="auto">InternalPageType</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTreeInternalKeySerializer.cs/#L34"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>The type its internal pages are written as.
+3: keys written as a leaf's. 4: its own format.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">byte InternalPageType { get; }</code></pre>
+  </div>
+
+
+
+
+
+  <h4 class="section">Property Value</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
   <h2 class="section" id="methods">Methods
 </h2>
 
@@ -167,23 +204,25 @@ Until UseSeparators names a mode they act as the plain ones.</p>
 
   <a id="FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_DeserializeInternal_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.DeserializeInternal*" data-overload></a>
 
-  <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_DeserializeInternal_System_Buffers_SequenceReader_System_Byte___" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.DeserializeInternal(System.Buffers.SequenceReader{System.Byte}@)">
-    <span dir="auto">DeserializeInternal(ref SequenceReader&lt;byte&gt;)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTreeInternalKeySerializer.cs/#L34"><i class="bi bi-code-slash"></i></a>
+  <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_DeserializeInternal_System_Buffers_SequenceReader_System_Byte___System_Byte_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.DeserializeInternal(System.Buffers.SequenceReader{System.Byte}@,System.Byte)">
+    <span dir="auto">DeserializeInternal(ref SequenceReader&lt;byte&gt;, byte)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTreeInternalKeySerializer.cs/#L40"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Reads the key container of an internal page.
-It must still read a page written by the plain operation.</p>
+  <div class="markdown level1 summary"><p>Reads an internal page's keys, of the given type.
+Type 3 holds keys as the plain operation writes them.</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
   <div class="codewrapper">
-    <pre><code class="lang-csharp hljs">TKeyContainer DeserializeInternal(ref SequenceReader&lt;byte&gt; reader)</code></pre>
+    <pre><code class="lang-csharp hljs">TKeyContainer DeserializeInternal(ref SequenceReader&lt;byte&gt; reader, byte pageType)</code></pre>
   </div>
 
   <h4 class="section">Parameters</h4>
   <dl class="parameters">
     <dt><code>reader</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.buffers.sequencereader-1">SequenceReader</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</dt>
+    <dd></dd>
+    <dt><code>pageType</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a></dt>
     <dd></dd>
   </dl>
 
@@ -205,17 +244,18 @@ It must still read a page written by the plain operation.</p>
 
   <a id="FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_SerializeInternal_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.SerializeInternal*" data-overload></a>
 
-  <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_SerializeInternal_System_Buffers_IBufferWriter_System_Byte____1__" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.SerializeInternal(System.Buffers.IBufferWriter{System.Byte}@,`1@)">
-    <span dir="auto">SerializeInternal(in IBufferWriter&lt;byte&gt;, in TKeyContainer)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTreeInternalKeySerializer.cs/#L39"><i class="bi bi-code-slash"></i></a>
+  <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_SerializeInternal_System_Buffers_IBufferWriter_System_Byte____1__System_Byte_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.SerializeInternal(System.Buffers.IBufferWriter{System.Byte}@,`1@,System.Byte)">
+    <span dir="auto">SerializeInternal(in IBufferWriter&lt;byte&gt;, in TKeyContainer, byte)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTreeInternalKeySerializer.cs/#L46"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Writes the key container of an internal page.</p>
+  <div class="markdown level1 summary"><p>Writes an internal page's keys as the given type.
+The type is what InternalPageType said for this page.</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
   <div class="codewrapper">
-    <pre><code class="lang-csharp hljs">void SerializeInternal(in IBufferWriter&lt;byte&gt; writer, in TKeyContainer values)</code></pre>
+    <pre><code class="lang-csharp hljs">void SerializeInternal(in IBufferWriter&lt;byte&gt; writer, in TKeyContainer values, byte pageType)</code></pre>
   </div>
 
   <h4 class="section">Parameters</h4>
@@ -223,6 +263,8 @@ It must still read a page written by the plain operation.</p>
     <dt><code>writer</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.buffers.ibufferwriter-1">IBufferWriter</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</dt>
     <dd></dd>
     <dt><code>values</code> <span class="xref">TKeyContainer</span></dt>
+    <dd></dd>
+    <dt><code>pageType</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a></dt>
     <dd></dd>
   </dl>
 
@@ -241,13 +283,14 @@ It must still read a page written by the plain operation.</p>
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_UseSeparators_FlowtideDotNet_Storage_Tree_SeparatorMode_FlowtideDotNet_Storage_Tree_IBPlusTreeSeparatorComparer__0__1__" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.UseSeparators(FlowtideDotNet.Storage.Tree.SeparatorMode,FlowtideDotNet.Storage.Tree.IBPlusTreeSeparatorComparer{`0,`1})">
     <span dir="auto">UseSeparators(SeparatorMode, IBPlusTreeSeparatorComparer&lt;K, TKeyContainer&gt;?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTreeInternalKeySerializer.cs/#L47"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTreeInternalKeySerializer.cs/#L55"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Tells the mode its tree runs as, at every open.
 The comparer is null for full keys.
 Called after InitializeAsync, on the serializer that reads the pages.
-It must not throw. InitializeAsync keeps what it told.</p>
+It must not throw. InitializeAsync keeps what it told.
+One serializer serves one tree at a time.</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 

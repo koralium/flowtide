@@ -27191,6 +27191,15 @@ references:
   fullName.vb: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchBPlusTreeSerializer.Serialize(System.Buffers.IBufferWriter(Of Byte), FlowtideDotNet.Core.ColumnStore.EventBatchData, Integer)
   nameWithType: EventBatchBPlusTreeSerializer.Serialize(IBufferWriter<byte>, EventBatchData, int)
   nameWithType.vb: EventBatchBPlusTreeSerializer.Serialize(IBufferWriter(Of Byte), EventBatchData, Integer)
+- uid: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchBPlusTreeSerializer.Serialize(System.Buffers.IBufferWriter{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},System.Int32)
+  name: Serialize(IBufferWriter<byte>, ReadOnlySpan<IColumn>, int)
+  href: api/FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchBPlusTreeSerializer.html#FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchBPlusTreeSerializer_Serialize_System_Buffers_IBufferWriter_System_Byte__System_ReadOnlySpan_FlowtideDotNet_Core_ColumnStore_IColumn__System_Int32_
+  commentId: M:FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchBPlusTreeSerializer.Serialize(System.Buffers.IBufferWriter{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},System.Int32)
+  name.vb: Serialize(IBufferWriter(Of Byte), ReadOnlySpan(Of IColumn), Integer)
+  fullName: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchBPlusTreeSerializer.Serialize(System.Buffers.IBufferWriter<byte>, System.ReadOnlySpan<FlowtideDotNet.Core.ColumnStore.IColumn>, int)
+  fullName.vb: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchBPlusTreeSerializer.Serialize(System.Buffers.IBufferWriter(Of Byte), System.ReadOnlySpan(Of FlowtideDotNet.Core.ColumnStore.IColumn), Integer)
+  nameWithType: EventBatchBPlusTreeSerializer.Serialize(IBufferWriter<byte>, ReadOnlySpan<IColumn>, int)
+  nameWithType.vb: EventBatchBPlusTreeSerializer.Serialize(IBufferWriter(Of Byte), ReadOnlySpan(Of IColumn), Integer)
 - uid: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchBPlusTreeSerializer.Serialize*
   name: Serialize
   href: api/FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchBPlusTreeSerializer.html#FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchBPlusTreeSerializer_Serialize_
@@ -27385,6 +27394,15 @@ references:
   fullName.vb: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.GetSerializationEstimation(FlowtideDotNet.Core.ColumnStore.IDataColumn())
   nameWithType: EventBatchSerializer.GetSerializationEstimation(IDataColumn[])
   nameWithType.vb: EventBatchSerializer.GetSerializationEstimation(IDataColumn())
+- uid: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.GetSerializationEstimation(System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn})
+  name: GetSerializationEstimation(ReadOnlySpan<IColumn>)
+  href: api/FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.html#FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_GetSerializationEstimation_System_ReadOnlySpan_FlowtideDotNet_Core_ColumnStore_IColumn__
+  commentId: M:FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.GetSerializationEstimation(System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn})
+  name.vb: GetSerializationEstimation(ReadOnlySpan(Of IColumn))
+  fullName: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.GetSerializationEstimation(System.ReadOnlySpan<FlowtideDotNet.Core.ColumnStore.IColumn>)
+  fullName.vb: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.GetSerializationEstimation(System.ReadOnlySpan(Of FlowtideDotNet.Core.ColumnStore.IColumn))
+  nameWithType: EventBatchSerializer.GetSerializationEstimation(ReadOnlySpan<IColumn>)
+  nameWithType.vb: EventBatchSerializer.GetSerializationEstimation(ReadOnlySpan(Of IColumn))
 - uid: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.GetSerializationEstimation*
   name: GetSerializationEstimation
   href: api/FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.html#FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_GetSerializationEstimation_
@@ -27426,6 +27444,15 @@ references:
   fullName.vb: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeEventBatch(System.Buffers.IBufferWriter(Of Byte), FlowtideDotNet.Core.ColumnStore.EventBatchData, Integer, FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor)
   nameWithType: EventBatchSerializer.SerializeEventBatch(IBufferWriter<byte>, EventBatchData, int, IBatchCompressor?)
   nameWithType.vb: EventBatchSerializer.SerializeEventBatch(IBufferWriter(Of Byte), EventBatchData, Integer, IBatchCompressor)
+- uid: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeEventBatch(System.Buffers.IBufferWriter{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},System.Int32,FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor)
+  name: SerializeEventBatch(IBufferWriter<byte>, ReadOnlySpan<IColumn>, int, IBatchCompressor?)
+  href: api/FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.html#FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeEventBatch_System_Buffers_IBufferWriter_System_Byte__System_ReadOnlySpan_FlowtideDotNet_Core_ColumnStore_IColumn__System_Int32_FlowtideDotNet_Core_ColumnStore_Serialization_IBatchCompressor_
+  commentId: M:FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeEventBatch(System.Buffers.IBufferWriter{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},System.Int32,FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor)
+  name.vb: SerializeEventBatch(IBufferWriter(Of Byte), ReadOnlySpan(Of IColumn), Integer, IBatchCompressor)
+  fullName: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeEventBatch(System.Buffers.IBufferWriter<byte>, System.ReadOnlySpan<FlowtideDotNet.Core.ColumnStore.IColumn>, int, FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor?)
+  fullName.vb: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeEventBatch(System.Buffers.IBufferWriter(Of Byte), System.ReadOnlySpan(Of FlowtideDotNet.Core.ColumnStore.IColumn), Integer, FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor)
+  nameWithType: EventBatchSerializer.SerializeEventBatch(IBufferWriter<byte>, ReadOnlySpan<IColumn>, int, IBatchCompressor?)
+  nameWithType.vb: EventBatchSerializer.SerializeEventBatch(IBufferWriter(Of Byte), ReadOnlySpan(Of IColumn), Integer, IBatchCompressor)
 - uid: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeEventBatch(System.Span{System.Byte},FlowtideDotNet.Core.ColumnStore.SerializationEstimation,FlowtideDotNet.Core.ColumnStore.EventBatchData,System.Int32,FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor)
   name: SerializeEventBatch(Span<byte>, SerializationEstimation, EventBatchData, int, IBatchCompressor?)
   href: api/FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.html#FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeEventBatch_System_Span_System_Byte__FlowtideDotNet_Core_ColumnStore_SerializationEstimation_FlowtideDotNet_Core_ColumnStore_EventBatchData_System_Int32_FlowtideDotNet_Core_ColumnStore_Serialization_IBatchCompressor_
@@ -27435,6 +27462,15 @@ references:
   fullName.vb: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeEventBatch(System.Span(Of Byte), FlowtideDotNet.Core.ColumnStore.SerializationEstimation, FlowtideDotNet.Core.ColumnStore.EventBatchData, Integer, FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor)
   nameWithType: EventBatchSerializer.SerializeEventBatch(Span<byte>, SerializationEstimation, EventBatchData, int, IBatchCompressor?)
   nameWithType.vb: EventBatchSerializer.SerializeEventBatch(Span(Of Byte), SerializationEstimation, EventBatchData, Integer, IBatchCompressor)
+- uid: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeEventBatch(System.Span{System.Byte},FlowtideDotNet.Core.ColumnStore.SerializationEstimation,System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},System.Int32,FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor)
+  name: SerializeEventBatch(Span<byte>, SerializationEstimation, ReadOnlySpan<IColumn>, int, IBatchCompressor?)
+  href: api/FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.html#FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeEventBatch_System_Span_System_Byte__FlowtideDotNet_Core_ColumnStore_SerializationEstimation_System_ReadOnlySpan_FlowtideDotNet_Core_ColumnStore_IColumn__System_Int32_FlowtideDotNet_Core_ColumnStore_Serialization_IBatchCompressor_
+  commentId: M:FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeEventBatch(System.Span{System.Byte},FlowtideDotNet.Core.ColumnStore.SerializationEstimation,System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},System.Int32,FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor)
+  name.vb: SerializeEventBatch(Span(Of Byte), SerializationEstimation, ReadOnlySpan(Of IColumn), Integer, IBatchCompressor)
+  fullName: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeEventBatch(System.Span<byte>, FlowtideDotNet.Core.ColumnStore.SerializationEstimation, System.ReadOnlySpan<FlowtideDotNet.Core.ColumnStore.IColumn>, int, FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor?)
+  fullName.vb: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeEventBatch(System.Span(Of Byte), FlowtideDotNet.Core.ColumnStore.SerializationEstimation, System.ReadOnlySpan(Of FlowtideDotNet.Core.ColumnStore.IColumn), Integer, FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor)
+  nameWithType: EventBatchSerializer.SerializeEventBatch(Span<byte>, SerializationEstimation, ReadOnlySpan<IColumn>, int, IBatchCompressor?)
+  nameWithType.vb: EventBatchSerializer.SerializeEventBatch(Span(Of Byte), SerializationEstimation, ReadOnlySpan(Of IColumn), Integer, IBatchCompressor)
 - uid: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeEventBatch*
   name: SerializeEventBatch
   href: api/FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.html#FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeEventBatch_
@@ -27460,6 +27496,15 @@ references:
   fullName.vb: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchData(System.Span(Of Byte), System.Span(Of Byte), FlowtideDotNet.Core.ColumnStore.IDataColumn(), FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor)
   nameWithType: EventBatchSerializer.SerializeRecordBatchData(Span<byte>, Span<byte>, IDataColumn[], IBatchCompressor?)
   nameWithType.vb: EventBatchSerializer.SerializeRecordBatchData(Span(Of Byte), Span(Of Byte), IDataColumn(), IBatchCompressor)
+- uid: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchData(System.Span{System.Byte},System.Span{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor)
+  name: SerializeRecordBatchData(Span<byte>, Span<byte>, ReadOnlySpan<IColumn>, IBatchCompressor?)
+  href: api/FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.html#FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeRecordBatchData_System_Span_System_Byte__System_Span_System_Byte__System_ReadOnlySpan_FlowtideDotNet_Core_ColumnStore_IColumn__FlowtideDotNet_Core_ColumnStore_Serialization_IBatchCompressor_
+  commentId: M:FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchData(System.Span{System.Byte},System.Span{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor)
+  name.vb: SerializeRecordBatchData(Span(Of Byte), Span(Of Byte), ReadOnlySpan(Of IColumn), IBatchCompressor)
+  fullName: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchData(System.Span<byte>, System.Span<byte>, System.ReadOnlySpan<FlowtideDotNet.Core.ColumnStore.IColumn>, FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor?)
+  fullName.vb: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchData(System.Span(Of Byte), System.Span(Of Byte), System.ReadOnlySpan(Of FlowtideDotNet.Core.ColumnStore.IColumn), FlowtideDotNet.Core.ColumnStore.Serialization.IBatchCompressor)
+  nameWithType: EventBatchSerializer.SerializeRecordBatchData(Span<byte>, Span<byte>, ReadOnlySpan<IColumn>, IBatchCompressor?)
+  nameWithType.vb: EventBatchSerializer.SerializeRecordBatchData(Span(Of Byte), Span(Of Byte), ReadOnlySpan(Of IColumn), IBatchCompressor)
 - uid: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchData*
   name: SerializeRecordBatchData
   href: api/FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.html#FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeRecordBatchData_
@@ -27485,6 +27530,15 @@ references:
   fullName.vb: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchHeader(System.Buffers.IBufferWriter(Of Byte), FlowtideDotNet.Core.ColumnStore.IDataColumn(), Integer, FlowtideDotNet.Core.ColumnStore.SerializationEstimation)
   nameWithType: EventBatchSerializer.SerializeRecordBatchHeader(IBufferWriter<byte>, IDataColumn[], int, SerializationEstimation)
   nameWithType.vb: EventBatchSerializer.SerializeRecordBatchHeader(IBufferWriter(Of Byte), IDataColumn(), Integer, SerializationEstimation)
+- uid: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchHeader(System.Buffers.IBufferWriter{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},System.Int32,FlowtideDotNet.Core.ColumnStore.SerializationEstimation)
+  name: SerializeRecordBatchHeader(IBufferWriter<byte>, ReadOnlySpan<IColumn>, int, SerializationEstimation)
+  href: api/FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.html#FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeRecordBatchHeader_System_Buffers_IBufferWriter_System_Byte__System_ReadOnlySpan_FlowtideDotNet_Core_ColumnStore_IColumn__System_Int32_FlowtideDotNet_Core_ColumnStore_SerializationEstimation_
+  commentId: M:FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchHeader(System.Buffers.IBufferWriter{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},System.Int32,FlowtideDotNet.Core.ColumnStore.SerializationEstimation)
+  name.vb: SerializeRecordBatchHeader(IBufferWriter(Of Byte), ReadOnlySpan(Of IColumn), Integer, SerializationEstimation)
+  fullName: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchHeader(System.Buffers.IBufferWriter<byte>, System.ReadOnlySpan<FlowtideDotNet.Core.ColumnStore.IColumn>, int, FlowtideDotNet.Core.ColumnStore.SerializationEstimation)
+  fullName.vb: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchHeader(System.Buffers.IBufferWriter(Of Byte), System.ReadOnlySpan(Of FlowtideDotNet.Core.ColumnStore.IColumn), Integer, FlowtideDotNet.Core.ColumnStore.SerializationEstimation)
+  nameWithType: EventBatchSerializer.SerializeRecordBatchHeader(IBufferWriter<byte>, ReadOnlySpan<IColumn>, int, SerializationEstimation)
+  nameWithType.vb: EventBatchSerializer.SerializeRecordBatchHeader(IBufferWriter(Of Byte), ReadOnlySpan(Of IColumn), Integer, SerializationEstimation)
 - uid: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchHeader(System.Span{System.Byte},FlowtideDotNet.Core.ColumnStore.EventBatchData,System.Int32,FlowtideDotNet.Core.ColumnStore.SerializationEstimation,System.Boolean)
   name: SerializeRecordBatchHeader(Span<byte>, EventBatchData, int, SerializationEstimation, bool)
   href: api/FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.html#FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeRecordBatchHeader_System_Span_System_Byte__FlowtideDotNet_Core_ColumnStore_EventBatchData_System_Int32_FlowtideDotNet_Core_ColumnStore_SerializationEstimation_System_Boolean_
@@ -27503,6 +27557,15 @@ references:
   fullName.vb: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchHeader(System.Span(Of Byte), FlowtideDotNet.Core.ColumnStore.IDataColumn(), Integer, FlowtideDotNet.Core.ColumnStore.SerializationEstimation, Boolean)
   nameWithType: EventBatchSerializer.SerializeRecordBatchHeader(Span<byte>, IDataColumn[], int, SerializationEstimation, bool)
   nameWithType.vb: EventBatchSerializer.SerializeRecordBatchHeader(Span(Of Byte), IDataColumn(), Integer, SerializationEstimation, Boolean)
+- uid: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchHeader(System.Span{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},System.Int32,FlowtideDotNet.Core.ColumnStore.SerializationEstimation,System.Boolean)
+  name: SerializeRecordBatchHeader(Span<byte>, ReadOnlySpan<IColumn>, int, SerializationEstimation, bool)
+  href: api/FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.html#FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeRecordBatchHeader_System_Span_System_Byte__System_ReadOnlySpan_FlowtideDotNet_Core_ColumnStore_IColumn__System_Int32_FlowtideDotNet_Core_ColumnStore_SerializationEstimation_System_Boolean_
+  commentId: M:FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchHeader(System.Span{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},System.Int32,FlowtideDotNet.Core.ColumnStore.SerializationEstimation,System.Boolean)
+  name.vb: SerializeRecordBatchHeader(Span(Of Byte), ReadOnlySpan(Of IColumn), Integer, SerializationEstimation, Boolean)
+  fullName: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchHeader(System.Span<byte>, System.ReadOnlySpan<FlowtideDotNet.Core.ColumnStore.IColumn>, int, FlowtideDotNet.Core.ColumnStore.SerializationEstimation, bool)
+  fullName.vb: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchHeader(System.Span(Of Byte), System.ReadOnlySpan(Of FlowtideDotNet.Core.ColumnStore.IColumn), Integer, FlowtideDotNet.Core.ColumnStore.SerializationEstimation, Boolean)
+  nameWithType: EventBatchSerializer.SerializeRecordBatchHeader(Span<byte>, ReadOnlySpan<IColumn>, int, SerializationEstimation, bool)
+  nameWithType.vb: EventBatchSerializer.SerializeRecordBatchHeader(Span(Of Byte), ReadOnlySpan(Of IColumn), Integer, SerializationEstimation, Boolean)
 - uid: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeRecordBatchHeader*
   name: SerializeRecordBatchHeader
   href: api/FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.html#FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeRecordBatchHeader_
@@ -27528,6 +27591,15 @@ references:
   fullName.vb: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeSchemaHeader(System.Buffers.IBufferWriter(Of Byte), FlowtideDotNet.Core.ColumnStore.IDataColumn(), FlowtideDotNet.Core.ColumnStore.SerializationEstimation)
   nameWithType: EventBatchSerializer.SerializeSchemaHeader(IBufferWriter<byte>, IDataColumn[], SerializationEstimation)
   nameWithType.vb: EventBatchSerializer.SerializeSchemaHeader(IBufferWriter(Of Byte), IDataColumn(), SerializationEstimation)
+- uid: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeSchemaHeader(System.Buffers.IBufferWriter{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},FlowtideDotNet.Core.ColumnStore.SerializationEstimation)
+  name: SerializeSchemaHeader(IBufferWriter<byte>, ReadOnlySpan<IColumn>, SerializationEstimation)
+  href: api/FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.html#FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeSchemaHeader_System_Buffers_IBufferWriter_System_Byte__System_ReadOnlySpan_FlowtideDotNet_Core_ColumnStore_IColumn__FlowtideDotNet_Core_ColumnStore_SerializationEstimation_
+  commentId: M:FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeSchemaHeader(System.Buffers.IBufferWriter{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},FlowtideDotNet.Core.ColumnStore.SerializationEstimation)
+  name.vb: SerializeSchemaHeader(IBufferWriter(Of Byte), ReadOnlySpan(Of IColumn), SerializationEstimation)
+  fullName: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeSchemaHeader(System.Buffers.IBufferWriter<byte>, System.ReadOnlySpan<FlowtideDotNet.Core.ColumnStore.IColumn>, FlowtideDotNet.Core.ColumnStore.SerializationEstimation)
+  fullName.vb: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeSchemaHeader(System.Buffers.IBufferWriter(Of Byte), System.ReadOnlySpan(Of FlowtideDotNet.Core.ColumnStore.IColumn), FlowtideDotNet.Core.ColumnStore.SerializationEstimation)
+  nameWithType: EventBatchSerializer.SerializeSchemaHeader(IBufferWriter<byte>, ReadOnlySpan<IColumn>, SerializationEstimation)
+  nameWithType.vb: EventBatchSerializer.SerializeSchemaHeader(IBufferWriter(Of Byte), ReadOnlySpan(Of IColumn), SerializationEstimation)
 - uid: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeSchemaHeader(System.Span{System.Byte},FlowtideDotNet.Core.ColumnStore.EventBatchData,FlowtideDotNet.Core.ColumnStore.SerializationEstimation)
   name: SerializeSchemaHeader(Span<byte>, EventBatchData, SerializationEstimation)
   href: api/FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.html#FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeSchemaHeader_System_Span_System_Byte__FlowtideDotNet_Core_ColumnStore_EventBatchData_FlowtideDotNet_Core_ColumnStore_SerializationEstimation_
@@ -27546,6 +27618,15 @@ references:
   fullName.vb: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeSchemaHeader(System.Span(Of Byte), FlowtideDotNet.Core.ColumnStore.IDataColumn(), FlowtideDotNet.Core.ColumnStore.SerializationEstimation)
   nameWithType: EventBatchSerializer.SerializeSchemaHeader(Span<byte>, IDataColumn[], SerializationEstimation)
   nameWithType.vb: EventBatchSerializer.SerializeSchemaHeader(Span(Of Byte), IDataColumn(), SerializationEstimation)
+- uid: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeSchemaHeader(System.Span{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},FlowtideDotNet.Core.ColumnStore.SerializationEstimation)
+  name: SerializeSchemaHeader(Span<byte>, ReadOnlySpan<IColumn>, SerializationEstimation)
+  href: api/FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.html#FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeSchemaHeader_System_Span_System_Byte__System_ReadOnlySpan_FlowtideDotNet_Core_ColumnStore_IColumn__FlowtideDotNet_Core_ColumnStore_SerializationEstimation_
+  commentId: M:FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeSchemaHeader(System.Span{System.Byte},System.ReadOnlySpan{FlowtideDotNet.Core.ColumnStore.IColumn},FlowtideDotNet.Core.ColumnStore.SerializationEstimation)
+  name.vb: SerializeSchemaHeader(Span(Of Byte), ReadOnlySpan(Of IColumn), SerializationEstimation)
+  fullName: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeSchemaHeader(System.Span<byte>, System.ReadOnlySpan<FlowtideDotNet.Core.ColumnStore.IColumn>, FlowtideDotNet.Core.ColumnStore.SerializationEstimation)
+  fullName.vb: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeSchemaHeader(System.Span(Of Byte), System.ReadOnlySpan(Of FlowtideDotNet.Core.ColumnStore.IColumn), FlowtideDotNet.Core.ColumnStore.SerializationEstimation)
+  nameWithType: EventBatchSerializer.SerializeSchemaHeader(Span<byte>, ReadOnlySpan<IColumn>, SerializationEstimation)
+  nameWithType.vb: EventBatchSerializer.SerializeSchemaHeader(Span(Of Byte), ReadOnlySpan(Of IColumn), SerializationEstimation)
 - uid: FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.SerializeSchemaHeader*
   name: SerializeSchemaHeader
   href: api/FlowtideDotNet.Core.ColumnStore.Serialization.EventBatchSerializer.html#FlowtideDotNet_Core_ColumnStore_Serialization_EventBatchSerializer_SerializeSchemaHeader_
@@ -29466,15 +29547,15 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.CreateEmptyInternal
   nameWithType: ColumnSeparatorStoreSerializer.CreateEmptyInternal
-- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.DeserializeInternal(System.Buffers.SequenceReader{System.Byte}@)
-  name: DeserializeInternal(ref SequenceReader<byte>)
-  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_DeserializeInternal_System_Buffers_SequenceReader_System_Byte___
-  commentId: M:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.DeserializeInternal(System.Buffers.SequenceReader{System.Byte}@)
-  name.vb: DeserializeInternal(SequenceReader(Of Byte))
-  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.DeserializeInternal(ref System.Buffers.SequenceReader<byte>)
-  fullName.vb: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.DeserializeInternal(System.Buffers.SequenceReader(Of Byte))
-  nameWithType: ColumnSeparatorStoreSerializer.DeserializeInternal(ref SequenceReader<byte>)
-  nameWithType.vb: ColumnSeparatorStoreSerializer.DeserializeInternal(SequenceReader(Of Byte))
+- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.DeserializeInternal(System.Buffers.SequenceReader{System.Byte}@,System.Byte)
+  name: DeserializeInternal(ref SequenceReader<byte>, byte)
+  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_DeserializeInternal_System_Buffers_SequenceReader_System_Byte___System_Byte_
+  commentId: M:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.DeserializeInternal(System.Buffers.SequenceReader{System.Byte}@,System.Byte)
+  name.vb: DeserializeInternal(SequenceReader(Of Byte), Byte)
+  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.DeserializeInternal(ref System.Buffers.SequenceReader<byte>, byte)
+  fullName.vb: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.DeserializeInternal(System.Buffers.SequenceReader(Of Byte), Byte)
+  nameWithType: ColumnSeparatorStoreSerializer.DeserializeInternal(ref SequenceReader<byte>, byte)
+  nameWithType.vb: ColumnSeparatorStoreSerializer.DeserializeInternal(SequenceReader(Of Byte), Byte)
 - uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.DeserializeInternal*
   name: DeserializeInternal
   href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_DeserializeInternal_
@@ -29482,15 +29563,28 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.DeserializeInternal
   nameWithType: ColumnSeparatorStoreSerializer.DeserializeInternal
-- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.SerializeInternal(System.Buffers.IBufferWriter{System.Byte}@,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer@)
-  name: SerializeInternal(in IBufferWriter<byte>, in ColumnKeyStorageContainer)
-  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_SerializeInternal_System_Buffers_IBufferWriter_System_Byte___FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnKeyStorageContainer__
-  commentId: M:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.SerializeInternal(System.Buffers.IBufferWriter{System.Byte}@,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer@)
-  name.vb: SerializeInternal(IBufferWriter(Of Byte), ColumnKeyStorageContainer)
-  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.SerializeInternal(in System.Buffers.IBufferWriter<byte>, in FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer)
-  fullName.vb: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.SerializeInternal(System.Buffers.IBufferWriter(Of Byte), FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer)
-  nameWithType: ColumnSeparatorStoreSerializer.SerializeInternal(in IBufferWriter<byte>, in ColumnKeyStorageContainer)
-  nameWithType.vb: ColumnSeparatorStoreSerializer.SerializeInternal(IBufferWriter(Of Byte), ColumnKeyStorageContainer)
+- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.InternalPageType
+  name: InternalPageType
+  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_InternalPageType
+  commentId: P:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.InternalPageType
+  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.InternalPageType
+  nameWithType: ColumnSeparatorStoreSerializer.InternalPageType
+- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.InternalPageType*
+  name: InternalPageType
+  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_InternalPageType_
+  commentId: Overload:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.InternalPageType
+  isSpec: "True"
+  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.InternalPageType
+  nameWithType: ColumnSeparatorStoreSerializer.InternalPageType
+- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.SerializeInternal(System.Buffers.IBufferWriter{System.Byte}@,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer@,System.Byte)
+  name: SerializeInternal(in IBufferWriter<byte>, in ColumnKeyStorageContainer, byte)
+  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_SerializeInternal_System_Buffers_IBufferWriter_System_Byte___FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnKeyStorageContainer__System_Byte_
+  commentId: M:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.SerializeInternal(System.Buffers.IBufferWriter{System.Byte}@,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer@,System.Byte)
+  name.vb: SerializeInternal(IBufferWriter(Of Byte), ColumnKeyStorageContainer, Byte)
+  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.SerializeInternal(in System.Buffers.IBufferWriter<byte>, in FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer, byte)
+  fullName.vb: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.SerializeInternal(System.Buffers.IBufferWriter(Of Byte), FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer, Byte)
+  nameWithType: ColumnSeparatorStoreSerializer.SerializeInternal(in IBufferWriter<byte>, in ColumnKeyStorageContainer, byte)
+  nameWithType.vb: ColumnSeparatorStoreSerializer.SerializeInternal(IBufferWriter(Of Byte), ColumnKeyStorageContainer, Byte)
 - uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.SerializeInternal*
   name: SerializeInternal
   href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnSeparatorStoreSerializer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnSeparatorStoreSerializer_SerializeInternal_
@@ -53188,15 +53282,15 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).CreateEmptyInternal
   nameWithType: IBPlusTreeInternalKeySerializer<K, TKeyContainer>.CreateEmptyInternal
   nameWithType.vb: IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).CreateEmptyInternal
-- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.DeserializeInternal(System.Buffers.SequenceReader{System.Byte}@)
-  name: DeserializeInternal(ref SequenceReader<byte>)
-  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_DeserializeInternal_System_Buffers_SequenceReader_System_Byte___
-  commentId: M:FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.DeserializeInternal(System.Buffers.SequenceReader{System.Byte}@)
-  name.vb: DeserializeInternal(SequenceReader(Of Byte))
-  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer<K, TKeyContainer>.DeserializeInternal(ref System.Buffers.SequenceReader<byte>)
-  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).DeserializeInternal(System.Buffers.SequenceReader(Of Byte))
-  nameWithType: IBPlusTreeInternalKeySerializer<K, TKeyContainer>.DeserializeInternal(ref SequenceReader<byte>)
-  nameWithType.vb: IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).DeserializeInternal(SequenceReader(Of Byte))
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.DeserializeInternal(System.Buffers.SequenceReader{System.Byte}@,System.Byte)
+  name: DeserializeInternal(ref SequenceReader<byte>, byte)
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_DeserializeInternal_System_Buffers_SequenceReader_System_Byte___System_Byte_
+  commentId: M:FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.DeserializeInternal(System.Buffers.SequenceReader{System.Byte}@,System.Byte)
+  name.vb: DeserializeInternal(SequenceReader(Of Byte), Byte)
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer<K, TKeyContainer>.DeserializeInternal(ref System.Buffers.SequenceReader<byte>, byte)
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).DeserializeInternal(System.Buffers.SequenceReader(Of Byte), Byte)
+  nameWithType: IBPlusTreeInternalKeySerializer<K, TKeyContainer>.DeserializeInternal(ref SequenceReader<byte>, byte)
+  nameWithType.vb: IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).DeserializeInternal(SequenceReader(Of Byte), Byte)
 - uid: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.DeserializeInternal*
   name: DeserializeInternal
   href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_DeserializeInternal_
@@ -53206,15 +53300,32 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).DeserializeInternal
   nameWithType: IBPlusTreeInternalKeySerializer<K, TKeyContainer>.DeserializeInternal
   nameWithType.vb: IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).DeserializeInternal
-- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.SerializeInternal(System.Buffers.IBufferWriter{System.Byte}@,`1@)
-  name: SerializeInternal(in IBufferWriter<byte>, in TKeyContainer)
-  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_SerializeInternal_System_Buffers_IBufferWriter_System_Byte____1__
-  commentId: M:FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.SerializeInternal(System.Buffers.IBufferWriter{System.Byte}@,`1@)
-  name.vb: SerializeInternal(IBufferWriter(Of Byte), TKeyContainer)
-  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer<K, TKeyContainer>.SerializeInternal(in System.Buffers.IBufferWriter<byte>, in TKeyContainer)
-  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).SerializeInternal(System.Buffers.IBufferWriter(Of Byte), TKeyContainer)
-  nameWithType: IBPlusTreeInternalKeySerializer<K, TKeyContainer>.SerializeInternal(in IBufferWriter<byte>, in TKeyContainer)
-  nameWithType.vb: IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).SerializeInternal(IBufferWriter(Of Byte), TKeyContainer)
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.InternalPageType
+  name: InternalPageType
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_InternalPageType
+  commentId: P:FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.InternalPageType
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer<K, TKeyContainer>.InternalPageType
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).InternalPageType
+  nameWithType: IBPlusTreeInternalKeySerializer<K, TKeyContainer>.InternalPageType
+  nameWithType.vb: IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).InternalPageType
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.InternalPageType*
+  name: InternalPageType
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_InternalPageType_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.InternalPageType
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer<K, TKeyContainer>.InternalPageType
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).InternalPageType
+  nameWithType: IBPlusTreeInternalKeySerializer<K, TKeyContainer>.InternalPageType
+  nameWithType.vb: IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).InternalPageType
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.SerializeInternal(System.Buffers.IBufferWriter{System.Byte}@,`1@,System.Byte)
+  name: SerializeInternal(in IBufferWriter<byte>, in TKeyContainer, byte)
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_SerializeInternal_System_Buffers_IBufferWriter_System_Byte____1__System_Byte_
+  commentId: M:FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.SerializeInternal(System.Buffers.IBufferWriter{System.Byte}@,`1@,System.Byte)
+  name.vb: SerializeInternal(IBufferWriter(Of Byte), TKeyContainer, Byte)
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer<K, TKeyContainer>.SerializeInternal(in System.Buffers.IBufferWriter<byte>, in TKeyContainer, byte)
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).SerializeInternal(System.Buffers.IBufferWriter(Of Byte), TKeyContainer, Byte)
+  nameWithType: IBPlusTreeInternalKeySerializer<K, TKeyContainer>.SerializeInternal(in IBufferWriter<byte>, in TKeyContainer, byte)
+  nameWithType.vb: IBPlusTreeInternalKeySerializer(Of K, TKeyContainer).SerializeInternal(IBufferWriter(Of Byte), TKeyContainer, Byte)
 - uid: FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer`2.SerializeInternal*
   name: SerializeInternal
   href: api/FlowtideDotNet.Storage.Tree.IBPlusTreeInternalKeySerializer-2.html#FlowtideDotNet_Storage_Tree_IBPlusTreeInternalKeySerializer_2_SerializeInternal_
