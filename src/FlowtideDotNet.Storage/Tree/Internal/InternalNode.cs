@@ -36,6 +36,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             stringBuilder.Append($"node{Id}");
             stringBuilder.Append($"[label = <");
 
+            // A container of separators prints what each holds
+            var printer = keys as IKeyContainerPrinter;
             stringBuilder.Append("<table border=\"0\" cellborder=\"1\" cellspacing=\"0\">");
             stringBuilder.Append("<tr>");
 
@@ -43,7 +45,14 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             {
                 stringBuilder.Append($"<td port=\"f{i}\"></td>");
                 stringBuilder.Append("<td>");
-                stringBuilder.Append(keys.Get(i));
+                if (printer != null)
+                {
+                    stringBuilder.Append(printer.PrintKey(i));
+                }
+                else
+                {
+                    stringBuilder.Append(keys.Get(i));
+                }
                 stringBuilder.Append("</td>");
             }
             stringBuilder.Append($"<td port=\"f{keys.Count}\"></td>");

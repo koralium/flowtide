@@ -125,6 +125,11 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
 
         public int CompareTo(in ColumnRowReference key, in ColumnKeyStorageContainer keyContainer, in int index)
         {
+            var lengths = ColumnSeparatorRouting.Shortened(keyContainer);
+            if (lengths != null)
+            {
+                return CompareToShortened(in key, in keyContainer, index, lengths);
+            }
             for (int i = 0; i < _order.Length; i++)
             {
                 var col = _order[i];
@@ -139,8 +144,29 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             return 0;
         }
 
+        // The same comparison against a separator that may be a prefix
+        private int CompareToShortened(in ColumnRowReference key, in ColumnKeyStorageContainer keyContainer, int index, ColumnSeparatorLengths lengths)
+        {
+            int held = Math.Min(_order.Length, lengths.GetLength(index));
+            for (int i = 0; i < held; i++)
+            {
+                var col = _order[i];
+                key.referenceBatch.Columns[col].GetValueAt(key.RowIndex, dataValueContainer, default);
+                keyContainer._data.Columns[col].GetValueAt(index, _yDataValueContainer, default);
+                int cmp = FlowtideDotNet.Core.ColumnStore.Comparers.DataValueComparer.CompareTo(dataValueContainer, _yDataValueContainer);
+                if (cmp != 0)
+                {
+                    return cmp;
+                }
+            }
+            // A prefix sorts after every key that starts with it
+            return held < _order.Length ? -1 : 0;
+        }
+
         public FindBoundriesResult FindBoundries(in ColumnRowReference key, in ColumnKeyStorageContainer keyContainer, int startIndex, int endIndex)
         {
+            // Leaves only: prefixes are routed elsewhere
+            System.Diagnostics.Debug.Assert(ColumnSeparatorRouting.Shortened(keyContainer) == null);
             int start = startIndex;
             int end = endIndex;
             for (int i = 0; i < _order.Length; i++)
@@ -171,7 +197,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             Span<int> lookupBuffer)
         {
             var incomingBatch = keys[0].referenceBatch.Columns;
-            _columnBoundarySearch.SearchBoundries(keyContainer._data.Columns, incomingBatch, sortedLookup, lowerBounds, upperBounds, 0, keyContainer.Count - 1, false, lookupBuffer);
+            _columnBoundarySearch.SearchBoundries(keyContainer._data.Columns, incomingBatch, sortedLookup, lowerBounds, upperBounds, 0, keyContainer.Count - 1, false, lookupBuffer, ColumnSeparatorRouting.Shortened(keyContainer));
         }
 
         private ColumnBoundarySearch RentRoutingSearch()
@@ -226,7 +252,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             var routingSearch = RentRoutingSearch();
             try
             {
-                routingSearch.SearchBoundries(keyContainer._data.Columns, repKey.referenceBatch.Columns, sortedLookup, lowerBounds, upperBounds, 0, keyContainer.Count - 1, false, lookupBuffer);
+                routingSearch.SearchBoundries(keyContainer._data.Columns, repKey.referenceBatch.Columns, sortedLookup, lowerBounds, upperBounds, 0, keyContainer.Count - 1, false, lookupBuffer, ColumnSeparatorRouting.Shortened(keyContainer));
             }
             finally
             {
@@ -236,6 +262,11 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
 
         public int FindIndex(in ColumnRowReference key, in ColumnKeyStorageContainer keyContainer)
         {
+            var lengths = ColumnSeparatorRouting.Shortened(keyContainer);
+            if (lengths != null)
+            {
+                return FindIndexShortened(in key, in keyContainer, lengths);
+            }
             int index = -1;
             int start = 0;
             int end = keyContainer.Count - 1;
@@ -256,6 +287,45 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                     start = low;
                     end = high;
                 }
+            }
+            return index;
+        }
+
+        // The same search over a page with shortened separators
+        private int FindIndexShortened(in ColumnRowReference key, in ColumnKeyStorageContainer keyContainer, ColumnSeparatorLengths lengths)
+        {
+            int index = -1;
+            int start = 0;
+            int end = keyContainer.Count - 1;
+            int limit = Math.Min(_order.Length, lengths.MaxLength);
+            for (int i = 0; i < limit; i++)
+            {
+                // A separator that ends here sorts after the key
+                if (!ColumnSeparatorRouting.Step(lengths, i, start, ref end, out int ended))
+                {
+                    return ended;
+                }
+                var column = _order[i];
+                // Get value by container to skip boxing for each value
+                key.referenceBatch.Columns[column].GetValueAt(key.RowIndex, dataValueContainer, default);
+                var (low, high) = keyContainer._data.Columns[column].SearchBoundries(dataValueContainer, start, end, default);
+
+                if (low < 0)
+                {
+                    return low;
+                }
+                else
+                {
+                    index = low;
+                    start = low;
+                    end = high;
+                }
+            }
+            if (limit < _order.Length)
+            {
+                // Tied on every position held: the one separator left ends here
+                System.Diagnostics.Debug.Assert(start == end && lengths.GetRaw(end) == limit);
+                return ~end;
             }
             return index;
         }

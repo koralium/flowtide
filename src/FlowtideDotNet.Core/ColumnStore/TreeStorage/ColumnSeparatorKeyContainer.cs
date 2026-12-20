@@ -19,7 +19,7 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
     /// An internal page's keys, with a length per separator.
     /// Leaves and full-key trees use the plain container.
     /// </summary>
-    internal sealed class ColumnSeparatorKeyContainer : ColumnKeyStorageContainer, ISeparatorKeyContainer<ColumnRowReference>
+    internal sealed class ColumnSeparatorKeyContainer : ColumnKeyStorageContainer, ISeparatorKeyContainer<ColumnRowReference>, FlowtideDotNet.Storage.Tree.IKeyContainerPrinter
     {
         // Null only when a constructor failed before it was made
         private readonly ColumnSeparatorLengths _lengths;
@@ -79,6 +79,27 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
         {
             _lengths?.Dispose();
             GC.SuppressFinalize(this);
+        }
+
+        // The positions a separator holds, in key order, and how many
+        public string PrintKey(int index)
+        {
+            int length = _lengths.GetLength(index);
+            var text = new System.Text.StringBuilder();
+            var order = _layout.PositionToPhysical;
+            for (int p = 0; p < length; p++)
+            {
+                if (p > 0)
+                {
+                    text.Append(", ");
+                }
+                text.Append(_data.Columns[order[p]].GetValueAt(index, default).ToString());
+            }
+            if (length < _lengths.PositionCount)
+            {
+                text.Append($" ({length} of {_lengths.PositionCount})");
+            }
+            return text.ToString();
         }
 
         private static ColumnSeparatorLayout CheckLayout(ColumnSeparatorLayout layout, int columnCount)

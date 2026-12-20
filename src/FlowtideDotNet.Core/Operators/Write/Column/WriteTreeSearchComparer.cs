@@ -69,6 +69,11 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
 
         public int FindIndex(in ColumnRowReference key, in ColumnKeyStorageContainer keyContainer)
         {
+            var lengths = ColumnSeparatorRouting.Shortened(keyContainer);
+            if (lengths != null)
+            {
+                return FindIndexShortened(in key, in keyContainer, lengths);
+            }
             int index = -1;
             start = 0;
             end = keyContainer.Count - 1;
@@ -98,6 +103,58 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
                     start = low;
                     end = high;
                 }
+            }
+            return index;
+        }
+
+        // The same search over a page with shortened separators
+        private int FindIndexShortened(in ColumnRowReference key, in ColumnKeyStorageContainer keyContainer, ColumnSeparatorLengths lengths)
+        {
+            int index = -1;
+            start = 0;
+            end = keyContainer.Count - 1;
+            noMatch = false;
+            CurrentContainer = keyContainer;
+            int limit = Math.Min(selfColumns.Length, lengths.MaxLength);
+            for (int i = 0; i < limit; i++)
+            {
+                // Get value by container to skip boxing for each value
+                key.referenceBatch.Columns[referenceColumns[i].Key].GetValueAt(key.RowIndex, dataValueContainer, referenceColumns[i].Value);
+
+                if (dataValueContainer._type == ArrowTypeId.Null)
+                {
+                    noMatch = true;
+                    return start;
+                }
+                // A separator that ends here sorts after the key
+                if (!ColumnSeparatorRouting.Step(lengths, i, start, ref end, out int ended))
+                {
+                    start = ended;
+                    noMatch = true;
+                    return ended;
+                }
+                var (low, high) = keyContainer._data.Columns[selfColumns[i].Key].SearchBoundries(dataValueContainer, start, end, selfColumns[i].Value);
+
+                if (low < 0)
+                {
+                    start = low;
+                    noMatch = true;
+                    return low;
+                }
+                else
+                {
+                    index = low;
+                    start = low;
+                    end = high;
+                }
+            }
+            if (limit < selfColumns.Length)
+            {
+                // Tied on every position held: the one separator left ends here
+                System.Diagnostics.Debug.Assert(start == end && lengths.GetRaw(end) == limit);
+                start = ~end;
+                noMatch = true;
+                return start;
             }
             return index;
         }

@@ -170,7 +170,8 @@ namespace FlowtideDotNet.Core.ColumnStore.BoundarySearching
                 buffer[i] = idx;
             }
 
-            BoundarySearchHybridPrimitiveNoNull<T, TOrder>.SearchBoundries_Hybrid_StructInput(treePointers, inputPointers, buffer, lowerBounds, upperBounds);
+            // The kernel searches as many keys as the buffer is long
+            BoundarySearchHybridPrimitiveNoNull<T, TOrder>.SearchBoundries_Hybrid_StructInput(treePointers, inputPointers, buffer.Slice(0, inputSortedLookup.Length), lowerBounds, upperBounds);
         }
 
         internal static void FallbackMethod(

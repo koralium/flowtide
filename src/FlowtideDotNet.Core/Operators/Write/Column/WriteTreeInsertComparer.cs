@@ -63,6 +63,11 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
 
         public int FindIndex(in ColumnRowReference key, in ColumnKeyStorageContainer keyContainer)
         {
+            var lengths = ColumnSeparatorRouting.Shortened(keyContainer);
+            if (lengths != null)
+            {
+                return FindIndexShortened(in key, in keyContainer, lengths);
+            }
             int index = -1;
             int start = 0;
             int end = keyContainer.Count - 1;
@@ -83,6 +88,45 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
                     start = low;
                     end = high;
                 }
+            }
+            return index;
+        }
+
+        // The same search over a page with shortened separators
+        private int FindIndexShortened(in ColumnRowReference key, in ColumnKeyStorageContainer keyContainer, ColumnSeparatorLengths lengths)
+        {
+            int index = -1;
+            int start = 0;
+            int end = keyContainer.Count - 1;
+            int limit = Math.Min(columnOrder.Count, lengths.MaxLength);
+            for (int i = 0; i < limit; i++)
+            {
+                // A separator that ends here sorts after the key
+                if (!ColumnSeparatorRouting.Step(lengths, i, start, ref end, out int ended))
+                {
+                    return ended;
+                }
+                var column = columnOrder[i];
+                // Get value by container to skip boxing for each value
+                key.referenceBatch.Columns[column.Key].GetValueAt(key.RowIndex, dataValueContainer, column.Value);
+                var (low, high) = keyContainer._data.Columns[column.Key].SearchBoundries(dataValueContainer, start, end, column.Value);
+
+                if (low < 0)
+                {
+                    return low;
+                }
+                else
+                {
+                    index = low;
+                    start = low;
+                    end = high;
+                }
+            }
+            if (limit < columnOrder.Count)
+            {
+                // Tied on every position held: the one separator left ends here
+                System.Diagnostics.Debug.Assert(start == end && lengths.GetRaw(end) == limit);
+                return ~end;
             }
             return index;
         }
