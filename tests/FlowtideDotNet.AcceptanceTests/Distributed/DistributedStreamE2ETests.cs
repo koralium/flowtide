@@ -27,6 +27,7 @@ using Serilog;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.IO.Hashing;
 
 namespace FlowtideDotNet.AcceptanceTests.Distributed
@@ -666,10 +667,51 @@ namespace FlowtideDotNet.AcceptanceTests.Distributed
             _generator.Generate(1_000);
             var latestData = new ConcurrentDictionary<string, EventBatchData>();
             var failures = new ConcurrentBag<(string Substream, Exception? Exception)>();
-            var tempRoot = $"./data/tempFiles/e2e_large_join_spill/{Guid.NewGuid():N}";
+            var runId = Guid.NewGuid().ToString("N");
+            var streamName = $"e2e_large_join_spill_{runId}";
+            var tempRoot = $"./data/tempFiles/e2e_large_join_spill/{runId}";
             int checkpoints = 0;
+            long queueSpillWrites = 0;
+            long queueSpillReads = 0;
 
-            _stream = BuildHost("e2e_large_join_spill", NormalJoinSql, latestData, failures,
+            using var spillMeterListener = new MeterListener();
+            spillMeterListener.InstrumentPublished = (instrument, listener) =>
+            {
+                if ((instrument.Name == "flowtide_temporary_write_ms" || instrument.Name == "flowtide_temporary_read_ms") &&
+                    instrument.Meter.Name.Contains(streamName, StringComparison.Ordinal))
+                {
+                    listener.EnableMeasurementEvents(instrument);
+                }
+            };
+            spillMeterListener.SetMeasurementEventCallback<float>((instrument, measurement, tags, state) =>
+            {
+                bool isExchangeQueue = false;
+                for (int i = 0; i < tags.Length; i++)
+                {
+                    if (tags[i].Key == "state_client" &&
+                        tags[i].Value is string clientName &&
+                        clientName.Contains("events_target_", StringComparison.Ordinal))
+                    {
+                        isExchangeQueue = true;
+                        break;
+                    }
+                }
+                if (!isExchangeQueue)
+                {
+                    return;
+                }
+                if (instrument.Name == "flowtide_temporary_write_ms")
+                {
+                    Interlocked.Increment(ref queueSpillWrites);
+                }
+                else if (instrument.Name == "flowtide_temporary_read_ms")
+                {
+                    Interlocked.Increment(ref queueSpillReads);
+                }
+            });
+            spillMeterListener.Start();
+
+            _stream = BuildHost(streamName, NormalJoinSql, latestData, failures,
                 stateOptions: substreamName => new Storage.StateManager.StateManagerOptions()
                 {
                     // Small enough that the backlogged exchange queues cannot stay cached.
@@ -721,27 +763,26 @@ namespace FlowtideDotNet.AcceptanceTests.Distributed
             // rows), so anything at or below that can leave the queue empty when the
             // producer trickles under load. Well past it, the overflow must sit in the
             // queue and overflow the small page cache regardless of relative speeds.
+            long writesBeforePause = Volatile.Read(ref queueSpillWrites);
             _stream.Substreams["substream_0"].Pause();
             _generator.Generate(300_000);
 
-            // The backlog must actually spill; without it this test proves nothing.
+            // The backlog must actually spill; observe queue write events directly so Linux unlinked spill files count.
             var spillDeadline = Stopwatch.StartNew();
-            int spillFiles = 0;
             while (spillDeadline.Elapsed < TimeSpan.FromSeconds(60))
             {
-                spillFiles = Directory.Exists(tempRoot)
-                    ? Directory.GetFiles(tempRoot, "*", SearchOption.AllDirectories).Length
-                    : 0;
-                if (spillFiles > 0)
+                if (Volatile.Read(ref queueSpillWrites) > writesBeforePause)
                 {
                     break;
                 }
                 await Task.Delay(100);
             }
-            Assert.True(spillFiles > 0, "The backlogged exchange queues never spilled to temporary storage, the spill serialization path was not exercised.");
+            Assert.True(Volatile.Read(ref queueSpillWrites) > writesBeforePause, "The backlogged exchange queues never spilled to temporary storage, the spill serialization path was not exercised.");
 
+            long readsBeforeResume = Volatile.Read(ref queueSpillReads);
             _stream.Substreams["substream_0"].Resume();
             await WaitForSinkData(latestData, failures, "substream_0", GetExpectedJoinResult(), timeout: TimeSpan.FromMinutes(3));
+            Assert.True(Volatile.Read(ref queueSpillReads) > readsBeforeResume, "Spilled exchange queue pages were never read back after resuming.");
             Assert.Empty(failures);
         }
 

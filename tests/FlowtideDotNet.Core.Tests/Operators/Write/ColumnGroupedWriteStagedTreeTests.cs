@@ -1877,8 +1877,8 @@ namespace FlowtideDotNet.Core.Tests.Operators.Write
                 // Generation 2 allocates on replacement allocator mem2 and works cleanly
                 var batch2 = CreateBatch(new[] { (new object?[] { 777L, "gen2" }, 1) }, 2, alloc2);
                 await SendDirectAndReturn(sink, batch2, 2);
-                Assert.True(mem2.GetAllocatedMemory() > 0, "Expected generation 2 to allocate through replacement allocator mem2.");
                 await sink.DirectCheckpointAsync(1);
+                Assert.True(mem2.GetAllocatedMemory() > 0, "Expected generation 2 to allocate through replacement allocator mem2.");
                 await sm2.CheckpointAsync();
                 Assert.Single(sink.Destination);
                 Assert.Equal("I:777|S:4:gen2", sink.Destination["I:777"]);

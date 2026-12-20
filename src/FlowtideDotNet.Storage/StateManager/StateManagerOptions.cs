@@ -56,7 +56,7 @@ namespace FlowtideDotNet.Storage.StateManager
         public IPersistentStorage? PersistentStorage { get; set; }
 
         /// <summary>
-        /// Used if file cache factory is not set, with the default file cache
+        /// Temporary directory options used by the default file cache and, unless <see cref="SpillStoreOptions.LocalDirectory"/> is set, as the base for the default-on <c>spill</c> directory opened during initialization.
         /// </summary>
         public FileCacheOptions? TemporaryStorageOptions { get; set; }
 
@@ -65,7 +65,7 @@ namespace FlowtideDotNet.Storage.StateManager
         public StateSerializeOptions SerializeOptions { get; set; } = new StateSerializeOptions();
 
         /// <summary>
-        /// Configuration for the per-stream temporary spill store and shared codec workspace pool.
+        /// Configuration for the default-on per-stream spill store (opened during initialization) and shared codec workspace pool.
         /// </summary>
         public SpillStoreOptions SpillStoreOptions { get; set; } = new SpillStoreOptions();
 

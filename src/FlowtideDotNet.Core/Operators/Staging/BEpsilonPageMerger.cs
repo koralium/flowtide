@@ -3294,6 +3294,7 @@ namespace FlowtideDotNet.Core.Operators
             {
                 return;
             }
+            ct.ThrowIfCancellationRequested();
 
             int oldBatchSlot = _cursors[cursorIdx].BatchSlot;
             bool disposedDirectly = false;
@@ -4148,6 +4149,7 @@ namespace FlowtideDotNet.Core.Operators
             CancellationToken ct,
             int maxPageBytes = 0)
         {
+            ct.ThrowIfCancellationRequested();
             if (_runs == null)
             {
                 return ReadNextChunk(targetRows, alignChunksToKeyOrder, alignKeyOrder, maxPageBytes);

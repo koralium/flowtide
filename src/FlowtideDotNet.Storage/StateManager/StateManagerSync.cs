@@ -495,6 +495,8 @@ namespace FlowtideDotNet.Storage.StateManager
             }
         }
 
+        private const int MaxSpillNameBytes = 64;
+
         private static string SanitizeFileNameSegment(string value)
         {
             if (string.IsNullOrWhiteSpace(value))
@@ -502,13 +504,25 @@ namespace FlowtideDotNet.Storage.StateManager
                 return "stream";
             }
             var invalid = Path.GetInvalidFileNameChars();
-            Span<char> buf = value.Length <= 64 ? stackalloc char[value.Length] : new char[value.Length];
-            for (int i = 0; i < value.Length; i++)
+            Span<char> buf = stackalloc char[MaxSpillNameBytes];
+            int outLen = 0;
+            int utf8Bytes = 0;
+            for (int i = 0; i < value.Length && outLen < buf.Length; i++)
             {
                 char ch = value[i];
-                buf[i] = Array.IndexOf(invalid, ch) >= 0 || char.IsWhiteSpace(ch) ? '_' : ch;
+                if (char.IsSurrogate(ch) || char.IsControl(ch) || Array.IndexOf(invalid, ch) >= 0 || char.IsWhiteSpace(ch))
+                {
+                    ch = '_';
+                }
+                int charBytes = ch < 0x80 ? 1 : ch < 0x800 ? 2 : 3;
+                if (utf8Bytes + charBytes > MaxSpillNameBytes)
+                {
+                    break;
+                }
+                buf[outLen++] = ch;
+                utf8Bytes += charBytes;
             }
-            return new string(buf);
+            return outLen > 0 ? new string(buf.Slice(0, outLen)) : "stream";
         }
 
         internal long GetNewPageId()

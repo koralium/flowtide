@@ -22,6 +22,7 @@ using FlowtideDotNet.Storage.FileCache;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Persistence.CacheStorage;
 using FlowtideDotNet.Storage.Serializers;
+using FlowtideDotNet.Storage.Spill;
 using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Storage.StateManager.Internal;
 using FlowtideDotNet.Storage.Tree;
@@ -308,7 +309,9 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 {
                     PersistentStorage = persist,
                     TemporaryStorageOptions = new FileCacheOptions() { DirectoryPath = Path.Combine(dir, "t") },
-                    DefaultBPlusTreePageSizeBytes = 1024
+                    DefaultBPlusTreePageSizeBytes = 1024,
+                    // Legacy FileCacheBufferWriter temporary-buffer retention path.
+                    SpillStoreOptions = new SpillStoreOptions { UseSpillStore = false }
                 },
                 NullLoggerFactory.Instance,
                 meter,
@@ -1022,9 +1025,26 @@ namespace FlowtideDotNet.Core.Tests.Operators
         [InlineData(2)]
         public async Task CreateStreamingAsync_SpillWorkerBudget_ReleasesPermitsOnSchedulerRejection(int failOnCall)
         {
-            var client = _stateManager!.GetOrCreateClient($"beps_sched_rej_{Guid.NewGuid():N}");
+            var dir = Path.Combine(_directory, $"sched_rej_{failOnCall}_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            using var persist = new FileCachePersistentStorage(new FileCacheOptions { DirectoryPath = Path.Combine(dir, "p") });
+            using var meter = new Meter($"beps_sched_rej_{Guid.NewGuid():N}");
+            using var smMem = new StreamMemoryManager($"beps_sched_rej_sm_{Guid.NewGuid():N}");
+            using var sm = new StateManagerSync<object>(
+                new StateManagerOptions
+                {
+                    PersistentStorage = persist,
+                    TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = Path.Combine(dir, "t") },
+                    DefaultBPlusTreePageSizeBytes = 1024,
+                    // Legacy non-batch SpillWorkerBudget fallback path.
+                    SpillStoreOptions = new SpillStoreOptions { UseSpillStore = false }
+                },
+                NullLoggerFactory.Instance, meter, "beps_sched_rej_test", smMem);
+            await sm.InitializeAsync();
+
+            var client = sm.GetOrCreateClient($"beps_sched_rej_{Guid.NewGuid():N}");
             using var opStreamMem = new StreamMemoryManager($"beps_sched_rej_op_{Guid.NewGuid():N}");
-            var opAlloc = new OperatorMemoryManager("beps_sched_rej", "op", _meter!, opStreamMem);
+            var opAlloc = new OperatorMemoryManager("beps_sched_rej", "op", meter, opStreamMem);
             var store = await MultiJoinInputState.CreateWriter(
                 client, $"sched_rej_pages_{Guid.NewGuid():N}", new List<int> { 0 }, 2, opAlloc, ephemeral: true, pageSizeBytes: 64 * 1024);
 
@@ -1344,7 +1364,9 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 {
                     PersistentStorage = persist,
                     TemporaryStorageOptions = new FileCacheOptions() { DirectoryPath = Path.Combine(dir, "t") },
-                    DefaultBPlusTreePageSizeBytes = 1024
+                    DefaultBPlusTreePageSizeBytes = 1024,
+                    // Legacy FileCacheBufferWriter temporary-buffer cleanup path.
+                    SpillStoreOptions = new SpillStoreOptions { UseSpillStore = false }
                 },
                 NullLoggerFactory.Instance, meter, "beps_cln_test", smMem);
             await sm.InitializeAsync();

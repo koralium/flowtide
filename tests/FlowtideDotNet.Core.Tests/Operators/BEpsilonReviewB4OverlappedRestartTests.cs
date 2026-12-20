@@ -6,6 +6,7 @@ using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Persistence.Reservoir;
 using FlowtideDotNet.Storage.Persistence.Reservoir.Internal;
 using FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk;
+using FlowtideDotNet.Storage.Spill;
 using FlowtideDotNet.Storage.StateManager;
 using Microsoft.Extensions.Logging.Abstractions;
 using System.Diagnostics.Metrics;
@@ -126,7 +127,9 @@ public class BEpsilonReviewB4OverlappedRestartTests
         PersistentStorage = storage,
         CachePageCount = 256,
         MinCachePageCount = 64,
-        TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = Path.Combine(runDir, "tmp") }
+        TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = Path.Combine(runDir, "tmp") },
+        // Legacy FileCache overlapped-read opt-in path.
+        SpillStoreOptions = new SpillStoreOptions { UseSpillStore = false }
     };
 
     private static object? OverlappedFileCache(MultiJoinTreeWriter writer)
