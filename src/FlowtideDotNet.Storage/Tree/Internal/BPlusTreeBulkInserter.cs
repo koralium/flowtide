@@ -1043,6 +1043,86 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             return new SplitBoundary(leafAnchor, startBatchIdx, false);
         }
 
+        // The old rows and the pending inserts in key order
+        private readonly struct MergedRows : ICutRows<K>
+        {
+            private readonly BPlusTreeBulkInserter<K, V, TKeyContainer, TValueContainer> _owner;
+            private readonly LeafNode<K, V, TKeyContainer, TValueContainer> _leaf;
+            private readonly int _insertCount;
+
+            public MergedRows(BPlusTreeBulkInserter<K, V, TKeyContainer, TValueContainer> owner, LeafNode<K, V, TKeyContainer, TValueContainer> leaf, int insertCount)
+            {
+                _owner = owner;
+                _leaf = leaf;
+                _insertCount = insertCount;
+            }
+
+            // An insert comes before the old row at its position
+            public int InsertsBefore(int index)
+            {
+                int low = 0;
+                int high = _insertCount;
+                while (low < high)
+                {
+                    int middle = (low + high) / 2;
+                    if (_owner._insertTargetPositions[middle] + middle < index)
+                    {
+                        low = middle + 1;
+                    }
+                    else
+                    {
+                        high = middle;
+                    }
+                }
+                return low;
+            }
+
+            public bool IsInsert(int index, int insertsBefore)
+            {
+                return insertsBefore < _insertCount && _owner._insertTargetPositions[insertsBefore] + insertsBefore == index;
+            }
+
+            public K Row(int index)
+            {
+                int inserts = InsertsBefore(index);
+                return IsInsert(index, inserts) ? _owner._keys![_owner._insertSortedIndices[inserts]] : _leaf.keys.Get(index - inserts);
+            }
+
+            public int BytesBetween(int from, int to)
+            {
+                int insertsFrom = InsertsBefore(from);
+                int insertsTo = InsertsBefore(to);
+                int rowsFrom = from - insertsFrom;
+                int rowsTo = to - insertsTo;
+                int bytes = rowsTo > rowsFrom ? _leaf.GetByteSize(rowsFrom, rowsTo - 1) : 0;
+                if (insertsTo > insertsFrom)
+                {
+                    bytes += _owner._prefixSumBuffer[insertsTo - 1] - (insertsFrom > 0 ? _owner._prefixSumBuffer[insertsFrom - 1] : 0);
+                }
+                return bytes;
+            }
+        }
+
+        // Moves a split point to a shorter separator; every piece still fits
+        private void AdjustSplitPoint(LeafNode<K, V, TKeyContainer, TValueContainer> leaf, int split, int numNodes, int previous, int before, int insertCount, int totalSize, int targetPerNode, int maxPageSize)
+        {
+            const int fewestRows = BPlusTree<K, V, TKeyContainer, TValueContainer>.minPageSizeAfterSplit;
+            var rows = new MergedRows(this, leaf, insertCount);
+            int remaining = numNodes - 1 - split;
+            int cut = _splitPointsBuffer[split].LeafIndex + _splitPointsBuffer[split].BatchIndex;
+            int count = leaf.keys.Count + insertCount;
+            int adjusted = SeparatorCut.Adjust(
+                _tree.m_cutComparer!, in rows, cut,
+                previous + fewestRows, count - fewestRows * remaining,
+                totalSize - remaining * maxPageSize, before + maxPageSize, targetPerNode);
+            if (adjusted != cut)
+            {
+                int inserts = rows.InsertsBefore(adjusted);
+                int insertsBeforeLast = rows.InsertsBefore(adjusted - 1);
+                _splitPointsBuffer[split] = new SplitBoundary(adjusted - inserts, inserts, rows.IsInsert(adjusted - 1, insertsBeforeLast));
+            }
+        }
+
         // The first key right of a split
         private K RightNeighbour(LeafNode<K, V, TKeyContainer, TValueContainer> leaf, int split, int leafCount, int insertCount)
         {
@@ -1061,40 +1141,42 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             return _tree.m_keyComparer.CompareTo(nextInsert, nextRow) < 0 ? nextInsert : nextRow;
         }
 
-        private async ValueTask NWaySplitAndMutate<TMutator>(
-            LeafNode<K, V, TKeyContainer, TValueContainer> leaf,
-            TMutator mutator,
-            BPlusTree<K, V, TKeyContainer, TValueContainer>.LeafBatchMapping mapping,
-            int insertCount,
-            int leafByteSize,
-            int batchRangeSize,
-            int maxPageSize)
-            where TMutator : IRowMutator<K, V>
+        // Plans with chosen cuts; false when a piece would not fit its page
+        private bool TryChooseSplitPoints(LeafNode<K, V, TKeyContainer, TValueContainer> leaf, int insertCount, int totalSize, int maxPageSize, ref int numNodes)
         {
-            Debug.Assert(_keys != null && _values != null);
+            // Without inserts or old rows the one kind stands for both
+            K newRow = insertCount > 0 ? _keys![_insertSortedIndices[0]] : leaf.keys.Get(0);
+            K oldRow = leaf.keys.Count > 0 ? leaf.keys.Get(0) : newRow;
+            if (!_tree.m_cutComparer!.TryGetSizeSlack(in oldRow, in newRow, out int slack))
+            {
+                return false;
+            }
+            int limit = maxPageSize - slack;
+            if (limit <= 0)
+            {
+                return false;
+            }
+            int planned = PlanSplitPoints(leaf, insertCount, totalSize, limit, numNodes, chooseCuts: true);
+            var rows = new MergedRows(this, leaf, insertCount);
+            int previous = 0;
+            for (int s = 0; s < planned; s++)
+            {
+                int end = s < planned - 1 ? _splitPointsBuffer[s].LeafIndex + _splitPointsBuffer[s].BatchIndex : leaf.keys.Count + insertCount;
+                if (end - previous < BPlusTree<K, V, TKeyContainer, TValueContainer>.minPageSizeAfterSplit || rows.BytesBetween(previous, end) > limit)
+                {
+                    return false;
+                }
+                previous = end;
+            }
+            numNodes = planned;
+            return true;
+        }
 
+        // Fills the split points, returns how many nodes they make
+        private int PlanSplitPoints(LeafNode<K, V, TKeyContainer, TValueContainer> leaf, int insertCount, int totalSize, int maxPageSize, int numNodes, bool chooseCuts)
+        {
             var leafCount = leaf.keys.Count;
-            var totalSize = leafByteSize + batchRangeSize;
-
-            var numNodes = (totalSize + maxPageSize - 1) / maxPageSize;
-            if (numNodes < 2) numNodes = 2;
-
-            var maxPossibleNodes = (leafCount + insertCount) / BPlusTree<K, V, TKeyContainer, TValueContainer>.minPageSizeAfterSplit;
-            if (maxPossibleNodes < 2)
-            {
-                throw new InvalidOperationException("Split called without possible split");
-            }
-            if (numNodes > maxPossibleNodes)
-            {
-                numNodes = maxPossibleNodes;
-            }
-
             var targetPerNode = totalSize / numNodes;
-
-            if (numNodes - 1 > _splitPointsBuffer.Length)
-            {
-                _splitPointsBuffer = new SplitBoundary[numNodes - 1];
-            }
 
             int currentLeafLo = 0;
             int currentBatchLo = 0;
@@ -1102,6 +1184,13 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             for (int s = 0; s < numNodes - 1; s++)
             {
                 var target = (s + 1) * targetPerNode;
+                int before = 0;
+                if (chooseCuts && s > 0)
+                {
+                    // The cut before may have moved: share what is left
+                    before = new MergedRows(this, leaf, insertCount).BytesBetween(0, currentLeafLo + currentBatchLo);
+                    target = before + (totalSize - before) / (numNodes - s);
+                }
 
                 _splitPointsBuffer[s] = BinarySearchSplitBoundary(
                     leaf, currentLeafLo, leafCount, currentBatchLo, target, insertCount);
@@ -1155,6 +1244,11 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                     _splitPointsBuffer[s] = new SplitBoundary(leafCut, batchCut, isBatchMax);
                 }
 
+                if (chooseCuts)
+                {
+                    AdjustSplitPoint(leaf, s, numNodes, currentLeafLo + currentBatchLo, before, insertCount, totalSize, targetPerNode, maxPageSize);
+                }
+
                 currentLeafLo = _splitPointsBuffer[s].LeafIndex;
                 currentBatchLo = _splitPointsBuffer[s].BatchIndex;
 
@@ -1164,6 +1258,46 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                     numNodes = s + 1;
                     break;
                 }
+            }
+            return numNodes;
+        }
+
+        private async ValueTask NWaySplitAndMutate<TMutator>(
+            LeafNode<K, V, TKeyContainer, TValueContainer> leaf,
+            TMutator mutator,
+            BPlusTree<K, V, TKeyContainer, TValueContainer>.LeafBatchMapping mapping,
+            int insertCount,
+            int leafByteSize,
+            int batchRangeSize,
+            int maxPageSize)
+            where TMutator : IRowMutator<K, V>
+        {
+            Debug.Assert(_keys != null && _values != null);
+
+            var leafCount = leaf.keys.Count;
+            var totalSize = leafByteSize + batchRangeSize;
+
+            var numNodes = (totalSize + maxPageSize - 1) / maxPageSize;
+            if (numNodes < 2) numNodes = 2;
+
+            var maxPossibleNodes = (leafCount + insertCount) / BPlusTree<K, V, TKeyContainer, TValueContainer>.minPageSizeAfterSplit;
+            if (maxPossibleNodes < 2)
+            {
+                throw new InvalidOperationException("Split called without possible split");
+            }
+            if (numNodes > maxPossibleNodes)
+            {
+                numNodes = maxPossibleNodes;
+            }
+
+            if (numNodes - 1 > _splitPointsBuffer.Length)
+            {
+                _splitPointsBuffer = new SplitBoundary[numNodes - 1];
+            }
+
+            if (_tree.m_cutComparer == null || !TryChooseSplitPoints(leaf, insertCount, totalSize, maxPageSize, ref numNodes))
+            {
+                numNodes = PlanSplitPoints(leaf, insertCount, totalSize, maxPageSize, numNodes, chooseCuts: false);
             }
 
             // The first boundary can never consume all rows, so at least two nodes remain.

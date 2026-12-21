@@ -16,16 +16,37 @@ namespace FlowtideDotNet.Storage.Tree.Internal
     internal interface IBulkSearchMatches
     {
         static abstract bool FirstOnly { get; }
+
+        // True: a key stops at the separator that ends it
+        static abstract bool StopsAtSeparator { get; }
     }
 
     internal readonly struct AllMatches : IBulkSearchMatches
     {
         public static bool FirstOnly => false;
+
+        public static bool StopsAtSeparator => false;
+    }
+
+    internal readonly struct AllMatchesToSeparator : IBulkSearchMatches
+    {
+        public static bool FirstOnly => false;
+
+        public static bool StopsAtSeparator => true;
     }
 
     // One answer a key: its first row, or not found
     internal readonly struct FirstMatch : IBulkSearchMatches
     {
         public static bool FirstOnly => true;
+
+        public static bool StopsAtSeparator => false;
+    }
+
+    internal readonly struct FirstMatchToSeparator : IBulkSearchMatches
+    {
+        public static bool FirstOnly => true;
+
+        public static bool StopsAtSeparator => true;
     }
 }

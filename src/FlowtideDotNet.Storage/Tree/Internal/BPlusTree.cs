@@ -307,6 +307,10 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             {
                 ValidateSeparatorSearch(comparer, SeparatorSearchPath.BulkBoundary);
             }
+            if (StopsAtSeparator(comparer))
+            {
+                return new BPlusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer, AllMatchesToSeparator>(this, comparer);
+            }
             return new BPlusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer, AllMatches>(this, comparer);
         }
 
@@ -322,6 +326,10 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             if (m_separatorMode != SeparatorMode.FullKeys)
             {
                 ValidateSeparatorSearch(comparer, SeparatorSearchPath.BulkBoundary);
+            }
+            if (StopsAtSeparator(comparer))
+            {
+                return new BPlusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer, FirstMatchToSeparator>(this, comparer);
             }
             return new BPlusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer, FirstMatch>(this, comparer);
         }

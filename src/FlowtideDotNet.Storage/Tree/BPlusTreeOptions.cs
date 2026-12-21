@@ -61,5 +61,10 @@ namespace FlowtideDotNet.Storage.Tree
         /// True when the state manager's mode may apply.
         /// </summary>
         public bool SeparatorEligible { get; set; }
+
+        /// <summary>
+        /// False: leaves are split by bytes alone, also when separators are cut.
+        /// </summary>
+        internal bool SeparatorCutChoice { get; set; } = true;
     }
 }

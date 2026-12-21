@@ -1175,6 +1175,10 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             {
                 start = child.keys.Count - minPageSizeAfterSplit;
             }
+            if (m_cutComparer != null)
+            {
+                start = AdjustLeafCut(child, null, start, 1, child.keys.Count - 1);
+            }
 
             var emptyKeys = m_options.KeySerializer.CreateEmpty();
             var emptyValues = m_options.ValueSerializer.CreateEmpty();
@@ -1302,6 +1306,12 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 }
 
                 var remainder = rightSideIndex;
+                if (m_cutComparer != null && remainder > 0)
+                {
+                    // Never more rows than by bytes: they may widen the left
+                    var leftCount = leftNode.keys.Count;
+                    remainder = AdjustLeafCut(leftNode, rightNode, leftCount + remainder, leftCount + 1, leftCount + remainder) - leftCount;
+                }
                 leftNode.keys.AddRangeFrom(rightNode.keys, 0, remainder);
                 leftNode.values.AddRangeFrom(rightNode.values, 0, remainder);
 
@@ -1337,10 +1347,16 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                     numberOfElementsToCopy = leftNode.keys.Count - minPageSizeAfterSplit;
                 }
 
+                var remainder = numberOfElementsToCopy;
+                if (m_cutComparer != null && remainder > 0)
+                {
+                    // Never more rows than by bytes: they may widen on the right
+                    var leftCount = leftNode.keys.Count;
+                    remainder = leftCount - AdjustLeafCut(leftNode, rightNode, leftCount - remainder, leftCount - remainder, leftCount - 1);
+                }
+
                 var rightKeys = m_options.KeySerializer.CreateEmpty();
                 var rightValues = m_options.ValueSerializer.CreateEmpty();
-
-                var remainder = numberOfElementsToCopy;
 
                 // Copy values from left to right at the beginning
                 rightKeys.AddRangeFrom(leftNode.keys, leftNode.keys.Count - remainder, remainder);

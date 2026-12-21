@@ -12,6 +12,7 @@
 
 using FlowtideDotNet.Core.ColumnStore;
 using FlowtideDotNet.Core.ColumnStore.BoundarySearching;
+using FlowtideDotNet.Core.ColumnStore.DataColumns;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
 using FlowtideDotNet.Storage.Tree;
 using FlowtideDotNet.Storage.Tree.Internal;
@@ -19,7 +20,7 @@ using System.Collections.Concurrent;
 
 namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
 {
-    internal class MergeJoinInsertComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>, IBatchKeyBoundaryComparer<ColumnRowReference, ColumnKeyStorageContainer>, IBPlusTreeSeparatorComparer<ColumnRowReference, ColumnKeyStorageContainer>, ISeparatorSearchForm, IColumnSeparatorLayoutSource
+    internal class MergeJoinInsertComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>, IBatchKeyBoundaryComparer<ColumnRowReference, ColumnKeyStorageContainer>, IBPlusTreeSeparatorComparer<ColumnRowReference, ColumnKeyStorageContainer>, ISeparatorSearchForm, IColumnSeparatorLayoutSource, IBPlusTreeCutComparer<ColumnRowReference>
     {
         private DataValueContainer dataValueContainer;
         private readonly ColumnBoundarySearch _columnBoundarySearch;
@@ -113,21 +114,72 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             destination.Update(destinationIndex, leftMax);
         }
 
-        // How many positions tell the left key from the right
-        private int SeparatingPositions(in ColumnRowReference leftMax, in ColumnRowReference rightMin)
+        int IBPlusTreeCutComparer<ColumnRowReference>.DecidingPositions(in ColumnRowReference left, in ColumnRowReference right)
         {
             for (int i = 0; i < _order.Length; i++)
             {
                 var col = _order[i];
-                leftMax.referenceBatch.Columns[col].GetValueAt(leftMax.RowIndex, dataValueContainer, default);
-                rightMin.referenceBatch.Columns[col].GetValueAt(rightMin.RowIndex, _yDataValueContainer, default);
+                left.referenceBatch.Columns[col].GetValueAt(left.RowIndex, dataValueContainer, default);
+                right.referenceBatch.Columns[col].GetValueAt(right.RowIndex, _yDataValueContainer, default);
                 if (FlowtideDotNet.Core.ColumnStore.Comparers.DataValueComparer.CompareTo(dataValueContainer, _yDataValueContainer) != 0)
                 {
                     return i + 1;
                 }
             }
+            return _order.Length + 1;
+        }
+
+        bool IBPlusTreeCutComparer<ColumnRowReference>.TryGetSizeSlack(in ColumnRowReference oldRow, in ColumnRowReference newRow, out int slack)
+        {
+            // Null bits are counted by row, a page rounds them to words
+            slack = 0;
+            for (int i = 0; i < _columnCount; i++)
+            {
+                var type = newRow.referenceBatch.Columns[i].Type;
+                if (oldRow.referenceBatch.Columns[i].Type != type)
+                {
+                    // The page's column becomes another type than either
+                    return false;
+                }
+                switch (type)
+                {
+                    case ArrowTypeId.Null:
+                        break;
+                    case ArrowTypeId.Int64:
+                        // Narrow and wide integers on one page: every row widens
+                        if (oldRow.referenceBatch.Columns[i].DataColumn is not IntegerColumn oldIntegers ||
+                            newRow.referenceBatch.Columns[i].DataColumn is not IntegerColumn newIntegers ||
+                            oldIntegers.BitWidth != newIntegers.BitWidth)
+                        {
+                            return false;
+                        }
+                        slack += sizeof(int);
+                        break;
+                    case ArrowTypeId.Double:
+                    case ArrowTypeId.Decimal128:
+                    case ArrowTypeId.Timestamp:
+                    case ArrowTypeId.String:
+                    case ArrowTypeId.Binary:
+                    case ArrowTypeId.RowRef:
+                        slack += sizeof(int);
+                        break;
+                    case ArrowTypeId.Boolean:
+                        // Its values are bits too
+                        slack += 2 * sizeof(int);
+                        break;
+                    default:
+                        // Nested values hold more bits than rows
+                        return false;
+                }
+            }
+            return true;
+        }
+
+        // How many positions tell the left key from the right
+        private int SeparatingPositions(in ColumnRowReference leftMax, in ColumnRowReference rightMin)
+        {
             // Equal keys do not separate: the whole key is kept
-            return _order.Length;
+            return Math.Min(((IBPlusTreeCutComparer<ColumnRowReference>)this).DecidingPositions(in leftMax, in rightMin), _order.Length);
         }
 
         public bool SeekNextPageForValue => false;

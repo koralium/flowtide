@@ -19,6 +19,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
     {
         // Null: new separators are full keys
         private IBPlusTreeSeparatorComparer<K, TKeyContainer>? m_separatorComparer;
+        // Null: leaves are split by bytes alone
+        internal IBPlusTreeCutComparer<K>? m_cutComparer;
         private readonly SeparatorMode m_requestedSeparatorMode;
         // What the tree runs as, settled against its metadata
         internal SeparatorMode m_separatorMode;
@@ -76,6 +78,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             m_separatorMode = mode;
             m_separatorFingerprint = fingerprint;
             m_separatorComparer = mode == SeparatorMode.Truncated ? separators : null;
+            m_cutComparer = m_separatorComparer != null && m_options.SeparatorCutChoice ? m_keyComparer as IBPlusTreeCutComparer<K> : null;
             // Told at every open: the mode may differ after a restore
             m_internalKeySerializer?.UseSeparators(mode, mode == SeparatorMode.FullKeys ? null : separators);
             // Full keys: internal pages are handled as a leaf's
@@ -134,6 +137,66 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             {
                 parentKeys.Insert_Internal(index, leftMax);
             }
+        }
+
+        // One leaf's rows, or two neighbours' in a row
+        private readonly struct LeafRows : ICutRows<K>
+        {
+            private readonly LeafNode<K, V, TKeyContainer, TValueContainer> _left;
+            private readonly LeafNode<K, V, TKeyContainer, TValueContainer>? _right;
+
+            public LeafRows(LeafNode<K, V, TKeyContainer, TValueContainer> left, LeafNode<K, V, TKeyContainer, TValueContainer>? right)
+            {
+                _left = left;
+                _right = right;
+            }
+
+            public int Count => _left.keys.Count + (_right?.keys.Count ?? 0);
+
+            public K Row(int index)
+            {
+                int left = _left.keys.Count;
+                return index < left ? _left.keys.Get(index) : _right!.keys.Get(index - left);
+            }
+
+            public int BytesBetween(int from, int to)
+            {
+                int left = _left.keys.Count;
+                int bytes = 0;
+                if (from < left && from < to)
+                {
+                    bytes = _left.GetByteSize(from, Math.Min(to, left) - 1);
+                }
+                if (to > left)
+                {
+                    int start = Math.Max(from, left);
+                    bytes += start < to ? _right!.GetByteSize(start - left, to - left - 1) : 0;
+                }
+                return bytes;
+            }
+        }
+
+        // Where a split by bytes would cut, moved to a shorter separator
+        private int AdjustLeafCut(LeafNode<K, V, TKeyContainer, TValueContainer> left, LeafNode<K, V, TKeyContainer, TValueContainer>? right, int cut, int low, int high)
+        {
+            var rows = new LeafRows(left, right);
+            int total = rows.BytesBetween(0, rows.Count);
+            int pageSize = m_stateClient.Metadata!.PageSizeBytes;
+            int chosen = SeparatorCut.Adjust(m_cutComparer!, in rows, cut, Math.Max(low, minPageSizeAfterSplit), Math.Min(high, rows.Count - minPageSizeAfterSplit), total - pageSize, pageSize, total / 2);
+            if (chosen != cut && (rows.BytesBetween(0, chosen) > pageSize || rows.BytesBetween(chosen, rows.Count) > pageSize))
+            {
+                return cut;
+            }
+            return chosen;
+        }
+
+        // Only where separators are cut and the search walks forward
+        private bool StopsAtSeparator<TComparer>(TComparer comparer)
+            where TComparer : IBplusTreeComparer<K, TKeyContainer>
+        {
+            return m_separatorComparer != null &&
+                comparer is IBPlusTreeSearchEnd<TKeyContainer> { MatchesEqualOnly: true } and not IRouteToLeftmost { RouteToLeftmost: true } &&
+                comparer.SeekNextPageForValue && !comparer.SeekPreviousPageForValue;
         }
 
         // True when new boundaries are built from both neighbours
