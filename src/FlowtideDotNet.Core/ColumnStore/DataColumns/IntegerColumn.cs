@@ -113,6 +113,9 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             _list = default;
         }
 
+        // Bits per stored value
+        internal int BitWidth => _list.BitWidth;
+
         public int Count => _list.Count;
 
         public ArrowTypeId Type => ArrowTypeId.Int64;

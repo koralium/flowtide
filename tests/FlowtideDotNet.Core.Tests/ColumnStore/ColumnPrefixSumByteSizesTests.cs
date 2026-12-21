@@ -12,6 +12,7 @@
 
 using FlowtideDotNet.Core.ColumnStore;
 using FlowtideDotNet.Core.ColumnStore.DataValues;
+using FlowtideDotNet.Storage.DataStructures;
 using FlowtideDotNet.Storage.Memory;
 using Xunit;
 
@@ -47,6 +48,135 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             for (int i = 0; i < 100; i++)
             {
                 Assert.Equal(whole[i], data[i] + validity[i]);
+            }
+        }
+
+        // A view's rows cost what the same rows cost in a page
+        [Theory]
+        [InlineData("integer", false)]
+        [InlineData("integer", true)]
+        [InlineData("boolean", false)]
+        [InlineData("boolean", true)]
+        [InlineData("string", false)]
+        [InlineData("string", true)]
+        [InlineData("double", true)]
+        public void AViewsRowsArePricedAsTheirCopy(string kind, bool withNullRows)
+        {
+            using var inner = new Column(GlobalMemoryManager.Instance);
+            for (int i = 0; i < 300; i++)
+            {
+                switch (kind)
+                {
+                    case "integer":
+                        inner.Add(new Int64Value((1L << 40) + i));
+                        break;
+                    case "boolean":
+                        inner.Add(new BoolValue(i % 2 == 0));
+                        break;
+                    case "double":
+                        inner.Add(new DoubleValue(i));
+                        break;
+                    default:
+                        inner.Add(new StringValue(new string('x', i % 9)));
+                        break;
+                }
+            }
+            var random = new Random(3);
+            var offsets = new PrimitiveList<int>(GlobalMemoryManager.Instance);
+            for (int i = 0; i < 1000; i++)
+            {
+                offsets.Add(withNullRows && random.Next(3) == 0 ? ColumnWithOffset.NullValueIndex : random.Next(300));
+            }
+            var view = new ColumnWithOffset(inner, offsets);
+            using var copy = new Column(GlobalMemoryManager.Instance);
+            var container = new DataValueContainer();
+            var sizes = new int[1000];
+            view.GetPrefixSumByteSizes(Enumerable.Range(0, 1000).ToArray(), sizes);
+            for (int i = 0; i < 1000; i++)
+            {
+                view.GetValueAt(i, container, default);
+                copy.Add(container);
+                if (i >= 8)
+                {
+                    // Bits are rounded to words in a page
+                    Assert.InRange(sizes[i], copy.GetByteSize() - 8, copy.GetByteSize() + 8);
+                }
+            }
+            offsets.Dispose();
+        }
+
+        // A typed column with no row left: a null still takes an element
+        [Theory]
+        [InlineData("double", 8)]
+        [InlineData("decimal", 16)]
+        public void NullRowsOverAnEmptyTypedColumnTakeAnElementEach(string kind, int elementBytes)
+        {
+            using var inner = new Column(GlobalMemoryManager.Instance);
+            if (kind == "double")
+            {
+                inner.Add(new DoubleValue(1.5));
+            }
+            else
+            {
+                inner.Add(new DecimalValue(1.5m));
+            }
+            inner.RemoveAt(0);
+            Assert.Equal(0, inner.Count);
+            var offsets = new PrimitiveList<int>(GlobalMemoryManager.Instance);
+            for (int i = 0; i < 1000; i++)
+            {
+                offsets.Add(ColumnWithOffset.NullValueIndex);
+            }
+            var view = new ColumnWithOffset(inner, offsets);
+            var sizes = new int[1000];
+
+            view.GetPrefixSumByteSizes(Enumerable.Range(0, 1000).ToArray(), sizes);
+
+            Assert.InRange(sizes[999], 1000 * elementBytes, 1000 * elementBytes + 1000 / 8 + 8);
+        }
+
+        [Theory]
+        [InlineData(128L, false)]
+        [InlineData(128L, true)]
+        [InlineData(65536L, false)]
+        [InlineData(65536L, true)]
+        [InlineData(1099511627776L, false)]
+        [InlineData(1099511627776L, true)]
+        public void NullRowsOverAnEmptyIntegerColumnKeepItsElementWidth(long value, bool clear)
+        {
+            using var inner = new Column(GlobalMemoryManager.Instance);
+            using var destination = new Column(GlobalMemoryManager.Instance);
+            inner.Add(new Int64Value(value));
+            destination.Add(new Int64Value(value));
+            if (clear)
+            {
+                inner.Clear();
+                destination.Clear();
+            }
+            else
+            {
+                inner.RemoveAt(0);
+                destination.RemoveAt(0);
+            }
+            Assert.Equal(0, inner.Count);
+            var offsets = new PrimitiveList<int>(GlobalMemoryManager.Instance);
+            try
+            {
+                for (int i = 0; i < 1000; i++)
+                {
+                    offsets.Add(ColumnWithOffset.NullValueIndex);
+                }
+                var view = new ColumnWithOffset(inner, offsets);
+                var sizes = new int[1000];
+
+                view.GetPrefixSumByteSizes(Enumerable.Range(0, 1000).ToArray(), sizes);
+                destination.InsertRangeFrom(0, view, 0, 1000);
+
+                Assert.InRange(sizes[999], destination.GetByteSize() - 8, destination.GetByteSize() + 8);
+            }
+            finally
+            {
+                offsets.Dispose();
             }
         }
 
@@ -597,6 +727,24 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             Assert.Equal(0, sizes[0]);
             Assert.Equal(0, sizes[1]);
             Assert.Equal(0, sizes[2]);
+        }
+
+        [Fact]
+        public void AViewOverAlwaysNullColumnDoesNotModifySizes()
+        {
+            using var offsets = new PrimitiveList<int>(GlobalMemoryManager.Instance);
+            offsets.Add(0);
+            offsets.Add(ColumnWithOffset.NullValueIndex);
+            offsets.Add(1);
+            var view = new ColumnWithOffset(AlwaysNullColumn.Instance, offsets);
+            // Sizes other columns have already filled
+            var sizes = new int[] { 11, 22, 33 };
+
+            view.GetPrefixSumByteSizes(new int[] { 0, 1, 2 }, sizes);
+
+            // A batch may ask for no rows
+            view.GetPrefixSumByteSizes(Array.Empty<int>(), Array.Empty<int>());
+            Assert.Equal(new int[] { 11, 22, 33 }, sizes);
         }
 
         [Fact]

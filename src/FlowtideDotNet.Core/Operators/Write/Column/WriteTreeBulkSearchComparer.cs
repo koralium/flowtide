@@ -19,10 +19,11 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
     /// <summary>
     /// Finds the rows of many keys in a sink's tree
     /// </summary>
-    internal sealed class WriteTreeBulkSearchComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>, ISeparatorSearchForm
+    internal sealed class WriteTreeBulkSearchComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>, ISeparatorSearchForm, IBPlusTreeSearchEnd<ColumnKeyStorageContainer>
     {
         private readonly IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer> _inner;
         private readonly ISeparatorSearchForm _innerForm;
+        private readonly int _positions;
 
         public WriteTreeBulkSearchComparer(List<int> treeKeyColumns)
         {
@@ -30,6 +31,14 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             var inner = new MergeJoinSearchComparer(treeKeyColumns, Enumerable.Range(0, treeKeyColumns.Count).ToList());
             _inner = inner;
             _innerForm = inner;
+            _positions = treeKeyColumns.Count;
+        }
+
+        bool IBPlusTreeSearchEnd<ColumnKeyStorageContainer>.MatchesEqualOnly => true;
+
+        bool IBPlusTreeSearchEnd<ColumnKeyStorageContainer>.EndsAtSeparator(in ColumnKeyStorageContainer keys, int index)
+        {
+            return ColumnSeparatorRouting.EndsWithin(keys, index, _positions);
         }
 
         IReadOnlyList<int> ISeparatorSearchForm.SearchTreeColumns => _innerForm.SearchTreeColumns;

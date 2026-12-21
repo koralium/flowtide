@@ -14,6 +14,9 @@ using FlowtideDotNet.Core.ColumnStore;
 using FlowtideDotNet.Core.ColumnStore.DataValues;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
 using FlowtideDotNet.Core.Operators.Join.MergeJoin;
+using FlowtideDotNet.Substrait.Relations;
+using FlowtideDotNet.Core.Operators.Write.Column;
+using FlowtideDotNet.Core.Operators.Join.MultiJoin;
 using FlowtideDotNet.Storage;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Persistence.Reservoir;
@@ -84,13 +87,14 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             }
         }
 
-        private static async Task<ColumnTree> Open(StateManagerSync<object> manager, string name, SeparatorMode mode, int pageSize, ColumnSeparatorStoreSerializer serializer, bool previousPointers = false)
+        private static async Task<ColumnTree> Open(StateManagerSync<object> manager, string name, SeparatorMode mode, int pageSize, ColumnSeparatorStoreSerializer serializer, bool previousPointers = false, bool cutChoice = true)
         {
             return (ColumnTree)await manager.GetOrCreateClient("node").GetOrCreateTree(name,
                 new BPlusTreeOptions<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>
                 {
                     Comparer = new MergeJoinInsertComparer(new List<int> { 1 }, Columns),
                     SeparatorMode = mode,
+                    SeparatorCutChoice = cutChoice,
                     KeySerializer = serializer,
                     ValueSerializer = new PrimitiveListValueContainerSerializer<int>(GlobalMemoryManager.Instance),
                     MemoryAllocator = GlobalMemoryManager.Instance,
@@ -667,6 +671,498 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 var pages = await Separators(tree);
                 // Most neighbours differ in their first or second position
                 Assert.True(pages.cut * 2 > pages.separators, $"{pages.cut} of {pages.separators} separators were cut.");
+            }
+            finally
+            {
+                if (Directory.Exists(directory))
+                {
+                    Directory.Delete(directory, true);
+                }
+            }
+        }
+
+        // Positions held by all separators, leaves and their largest size
+        private static async Task<(int positions, int separators, int leaves, int largest)> Cuts(ColumnTree tree)
+        {
+            int positions = 0;
+            int separators = 0;
+            int leaves = 0;
+            int largest = 0;
+            var pending = new Stack<long>();
+            pending.Push(tree.m_stateClient.Metadata!.Root);
+            while (pending.Count > 0)
+            {
+                var node = (await tree.m_stateClient.GetValue(pending.Pop()))!;
+                if (node is InternalNode<ColumnRowReference, int, ColumnKeyStorageContainer> inner)
+                {
+                    separators += inner.keys.Count;
+                    for (int i = 0; i < inner.keys.Count; i++)
+                    {
+                        positions += inner.keys.SeparatorLengths?.GetLength(i) ?? Columns;
+                    }
+                    for (int i = 0; i < inner.children.Count; i++)
+                    {
+                        pending.Push(inner.children[i]);
+                    }
+                }
+                else
+                {
+                    leaves++;
+                    var leaf = (LeafNode<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>)node;
+                    largest = Math.Max(largest, leaf.GetByteSize());
+                }
+                node.Return();
+            }
+            return (positions, separators, leaves, largest);
+        }
+
+        // Leaves split near the middle where the separator is short
+        [Theory]
+        [InlineData(1, false)]
+        [InlineData(1, true)]
+        [InlineData(400, false)]
+        [InlineData(6000, false)]
+        [InlineData(6000, true)]
+        public async Task ChosenCutsHoldFewerPositions(int batchSize, bool sorted)
+        {
+            const int pageSize = 4096;
+            string directory = $"./data/temp/truncated_cut_choice_{Guid.NewGuid():N}";
+            try
+            {
+                using var storage = new ReservoirPersistentStorage(new ReservoirStorageOptions
+                {
+                    FileProvider = new MemoryFileProvider()
+                });
+                using var meter = new Meter("truncated_cut_choice");
+                using var manager = new StateManagerSync<object>(new StateManagerOptions
+                {
+                    CachePageCount = 1000000,
+                    PersistentStorage = storage,
+                    TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = directory }
+                }, NullLoggerFactory.Instance, meter, "truncated_cut_choice", GlobalMemoryManager.Instance);
+                await manager.InitializeAsync();
+                var chosen = await Open(manager, "chosen", SeparatorMode.Truncated, pageSize, new ColumnSeparatorStoreSerializer(Columns, GlobalMemoryManager.Instance));
+                var middle = await Open(manager, "middle", SeparatorMode.Truncated, pageSize, new ColumnSeparatorStoreSerializer(Columns, GlobalMemoryManager.Instance), cutChoice: false);
+
+                // About eight rows share the first two positions
+                var random = new Random(83);
+                var model = new SortedDictionary<long[], int>(new KeyOrder());
+                while (model.Count < 24000)
+                {
+                    model[new long[] { random.Next(300), random.Next(10), random.Next(100000) }] = model.Count + 1;
+                }
+                var arrival = sorted ? model.Keys.ToList() : model.Keys.OrderBy(_ => random.Next()).ToList();
+                foreach (var tree in new[] { chosen, middle })
+                {
+                    foreach (var keys in arrival.Chunk(batchSize))
+                    {
+                        using var rows = Rows(keys.ToList());
+                        if (batchSize == 1)
+                        {
+                            await tree.Upsert(new ColumnRowReference { referenceBatch = rows, RowIndex = 0 }, model[keys[0]]);
+                            continue;
+                        }
+                        var references = Enumerable.Range(0, keys.Length).Select(x => new ColumnRowReference { referenceBatch = rows, RowIndex = x }).ToArray();
+                        var values = keys.Select(x => model[x]).ToArray();
+                        await tree.CreateBulkInserter().ApplyBatch(references, values, references.Length, new SetMutator(), rows.GetByteSize() + references.Length * sizeof(int));
+                    }
+                    AssertSame(model, await Scan(tree), "loaded");
+                    await AssertStructure(tree, "loaded");
+                }
+
+                var with = await Cuts(chosen);
+                var without = await Cuts(middle);
+                string seen = $"with {with}, without {without}";
+                double withAverage = (double)with.positions / with.separators;
+                double withoutAverage = (double)without.positions / without.separators;
+                Assert.True(withAverage < withoutAverage * 0.8, seen);
+                Assert.True(with.leaves <= without.leaves * 1.05, seen);
+                // Both split by estimated sizes; a cut moves a tenth
+                Assert.True(with.largest <= Math.Max(pageSize, without.largest) * 1.1, seen);
+            }
+            finally
+            {
+                if (Directory.Exists(directory))
+                {
+                    Directory.Delete(directory, true);
+                }
+            }
+        }
+
+        // The join's search without the early stop
+        private sealed class ReadsOnComparer(MergeJoinSearchComparer inner) : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>, ISeparatorSearchForm
+        {
+            private readonly IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer> _inner = inner;
+            private readonly ISeparatorSearchForm _form = inner;
+
+            public IReadOnlyList<int> SearchTreeColumns => _form.SearchTreeColumns;
+
+            public IReadOnlyList<JoinComparisonType>? SearchComparisonTypes => _form.SearchComparisonTypes;
+
+            public bool SearchesInBulk => true;
+
+            public bool SearchesNestedPaths => false;
+
+            public bool SeekNextPageForValue => true;
+
+            public int CompareTo(in ColumnRowReference x, in ColumnRowReference y) => _inner.CompareTo(in x, in y);
+
+            public int CompareTo(in ColumnRowReference key, in ColumnKeyStorageContainer keyContainer, in int index) => _inner.CompareTo(in key, in keyContainer, in index);
+
+            public int FindIndex(in ColumnRowReference key, in ColumnKeyStorageContainer keyContainer) => _inner.FindIndex(in key, in keyContainer);
+
+            public FindBoundriesResult FindBoundries(in ColumnRowReference key, in ColumnKeyStorageContainer keyContainer, int startIndex, int endIndex) => _inner.FindBoundries(in key, in keyContainer, startIndex, endIndex);
+
+            public void FindBoundriesBulk(ReadOnlySpan<ColumnRowReference> keys, ReadOnlySpan<int> sortedLookup, in ColumnKeyStorageContainer keyContainer, Span<int> lowerBounds, Span<int> upperBounds, Span<int> lookupBuffer)
+            {
+                _inner.FindBoundriesBulk(keys, sortedLookup, in keyContainer, lowerBounds, upperBounds, lookupBuffer);
+            }
+        }
+
+        // Rows found per searched key, and the leaves read
+        private static async Task<(int[] rows, int leaves)> Search<TComparer>(
+            IBplusTreeBulkSearch<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>, TComparer> searcher,
+            EventBatchData batch,
+            int count,
+            Action<int, long[]> check)
+            where TComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>
+        {
+            // Longer than the batch: an operator reuses its arrays
+            var references = Enumerable.Range(0, count + 5).Select(x => new ColumnRowReference { referenceBatch = batch, RowIndex = x }).ToArray();
+            // Sorted by the positions searched, as an operator does
+            var rows = new int[count];
+            int leaves = 0;
+            await searcher.Start(references, count, Enumerable.Range(0, count).ToArray());
+            while (await searcher.MoveNextLeaf())
+            {
+                leaves++;
+                foreach (var result in searcher.CurrentResults)
+                {
+                    if (!result.Found)
+                    {
+                        continue;
+                    }
+                    for (int i = result.LowerBound; i <= result.UpperBound; i++)
+                    {
+                        check(result.KeyIndex, Read(searcher.CurrentLeaf.keys.Get(i)));
+                        rows[result.KeyIndex]++;
+                    }
+                }
+            }
+            return (rows, leaves);
+        }
+
+        // The first positions alone, in order, as the sink searches
+        private static EventBatchData KeyColumns(List<long[]> keys, int positions)
+        {
+            var columns = new IColumn[positions];
+            for (int p = 0; p < positions; p++)
+            {
+                columns[p] = new Column(GlobalMemoryManager.Instance);
+                foreach (var key in keys)
+                {
+                    if (key[p] < 0)
+                    {
+                        columns[p].Add(NullValue.Instance);
+                        continue;
+                    }
+                    columns[p].Add(new Int64Value(key[p]));
+                }
+            }
+            return new EventBatchData(columns);
+        }
+
+        // A search stops at the separator that ends its key
+        [Theory]
+        [InlineData(1000000, 1)]
+        [InlineData(1000000, 2)]
+        [InlineData(40, 3)]
+        public async Task ASearchOfACutTreeFindsEveryRowAndReadsFewerLeaves(int cachedPages, int seed)
+        {
+            string directory = $"./data/temp/truncated_search_{Guid.NewGuid():N}";
+            try
+            {
+                using var storage = new ReservoirPersistentStorage(new ReservoirStorageOptions
+                {
+                    FileProvider = new MemoryFileProvider()
+                });
+                using var meter = new Meter("truncated_search");
+                using var manager = new StateManagerSync<object>(new StateManagerOptions
+                {
+                    CachePageCount = cachedPages,
+                    MinCachePageCount = Math.Min(cachedPages, 1000),
+                    PersistentStorage = storage,
+                    TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = directory }
+                }, NullLoggerFactory.Instance, meter, "truncated_search", GlobalMemoryManager.Instance);
+                await manager.InitializeAsync();
+                var tree = await Open(manager, "cut", SeparatorMode.Truncated, 1024, new ColumnSeparatorStoreSerializer(Columns, GlobalMemoryManager.Instance));
+                var model = new SortedDictionary<long[], int>(new KeyOrder());
+                var random = new Random(seed);
+                var order = Enumerable.Range(1, Columns).Select(x => Order.Take(x).ToList()).ToList();
+                // One searcher of each kind serves every batch
+                var joins = order.Select(x => tree.CreateBulkSearcher(new MergeJoinSearchComparer(x, x))).ToList();
+                var readsOn = order.Select(x => tree.CreateBulkSearcher(new ReadsOnComparer(new MergeJoinSearchComparer(x, x)))).ToList();
+                var withNulls = order.Select(x => tree.CreateBulkSearcher(new MultiJoinSearchComparer(x, x) { MatchNulls = true })).ToList();
+                var sinks = order.Select(x => tree.CreateFirstMatchBulkSearcher(new WriteTreeBulkSearchComparer(x))).ToList();
+                var above = tree.CreateBulkSearcher(new MergeJoinSearchComparer(order[0], order[0], new List<JoinComparisonType> { JoinComparisonType.GreaterThan }));
+                int leaves = 0;
+                int leavesReadOn = 0;
+                var depths = new List<int>();
+                bool spilled = false;
+                for (int round = 1; round <= 16; round++)
+                {
+                    // From one leaf to two levels above them, and back
+                    int writes = round == 1 ? 10 : round == 2 ? 100 : round < 15 ? 1500 : 0;
+                    var picked = new SortedDictionary<long[], int>(new KeyOrder());
+                    for (int i = 0; i < writes; i++)
+                    {
+                        // Null and the first few fill several leaves
+                        long first = random.Next(12) == 0 ? -1 : random.Next(300);
+                        picked[new long[] { first, random.Next(first < 5 ? 2 : 12), random.Next(first < 5 ? 4000 : 6) }] = random.Next(round % 3 == 0 ? 2 : 6) == 0 ? 0 : round * 10000 + i;
+                    }
+                    if (round >= 15)
+                    {
+                        // Down to a few rows
+                        foreach (var key in model.Keys.Skip(round == 15 ? 100 : 5).ToList())
+                        {
+                            picked[key] = 0;
+                        }
+                    }
+                    // Deletes leave separators no row equals any more
+                    else if (round % 3 == 0)
+                    {
+                        foreach (var key in model.Keys.Where(_ => random.Next(3) == 0).ToList())
+                        {
+                            picked[key] = 0;
+                        }
+                    }
+                    var keys = picked.Keys.ToList();
+                    using (var batch = Rows(keys))
+                    {
+                        var references = Enumerable.Range(0, keys.Count).Select(x => new ColumnRowReference { referenceBatch = batch, RowIndex = x }).ToArray();
+                        var values = keys.Select(x => picked[x]).ToArray();
+                        await tree.CreateBulkInserter().ApplyBatch(references, values, references.Length, new SetMutator(), batch.GetByteSize() + references.Length * sizeof(int));
+                    }
+                    foreach (var pair in picked)
+                    {
+                        if (pair.Value == 0)
+                        {
+                            model.Remove(pair.Key);
+                        }
+                        else
+                        {
+                            model[pair.Key] = pair.Value;
+                        }
+                    }
+                    depths.Add(tree.m_stateClient.Metadata!.Depth);
+                    spilled |= tree.m_stateClient.HasSpilledPages;
+                    for (int positions = 1; positions <= Columns; positions++)
+                    {
+                        var counts = model.Keys.GroupBy(x => string.Join(",", x.Take(positions))).ToDictionary(x => x.Key, x => x.Count());
+                        // Batches grow and shrink; some keys repeat or are not there
+                        foreach (int size in new[] { 1, 1, 400, 1, 7, 1, 60 })
+                        {
+                            var searched = Enumerable.Range(0, size).Select(_ => new long[] { random.Next(-1, size == 7 ? 6 : 302), random.Next(12), random.Next(7) })
+                                .OrderBy(x => x, new KeyOrder()).ToList();
+                            var expected = searched.Select(x => counts.GetValueOrDefault(string.Join(",", x.Take(positions)))).ToArray();
+                            // A join's null matches nothing
+                            var expectedJoin = searched.Select((x, i) => x[0] < 0 ? 0 : expected[i]).ToArray();
+                            void Same(int key, long[] row) => Assert.Equal(searched[key].Take(positions), row.Take(positions));
+                            using var rows = Rows(searched);
+                            using var keyColumns = KeyColumns(searched, positions);
+
+                            var join = await Search(joins[positions - 1], rows, size, Same);
+                            Assert.Equal(expectedJoin, join.rows);
+                            var on = await Search(readsOn[positions - 1], rows, size, Same);
+                            Assert.Equal(expectedJoin, on.rows);
+                            Assert.True(join.leaves <= on.leaves, $"round {round}: {join.leaves} leaves read for {on.leaves}");
+                            leaves += join.leaves;
+                            leavesReadOn += on.leaves;
+                            Assert.Equal(expected, (await Search(withNulls[positions - 1], rows, size, Same)).rows);
+                            var found = new HashSet<int>();
+                            await Search(sinks[positions - 1], keyColumns, size, (key, row) =>
+                            {
+                                Same(key, row);
+                                found.Add(key);
+                            });
+                            Assert.Equal(Enumerable.Range(0, size).Where(x => expectedJoin[x] > 0), found.Order());
+                        }
+                    }
+                    // An inequality reads to the end of the tree
+                    var bound = new List<long[]> { new long[] { random.Next(300), 0, 0 } };
+                    using var boundRows = Rows(bound);
+                    var greater = await Search(above, boundRows, 1, (_, row) => Assert.True(row[0] > bound[0][0]));
+                    Assert.Equal(model.Keys.Count(x => x[0] > bound[0][0]), greater.rows[0]);
+                }
+                // The small cache takes the search's other path
+                Assert.Equal(cachedPages < 1000, spilled);
+                string seen = string.Join(",", depths);
+                Assert.True(depths[0] == 0 && depths.Contains(1) && depths.Max() >= 2 && depths[^1] == 0, seen);
+                Assert.True(leaves < leavesReadOn, $"{leaves} leaves read for {leavesReadOn}");
+                joins.ForEach(x => x.Dispose());
+                readsOn.ForEach(x => x.Dispose());
+                withNulls.ForEach(x => x.Dispose());
+                sinks.ForEach(x => x.Dispose());
+                above.Dispose();
+            }
+            finally
+            {
+                if (Directory.Exists(directory))
+                {
+                    Directory.Delete(directory, true);
+                }
+            }
+        }
+
+        // The inserter's estimated bytes, summed over the keys
+        private static int[] SizePrefixSums(List<long[]> keys)
+        {
+            using var rows = Rows(keys);
+            var references = Enumerable.Range(0, keys.Count).Select(x => new ColumnRowReference { referenceBatch = rows, RowIndex = x }).ToArray();
+            var sums = new int[keys.Count];
+            FlowtideDotNet.Core.Operators.Check.CheckKeySizes.GetSizePrefixSum(references, Enumerable.Range(0, keys.Count).ToArray(), sums);
+            return sums;
+        }
+
+        // Estimated bytes of each leaf, in key order
+        private static async Task<List<int>> PieceBytes(ColumnTree tree, int[] sums)
+        {
+            var pieces = new List<int>();
+            int before = 0;
+            using var iterator = tree.CreateIterator();
+            await iterator.SeekFirst();
+            await foreach (var page in iterator)
+            {
+                int rows = page.Count();
+                if (rows == 0)
+                {
+                    continue;
+                }
+                int end = before + rows;
+                pieces.Add(sums[end - 1] - (before > 0 ? sums[before - 1] : 0));
+                before = end;
+            }
+            return pieces;
+        }
+
+        // A cut moved left must not overfill the next piece
+        [Fact]
+        public async Task EveryPieceOfASeveralWaySplitFitsItsPage()
+        {
+            const int pageSize = 4096;
+            string directory = $"./data/temp/truncated_cut_pieces_{Guid.NewGuid():N}";
+            try
+            {
+                using var storage = new ReservoirPersistentStorage(new ReservoirStorageOptions
+                {
+                    FileProvider = new MemoryFileProvider()
+                });
+                using var meter = new Meter("truncated_cut_pieces");
+                using var manager = new StateManagerSync<object>(new StateManagerOptions
+                {
+                    CachePageCount = 1000000,
+                    PersistentStorage = storage,
+                    TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = directory }
+                }, NullLoggerFactory.Instance, meter, "truncated_cut_pieces", GlobalMemoryManager.Instance);
+                await manager.InitializeAsync();
+                var chosen = await Open(manager, "chosen", SeparatorMode.Truncated, pageSize, new ColumnSeparatorStoreSerializer(Columns, GlobalMemoryManager.Instance));
+                var middle = await Open(manager, "middle", SeparatorMode.Truncated, pageSize, new ColumnSeparatorStoreSerializer(Columns, GlobalMemoryManager.Instance), cutChoice: false);
+
+                // Wide values: every row costs the same bytes
+                const long wide = 1L << 40;
+                var candidates = Enumerable.Range(0, 4000).Select(i => new long[] { wide, wide, wide + i }).ToList();
+                var sums = SizePrefixSums(candidates);
+                // Three pieces of about 0.95 pages each
+                int count = Array.FindIndex(sums, x => x > 2.85 * pageSize);
+                // Only short separator: just inside the first cut's window
+                int edge = Array.FindIndex(sums, x => x >= 0.87 * pageSize) + 1;
+                var keys = Enumerable.Range(0, count).Select(i => new long[] { i < edge ? wide : wide + 1, wide, wide + i }).ToList();
+                sums = SizePrefixSums(keys);
+                var model = new SortedDictionary<long[], int>(new KeyOrder());
+                foreach (var key in keys)
+                {
+                    model[key] = (int)(key[2] - wide) + 1;
+                }
+
+                foreach (var tree in new[] { chosen, middle })
+                {
+                    using var rows = Rows(keys);
+                    var references = Enumerable.Range(0, keys.Count).Select(x => new ColumnRowReference { referenceBatch = rows, RowIndex = x }).ToArray();
+                    var values = keys.Select(x => model[x]).ToArray();
+                    await tree.CreateBulkInserter().ApplyBatch(references, values, references.Length, new SetMutator(), rows.GetByteSize() + references.Length * sizeof(int));
+                    AssertSame(model, await Scan(tree), "loaded");
+                    await AssertStructure(tree, "loaded");
+                }
+
+                // Pieces measured as the inserter measures them
+                var withPieces = await PieceBytes(chosen, sums);
+                var withoutPieces = await PieceBytes(middle, sums);
+                string seen = $"rows {count}, edge {edge}, total {sums[count - 1]}: with [{string.Join(", ", withPieces)}], without [{string.Join(", ", withoutPieces)}]";
+                // Splitting by bytes alone fits every piece
+                Assert.True(withoutPieces.Count == 3 && withoutPieces.Max() <= pageSize, seen);
+                // The first cut moves to the short separator
+                Assert.True(withPieces[0] < withoutPieces[0], seen);
+                Assert.True(withPieces.Max() <= pageSize, seen);
+            }
+            finally
+            {
+                if (Directory.Exists(directory))
+                {
+                    Directory.Delete(directory, true);
+                }
+            }
+        }
+
+        // N-way split with tight budget (~0.95 * PageSizeBytes) must keep every leaf within PageSizeBytes
+        [Fact]
+        public async Task NWaySplitWithCutChoiceFitsEveryLeafInPageSize()
+        {
+            const int pageSize = 4096;
+            string directory = $"./data/temp/truncated_nway_oversize_{Guid.NewGuid():N}";
+            try
+            {
+                using var storage = new ReservoirPersistentStorage(new ReservoirStorageOptions
+                {
+                    FileProvider = new MemoryFileProvider()
+                });
+                using var meter = new Meter("truncated_nway_oversize");
+                using var manager = new StateManagerSync<object>(new StateManagerOptions
+                {
+                    CachePageCount = 100000,
+                    PersistentStorage = storage,
+                    TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = directory }
+                }, NullLoggerFactory.Instance, meter, "truncated_nway_oversize", GlobalMemoryManager.Instance);
+                await manager.InitializeAsync();
+                var chosen = await Open(manager, "chosen", SeparatorMode.Truncated, pageSize, new ColumnSeparatorStoreSerializer(Columns, GlobalMemoryManager.Instance), cutChoice: true);
+                var middle = await Open(manager, "middle", SeparatorMode.Truncated, pageSize, new ColumnSeparatorStoreSerializer(Columns, GlobalMemoryManager.Instance), cutChoice: false);
+
+                // Use 64-bit values (> int.MaxValue) so IntegerColumn stays at 8 bytes/col (3*8 + 4 = 28 B/row)
+                // 555 rows * 28 B = 15,540 B ~= 3.79 * 4096 => numNodes = 4, targetPerNode ~= 3885 (~0.95 * pageSize)
+                const int rowCount = 555;
+                const int earlyEdge = 127; // ~3556 B (~0.87 * pageSize): pulls split 0 to the low edge of its 10% window
+                const long big = 1L << 40;
+                var keys = new List<long[]>(rowCount);
+                for (int i = 0; i < rowCount; i++)
+                {
+                    // Group 0 ends at earlyEdge; all remaining rows share positions 0 and 1 so split 1 stays at unadjusted cumulative cut
+                    keys.Add(new long[] { big + (i < earlyEdge ? 0 : 1), big, big + i });
+                }
+
+                using var batch = Rows(keys);
+                var references = Enumerable.Range(0, rowCount).Select(x => new ColumnRowReference { referenceBatch = batch, RowIndex = x }).ToArray();
+                var values = Enumerable.Range(1, rowCount).ToArray();
+                int batchBytes = batch.GetByteSize() + rowCount * sizeof(int);
+                Assert.True(batchBytes > 3 * pageSize && batchBytes < 4 * pageSize, $"Expected 4-way split, batchBytes={batchBytes}");
+
+                await middle.CreateBulkInserter().ApplyBatch(references, values, rowCount, new SetMutator(), batchBytes);
+                await chosen.CreateBulkInserter().ApplyBatch(references, values, rowCount, new SetMutator(), batchBytes);
+
+                var without = await Cuts(middle);
+                var with = await Cuts(chosen);
+                Assert.Equal(4, without.leaves);
+                Assert.Equal(4, with.leaves);
+                Assert.True(without.largest <= pageSize, $"Control exceeded pageSize: {without}");
+                Assert.True(with.largest <= pageSize, $"Cut choice produced oversized leaf: {with} vs control {without} (pageSize={pageSize})");
             }
             finally
             {

@@ -129,6 +129,27 @@ namespace FlowtideDotNet.Core.ColumnStore
             return size;
         }
 
+        // A null's element in a typed column that holds no row yet
+        private static int EmptyFixedWidthRowSize(IColumn column)
+        {
+            switch (column.Type)
+            {
+                case ArrowTypeId.Double:
+                    return sizeof(double);
+                case ArrowTypeId.RowRef:
+                    return sizeof(ulong);
+                case ArrowTypeId.Decimal128:
+                    return sizeof(decimal);
+                case ArrowTypeId.Timestamp:
+                    return Unsafe.SizeOf<FlowtideDotNet.Core.ColumnStore.DataValues.TimestampTzValue>();
+                case ArrowTypeId.Int64:
+                    // An emptied column keeps its width
+                    return column.DataColumn is FlowtideDotNet.Core.ColumnStore.DataColumns.IntegerColumn integers ? Math.Max(1, integers.BitWidth / 8) : 1;
+                default:
+                    return 0;
+            }
+        }
+
         internal static bool IsFixedWidthType(ArrowTypeId type) =>
             type == ArrowTypeId.Null ||
             type == ArrowTypeId.Boolean ||
@@ -285,6 +306,11 @@ namespace FlowtideDotNet.Core.ColumnStore
 
         public void GetPrefixSumByteSizes(ReadOnlySpan<int> indices, Span<int> sizes)
         {
+            if (innerColumn.Type == ArrowTypeId.Null)
+            {
+                // Nothing is stored, and an always null column has no count
+                return;
+            }
             int length = indices.Length;
             ref int indicesHead = ref MemoryMarshal.GetReference(indices);
             ref int sizesHead = ref MemoryMarshal.GetReference(sizes);
@@ -293,6 +319,12 @@ namespace FlowtideDotNet.Core.ColumnStore
 
             int lastOffset = -2;
             int lastSize = 0;
+            // One row's size has no bits, they are added by row
+            int bitmaps = (int)(GetValidityBitmapBytes(innerColumn, 1) / sizeof(int));
+            // A null takes a whole element where elements are fixed
+            int nullRowSize = IsFixedWidthType(innerColumn.Type)
+                ? (innerColumn.Count > 0 ? innerColumn.GetByteSize(0, 0) : EmptyFixedWidthRowSize(innerColumn))
+                : (int)GetNullRowsByteSize(innerColumn, 1);
 
             for (int i = 0; i < length; i++)
             {
@@ -301,7 +333,7 @@ namespace FlowtideDotNet.Core.ColumnStore
 
                 if (offset == NullValueIndex)
                 {
-                    // Do nothing
+                    sum += nullRowSize;
                 }
                 else if (offset == lastOffset)
                 {
@@ -314,7 +346,7 @@ namespace FlowtideDotNet.Core.ColumnStore
                     sum += lastSize;
                 }
 
-                Unsafe.Add(ref sizesHead, i) += sum;
+                Unsafe.Add(ref sizesHead, i) += sum + (((i + 8) >> 3) * bitmaps);
             }
         }
 

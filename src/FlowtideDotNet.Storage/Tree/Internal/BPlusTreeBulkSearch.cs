@@ -13,6 +13,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
@@ -33,6 +34,10 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         private readonly BPlusTree<K, V, TKeyContainer, TValueContainer> _tree;
         private readonly TComparer _comparer;
         private readonly List<BPlusTree<K, V, TKeyContainer, TValueContainer>.LeafBatchMapping> _mappings;
+
+        // Null: a key at the end of a leaf goes on to the next
+        private readonly IBPlusTreeSearchEnd<TKeyContainer>? _searchEnd;
+        private int[] _leavesAfter = Array.Empty<int>();
 
         private K[] _keys = Array.Empty<K>();
         private int _mappingIndex;
@@ -75,6 +80,10 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         {
             _tree = tree;
             this._comparer = comparer;
+            if (TMatches.StopsAtSeparator)
+            {
+                _searchEnd = (IBPlusTreeSearchEnd<TKeyContainer>)(object)comparer;
+            }
             _mappings = new List<BPlusTree<K, V, TKeyContainer, TValueContainer>.LeafBatchMapping>();
         }
 
@@ -153,11 +162,16 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 return ValueTask.CompletedTask;
             }
 
+            if (TMatches.StopsAtSeparator && _leavesAfter.Length < keys.Length)
+            {
+                _leavesAfter = new int[keys.Length];
+            }
+
             bool spilled = keyLength > 0 && _tree.m_stateClient.HasSpilledPages;
             if (!spilled)
             {
                 ResetPlanBuffers(MaxRetainedPlanCapacity);
-                var task = _tree.RouteBatchRootAsync(keys, keyLength, sortedIndices, _comparer, _mappings, _lowerBounds, _upperBounds, _lookupBuffer);
+                var task = _tree.RouteBatchRootAsync<TMatches>(keys, keyLength, sortedIndices, _comparer, _mappings, _lowerBounds, _upperBounds, _lookupBuffer, _searchEnd, _leavesAfter);
                 if (task.IsCompletedSuccessfully)
                 {
                     if (_comparer.SeekPreviousPageForValue)
@@ -187,11 +201,11 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 visitPlan.Clear();
                 var planIndices = _mappingPlanIndices ??= new List<int>(Math.Max(64, keyLength));
                 planIndices.Clear();
-                spilledTask = _tree.RouteBatchWithVisitPlanRootAsync(keys, keyLength, sortedIndices, _comparer, _mappings, _lowerBounds, _upperBounds, _lookupBuffer, visitPlan, planIndices);
+                spilledTask = _tree.RouteBatchWithVisitPlanRootAsync<TMatches>(keys, keyLength, sortedIndices, _comparer, _mappings, _lowerBounds, _upperBounds, _lookupBuffer, visitPlan, planIndices, _searchEnd, _leavesAfter);
             }
             else
             {
-                spilledTask = _tree.RouteBatchRootAsync(keys, keyLength, sortedIndices, _comparer, _mappings, _lowerBounds, _upperBounds, _lookupBuffer);
+                spilledTask = _tree.RouteBatchRootAsync<TMatches>(keys, keyLength, sortedIndices, _comparer, _mappings, _lowerBounds, _upperBounds, _lookupBuffer, _searchEnd, _leavesAfter);
             }
             if (spilledTask.IsCompletedSuccessfully)
             {
@@ -1081,6 +1095,26 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             return ValueTask.FromResult(true);
         }
 
+        // Asked once when a key reaches the end of a leaf
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool MayContinue(int keyIndex)
+        {
+            if (!TMatches.StopsAtSeparator)
+            {
+                return true;
+            }
+            int left = _leavesAfter[keyIndex];
+            if (left == 0)
+            {
+                return false;
+            }
+            if (left != int.MaxValue)
+            {
+                _leavesAfter[keyIndex] = left - 1;
+            }
+            return true;
+        }
+
         private void ProcessLeaf(BPlusTree<K, V, TKeyContainer, TValueContainer>.LeafBatchMapping mapping)
         {
             _currentResults.Clear();
@@ -1106,7 +1140,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
                 if (comparer.SeekNextPageForValue && leaf.next != 0 &&
                     ((!TMatches.FirstOnly && boundries.lowerBounds >= 0 && boundries.upperBounds == lastIndex) ||
-                     (boundries.lowerBounds < 0 && (~boundries.lowerBounds) > lastIndex)))
+                     (boundries.lowerBounds < 0 && (~boundries.lowerBounds) > lastIndex)) &&
+                    MayContinue(keyIndex))
                 {
                     result.ContinuesToNextLeaf = true;
                     _carryOverWrite.Add(keyIndex);
@@ -1148,7 +1183,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 
                 if (comparer.SeekNextPageForValue && leaf.next != 0 &&
                     ((!TMatches.FirstOnly && foundLowerBound >= 0 && foundUpperBound == lastIndex) ||
-                     (foundLowerBound < 0 && (~foundLowerBound) > lastIndex)))
+                     (foundLowerBound < 0 && (~foundLowerBound) > lastIndex)) &&
+                    MayContinue(keyIndex))
                 {
                     result.ContinuesToNextLeaf = true;
                     _carryOverWrite.Add(keyIndex);
@@ -1196,7 +1232,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
                 if (comparer.SeekNextPageForValue && leaf.next != 0 &&
                     ((!TMatches.FirstOnly && boundries.lowerBounds >= 0 && boundries.upperBounds == lastIndex) ||
-                     (boundries.lowerBounds < 0 && (~boundries.lowerBounds) > lastIndex)))
+                     (boundries.lowerBounds < 0 && (~boundries.lowerBounds) > lastIndex)) &&
+                    MayContinue(keyIndex))
                 {
                     result.ContinuesToNextLeaf = true;
                     carryOverWrite.Add(keyIndex);
@@ -1238,7 +1275,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
                 if (comparer.SeekNextPageForValue && leaf.next != 0 &&
                     ((!TMatches.FirstOnly && foundLowerBound >= 0 && foundUpperBound == lastIndex) ||
-                     (foundLowerBound < 0 && (~foundLowerBound) > lastIndex)))
+                     (foundLowerBound < 0 && (~foundLowerBound) > lastIndex)) &&
+                    MayContinue(keyIndex))
                 {
                     result.ContinuesToNextLeaf = true;
                     carryOverWrite.Add(keyIndex);
@@ -1283,7 +1321,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
                 if (comparer.SeekNextPageForValue && leaf.next != 0 &&
                     ((!TMatches.FirstOnly && boundries.lowerBounds >= 0 && boundries.upperBounds == lastIndex) ||
-                     (boundries.lowerBounds < 0 && (~boundries.lowerBounds) > lastIndex)))
+                     (boundries.lowerBounds < 0 && (~boundries.lowerBounds) > lastIndex)) &&
+                    MayContinue(keyIndex))
                 {
                     result.ContinuesToNextLeaf = true;
                     _carryOverWrite.Add(keyIndex);
@@ -1334,7 +1373,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
                 if (comparer.SeekNextPageForValue && leaf.next != 0 &&
                     ((!TMatches.FirstOnly && boundries.lowerBounds >= 0 && boundries.upperBounds == lastIndex) ||
-                     (boundries.lowerBounds < 0 && (~boundries.lowerBounds) > lastIndex)))
+                     (boundries.lowerBounds < 0 && (~boundries.lowerBounds) > lastIndex)) &&
+                    MayContinue(keyIndex))
                 {
                     result.ContinuesToNextLeaf = true;
                     carryOverWrite.Add(keyIndex);

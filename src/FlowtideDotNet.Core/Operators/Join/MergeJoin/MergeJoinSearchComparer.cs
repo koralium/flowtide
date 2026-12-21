@@ -19,7 +19,7 @@ using FlowtideDotNet.Substrait.Relations;
 
 namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
 {
-    internal class MergeJoinSearchComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>, IRouteToLeftmost, ISeparatorSearchForm
+    internal class MergeJoinSearchComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>, IRouteToLeftmost, ISeparatorSearchForm, IBPlusTreeSearchEnd<ColumnKeyStorageContainer>
     {
         private DataValueContainer dataValueContainer;
         private readonly int[] selfColumns;
@@ -43,6 +43,13 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
         bool ISeparatorSearchForm.SearchesInBulk => true;
 
         bool ISeparatorSearchForm.SearchesNestedPaths => false;
+
+        bool IBPlusTreeSearchEnd<ColumnKeyStorageContainer>.MatchesEqualOnly => comparisonTypes == null || Array.TrueForAll(comparisonTypes, x => x == JoinComparisonType.Equal);
+
+        bool IBPlusTreeSearchEnd<ColumnKeyStorageContainer>.EndsAtSeparator(in ColumnKeyStorageContainer keys, int index)
+        {
+            return ColumnSeparatorRouting.EndsWithin(keys, index, selfColumns.Length);
+        }
 
         public bool RouteToLeftmost => comparisonTypes != null && comparisonTypes.Length > 0 &&
                                        (comparisonTypes[0] == JoinComparisonType.LessThan || comparisonTypes[0] == JoinComparisonType.LessThanOrEqual);

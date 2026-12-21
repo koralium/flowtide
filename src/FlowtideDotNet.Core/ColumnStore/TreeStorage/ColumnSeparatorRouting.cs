@@ -36,6 +36,21 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
         }
 
         /// <summary>
+        /// True when a separator holds no more positions than searched.
+        /// A key tied with it has no row after it.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool EndsWithin(ColumnKeyStorageContainer keys, int index, int positions)
+        {
+            if (keys is ColumnSeparatorKeyContainer separators)
+            {
+                var lengths = separators.SeparatorLengths;
+                return lengths != null && lengths.GetLength(index) <= positions;
+            }
+            return false;
+        }
+
+        /// <summary>
         /// Before a position is compared: drops the separator that ends there.
         /// It is last in a range tied on earlier positions.
         /// False: no separator is left, and the result is set.

@@ -19,7 +19,7 @@ using FlowtideDotNet.Substrait.Relations;
 
 namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
 {
-    internal class MultiJoinSearchComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>, IRouteToLeftmost, ISeparatorSearchForm
+    internal class MultiJoinSearchComparer : IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer>, IRouteToLeftmost, ISeparatorSearchForm, IBPlusTreeSearchEnd<ColumnKeyStorageContainer>
     {
         private DataValueContainer dataValueContainer;
         private readonly int[] selfColumns;
@@ -43,6 +43,13 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
         bool ISeparatorSearchForm.SearchesInBulk => true;
 
         bool ISeparatorSearchForm.SearchesNestedPaths => false;
+
+        bool IBPlusTreeSearchEnd<ColumnKeyStorageContainer>.MatchesEqualOnly => comparisonTypes == null || Array.TrueForAll(comparisonTypes, x => x == JoinComparisonType.Equal);
+
+        bool IBPlusTreeSearchEnd<ColumnKeyStorageContainer>.EndsAtSeparator(in ColumnKeyStorageContainer keys, int index)
+        {
+            return ColumnSeparatorRouting.EndsWithin(keys, index, selfColumns.Length);
+        }
 
         // A null key finds the rows that hold null there
         public bool MatchNulls { get; init; }

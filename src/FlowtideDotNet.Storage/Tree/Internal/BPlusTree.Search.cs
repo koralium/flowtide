@@ -113,7 +113,21 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             }
         }
 
-        internal async ValueTask RouteBatchRootAsync(
+        // Every key goes on past its leaf's end
+        internal ValueTask RouteBatchRootAsync(
+            K[] keys,
+            int batchLength,
+            int[] sortedIndices,
+            IBplusTreeComparer<K, TKeyContainer> searchComparer,
+            List<LeafBatchMapping> mappings,
+            int[] lowerBoundsBuffer,
+            int[] upperBoundsBuffer,
+            int[] lookupBuffer)
+        {
+            return RouteBatchRootAsync<AllMatches>(keys, batchLength, sortedIndices, searchComparer, mappings, lowerBoundsBuffer, upperBoundsBuffer, lookupBuffer, null, null);
+        }
+
+        internal async ValueTask RouteBatchRootAsync<TMatches>(
             K[] keys, 
             int batchLength,
             int[] sortedIndices, 
@@ -121,7 +135,10 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             List<LeafBatchMapping> mappings,
             int[] lowerBoundsBuffer,
             int[] upperBoundsBuffer,
-            int[] lookupBuffer)
+            int[] lookupBuffer,
+            IBPlusTreeSearchEnd<TKeyContainer>? searchEnd,
+            int[]? leavesAfter)
+            where TMatches : struct, IBulkSearchMatches
         {
             Debug.Assert(m_stateClient.Metadata != null);
 
@@ -143,9 +160,9 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                     var root = (rootTask.IsCompletedSuccessfully ? rootTask.Result : await rootTask)
                                 as InternalNode<K, V, TKeyContainer>;
 
-                    await RouteBatchInternalAsync(
+                    await RouteBatchInternalAsync<TMatches>(
                         keys, sortedIndices, 0, batchLength,
-                        root!, depth, searchComparer, mappings, workspace!, 0, lowerBoundsBuffer, upperBoundsBuffer, lookupBuffer);
+                        root!, depth, searchComparer, mappings, workspace!, 0, lowerBoundsBuffer, upperBoundsBuffer, lookupBuffer, searchEnd, leavesAfter);
                 }
             }
             finally
@@ -177,7 +194,40 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             searchComparer.FindBoundriesBulk(keys, sortedIndicesSpan, node.keys, lowerBoundsSpan, upperBoundsSpan, lookupBufferSpan);
         }
 
-        private async ValueTask RouteBatchInternalAsync(
+        // The last child that can hold rows of a searched key
+        private static int LastChild(InternalNode<K, V, TKeyContainer> node, int lower, int upper, IBPlusTreeSearchEnd<TKeyContainer> searchEnd)
+        {
+            if (lower < 0)
+            {
+                // The key sorts before the separator there
+                return ~lower;
+            }
+            return upper >= lower && searchEnd.EndsAtSeparator(in node.keys, upper) ? upper : upper + 1;
+        }
+
+        // For each key: how many leaves after its first can hold it
+        private static void CountLeavesAfter(
+            InternalNode<K, V, TKeyContainer> node,
+            int[] sortedIndices,
+            int offset,
+            int end,
+            int[] lowerBounds,
+            int[] upperBounds,
+            IBPlusTreeSearchEnd<TKeyContainer> searchEnd,
+            int[] leavesAfter)
+        {
+            int lastChild = node.keys.Count;
+            for (int i = offset; i < end; i++)
+            {
+                int lower = lowerBounds[i];
+                int first = lower < 0 ? ~lower : lower;
+                int last = LastChild(node, lower, upperBounds[i], searchEnd);
+                // This page has no separator after its last child
+                leavesAfter[sortedIndices[i]] = last >= lastChild ? int.MaxValue : last - first;
+            }
+        }
+
+        private async ValueTask RouteBatchInternalAsync<TMatches>(
             K[] keys,
             int[] sortedIndices,
             int offset,
@@ -190,14 +240,21 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             int workspaceStartIndex,
             int[] lowerBoundsBuffer,
             int[] upperBoundsBuffer,
-            int[] lookupBuffer
+            int[] lookupBuffer,
+            IBPlusTreeSearchEnd<TKeyContainer>? searchEnd,
+            int[]? leavesAfter
             )
+            where TMatches : struct, IBulkSearchMatches
         {
             int sliceCount = 0;
             int currentOffset = offset;
             int end = offset + length;
 
             FindBoundries(keys, sortedIndices, offset, length, node, searchComparer, lowerBoundsBuffer, upperBoundsBuffer, lookupBuffer);
+            if (TMatches.StopsAtSeparator && currentDepth == 1)
+            {
+                CountLeavesAfter(node, sortedIndices, offset, end, lowerBoundsBuffer, upperBoundsBuffer, searchEnd!, leavesAfter!);
+            }
             while (currentOffset < end)
             {
                 int targetChildIndex = lowerBoundsBuffer[currentOffset];
@@ -250,16 +307,16 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
                     var internalChild = (InternalNode<K, V, TKeyContainer>)rawChildNode;
 
-                    await RouteBatchInternalAsync(
+                    await RouteBatchInternalAsync<TMatches>(
                         keys, sortedIndices, slice.offset, slice.length,
                         internalChild, currentDepth - 1, searchComparer,
                         mappings, workspace, workspaceStartIndex + sliceCount,
-                        lowerBoundsBuffer, upperBoundsBuffer, lookupBuffer);
+                        lowerBoundsBuffer, upperBoundsBuffer, lookupBuffer, searchEnd, leavesAfter);
                 }
             }
         }
 
-        internal async ValueTask RouteBatchWithVisitPlanRootAsync(
+        internal ValueTask RouteBatchWithVisitPlanRootAsync(
             K[] keys,
             int batchLength,
             int[] sortedIndices,
@@ -270,6 +327,24 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             int[] lookupBuffer,
             List<long> leafVisitPlan,
             List<int>? mappingPlanIndices = null)
+        {
+            return RouteBatchWithVisitPlanRootAsync<AllMatches>(keys, batchLength, sortedIndices, searchComparer, mappings, lowerBoundsBuffer, upperBoundsBuffer, lookupBuffer, leafVisitPlan, mappingPlanIndices, null, null);
+        }
+
+        internal async ValueTask RouteBatchWithVisitPlanRootAsync<TMatches>(
+            K[] keys,
+            int batchLength,
+            int[] sortedIndices,
+            IBplusTreeComparer<K, TKeyContainer> searchComparer,
+            List<LeafBatchMapping> mappings,
+            int[] lowerBoundsBuffer,
+            int[] upperBoundsBuffer,
+            int[] lookupBuffer,
+            List<long> leafVisitPlan,
+            List<int>? mappingPlanIndices,
+            IBPlusTreeSearchEnd<TKeyContainer>? searchEnd,
+            int[]? leavesAfter)
+            where TMatches : struct, IBulkSearchMatches
         {
             Debug.Assert(m_stateClient.Metadata != null);
 
@@ -294,10 +369,10 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                         throw new InvalidOperationException("Expected an internal root node when routing a multi-level tree.");
                     }
 
-                    await RouteBatchWithVisitPlanInternalAsync(
+                    await RouteBatchWithVisitPlanInternalAsync<TMatches>(
                         keys, sortedIndices, 0, batchLength,
                         root, depth, searchComparer, mappings, workspace!, 0,
-                        lowerBoundsBuffer, upperBoundsBuffer, lookupBuffer, leafVisitPlan, mappingPlanIndices);
+                        lowerBoundsBuffer, upperBoundsBuffer, lookupBuffer, leafVisitPlan, mappingPlanIndices, searchEnd, leavesAfter);
                 }
             }
             finally
@@ -309,7 +384,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             }
         }
 
-        private async ValueTask RouteBatchWithVisitPlanInternalAsync(
+        private async ValueTask RouteBatchWithVisitPlanInternalAsync<TMatches>(
             K[] keys,
             int[] sortedIndices,
             int offset,
@@ -324,7 +399,10 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             int[] upperBoundsBuffer,
             int[] lookupBuffer,
             List<long> leafVisitPlan,
-            List<int>? mappingPlanIndices)
+            List<int>? mappingPlanIndices,
+            IBPlusTreeSearchEnd<TKeyContainer>? searchEnd,
+            int[]? leavesAfter)
+            where TMatches : struct, IBulkSearchMatches
         {
             int sliceCount = 0;
             int currentOffset = offset;
@@ -335,6 +413,10 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             try
             {
                 FindBoundries(keys, sortedIndices, offset, length, node, searchComparer, lowerBoundsBuffer, upperBoundsBuffer, lookupBuffer);
+                if (TMatches.StopsAtSeparator && currentDepth == 1)
+                {
+                    CountLeavesAfter(node, sortedIndices, offset, end, lowerBoundsBuffer, upperBoundsBuffer, searchEnd!, leavesAfter!);
+                }
                 while (currentOffset < end)
                 {
                     int targetChildIndex = lowerBoundsBuffer[currentOffset];
@@ -373,6 +455,12 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                                 if (upK >= lowK)
                                 {
                                     int last = upK + 1;
+                                    if (TMatches.StopsAtSeparator)
+                                    {
+                                        // Counted above; the most means past this page
+                                        int after = leavesAfter![sortedIndices[currentOffset + k]];
+                                        last = after == int.MaxValue ? maxChildIdx : lowK + after;
+                                    }
                                     if (last > maxChildIdx) last = maxChildIdx;
                                     if (last > maxLastChild) maxLastChild = last;
                                 }
@@ -443,11 +531,11 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                         throw new InvalidOperationException("Expected an internal child node while routing above leaf level.");
                     }
 
-                    await RouteBatchWithVisitPlanInternalAsync(
+                    await RouteBatchWithVisitPlanInternalAsync<TMatches>(
                         keys, sortedIndices, slice.offset, slice.length,
                         internalChild, currentDepth - 1, searchComparer,
                         mappings, workspace, workspaceStartIndex + sliceCount,
-                        lowerBoundsBuffer, upperBoundsBuffer, lookupBuffer, leafVisitPlan, mappingPlanIndices);
+                        lowerBoundsBuffer, upperBoundsBuffer, lookupBuffer, leafVisitPlan, mappingPlanIndices, searchEnd, leavesAfter);
                 }
             }
         }

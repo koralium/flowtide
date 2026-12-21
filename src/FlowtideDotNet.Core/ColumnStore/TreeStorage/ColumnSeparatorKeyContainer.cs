@@ -236,7 +236,7 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
             }
             finally
             {
-                // The finalizer also runs for a half-built container
+                // Null in a container that failed to build
                 _lengths?.Dispose();
             }
         }

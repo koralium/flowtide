@@ -104,10 +104,15 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         }
 
         // Sorted keys, each full or a prefix that separates
-        private static Page BuildPage(Random random, List<long[]> domain, MergeJoinInsertComparer comparer, bool poison)
+        private static Page BuildPage(Random random, List<long[]> domain, MergeJoinInsertComparer comparer, bool poison, bool prefixesOnly = false)
         {
             var sorted = domain.OrderBy(x => x, Comparer<long[]>.Create((x, y) => Compare(x, y, Columns))).ToList();
             var picked = sorted.Where(_ => random.Next(3) == 0).ToList();
+            if (prefixesOnly)
+            {
+                // Neighbours differ before the last position
+                picked = picked.GroupBy(x => (x[0], x[1])).Select(x => x.First()).ToList();
+            }
             var serializer = new ColumnSeparatorStoreSerializer(Columns, GlobalMemoryManager.Instance);
             serializer.UseSeparators(SeparatorMode.Truncated, comparer);
             var keys = (ColumnSeparatorKeyContainer)serializer.CreateEmptyInternal();
@@ -115,8 +120,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             using var rows = Batch(picked);
             for (int i = 0; i < picked.Count; i++)
             {
-                int length = Columns;
-                if (i + 1 < picked.Count && random.Next(4) != 0)
+                int length = prefixesOnly ? random.Next(1, Columns) : Columns;
+                if (i + 1 < picked.Count && (prefixesOnly || random.Next(4) != 0))
                 {
                     // The first position where the next key differs must be held
                     int differs = 0;
@@ -124,7 +129,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                     {
                         differs++;
                     }
-                    length = random.Next(differs + 1, Columns + 1);
+                    length = random.Next(differs + 1, prefixesOnly ? Columns : Columns + 1);
                 }
                 lengths[i] = length;
                 keys.InsertShortened(i, new ColumnRowReference { referenceBatch = rows, RowIndex = i }, length);
@@ -583,6 +588,47 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             keys.InsertShortened(1, new ColumnRowReference { referenceBatch = rows, RowIndex = 1 }, Columns);
             Assert.Equal("4 (1 of 3)", keys.PrintKey(0));
             Assert.Equal("7, 8, 9", keys.PrintKey(1));
+        }
+
+        // Sorted routing asks about ranges and about one separator at a time
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public void ARangeOfAPageIsSearchedAsTheRuleSays(bool poison, bool prefixesOnly)
+        {
+            var domain = Domain(new[] { -1, 0, 1, 2 });
+            var comparer = new MergeJoinInsertComparer(new List<int> { 1 }, Columns);
+            using var probes = Batch(domain);
+            var random = new Random(61);
+            for (int round = 0; round < 150; round++)
+            {
+                using var page = BuildPage(random, domain, comparer, poison, prefixesOnly);
+                int count = page.Separators.Count;
+                if (count == 0)
+                {
+                    continue;
+                }
+                for (int i = 0; i < domain.Count; i++)
+                {
+                    var key = new ColumnRowReference { referenceBatch = probes, RowIndex = i };
+                    int child = ExpectedChild(page.Separators, page.Lengths, domain[i], Columns);
+                    int from = random.Next(child + 1);
+                    if (from < count)
+                    {
+                        int to = random.Next(from, count);
+                        var found = comparer.FindBoundries(key, page.Keys, from, to);
+                        Assert.Equal(Math.Min(child, to + 1), Child(found.lowerBounds));
+                        // Full keys differ: both bounds name one separator
+                        Assert.Equal(found.lowerBounds, found.upperBounds);
+                    }
+                    int one = random.Next(count);
+                    // Above the separator, or at or below it
+                    int expected = child > one ? one + 1 : one;
+                    Assert.Equal(expected, Child(comparer.FindBoundries(key, page.Keys, one, one).lowerBounds));
+                }
+            }
         }
 
         private sealed class SequenceComparer : IEqualityComparer<long[]>
