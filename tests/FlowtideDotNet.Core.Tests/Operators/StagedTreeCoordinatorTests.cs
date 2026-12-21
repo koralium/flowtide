@@ -7805,7 +7805,15 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 await spillAfterWrite.Task.WaitAsync(TimeSpan.FromSeconds(10));
                 await chunk2Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
+                // The producer still emits: read the count once quiet
                 long rowsBeforeFault = beps.TotalStagedRows;
+                for (int quiet = 0, waited = 0; quiet < 3 && waited < 100; waited++)
+                {
+                    await Task.Delay(50);
+                    long rowsNow = beps.TotalStagedRows;
+                    quiet = rowsNow == rowsBeforeFault ? quiet + 1 : 0;
+                    rowsBeforeFault = rowsNow;
+                }
                 Assert.True(rowsBeforeFault > 0);
 
                 var drainTask = coordinator.GetDrainTaskForTests(1)!;
