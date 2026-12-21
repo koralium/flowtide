@@ -40,9 +40,11 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         private bool m_isByteBased;
         internal readonly int byteMinSize;
         internal readonly bool m_usePreviousPointer;
+        // The tree's own: options are the caller's and may be shared
+        internal readonly bool m_inOrderSplits;
         private IBPlusTreeUpperLevelGuard? _upperLevelGuard;
 
-        public BPlusTree(IStateClient<IBPlusTreeNode, BPlusTreeMetadata> stateClient, BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options, SeparatorMode? managerSeparatorMode = null, IBPlusTreeKeySerializer<K, TKeyContainer>? pageKeySerializer = null, BPlusTreeSerializer<K, V, TKeyContainer, TValueContainer>? pageSerializer = null)
+        public BPlusTree(IStateClient<IBPlusTreeNode, BPlusTreeMetadata> stateClient, BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options, SeparatorMode? managerSeparatorMode = null, IBPlusTreeKeySerializer<K, TKeyContainer>? pageKeySerializer = null, BPlusTreeSerializer<K, V, TKeyContainer, TValueContainer>? pageSerializer = null, bool managerInOrderSplits = true)
         {
             Debug.Assert(options.BucketSize.HasValue);
             Debug.Assert(options.PageSizeBytes.HasValue);
@@ -59,6 +61,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             m_isByteBased = options.UseByteBasedPageSizes;
             byteMinSize = (options.PageSizeBytes.Value) / 3;
             m_usePreviousPointer = options.UsePreviousPointers;
+            m_inOrderSplits = options.InOrderSplits && managerInOrderSplits;
         }
 
         public long CacheMisses => m_stateClient.CacheMisses;

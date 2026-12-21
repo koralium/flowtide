@@ -16,6 +16,14 @@ namespace FlowtideDotNet.Storage.Tree
 {
     public class ListValueContainer<V> : IValueContainer<V>
     {
+        // Values of one size each: nothing stored changes
+        public bool TryGetSharedPageGrowth(in V added, out int storedGrowth, out int addedGrowth)
+        {
+            storedGrowth = 0;
+            addedGrowth = 0;
+            return true;
+        }
+
         internal readonly List<V> _values;
 
         public ListValueContainer()

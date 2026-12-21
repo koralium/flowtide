@@ -55,6 +55,8 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         private int? _pageSizeBytes;
         // Set by tests that need one tree shape
         private FlowtideDotNet.Storage.Tree.SeparatorMode? _separatorMode;
+        // False where a test needs the many leaves of splits in half
+        private bool _inOrderLeafSplits = true;
         private Func<IFileCacheFactory, IFileCacheFactory>? _wrapFileCacheFactory;
 
         private sealed class CountingAllocator : IMemoryAllocator
@@ -286,6 +288,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                 opts.DefaultBPlusTreePageSizeBytes = _pageSizeBytes.Value;
             }
             opts.SeparatorModeOverride = _separatorMode;
+            opts.InOrderLeafSplits = _inOrderLeafSplits;
             return opts;
         }
 
@@ -2473,6 +2476,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         public async Task SecondaryLockLeaseBlocksDrainerDuringProbeAndReleasesOnMidProbeAbort()
         {
             _pageSizeBytes = 1024;
+            _inOrderLeafSplits = false;
             try
             {
                 var config = new OperatorConfig
@@ -2607,6 +2611,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             finally
             {
                 _pageSizeBytes = null;
+                _inOrderLeafSplits = true;
             }
         }
 
@@ -3765,6 +3770,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         public async Task ReleaseHeldSecondaryLocksIgnoresDisposedSemaphoreOnTeardown()
         {
             _pageSizeBytes = 1024;
+            _inOrderLeafSplits = false;
             try
             {
                 var op = await Start(Star3(), new OperatorConfig
@@ -3840,6 +3846,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             finally
             {
                 _pageSizeBytes = null;
+                _inOrderLeafSplits = true;
             }
         }
 

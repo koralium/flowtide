@@ -64,17 +64,19 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
         public async Task ABackwardSeekWithTheTreesExactComparerExplicitlyFindsTheKey()
         {
             var tree = await _fixture.LongTree("backward_comparer_exact_comparer", byteSized: true);
-            await StaleSeparatorTree.Fill(tree, 300, 1);
+            var model = await StaleSeparatorTree.Fill(tree, 300, 1);
+            // A key the fill left in the tree
+            long key = model.First(x => x >= 25);
             using var iterator = tree.CreateBackwardIterator();
 
             var typed = (BPlusTree<long, string, ListKeyContainer<long>, ListValueContainer<string>>)tree;
-            await iterator.Seek(25);
-            await iterator.Seek(25, typed.m_keyComparer);
+            await iterator.Seek(key);
+            await iterator.Seek(key, typed.m_keyComparer);
             await foreach (var page in iterator)
             {
                 foreach (var row in page)
                 {
-                    Assert.Equal(25L, row.Key);
+                    Assert.Equal(key, row.Key);
                     return;
                 }
             }

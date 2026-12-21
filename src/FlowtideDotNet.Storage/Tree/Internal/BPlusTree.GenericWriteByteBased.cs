@@ -97,7 +97,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                     PublishMetadata(m_stateClient.Metadata.UpdateRootAndDepth(nextId, m_stateClient.Metadata.Depth + 1));
                     LeafNode<K, V, TKeyContainer, TValueContainer> newNode;
 
-                    newNode = SplitLeafNodeBasedOnBytes(in newParentNode, 0, in leafNode, in byteSize);
+                    newNode = SplitLeafNodeBasedOnBytes(in newParentNode, 0, in leafNode, in byteSize, IsAppend(in result, in key, leafNode));
 
                     var isFull = false;
                     isFull |= m_stateClient.AddOrUpdate(newParentNode.Id, newParentNode);
@@ -202,7 +202,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 {
                     LeafNode<K, V, TKeyContainer, TValueContainer> newNode;
 
-                    newNode = SplitLeafNodeBasedOnBytes(in parentNode, in index, in leafNode, in byteSize);
+                    newNode = SplitLeafNodeBasedOnBytes(in parentNode, in index, in leafNode, in byteSize, IsAppend(in result, in key, leafNode));
 
                     // Save all the nodes that was changed
                     var isFull = false;
@@ -223,7 +223,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                     }
                 }
                 // Check if the node is too small
-                else if (byteSize <= byteMinSize || leafNode.keys.Count < minPageSize)
+                else if (IsLeafTooSmall(leafNode, byteSize))
                 {
                     if (index == parentNode.keys.Count)
                     {
@@ -1152,19 +1152,66 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             return true;
         }
 
+        // What a leaf keeps when the rows after it go to a new last leaf.
+        // The rest is room for a few late rows.
+        internal int AppendFillBytes => m_stateClient.Metadata!.PageSizeBytes - m_stateClient.Metadata.PageSizeBytes / 16;
+
+        // The most rows from the start that take no more than these bytes
+        private static int FindFillCut(LeafNode<K, V, TKeyContainer, TValueContainer> leaf, int bytes)
+        {
+            int fits = 0;
+            int low = 1;
+            int high = leaf.keys.Count;
+            while (low <= high)
+            {
+                int middle = (low + high) / 2;
+                if (leaf.GetByteSize(0, middle - 1) <= bytes)
+                {
+                    fits = middle;
+                    low = middle + 1;
+                }
+                else
+                {
+                    high = middle - 1;
+                }
+            }
+            return fits;
+        }
+
+        // True when the write put its row last in the tree
+        private bool IsAppend(in GenericWriteOperation result, in K key, LeafNode<K, V, TKeyContainer, TValueContainer> leaf)
+        {
+            return result == GenericWriteOperation.Upsert && leaf.next == 0 && m_inOrderSplits &&
+                m_keyComparer.FindIndex(in key, in leaf.keys) == leaf.keys.Count - 1;
+        }
+
+        // The last leaf may be small, rows that come in order fill it
+        internal bool IsLeafTooSmall(LeafNode<K, V, TKeyContainer, TValueContainer> leaf, int byteSize)
+        {
+            return (byteSize <= byteMinSize && (leaf.next != 0 || !m_inOrderSplits)) || leaf.keys.Count < minPageSize;
+        }
+
         private LeafNode<K, V, TKeyContainer, TValueContainer> SplitLeafNodeBasedOnBytes(
             ref readonly InternalNode<K, V, TKeyContainer> parent,
             in int index,
             ref readonly LeafNode<K, V, TKeyContainer, TValueContainer> child,
-            ref readonly int leafSize)
+            ref readonly int leafSize,
+            bool appended)
         {
             Debug.Assert(m_stateClient.Metadata != null);
 
             // Check that both parent and child write locks are collected
             var newNodeId = m_stateClient.GetNewPageId();
 
+            // Rows that come in order never fill the left leaf again
             int halfSize = leafSize / 2;
-            int start = BinarySearchFindLeftSize(in child, in halfSize);
+            int start = appended ? FindFillCut(child, AppendFillBytes) : BinarySearchFindLeftSize(in child, in halfSize);
+            if (appended && (start >= child.keys.Count || child.GetByteSize(start, child.keys.Count - 1) > m_stateClient.Metadata.PageSizeBytes))
+            {
+                // What is left would not fit the new leaf: split in half
+                start = BinarySearchFindLeftSize(in child, in halfSize);
+                appended = false;
+            }
 
             // Make sure that no page is smaller than the min page size
             if (start < minPageSizeAfterSplit)
@@ -1177,7 +1224,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             }
             if (m_cutComparer != null)
             {
-                start = AdjustLeafCut(child, null, start, 1, child.keys.Count - 1);
+                // An appended cut keeps its room for late rows
+                start = AdjustLeafCut(child, null, start, 1, child.keys.Count - 1, appended ? AppendFillBytes : m_stateClient.Metadata.PageSizeBytes);
             }
 
             var emptyKeys = m_options.KeySerializer.CreateEmpty();
@@ -1310,7 +1358,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 {
                     // Never more rows than by bytes: they may widen the left
                     var leftCount = leftNode.keys.Count;
-                    remainder = AdjustLeafCut(leftNode, rightNode, leftCount + remainder, leftCount + 1, leftCount + remainder) - leftCount;
+                    remainder = AdjustLeafCut(leftNode, rightNode, leftCount + remainder, leftCount + 1, leftCount + remainder, m_stateClient.Metadata!.PageSizeBytes) - leftCount;
                 }
                 leftNode.keys.AddRangeFrom(rightNode.keys, 0, remainder);
                 leftNode.values.AddRangeFrom(rightNode.values, 0, remainder);
@@ -1332,8 +1380,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             // Right side is smaller and left node has enough keys to move values into right
             else if (rightSize < halfSize && leftNode.keys.Count >= minPageSizeBeforeSplit)
             {
-                var bytesToFind = leftSize - halfSize;
-                var leftSideIndex = BinarySearchFindLeftSize(in leftNode, in bytesToFind);
+                // The rows the left keeps: half of both
+                var leftSideIndex = BinarySearchFindLeftSize(in leftNode, in halfSize);
 
                 var numberOfElementsToCopy = leftNode.keys.Count - leftSideIndex;
                 if (rightNode.keys.Count + numberOfElementsToCopy < minPageSizeAfterSplit)
@@ -1352,7 +1400,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 {
                     // Never more rows than by bytes: they may widen on the right
                     var leftCount = leftNode.keys.Count;
-                    remainder = leftCount - AdjustLeafCut(leftNode, rightNode, leftCount - remainder, leftCount - remainder, leftCount - 1);
+                    remainder = leftCount - AdjustLeafCut(leftNode, rightNode, leftCount - remainder, leftCount - remainder, leftCount - 1, m_stateClient.Metadata!.PageSizeBytes);
                 }
 
                 var rightKeys = m_options.KeySerializer.CreateEmpty();

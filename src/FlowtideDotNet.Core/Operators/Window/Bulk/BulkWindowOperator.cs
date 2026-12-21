@@ -1638,6 +1638,8 @@ namespace FlowtideDotNet.Core.Operators.Window.Bulk
                     ValueSerializer = new BulkWindowValueContainerSerializer(_totalStateColumns, MemoryAllocator),
                     MemoryAllocator = MemoryAllocator,
                     UseByteBasedPageSizes = true,
+                    // Results are written into stored rows later: leaves need the room
+                    InOrderSplits = false,
                     UsePreviousPointers = true
                 });
             _persistentBulkInserter = _persistentTree.CreateBulkInserter();

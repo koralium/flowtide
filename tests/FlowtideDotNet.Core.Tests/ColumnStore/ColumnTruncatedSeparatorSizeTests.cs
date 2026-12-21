@@ -434,6 +434,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                     {
                         Comparer = comparer,
                         SeparatorMode = mode,
+                        // The pages below are laid out by splits in half
+                        InOrderSplits = false,
                         KeySerializer = new ColumnSeparatorStoreSerializer(3, GlobalMemoryManager.Instance),
                         ValueSerializer = new PrimitiveListValueContainerSerializer<int>(GlobalMemoryManager.Instance),
                         MemoryAllocator = GlobalMemoryManager.Instance,

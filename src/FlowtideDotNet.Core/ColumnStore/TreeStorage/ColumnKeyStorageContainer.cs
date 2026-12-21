@@ -69,6 +69,11 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
             _count = count;
         }
 
+        public bool TryGetSharedPageGrowth(in ColumnRowReference added, out int storedGrowth, out int addedGrowth)
+        {
+            return FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnPageGrowth.TryGet(_data.Columns, added.referenceBatch.Columns, columnCount, out storedGrowth, out addedGrowth);
+        }
+
         public int Count => _count;
 
         /// <summary>

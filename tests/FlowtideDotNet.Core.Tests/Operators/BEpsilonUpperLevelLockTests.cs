@@ -643,7 +643,9 @@ namespace FlowtideDotNet.Core.Tests.Operators
                         KeySerializer = new ColumnStoreSerializer(2, alloc),
                         ValueSerializer = new ValueListSerializer<int>(new IntSerializer()),
                         MemoryAllocator = alloc,
-                        UseByteBasedPageSizes = true
+                        UseByteBasedPageSizes = true,
+                        // The cascades below need the leaves of splits in half
+                        InOrderSplits = false
                     });
 
                 var upper = new BEpsilonUpperLevelLock();

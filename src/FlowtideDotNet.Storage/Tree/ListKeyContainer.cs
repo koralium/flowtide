@@ -14,6 +14,14 @@ namespace FlowtideDotNet.Storage.Tree
 {
     public class ListKeyContainer<K> : IKeyContainer<K>
     {
+        // Keys of one size each: nothing stored changes
+        public bool TryGetSharedPageGrowth(in K added, out int storedGrowth, out int addedGrowth)
+        {
+            storedGrowth = 0;
+            addedGrowth = 0;
+            return true;
+        }
+
         internal readonly List<K> _list;
 
         public ListKeyContainer()

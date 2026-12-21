@@ -97,7 +97,8 @@ namespace FlowtideDotNet.Core.Operators.Exchange
         {
             int size = 0;
 
-            for (int i = start; i < end; i++)
+            // The end is the last index, as for every container
+            for (int i = start; i <= end; i++)
             {
                 size += GetEventByteSize(_streamEvents[i]);
             }

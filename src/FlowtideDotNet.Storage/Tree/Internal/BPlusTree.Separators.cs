@@ -177,13 +177,13 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         }
 
         // Where a split by bytes would cut, moved to a shorter separator
-        private int AdjustLeafCut(LeafNode<K, V, TKeyContainer, TValueContainer> left, LeafNode<K, V, TKeyContainer, TValueContainer>? right, int cut, int low, int high)
+        private int AdjustLeafCut(LeafNode<K, V, TKeyContainer, TValueContainer> left, LeafNode<K, V, TKeyContainer, TValueContainer>? right, int cut, int low, int high, int mostLeft)
         {
             var rows = new LeafRows(left, right);
             int total = rows.BytesBetween(0, rows.Count);
             int pageSize = m_stateClient.Metadata!.PageSizeBytes;
-            int chosen = SeparatorCut.Adjust(m_cutComparer!, in rows, cut, Math.Max(low, minPageSizeAfterSplit), Math.Min(high, rows.Count - minPageSizeAfterSplit), total - pageSize, pageSize, total / 2);
-            if (chosen != cut && (rows.BytesBetween(0, chosen) > pageSize || rows.BytesBetween(chosen, rows.Count) > pageSize))
+            int chosen = SeparatorCut.Adjust(m_cutComparer!, in rows, cut, Math.Max(low, minPageSizeAfterSplit), Math.Min(high, rows.Count - minPageSizeAfterSplit), total - pageSize, mostLeft, total / 2);
+            if (chosen != cut && (rows.BytesBetween(0, chosen) > mostLeft || rows.BytesBetween(chosen, rows.Count) > pageSize))
             {
                 return cut;
             }

@@ -66,5 +66,10 @@ namespace FlowtideDotNet.Storage.Tree
         /// False: leaves are split by bytes alone, also when separators are cut.
         /// </summary>
         internal bool SeparatorCutChoice { get; set; } = true;
+
+        /// <summary>
+        /// False: a leaf is split into even parts also when its rows came in order.
+        /// </summary>
+        internal bool InOrderSplits { get; set; } = true;
     }
 }

@@ -23,6 +23,14 @@ namespace FlowtideDotNet.Storage.DataStructures
     internal class PrimitiveListKeyContainer<K> : IKeyContainer<K>
         where K : unmanaged
     {
+        // Keys of one size each: nothing stored changes
+        public bool TryGetSharedPageGrowth(in K added, out int storedGrowth, out int addedGrowth)
+        {
+            storedGrowth = 0;
+            addedGrowth = 0;
+            return true;
+        }
+
         internal PrimitiveList<K> _list;
 
         internal PrimitiveListKeyContainer(IMemoryAllocator memoryAllocator)

@@ -356,7 +356,9 @@ namespace FlowtideDotNet.Core.Operators.Window
                 KeySerializer = new ColumnStoreSerializer(_relation.Input.OutputLength + _partitionCalculateExpressions.Count, MemoryAllocator),
                 MemoryAllocator = MemoryAllocator,
                 ValueSerializer = new WindowValueContainerSerializer(_relation.WindowFunctions.Count, MemoryAllocator),
-                UseByteBasedPageSizes = true
+                UseByteBasedPageSizes = true,
+                // Results are written into stored rows later: leaves need the room
+                InOrderSplits = false
             });
 
             _temporaryTree = await stateManagerClient.GetOrCreateTree("temporary",

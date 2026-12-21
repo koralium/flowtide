@@ -47,6 +47,14 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Column
             _previousValueSent = previousValueSent;
         }
 
+        // A watermark writes results into the stored rows: sizes at insert do not last
+        public bool TryGetSharedPageGrowth(in ColumnAggregateStateReference added, out int storedGrowth, out int addedGrowth)
+        {
+            storedGrowth = 0;
+            addedGrowth = 0;
+            return false;
+        }
+
         public int Count => _weights.Count;
 
         public void Add(ColumnAggregateStateReference key)

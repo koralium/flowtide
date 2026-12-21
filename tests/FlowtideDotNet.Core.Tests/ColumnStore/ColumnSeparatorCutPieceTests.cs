@@ -83,7 +83,7 @@ public class ColumnSeparatorCutPieceTests
             Assert.Equal(238, child.GetByteSize(35, 71));
 
             var split = typeof(ColumnTree).GetMethod("SplitLeafNodeBasedOnBytes", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-            using var right = (ColumnLeaf)split.Invoke(tree, new object[] { parent, 0, child, totalBytes })!;
+            using var right = (ColumnLeaf)split.Invoke(tree, new object[] { parent, 0, child, totalBytes, false })!;
 
             Assert.Equal(72, child.keys.Count + right.keys.Count);
             Assert.True(child.GetByteSize() <= pageSize && right.GetByteSize() <= pageSize,

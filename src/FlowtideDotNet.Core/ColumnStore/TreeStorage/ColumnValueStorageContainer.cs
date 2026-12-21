@@ -38,6 +38,19 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
             _data = eventBatchData;
         }
 
+        // The same rule as for keys held in columns
+        public bool TryGetSharedPageGrowth(in ColumnRowReference added, out int storedGrowth, out int addedGrowth)
+        {
+            if (added.referenceBatch == null)
+            {
+                // A value without rows behind it says nothing
+                storedGrowth = 0;
+                addedGrowth = 0;
+                return false;
+            }
+            return FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnPageGrowth.TryGet(_data.Columns, added.referenceBatch.Columns, columnCount, out storedGrowth, out addedGrowth);
+        }
+
         public int Count => _data.Count;
 
         public void Add(ColumnRowReference key)
