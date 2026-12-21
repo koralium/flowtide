@@ -247,15 +247,27 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
         /// </summary>
         public void InsertShortened(int index, ColumnRowReference key, int positions)
         {
+            InsertShortened(index, key, positions, -1, null);
+        }
+
+        /// <summary>
+        /// The same, with one column's value replaced.
+        /// </summary>
+        public void InsertShortened(int index, ColumnRowReference key, int positions, int replacedColumn, DataValueContainer? replacement)
+        {
             byte raw = _lengths.RawLength(positions);
             CheckInsertAt(index);
-            if (raw == 0)
+            if (replacement == null)
+            {
+                replacedColumn = -1;
+            }
+            if (raw == 0 && replacedColumn < 0)
             {
                 Insert_Internal(index, key);
                 return;
             }
             WatchUntypedColumns();
-            WriteCells(index, key, raw, insert: true);
+            WriteCells(index, key, raw, insert: true, replacedColumn, replacement);
             _lengths.InsertAt(index, raw);
             _count++;
             Activate();
@@ -266,36 +278,56 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
         /// </summary>
         public void UpdateShortened(int index, ColumnRowReference key, int positions)
         {
+            UpdateShortened(index, key, positions, -1, null);
+        }
+
+        /// <summary>
+        /// The same, with one column's value replaced.
+        /// </summary>
+        public void UpdateShortened(int index, ColumnRowReference key, int positions, int replacedColumn, DataValueContainer? replacement)
+        {
             byte raw = _lengths.RawLength(positions);
             CheckAt(index);
-            if (raw == 0)
+            if (replacement == null)
+            {
+                replacedColumn = -1;
+            }
+            if (raw == 0 && replacedColumn < 0)
             {
                 Update(index, key);
                 return;
             }
             WatchUntypedColumns();
-            WriteCells(index, key, raw, insert: false);
+            WriteCells(index, key, raw, insert: false, replacedColumn, replacement);
             _lengths.Update(index, raw);
             Activate();
         }
 
-        // Values up to the length, placeholders after
-        private void WriteCells(int index, ColumnRowReference key, int length, bool insert)
+        // Values up to the length, placeholders after; length 0 holds every cell
+        private void WriteCells(int index, ColumnRowReference key, int length, bool insert, int replacedColumn = -1, DataValueContainer? replacement = null)
         {
             var firstPosition = _layout.FirstPosition;
             for (int c = 0; c < columnCount; c++)
             {
                 var column = _data.Columns[c];
-                if (firstPosition[c] < length)
+                if (length == 0 || firstPosition[c] < length)
                 {
-                    key.referenceBatch.Columns[c].GetValueAt(key.RowIndex, DataValue, default);
-                    if (insert)
+                    var value = DataValue;
+                    if (c == replacedColumn)
                     {
-                        column.InsertAt(index, DataValue);
+                        value = replacement!;
                     }
                     else
                     {
-                        column.UpdateAt(index, DataValue);
+                        key.referenceBatch.Columns[c].GetValueAt(key.RowIndex, value, default);
+                    }
+                    if (insert)
+                    {
+                        column.InsertAt(index, value);
+                    }
+                    else
+                    {
+                        column.UpdateAt(index, value);
                     }
                 }
                 else

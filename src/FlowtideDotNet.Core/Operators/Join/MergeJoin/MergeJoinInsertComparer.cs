@@ -98,7 +98,14 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
         {
             if (destination is ColumnSeparatorKeyContainer separators)
             {
-                separators.InsertShortened(destinationIndex, leftMax, SeparatingPositions(in leftMax, in rightMin));
+                int deciding = ((IBPlusTreeCutComparer<ColumnRowReference>)this).DecidingPositions(in leftMax, in rightMin);
+                if (TryShortenDeciding(in leftMax, in rightMin, deciding, out int column))
+                {
+                    separators.InsertShortened(destinationIndex, leftMax, deciding, column, _shortened);
+                    ReleaseShortened();
+                    return;
+                }
+                separators.InsertShortened(destinationIndex, leftMax, Math.Min(deciding, _order.Length));
                 return;
             }
             destination.Insert_Internal(destinationIndex, leftMax);
@@ -108,10 +115,83 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
         {
             if (destination is ColumnSeparatorKeyContainer separators)
             {
-                separators.UpdateShortened(destinationIndex, leftMax, SeparatingPositions(in leftMax, in rightMin));
+                int deciding = ((IBPlusTreeCutComparer<ColumnRowReference>)this).DecidingPositions(in leftMax, in rightMin);
+                if (TryShortenDeciding(in leftMax, in rightMin, deciding, out int column))
+                {
+                    separators.UpdateShortened(destinationIndex, leftMax, deciding, column, _shortened);
+                    ReleaseShortened();
+                    return;
+                }
+                separators.UpdateShortened(destinationIndex, leftMax, Math.Min(deciding, _order.Length));
                 return;
             }
             destination.Update(destinationIndex, leftMax);
+        }
+
+        /// <summary>
+        /// False: the deciding text is stored whole.
+        /// </summary>
+        internal bool ShortenDecidingText { get; init; } = true;
+
+        private readonly DataValueContainer _shortened = new DataValueContainer();
+
+        // Lets go of the right key's memory
+        private void ReleaseShortened()
+        {
+            _shortened._stringValue = default;
+            _shortened._binaryValue = default;
+        }
+
+        // The right key's text, one byte past the shared part.
+        // It sorts between the two keys.
+        private bool TryShortenDeciding(in ColumnRowReference leftMax, in ColumnRowReference rightMin, int deciding, out int column)
+        {
+            column = -1;
+            if (!ShortenDecidingText || deciding > _order.Length)
+            {
+                // Equal keys keep the whole key
+                return false;
+            }
+            column = _order[deciding - 1];
+            leftMax.referenceBatch.Columns[column].GetValueAt(leftMax.RowIndex, dataValueContainer, default);
+            rightMin.referenceBatch.Columns[column].GetValueAt(rightMin.RowIndex, _yDataValueContainer, default);
+            if (dataValueContainer._type != _yDataValueContainer._type)
+            {
+                return false;
+            }
+            bool text = dataValueContainer._type == ArrowTypeId.String;
+            if (!text && dataValueContainer._type != ArrowTypeId.Binary)
+            {
+                return false;
+            }
+            var left = text ? dataValueContainer._stringValue.Span : dataValueContainer._binaryValue.AsBinary;
+            var rightMemory = text ? _yDataValueContainer._stringValue.Memory : _yDataValueContainer._binaryValue.Memory;
+            var right = rightMemory.Span;
+            int length = left.CommonPrefixLength(right) + 1;
+            if (text)
+            {
+                // Never inside a character
+                while (length < right.Length && (right[length] & 0xC0) == 0x80)
+                {
+                    length++;
+                }
+            }
+            if (length >= right.Length || length >= left.Length)
+            {
+                // It would equal the right key's text, or save nothing
+                return false;
+            }
+            if (text)
+            {
+                _shortened._type = ArrowTypeId.String;
+                _shortened._stringValue = new StringValue(rightMemory.Slice(0, length));
+            }
+            else
+            {
+                _shortened._type = ArrowTypeId.Binary;
+                _shortened._binaryValue = new BinaryValue(rightMemory.Slice(0, length));
+            }
+            return true;
         }
 
         int IBPlusTreeCutComparer<ColumnRowReference>.DecidingPositions(in ColumnRowReference left, in ColumnRowReference right)
@@ -173,13 +253,6 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                 }
             }
             return true;
-        }
-
-        // How many positions tell the left key from the right
-        private int SeparatingPositions(in ColumnRowReference leftMax, in ColumnRowReference rightMin)
-        {
-            // Equal keys do not separate: the whole key is kept
-            return Math.Min(((IBPlusTreeCutComparer<ColumnRowReference>)this).DecidingPositions(in leftMax, in rightMin), _order.Length);
         }
 
         public bool SeekNextPageForValue => false;

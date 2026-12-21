@@ -1409,6 +1409,8 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         public async Task SelectiveFlushDrainsOnlyOverlappingBucketsHandlesZeroOverlapAndBroadFallback()
         {
             _pageSizeBytes = 1024;
+            // Short text separators leave too few buckets here
+            _separatorMode = FlowtideDotNet.Storage.Tree.SeparatorMode.FullKeys;
             try
             {
                 var config = new OperatorConfig
@@ -1495,6 +1497,76 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             finally
             {
                 _pageSizeBytes = null;
+                _separatorMode = null;
+            }
+        }
+
+        // Short text separators: a larger tree still gives buckets to pick from
+        [Fact]
+        public async Task SelectiveFlushDrainsOnlyOverlappingBucketsWithShortTextSeparators()
+        {
+            _pageSizeBytes = 1024;
+            _separatorMode = FlowtideDotNet.Storage.Tree.SeparatorMode.Truncated;
+            try
+            {
+                var config = new OperatorConfig
+                {
+                    Buffering = true,
+                    StageEvery = false,
+                    MaxPeerCoalesceMs = 0,
+                    ForceStageSecondaries = true,
+                    SecondaryRootFlushBytes = 256L * 1024,
+                    SecondaryL1FlushBytes = 256L * 1024,
+                    SecondaryBufferPageBytes = 2048,
+                    SecondaryEmitChunkRows = 64
+                };
+
+                var op = await Start(Star3(), config);
+                await InitWatermarksAsync(op);
+
+                var bRows = Enumerable.Range(0, 9000)
+                    .Select(i => (new object?[] { (long)i, $"b_{i}" }, 1))
+                    .ToList();
+                await ReceiveDirect(op, 1, bRows, 2);
+
+                var initialA = Enumerable.Range(0, 9000)
+                    .Select(i => (new object?[] { (long)i, $"k2_{i * 2:D5}_" + new string('p', 40), $"init_a_{i:D4}" }, 1))
+                    .ToList();
+                await ReceiveDirect(op, 0, initialA, 3);
+
+                var afterInit = new Dictionary<string, long>();
+                await DrainUntilWatermark(op, afterInit, 1);
+
+                var secStage = op.GetSecondaryStageForTests(0, 0);
+                long fullBefore = secStage.FullBarrierFlushCountForTests;
+                secStage.ForceEscalatedForTests();
+
+                // Spread over the whole key range
+                var secondWaveA = Enumerable.Range(0, 2500)
+                    .Select(i => (new object?[] { (long)i, $"k2_{i * 6 + 1:D5}_" + new string('q', 40), $"wave2_a_{i:D4}" }, 1))
+                    .ToList();
+                await ReceiveDirect(op, 0, secondWaveA, 3);
+                Assert.True(secStage.HasStagedData);
+
+                string targetKey = $"k2_{1250 * 6 + 1:D5}_" + new string('q', 40);
+                var found = await ReceiveDirect(op, 2, new[] { (new object?[] { targetKey, "c_1250" }, 1) }, 2);
+
+                Assert.Single(found);
+                Assert.Contains(found.Keys, k => k.Contains("wave2_a_1250") && k.Contains("c_1250"));
+                Assert.True(secStage.BucketCount > 4, $"{secStage.BucketCount} buckets");
+                Assert.Equal(1, secStage.SelectiveFlushCountForTests);
+                Assert.Equal(fullBefore, secStage.FullBarrierFlushCountForTests);
+                Assert.True(secStage.HasStagedData);
+
+                var finalOut = new Dictionary<string, long>();
+                await DrainUntilCheckpoint(op, finalOut, 1);
+                Assert.False(op.HasDeferredRows);
+                Assert.False(secStage.HasStagedData);
+            }
+            finally
+            {
+                _pageSizeBytes = null;
+                _separatorMode = null;
             }
         }
 
@@ -2476,6 +2548,8 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         public async Task SecondaryLockLeaseBlocksDrainerDuringProbeAndReleasesOnMidProbeAbort()
         {
             _pageSizeBytes = 1024;
+            // Short text separators leave too few buckets here
+            _separatorMode = FlowtideDotNet.Storage.Tree.SeparatorMode.FullKeys;
             _inOrderLeafSplits = false;
             try
             {
@@ -2611,6 +2685,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             finally
             {
                 _pageSizeBytes = null;
+                _separatorMode = null;
                 _inOrderLeafSplits = true;
             }
         }
@@ -3165,6 +3240,8 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         public async Task RandomizedSelectiveFlushAndInFlightWaitMatchesExactReference()
         {
             _pageSizeBytes = 1024;
+            // Short text separators leave too few buckets here
+            _separatorMode = FlowtideDotNet.Storage.Tree.SeparatorMode.FullKeys;
             try
             {
                 // Part 1: Randomized multi-leaf selective flush parity proving BOTH selective steals AND zero-overlap probes run
@@ -3302,6 +3379,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             finally
             {
                 _pageSizeBytes = null;
+                _separatorMode = null;
             }
         }
 
@@ -3396,6 +3474,8 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
 
             // Part 2: Simultaneous cross-input secondary draining and ordered dual-lease acquisition in ONE probe (CrossInputDualSecondaryProbe5)
             _pageSizeBytes = 1024;
+            // Short text separators leave too few buckets here
+            _separatorMode = FlowtideDotNet.Storage.Tree.SeparatorMode.FullKeys;
             try
             {
                 var dualPlan = MultiJoinPlanBuilder.Discover(CrossInputDualSecondaryProbe5(), 9)!;
@@ -3546,6 +3626,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             finally
             {
                 _pageSizeBytes = null;
+                _separatorMode = null;
             }
         }
 
@@ -3586,6 +3667,8 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
                     var warmLease = await secStage.FlushOverlappingKeysAsync(probeMsg.Data.Data.EventBatchData, new[] { 0 }, 2048, CancellationToken.None);
                     warmLease?.Release();
 
+                    // The warm-up may return its array on another thread
+                    System.Buffers.ArrayPool<int>.Shared.Return(System.Buffers.ArrayPool<int>.Shared.Rent(2048));
                     long before = GC.GetAllocatedBytesForCurrentThread();
                     var lease = await secStage.FlushOverlappingKeysAsync(probeMsg.Data.Data.EventBatchData, new[] { 0 }, 2048, CancellationToken.None);
                     long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
@@ -3603,6 +3686,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             finally
             {
                 _pageSizeBytes = null;
+                _separatorMode = null;
             }
         }
 
@@ -3770,6 +3854,8 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         public async Task ReleaseHeldSecondaryLocksIgnoresDisposedSemaphoreOnTeardown()
         {
             _pageSizeBytes = 1024;
+            // Short text separators leave too few buckets here
+            _separatorMode = FlowtideDotNet.Storage.Tree.SeparatorMode.FullKeys;
             _inOrderLeafSplits = false;
             try
             {
@@ -3846,6 +3932,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             finally
             {
                 _pageSizeBytes = null;
+                _separatorMode = null;
                 _inOrderLeafSplits = true;
             }
         }
@@ -3854,6 +3941,8 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
         public async Task SecondaryStageNegativePathsRequireFullFlushShapesAndKillSwitch()
         {
             _pageSizeBytes = 1024;
+            // Short text separators leave too few buckets here
+            _separatorMode = FlowtideDotNet.Storage.Tree.SeparatorMode.FullKeys;
             try
             {
                 // 1. Chained KeyFrame > 0 probe forces RequireFullFlush (full barrier, exact match)
@@ -4111,6 +4200,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             finally
             {
                 _pageSizeBytes = null;
+                _separatorMode = null;
             }
         }
 
