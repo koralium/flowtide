@@ -29462,6 +29462,22 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer.RemoveRange
   nameWithType: ColumnKeyStorageContainer.RemoveRange
+- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer.TryGetSharedPageGrowth(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference@,System.Int32@,System.Int32@)
+  name: TryGetSharedPageGrowth(in ColumnRowReference, out int, out int)
+  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnKeyStorageContainer_TryGetSharedPageGrowth_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnRowReference__System_Int32__System_Int32__
+  commentId: M:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer.TryGetSharedPageGrowth(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference@,System.Int32@,System.Int32@)
+  name.vb: TryGetSharedPageGrowth(ColumnRowReference, Integer, Integer)
+  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer.TryGetSharedPageGrowth(in FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference, out int, out int)
+  fullName.vb: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer.TryGetSharedPageGrowth(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference, Integer, Integer)
+  nameWithType: ColumnKeyStorageContainer.TryGetSharedPageGrowth(in ColumnRowReference, out int, out int)
+  nameWithType.vb: ColumnKeyStorageContainer.TryGetSharedPageGrowth(ColumnRowReference, Integer, Integer)
+- uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer.TryGetSharedPageGrowth*
+  name: TryGetSharedPageGrowth
+  href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnKeyStorageContainer_TryGetSharedPageGrowth_
+  commentId: Overload:FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer.TryGetSharedPageGrowth
+  isSpec: "True"
+  fullName: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer.TryGetSharedPageGrowth
+  nameWithType: ColumnKeyStorageContainer.TryGetSharedPageGrowth
 - uid: FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer.Update(System.Int32,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference)
   name: Update(int, ColumnRowReference)
   href: api/FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnKeyStorageContainer.html#FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnKeyStorageContainer_Update_System_Int32_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnRowReference_
@@ -51687,6 +51703,19 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Storage.StateManager.StateManagerOptions.FileCacheFactory
   nameWithType: StateManagerOptions.FileCacheFactory
+- uid: FlowtideDotNet.Storage.StateManager.StateManagerOptions.InOrderLeafSplits
+  name: InOrderLeafSplits
+  href: api/FlowtideDotNet.Storage.StateManager.StateManagerOptions.html#FlowtideDotNet_Storage_StateManager_StateManagerOptions_InOrderLeafSplits
+  commentId: P:FlowtideDotNet.Storage.StateManager.StateManagerOptions.InOrderLeafSplits
+  fullName: FlowtideDotNet.Storage.StateManager.StateManagerOptions.InOrderLeafSplits
+  nameWithType: StateManagerOptions.InOrderLeafSplits
+- uid: FlowtideDotNet.Storage.StateManager.StateManagerOptions.InOrderLeafSplits*
+  name: InOrderLeafSplits
+  href: api/FlowtideDotNet.Storage.StateManager.StateManagerOptions.html#FlowtideDotNet_Storage_StateManager_StateManagerOptions_InOrderLeafSplits_
+  commentId: Overload:FlowtideDotNet.Storage.StateManager.StateManagerOptions.InOrderLeafSplits
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.StateManager.StateManagerOptions.InOrderLeafSplits
+  nameWithType: StateManagerOptions.InOrderLeafSplits
 - uid: FlowtideDotNet.Storage.StateManager.StateManagerOptions.MaxProcessMemory
   name: MaxProcessMemory
   href: api/FlowtideDotNet.Storage.StateManager.StateManagerOptions.html#FlowtideDotNet_Storage_StateManager_StateManagerOptions_MaxProcessMemory
@@ -54666,6 +54695,24 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.IKeyContainer(Of K).RemoveRange
   nameWithType: IKeyContainer<K>.RemoveRange
   nameWithType.vb: IKeyContainer(Of K).RemoveRange
+- uid: FlowtideDotNet.Storage.Tree.IKeyContainer`1.TryGetSharedPageGrowth(`0@,System.Int32@,System.Int32@)
+  name: TryGetSharedPageGrowth(in K, out int, out int)
+  href: api/FlowtideDotNet.Storage.Tree.IKeyContainer-1.html#FlowtideDotNet_Storage_Tree_IKeyContainer_1_TryGetSharedPageGrowth__0__System_Int32__System_Int32__
+  commentId: M:FlowtideDotNet.Storage.Tree.IKeyContainer`1.TryGetSharedPageGrowth(`0@,System.Int32@,System.Int32@)
+  name.vb: TryGetSharedPageGrowth(K, Integer, Integer)
+  fullName: FlowtideDotNet.Storage.Tree.IKeyContainer<K>.TryGetSharedPageGrowth(in K, out int, out int)
+  fullName.vb: FlowtideDotNet.Storage.Tree.IKeyContainer(Of K).TryGetSharedPageGrowth(K, Integer, Integer)
+  nameWithType: IKeyContainer<K>.TryGetSharedPageGrowth(in K, out int, out int)
+  nameWithType.vb: IKeyContainer(Of K).TryGetSharedPageGrowth(K, Integer, Integer)
+- uid: FlowtideDotNet.Storage.Tree.IKeyContainer`1.TryGetSharedPageGrowth*
+  name: TryGetSharedPageGrowth
+  href: api/FlowtideDotNet.Storage.Tree.IKeyContainer-1.html#FlowtideDotNet_Storage_Tree_IKeyContainer_1_TryGetSharedPageGrowth_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.IKeyContainer`1.TryGetSharedPageGrowth
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.IKeyContainer<K>.TryGetSharedPageGrowth
+  fullName.vb: FlowtideDotNet.Storage.Tree.IKeyContainer(Of K).TryGetSharedPageGrowth
+  nameWithType: IKeyContainer<K>.TryGetSharedPageGrowth
+  nameWithType.vb: IKeyContainer(Of K).TryGetSharedPageGrowth
 - uid: FlowtideDotNet.Storage.Tree.IKeyContainer`1.Update(System.Int32,`0)
   name: Update(int, K)
   href: api/FlowtideDotNet.Storage.Tree.IKeyContainer-1.html#FlowtideDotNet_Storage_Tree_IKeyContainer_1_Update_System_Int32__0_
@@ -55006,6 +55053,24 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.IValueContainer(Of V).RemoveRange
   nameWithType: IValueContainer<V>.RemoveRange
   nameWithType.vb: IValueContainer(Of V).RemoveRange
+- uid: FlowtideDotNet.Storage.Tree.IValueContainer`1.TryGetSharedPageGrowth(`0@,System.Int32@,System.Int32@)
+  name: TryGetSharedPageGrowth(in V, out int, out int)
+  href: api/FlowtideDotNet.Storage.Tree.IValueContainer-1.html#FlowtideDotNet_Storage_Tree_IValueContainer_1_TryGetSharedPageGrowth__0__System_Int32__System_Int32__
+  commentId: M:FlowtideDotNet.Storage.Tree.IValueContainer`1.TryGetSharedPageGrowth(`0@,System.Int32@,System.Int32@)
+  name.vb: TryGetSharedPageGrowth(V, Integer, Integer)
+  fullName: FlowtideDotNet.Storage.Tree.IValueContainer<V>.TryGetSharedPageGrowth(in V, out int, out int)
+  fullName.vb: FlowtideDotNet.Storage.Tree.IValueContainer(Of V).TryGetSharedPageGrowth(V, Integer, Integer)
+  nameWithType: IValueContainer<V>.TryGetSharedPageGrowth(in V, out int, out int)
+  nameWithType.vb: IValueContainer(Of V).TryGetSharedPageGrowth(V, Integer, Integer)
+- uid: FlowtideDotNet.Storage.Tree.IValueContainer`1.TryGetSharedPageGrowth*
+  name: TryGetSharedPageGrowth
+  href: api/FlowtideDotNet.Storage.Tree.IValueContainer-1.html#FlowtideDotNet_Storage_Tree_IValueContainer_1_TryGetSharedPageGrowth_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.IValueContainer`1.TryGetSharedPageGrowth
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.IValueContainer<V>.TryGetSharedPageGrowth
+  fullName.vb: FlowtideDotNet.Storage.Tree.IValueContainer(Of V).TryGetSharedPageGrowth
+  nameWithType: IValueContainer<V>.TryGetSharedPageGrowth
+  nameWithType.vb: IValueContainer(Of V).TryGetSharedPageGrowth
 - uid: FlowtideDotNet.Storage.Tree.IValueContainer`1.Update(System.Int32,`0)
   name: Update(int, V)
   href: api/FlowtideDotNet.Storage.Tree.IValueContainer-1.html#FlowtideDotNet_Storage_Tree_IValueContainer_1_Update_System_Int32__0_
@@ -55774,6 +55839,24 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.ListKeyContainer(Of K).RemoveRange
   nameWithType: ListKeyContainer<K>.RemoveRange
   nameWithType.vb: ListKeyContainer(Of K).RemoveRange
+- uid: FlowtideDotNet.Storage.Tree.ListKeyContainer`1.TryGetSharedPageGrowth(`0@,System.Int32@,System.Int32@)
+  name: TryGetSharedPageGrowth(in K, out int, out int)
+  href: api/FlowtideDotNet.Storage.Tree.ListKeyContainer-1.html#FlowtideDotNet_Storage_Tree_ListKeyContainer_1_TryGetSharedPageGrowth__0__System_Int32__System_Int32__
+  commentId: M:FlowtideDotNet.Storage.Tree.ListKeyContainer`1.TryGetSharedPageGrowth(`0@,System.Int32@,System.Int32@)
+  name.vb: TryGetSharedPageGrowth(K, Integer, Integer)
+  fullName: FlowtideDotNet.Storage.Tree.ListKeyContainer<K>.TryGetSharedPageGrowth(in K, out int, out int)
+  fullName.vb: FlowtideDotNet.Storage.Tree.ListKeyContainer(Of K).TryGetSharedPageGrowth(K, Integer, Integer)
+  nameWithType: ListKeyContainer<K>.TryGetSharedPageGrowth(in K, out int, out int)
+  nameWithType.vb: ListKeyContainer(Of K).TryGetSharedPageGrowth(K, Integer, Integer)
+- uid: FlowtideDotNet.Storage.Tree.ListKeyContainer`1.TryGetSharedPageGrowth*
+  name: TryGetSharedPageGrowth
+  href: api/FlowtideDotNet.Storage.Tree.ListKeyContainer-1.html#FlowtideDotNet_Storage_Tree_ListKeyContainer_1_TryGetSharedPageGrowth_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.ListKeyContainer`1.TryGetSharedPageGrowth
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.ListKeyContainer<K>.TryGetSharedPageGrowth
+  fullName.vb: FlowtideDotNet.Storage.Tree.ListKeyContainer(Of K).TryGetSharedPageGrowth
+  nameWithType: ListKeyContainer<K>.TryGetSharedPageGrowth
+  nameWithType.vb: ListKeyContainer(Of K).TryGetSharedPageGrowth
 - uid: FlowtideDotNet.Storage.Tree.ListKeyContainer`1.Update(System.Int32,`0)
   name: Update(int, K)
   href: api/FlowtideDotNet.Storage.Tree.ListKeyContainer-1.html#FlowtideDotNet_Storage_Tree_ListKeyContainer_1_Update_System_Int32__0_
@@ -56024,6 +56107,24 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.ListValueContainer(Of V).RemoveRange
   nameWithType: ListValueContainer<V>.RemoveRange
   nameWithType.vb: ListValueContainer(Of V).RemoveRange
+- uid: FlowtideDotNet.Storage.Tree.ListValueContainer`1.TryGetSharedPageGrowth(`0@,System.Int32@,System.Int32@)
+  name: TryGetSharedPageGrowth(in V, out int, out int)
+  href: api/FlowtideDotNet.Storage.Tree.ListValueContainer-1.html#FlowtideDotNet_Storage_Tree_ListValueContainer_1_TryGetSharedPageGrowth__0__System_Int32__System_Int32__
+  commentId: M:FlowtideDotNet.Storage.Tree.ListValueContainer`1.TryGetSharedPageGrowth(`0@,System.Int32@,System.Int32@)
+  name.vb: TryGetSharedPageGrowth(V, Integer, Integer)
+  fullName: FlowtideDotNet.Storage.Tree.ListValueContainer<V>.TryGetSharedPageGrowth(in V, out int, out int)
+  fullName.vb: FlowtideDotNet.Storage.Tree.ListValueContainer(Of V).TryGetSharedPageGrowth(V, Integer, Integer)
+  nameWithType: ListValueContainer<V>.TryGetSharedPageGrowth(in V, out int, out int)
+  nameWithType.vb: ListValueContainer(Of V).TryGetSharedPageGrowth(V, Integer, Integer)
+- uid: FlowtideDotNet.Storage.Tree.ListValueContainer`1.TryGetSharedPageGrowth*
+  name: TryGetSharedPageGrowth
+  href: api/FlowtideDotNet.Storage.Tree.ListValueContainer-1.html#FlowtideDotNet_Storage_Tree_ListValueContainer_1_TryGetSharedPageGrowth_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.ListValueContainer`1.TryGetSharedPageGrowth
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.ListValueContainer<V>.TryGetSharedPageGrowth
+  fullName.vb: FlowtideDotNet.Storage.Tree.ListValueContainer(Of V).TryGetSharedPageGrowth
+  nameWithType: ListValueContainer<V>.TryGetSharedPageGrowth
+  nameWithType.vb: ListValueContainer(Of V).TryGetSharedPageGrowth
 - uid: FlowtideDotNet.Storage.Tree.ListValueContainer`1.Update(System.Int32,`0)
   name: Update(int, V)
   href: api/FlowtideDotNet.Storage.Tree.ListValueContainer-1.html#FlowtideDotNet_Storage_Tree_ListValueContainer_1_Update_System_Int32__0_
@@ -56335,6 +56436,24 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.PrimitiveListKeyContainer(Of T).RemoveRange
   nameWithType: PrimitiveListKeyContainer<T>.RemoveRange
   nameWithType.vb: PrimitiveListKeyContainer(Of T).RemoveRange
+- uid: FlowtideDotNet.Storage.Tree.PrimitiveListKeyContainer`1.TryGetSharedPageGrowth(`0@,System.Int32@,System.Int32@)
+  name: TryGetSharedPageGrowth(in T, out int, out int)
+  href: api/FlowtideDotNet.Storage.Tree.PrimitiveListKeyContainer-1.html#FlowtideDotNet_Storage_Tree_PrimitiveListKeyContainer_1_TryGetSharedPageGrowth__0__System_Int32__System_Int32__
+  commentId: M:FlowtideDotNet.Storage.Tree.PrimitiveListKeyContainer`1.TryGetSharedPageGrowth(`0@,System.Int32@,System.Int32@)
+  name.vb: TryGetSharedPageGrowth(T, Integer, Integer)
+  fullName: FlowtideDotNet.Storage.Tree.PrimitiveListKeyContainer<T>.TryGetSharedPageGrowth(in T, out int, out int)
+  fullName.vb: FlowtideDotNet.Storage.Tree.PrimitiveListKeyContainer(Of T).TryGetSharedPageGrowth(T, Integer, Integer)
+  nameWithType: PrimitiveListKeyContainer<T>.TryGetSharedPageGrowth(in T, out int, out int)
+  nameWithType.vb: PrimitiveListKeyContainer(Of T).TryGetSharedPageGrowth(T, Integer, Integer)
+- uid: FlowtideDotNet.Storage.Tree.PrimitiveListKeyContainer`1.TryGetSharedPageGrowth*
+  name: TryGetSharedPageGrowth
+  href: api/FlowtideDotNet.Storage.Tree.PrimitiveListKeyContainer-1.html#FlowtideDotNet_Storage_Tree_PrimitiveListKeyContainer_1_TryGetSharedPageGrowth_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.PrimitiveListKeyContainer`1.TryGetSharedPageGrowth
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.PrimitiveListKeyContainer<T>.TryGetSharedPageGrowth
+  fullName.vb: FlowtideDotNet.Storage.Tree.PrimitiveListKeyContainer(Of T).TryGetSharedPageGrowth
+  nameWithType: PrimitiveListKeyContainer<T>.TryGetSharedPageGrowth
+  nameWithType.vb: PrimitiveListKeyContainer(Of T).TryGetSharedPageGrowth
 - uid: FlowtideDotNet.Storage.Tree.PrimitiveListKeyContainer`1.Update(System.Int32,`0)
   name: Update(int, T)
   href: api/FlowtideDotNet.Storage.Tree.PrimitiveListKeyContainer-1.html#FlowtideDotNet_Storage_Tree_PrimitiveListKeyContainer_1_Update_System_Int32__0_
@@ -56645,6 +56764,24 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.PrimitiveListValueContainer(Of T).RemoveRange
   nameWithType: PrimitiveListValueContainer<T>.RemoveRange
   nameWithType.vb: PrimitiveListValueContainer(Of T).RemoveRange
+- uid: FlowtideDotNet.Storage.Tree.PrimitiveListValueContainer`1.TryGetSharedPageGrowth(`0@,System.Int32@,System.Int32@)
+  name: TryGetSharedPageGrowth(in T, out int, out int)
+  href: api/FlowtideDotNet.Storage.Tree.PrimitiveListValueContainer-1.html#FlowtideDotNet_Storage_Tree_PrimitiveListValueContainer_1_TryGetSharedPageGrowth__0__System_Int32__System_Int32__
+  commentId: M:FlowtideDotNet.Storage.Tree.PrimitiveListValueContainer`1.TryGetSharedPageGrowth(`0@,System.Int32@,System.Int32@)
+  name.vb: TryGetSharedPageGrowth(T, Integer, Integer)
+  fullName: FlowtideDotNet.Storage.Tree.PrimitiveListValueContainer<T>.TryGetSharedPageGrowth(in T, out int, out int)
+  fullName.vb: FlowtideDotNet.Storage.Tree.PrimitiveListValueContainer(Of T).TryGetSharedPageGrowth(T, Integer, Integer)
+  nameWithType: PrimitiveListValueContainer<T>.TryGetSharedPageGrowth(in T, out int, out int)
+  nameWithType.vb: PrimitiveListValueContainer(Of T).TryGetSharedPageGrowth(T, Integer, Integer)
+- uid: FlowtideDotNet.Storage.Tree.PrimitiveListValueContainer`1.TryGetSharedPageGrowth*
+  name: TryGetSharedPageGrowth
+  href: api/FlowtideDotNet.Storage.Tree.PrimitiveListValueContainer-1.html#FlowtideDotNet_Storage_Tree_PrimitiveListValueContainer_1_TryGetSharedPageGrowth_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.PrimitiveListValueContainer`1.TryGetSharedPageGrowth
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.PrimitiveListValueContainer<T>.TryGetSharedPageGrowth
+  fullName.vb: FlowtideDotNet.Storage.Tree.PrimitiveListValueContainer(Of T).TryGetSharedPageGrowth
+  nameWithType: PrimitiveListValueContainer<T>.TryGetSharedPageGrowth
+  nameWithType.vb: PrimitiveListValueContainer(Of T).TryGetSharedPageGrowth
 - uid: FlowtideDotNet.Storage.Tree.PrimitiveListValueContainer`1.Update(System.Int32,`0)
   name: Update(int, T)
   href: api/FlowtideDotNet.Storage.Tree.PrimitiveListValueContainer-1.html#FlowtideDotNet_Storage_Tree_PrimitiveListValueContainer_1_Update_System_Int32__0_

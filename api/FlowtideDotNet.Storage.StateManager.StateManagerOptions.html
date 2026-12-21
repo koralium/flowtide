@@ -192,7 +192,7 @@ On by default. Off holds the fixed 10% share from the paper.</p>
 
   <h3 id="FlowtideDotNet_Storage_StateManager_StateManagerOptions_BackgroundCommit" data-uid="FlowtideDotNet.Storage.StateManager.StateManagerOptions.BackgroundCommit">
     <span dir="auto">BackgroundCommit</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L83"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L90"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Writes committed pages on a background task while the operator keeps running.
@@ -257,7 +257,7 @@ Off, a commit writes every page inline before it returns. Defaults to the
 
   <h3 id="FlowtideDotNet_Storage_StateManager_StateManagerOptions_DefaultBPlusTreePageSize" data-uid="FlowtideDotNet.Storage.StateManager.StateManagerOptions.DefaultBPlusTreePageSize">
     <span dir="auto">DefaultBPlusTreePageSize</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L96"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L103"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -288,7 +288,7 @@ Off, a commit writes every page inline before it returns. Defaults to the
 
   <h3 id="FlowtideDotNet_Storage_StateManager_StateManagerOptions_DefaultBPlusTreePageSizeBytes" data-uid="FlowtideDotNet.Storage.StateManager.StateManagerOptions.DefaultBPlusTreePageSizeBytes">
     <span dir="auto">DefaultBPlusTreePageSizeBytes</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L98"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L105"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -352,7 +352,7 @@ On by default. Off keeps more pages resident for a better hit rate.</p>
 
   <h3 id="FlowtideDotNet_Storage_StateManager_StateManagerOptions_FileCacheFactory" data-uid="FlowtideDotNet.Storage.StateManager.StateManagerOptions.FileCacheFactory">
     <span dir="auto">FileCacheFactory</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L63"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L70"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -369,6 +369,40 @@ On by default. Off keeps more pages resident for a better hit rate.</p>
   <h4 class="section">Property Value</h4>
   <dl class="parameters">
     <dt><a class="xref" href="FlowtideDotNet.Storage.FileCache.IFileCacheFactory.html">IFileCacheFactory</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+  <a id="FlowtideDotNet_Storage_StateManager_StateManagerOptions_InOrderLeafSplits_" data-uid="FlowtideDotNet.Storage.StateManager.StateManagerOptions.InOrderLeafSplits*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Storage_StateManager_StateManagerOptions_InOrderLeafSplits" data-uid="FlowtideDotNet.Storage.StateManager.StateManagerOptions.InOrderLeafSplits">
+    <span dir="auto">InOrderLeafSplits</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L61"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>When rows are added after the last row of a tree sized by bytes,
+a full leaf keeps almost all its rows and the new ones start the next leaf.
+False: a full leaf is split into even parts, wherever its rows came from.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public bool InOrderLeafSplits { get; set; }</code></pre>
+  </div>
+
+
+
+
+
+  <h4 class="section">Property Value</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></dt>
     <dd></dd>
   </dl>
 
@@ -450,7 +484,7 @@ Setting this value increases cache page count if memory usage is low.</p>
 
   <h3 id="FlowtideDotNet_Storage_StateManager_StateManagerOptions_OnStorageFailure" data-uid="FlowtideDotNet.Storage.StateManager.StateManagerOptions.OnStorageFailure">
     <span dir="auto">OnStorageFailure</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L76"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L83"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Invoked at most once per failure epoch when storage enters a terminal failure state
@@ -483,7 +517,7 @@ Setting this value increases cache page count if memory usage is low.</p>
 
   <h3 id="FlowtideDotNet_Storage_StateManager_StateManagerOptions_PersistentStorage" data-uid="FlowtideDotNet.Storage.StateManager.StateManagerOptions.PersistentStorage">
     <span dir="auto">PersistentStorage</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L56"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L63"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -514,7 +548,7 @@ Setting this value increases cache page count if memory usage is low.</p>
 
   <h3 id="FlowtideDotNet_Storage_StateManager_StateManagerOptions_RecoveryCommitWaitTimeout" data-uid="FlowtideDotNet.Storage.StateManager.StateManagerOptions.RecoveryCommitWaitTimeout">
     <span dir="auto">RecoveryCommitWaitTimeout</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L88"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L95"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>How long a recovery waits for a commit still writing before it fails.</p>
@@ -578,7 +612,7 @@ Setting this value increases cache page count if memory usage is low.</p>
 
   <h3 id="FlowtideDotNet_Storage_StateManager_StateManagerOptions_SerializeOptions" data-uid="FlowtideDotNet.Storage.StateManager.StateManagerOptions.SerializeOptions">
     <span dir="auto">SerializeOptions</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L65"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L72"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -609,7 +643,7 @@ Setting this value increases cache page count if memory usage is low.</p>
 
   <h3 id="FlowtideDotNet_Storage_StateManager_StateManagerOptions_SpillStoreOptions" data-uid="FlowtideDotNet.Storage.StateManager.StateManagerOptions.SpillStoreOptions">
     <span dir="auto">SpillStoreOptions</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L70"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L77"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Configuration for the default-on per-stream spill store (opened during initialization) and shared codec workspace pool.</p>
@@ -641,7 +675,7 @@ Setting this value increases cache page count if memory usage is low.</p>
 
   <h3 id="FlowtideDotNet_Storage_StateManager_StateManagerOptions_TemporaryStorageOptions" data-uid="FlowtideDotNet.Storage.StateManager.StateManagerOptions.TemporaryStorageOptions">
     <span dir="auto">TemporaryStorageOptions</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L61"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L68"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Temporary directory options used by the default file cache and, unless <a class="xref" href="FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_LocalDirectory">LocalDirectory</a> is set, as the base for the default-on <code>spill</code> directory opened during initialization.</p>
@@ -673,7 +707,7 @@ Setting this value increases cache page count if memory usage is low.</p>
 
   <h3 id="FlowtideDotNet_Storage_StateManager_StateManagerOptions_TreeDiagnostics" data-uid="FlowtideDotNet.Storage.StateManager.StateManagerOptions.TreeDiagnostics">
     <span dir="auto">TreeDiagnostics</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L94"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L101"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Lists the trees so their pages can be counted.
