@@ -347,6 +347,8 @@ namespace FlowtideDotNet.Core.Tests.MergeJoin
             var oracle = await RunRounds(relation, rounds, staged: false);
 
             var (op, output) = await Start(relation, staged: false);
+            // No idle drain beside the test's own calls
+            op.CoordinatorForTests.NullableIdleFlushMsOverride = 600_000;
             op.StagedTreeBufferingOverride = true;
             op.StagedTreeMinSwapBytesOverride = 512;
             op.StagedTreeDrainPagesOverride = 1;
