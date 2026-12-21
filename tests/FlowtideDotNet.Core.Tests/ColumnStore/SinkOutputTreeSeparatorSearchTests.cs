@@ -67,7 +67,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             {
                 Comparer = new MergeJoinInsertComparer(new List<int> { 1 }, 3),
                 SeparatorMode = mode,
-                KeySerializer = new ColumnStoreSerializer(3, GlobalMemoryManager.Instance),
+                KeySerializer = new ColumnSeparatorStoreSerializer(3, GlobalMemoryManager.Instance),
                 ValueSerializer = new PrimitiveListValueContainerSerializer<int>(GlobalMemoryManager.Instance),
                 MemoryAllocator = GlobalMemoryManager.Instance,
                 UseByteBasedPageSizes = true,

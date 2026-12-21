@@ -208,7 +208,7 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             return (PrimitiveTree)tree;
         }
 
-        // Every internal page holds internal keys, every leaf plain ones
+        // Internal pages hold internal keys in a separator mode
         private static async Task<(int Internal, int Leaves, int Rows)> Walk(PrimitiveTree tree)
         {
             int internalPages = 0;
@@ -222,7 +222,7 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
                 if (node is InternalNode<long, long, PrimitiveListKeyContainer<long>> inner)
                 {
                     internalPages++;
-                    Assert.IsType<InternalKeys>(inner.keys);
+                    AssertKind(inner.keys, tree.m_separatorMode != SeparatorMode.FullKeys);
                     for (int i = 0; i < inner.children.Count; i++)
                     {
                         pending.Enqueue(inner.children[i]);
@@ -238,6 +238,18 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
                 node.Return();
             }
             return (internalPages, leaves, rows);
+        }
+
+        private static void AssertKind(PrimitiveListKeyContainer<long> keys, bool isInternal)
+        {
+            if (isInternal)
+            {
+                Assert.IsType<InternalKeys>(keys);
+            }
+            else
+            {
+                Assert.IsNotType<InternalKeys>(keys);
+            }
         }
 
         // Single writes, deletes and batches, against a model
@@ -347,21 +359,24 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             var told = Assert.Single(serializer.Told);
             Assert.Equal(SeparatorMode.FullKeys, told.Mode);
             Assert.Null(told.Comparer);
-            // Its internal pages still come from the internal operation
+            // The walk finds plain internal pages
             var walk = await Walk(tree);
             Assert.True(walk.Internal > 1);
             Assert.Equal(model.Count, walk.Rows);
         }
 
         [Theory]
-        [InlineData(true, 9, 40)]
-        [InlineData(true, 40, 9)]
-        [InlineData(false, 9, 40)]
-        [InlineData(false, 40, 9)]
-        public async Task AnInternalBorrowKeepsInternalContainerKind(bool byteSized, int leftCount, int rightCount)
+        [InlineData(true, 9, 40, SeparatorMode.Lengths)]
+        [InlineData(true, 40, 9, SeparatorMode.Lengths)]
+        [InlineData(false, 9, 40, SeparatorMode.Lengths)]
+        [InlineData(false, 40, 9, SeparatorMode.Lengths)]
+        [InlineData(true, 9, 40, SeparatorMode.FullKeys)]
+        [InlineData(true, 40, 9, SeparatorMode.FullKeys)]
+        public async Task AnInternalBorrowKeepsInternalContainerKind(bool byteSized, int leftCount, int rightCount, SeparatorMode mode)
         {
             var serializer = new KindSerializer();
-            var tree = await Open(await Manager(), serializer, null);
+            var tree = await Open(await Manager(), serializer, mode);
+            bool isInternal = mode != SeparatorMode.FullKeys;
             using var left = InternalPage(1001, 10, leftCount);
             using var right = InternalPage(1002, 10000, rightCount);
             using var parent = InternalPage(1000, 9000, 1);
@@ -378,8 +393,8 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
                 {
                     (_, oldRightKeys) = tree.DistributeBetweenNodesInternal(left, right, parent.keys.Get(0));
                 }
-                Assert.IsType<InternalKeys>(left.keys);
-                Assert.IsType<InternalKeys>(right.keys);
+                AssertKind(left.keys, isInternal);
+                AssertKind(right.keys, isInternal);
             }
             finally
             {
@@ -390,7 +405,7 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             InternalNode<long, long, PrimitiveListKeyContainer<long>> InternalPage(long id, long firstKey, int count)
             {
                 var page = new InternalNode<long, long, PrimitiveListKeyContainer<long>>(
-                    id, serializer.CreateEmptyInternal(), GlobalMemoryManager.Instance);
+                    id, isInternal ? serializer.CreateEmptyInternal() : serializer.CreateEmpty(), GlobalMemoryManager.Instance);
                 for (int i = 0; i < count; i++)
                 {
                     page.keys.Add(firstKey + i * 10);
@@ -767,7 +782,7 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
         [Theory]
         [InlineData(5, 20)]
         [InlineData(20, 5)]
-        public async Task AnInternalBorrowKeepsInternalKeysInCountBasedTrees(int leftKeys, int rightKeys)
+        public async Task AnInternalBorrowKeepsPlainKeysInCountBasedTrees(int leftKeys, int rightKeys)
         {
             var serializer = new KindSerializer();
             var manager = await Manager();
@@ -787,12 +802,12 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             var (_, disposable) = tree.DistributeBetweenNodesInternal(left, right, 9000);
             disposable.Dispose();
 
-            Assert.IsType<InternalKeys>(left.keys);
-            Assert.IsType<InternalKeys>(right.keys);
+            Assert.IsNotType<InternalKeys>(left.keys);
+            Assert.IsNotType<InternalKeys>(right.keys);
         }
 
         [Fact]
-        public async Task CountBasedGrowthAndReloadKeepInternalContainers()
+        public async Task CountBasedGrowthAndReloadKeepPlainContainers()
         {
             var first = await Manager();
             var written = new KindSerializer();
@@ -813,7 +828,8 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             var walk = await Walk(again);
             Assert.True(walk.Internal > 1);
             Assert.Equal(800, walk.Rows);
-            Assert.True(read.ReadInternal >= walk.Internal);
+            // Read plainly: the internal operation was not asked
+            Assert.Equal(0, read.ReadInternal);
             for (long key = 0; key < 800; key++)
             {
                 var row = await again.GetValue(key);

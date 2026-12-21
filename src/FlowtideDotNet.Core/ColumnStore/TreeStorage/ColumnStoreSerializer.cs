@@ -67,7 +67,7 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
         private protected readonly IMemoryAllocator memoryAllocator;
         private protected readonly EventBatchBPlusTreeSerializer _batchSerializer;
         private readonly ColumnShellPool _pool;
-        private readonly bool _padForMutation;
+        private protected readonly bool _padForMutation;
 
 
         public ColumnStoreSerializer(int columnCount, IMemoryAllocator memoryAllocator)

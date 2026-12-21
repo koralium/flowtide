@@ -127,11 +127,21 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 return SeparatorMode.FullKeys;
             }
             var automatic = Defined(managerMode ?? processDefault ?? SeparatorMode.FullKeys);
-            if (automatic != SeparatorMode.FullKeys && Unsupported(options) != null)
+            if (automatic != SeparatorMode.FullKeys && (Unsupported(options) != null || !ReadsItsOwnSeparators(options)))
             {
                 return SeparatorMode.FullKeys;
             }
             return automatic;
+        }
+
+        // False for a key with no positions: full keys stay
+        private static bool ReadsItsOwnSeparators<K, V, TKeyContainer, TValueContainer>(BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options)
+            where TKeyContainer : IKeyContainer<K>
+            where TValueContainer : IValueContainer<V>
+        {
+            var separators = (IBPlusTreeSeparatorComparer<K, TKeyContainer>)options.Comparer;
+            return separators.TryValidateSeparatorSearch(options.Comparer, SeparatorSearchPath.ScalarSeek, out _) &&
+                separators.TryValidateSeparatorSearch(options.Comparer, SeparatorSearchPath.BulkBoundary, out _);
         }
 
         internal static SeparatorMode Defined(SeparatorMode mode)

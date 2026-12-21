@@ -601,38 +601,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             bool isFull;
             try
             {
-                var leftNodeSize = leftNode.GetByteSize();
-                var rightNodeSize = internalNode.GetByteSize();
-                if (
-                    ((leftNodeSize >= m_stateClient.Metadata!.PageSizeBytes / 2) || (leftNodeSize + rightNodeSize) > m_stateClient.Metadata.PageSizeBytes)
-                    && (leftNode.keys.Count + internalNode.keys.Count > minPageSizeBeforeSplit) &&
-                    leftNode.keys.Count >= minPageSizeAfterSplit)
-                {
-                    // Borrow
-                    var previousIndex = index - 1;
-                    DistributeBetweenNodesInternalBasedOnBytes(in leftNode, in internalNode, in previousIndex, in parentNode);
-
-                    isFull = false;
-                    isFull |= m_stateClient.AddOrUpdate(leftNode.Id, leftNode);
-                    isFull |= m_stateClient.AddOrUpdate(internalNode.Id, internalNode);
-                    isFull |= m_stateClient.AddOrUpdate(parentNode.Id, parentNode);
-                }
-                else
-                {
-                    MergeInternalNodesIntoLeft(in leftNode, in internalNode, parentNode.keys, index - 1);
-
-                    parentNode.EnterWriteLock();
-                    parentNode.keys.RemoveAt(index - 1);
-                    parentNode.children.RemoveAt(index);
-                    parentNode.ExitWriteLock();
-
-                    // Save all changes
-                    m_stateClient.Delete(internalNode.Id);
-
-                    isFull = false;
-                    isFull |= m_stateClient.AddOrUpdate(parentNode.Id, parentNode);
-                    isFull |= m_stateClient.AddOrUpdate(leftNode.Id, leftNode);
-                }
+                isFull = RebalanceInternalNodes(leftNode, internalNode, parentNode, index - 1, neighbour: leftNode);
             }
             finally
             {
@@ -715,33 +684,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             bool isFull;
             try
             {
-                var byteSize = rightNode.GetByteSize();
-                var leftSize = internalNode.GetByteSize();
-                if (
-                    (byteSize >= (m_stateClient.Metadata!.PageSizeBytes / 2) || (byteSize + leftSize) >= m_stateClient.Metadata.PageSizeBytes) &&
-                    ((rightNode.keys.Count + internalNode.keys.Count) > minPageSizeBeforeSplit))
-                {
-                    DistributeBetweenNodesInternalBasedOnBytes(in internalNode, in rightNode, in index, in parentNode);
-
-                    isFull = false;
-                    isFull |= m_stateClient.AddOrUpdate(rightNode.Id, rightNode);
-                    isFull |= m_stateClient.AddOrUpdate(internalNode.Id, internalNode);
-                    isFull |= m_stateClient.AddOrUpdate(parentNode.Id, parentNode);
-                }
-                else
-                {
-                    MergeInternalNodesIntoLeft(internalNode, rightNode, parentNode.keys, index);
-
-                    parentNode.EnterWriteLock();
-                    parentNode.keys.RemoveAt(index);
-                    parentNode.children.RemoveAt(index + 1);
-                    parentNode.ExitWriteLock();
-
-                    m_stateClient.Delete(rightNode.Id);
-                    isFull = false;
-                    isFull |= m_stateClient.AddOrUpdate(parentNode.Id, parentNode);
-                    isFull |= m_stateClient.AddOrUpdate(internalNode.Id, internalNode);
-                }
+                isFull = RebalanceInternalNodes(internalNode, rightNode, parentNode, index, neighbour: rightNode);
             }
             finally
             {
@@ -988,121 +931,225 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         }
 
         /// <summary>
-        /// Tries to distribute the number of bytes evenly between the two internal nodes
+        /// Merges an underfull internal page, or moves keys to it.
+        /// Returns true when the cache is full.
         /// </summary>
-        /// <param name="leftNode"></param>
-        /// <param name="rightNode"></param>
-        /// <returns></returns>
-        internal void DistributeBetweenNodesInternalBasedOnBytes(
+        internal bool RebalanceInternalNodes(
+            InternalNode<K, V, TKeyContainer> leftNode,
+            InternalNode<K, V, TKeyContainer> rightNode,
+            InternalNode<K, V, TKeyContainer> parentNode,
+            int parentIndex,
+            InternalNode<K, V, TKeyContainer> neighbour)
+        {
+            var leftSize = leftNode.GetByteSize();
+            var rightSize = rightNode.GetByteSize();
+            if (leftNode.IsBalancedWith(rightNode, leftSize, rightSize))
+            {
+                return false;
+            }
+
+            var pageSize = m_stateClient.Metadata!.PageSizeBytes;
+            var mergedCount = leftNode.keys.Count + rightNode.keys.Count + 1;
+
+            bool isFull = false;
+            bool mergeRefused = false;
+            if (mergedCount <= minPageSizeBeforeSplit || MergeMayFit(leftNode, rightNode, parentNode, parentIndex, neighbour))
+            {
+                // Measured, not summed: one moved key can widen every other
+                var mergedKeys = NewInternalKeys();
+                AddRangeOfBoth(ref mergedKeys, leftNode, rightNode, parentNode, parentIndex, 0, mergedCount);
+                if (mergedCount <= minPageSizeBeforeSplit || InternalPageSize(mergedKeys) <= pageSize)
+                {
+                    leftNode.EnterWriteLock();
+                    leftNode.keys.Dispose();
+                    leftNode.keys = mergedKeys;
+                    leftNode.children.AddRangeFrom(rightNode.children, 0, rightNode.children.Count);
+                    leftNode.ExitWriteLock();
+
+                    parentNode.EnterWriteLock();
+                    parentNode.keys.RemoveAt(parentIndex);
+                    parentNode.children.RemoveAt(parentIndex + 1);
+                    parentNode.ExitWriteLock();
+
+                    m_stateClient.Delete(rightNode.Id);
+                    isFull |= m_stateClient.AddOrUpdate(parentNode.Id, parentNode);
+                    isFull |= m_stateClient.AddOrUpdate(leftNode.Id, leftNode);
+                    return isFull;
+                }
+                mergedKeys.Dispose();
+                mergeRefused = true;
+            }
+
+            if (DistributeBetweenNodesInternalBasedOnBytes(in leftNode, in rightNode, in parentIndex, in parentNode))
+            {
+                if (!mergeRefused && MergeMayFit(leftNode, rightNode, parentNode, parentIndex, neighbour))
+                {
+                    // The move made a merge possible: the next write tries it
+                    leftNode.ForgetBalance();
+                }
+                isFull |= m_stateClient.AddOrUpdate(leftNode.Id, leftNode);
+                isFull |= m_stateClient.AddOrUpdate(rightNode.Id, rightNode);
+                isFull |= m_stateClient.AddOrUpdate(parentNode.Id, parentNode);
+            }
+            return isFull;
+        }
+
+        // By the sum of both and their separator
+        private bool MergeMayFit(
+            InternalNode<K, V, TKeyContainer> leftNode,
+            InternalNode<K, V, TKeyContainer> rightNode,
+            InternalNode<K, V, TKeyContainer> parentNode,
+            int parentIndex,
+            InternalNode<K, V, TKeyContainer> neighbour)
+        {
+            var pageSize = m_stateClient.Metadata!.PageSizeBytes;
+            var mergedSize = leftNode.GetByteSize() + rightNode.GetByteSize() + parentNode.keys.GetByteSize(parentIndex, parentIndex);
+            return neighbour.GetByteSize() < pageSize / 2 && mergedSize <= pageSize;
+        }
+
+        private static int InternalPageSize(TKeyContainer keys)
+        {
+            return keys.GetByteSize() + (keys.Count + 1) * sizeof(long);
+        }
+
+        // Copies from both pages as one, the separator between
+        private static void AddRangeOfBoth(
+            ref TKeyContainer destination,
+            InternalNode<K, V, TKeyContainer> leftNode,
+            InternalNode<K, V, TKeyContainer> rightNode,
+            InternalNode<K, V, TKeyContainer> parent,
+            int parentIndex,
+            int start,
+            int count)
+        {
+            int end = start + count;
+            int separator = leftNode.keys.Count;
+            if (start < separator)
+            {
+                AddSeparatorRangeFrom(ref destination, leftNode.keys, start, Math.Min(end, separator) - start);
+            }
+            if (start <= separator && end > separator)
+            {
+                AddSeparatorFrom(ref destination, parent.keys, parentIndex);
+            }
+            if (end > separator + 1)
+            {
+                int from = Math.Max(start - separator - 1, 0);
+                AddSeparatorRangeFrom(ref destination, rightNode.keys, from, end - separator - 1 - from);
+            }
+        }
+
+        /// <summary>
+        /// Shares the bytes evenly between the two internal pages.
+        /// False: both stay, a page would be too large.
+        /// </summary>
+        internal bool DistributeBetweenNodesInternalBasedOnBytes(
             ref readonly InternalNode<K, V, TKeyContainer> leftNode,
             ref readonly InternalNode<K, V, TKeyContainer> rightNode,
             ref readonly int parentIndex,
             ref readonly InternalNode<K, V, TKeyContainer> parent)
         {
-            leftNode.EnterWriteLock();
-            rightNode.EnterWriteLock();
             var leftSize = leftNode.GetByteSize();
             var rightSize = rightNode.GetByteSize();
-            var totalByteSize = leftSize + rightSize;
+            var halfByteSize = (leftSize + rightSize) / 2;
+            var leftCount = leftNode.keys.Count;
+            var rightCount = rightNode.keys.Count;
 
-            var halfByteSize = totalByteSize / 2;
-
-            //K? splitKey = default;
-            //IDisposable? splitKeyDisposable = default;
-            if ((leftSize < halfByteSize && rightNode.keys.Count > minPageSizeAfterSplit) || leftNode.keys.Count < minPageSizeAfterSplit)
+            // The number of keys the left page ends with
+            int keep;
+            if ((leftSize < halfByteSize && rightCount > minPageSizeAfterSplit) || leftCount < minPageSizeAfterSplit)
             {
                 var bytesToMove = halfByteSize - leftSize;
-
-                // Binary search to try get the index that fulfills the bytes to move
-                int splitIndex = BinarySearchFindLeftSize(in rightNode, in bytesToMove);
-
-                if (splitIndex <= (minPageSizeAfterSplit / 2))
-                {
-                    splitIndex = 1;
-                }
-                if (splitIndex > rightNode.keys.Count - minPageSizeAfterSplit)
-                {
-                    splitIndex = rightNode.keys.Count - minPageSizeAfterSplit;
-                }
-
-                var remainder = splitIndex;
-                // Add a new key with the most right value on left side
-                // The parent's separator comes down, the right page's goes up
-                AddSeparatorFrom(ref leftNode.keys, parent.keys, parentIndex);
-                AddSeparatorRangeFrom(ref leftNode.keys, rightNode.keys, 0, remainder - 1);
-
-                parent.EnterWriteLock();
-                UpdateSeparatorFrom(ref parent.keys, parentIndex, rightNode.keys, remainder - 1);
-                parent.ExitWriteLock();
-                leftNode.children.AddRangeFrom(rightNode.children, 0, remainder);
-
-                var rightNodeSize = rightNode.keys.Count - remainder;
-                var rightKeys = NewInternalKeys(); //new List<K>(rightNodeSize);
-                var rightChildren = new PrimitiveList<long>(m_options.MemoryAllocator);
-
-                AddSeparatorRangeFrom(ref rightKeys, rightNode.keys, remainder, rightNodeSize);
-                rightChildren.AddRangeFrom(rightNode.children, remainder, rightNode.children.Count - remainder);
-
-                // Set the right node keys as disposable since it will no longer be used
-                rightNode.keys.Dispose();
-
-                rightNode.keys = rightKeys;
-                rightNode.children = rightChildren;
+                keep = leftCount + Math.Max(BinarySearchFindLeftSize(in rightNode, in bytesToMove), 1);
             }
-            // Left has more values
             else
             {
-                var bytesToMove = halfByteSize - rightSize;
-                var negated = leftSize - bytesToMove;
+                var bytesToKeep = halfByteSize;
+                keep = BinarySearchFindLeftSize(in leftNode, in bytesToKeep);
+            }
+            // One key goes up, eight stay on each side
+            var total = leftCount + rightCount;
+            var fewest = Math.Min(minPageSizeAfterSplit, total / 2);
+            keep = Math.Clamp(keep, fewest, total - fewest);
 
-                int splitIndex = BinarySearchFindLeftSize(in leftNode, in negated);
-
-                if (splitIndex < minPageSizeAfterSplit)
+            if (keep == leftCount || !MoveBetweenInternalNodes(leftNode, rightNode, parent, parentIndex, keep, mustFit: true))
+            {
+                if (keep == leftCount || (leftCount >= minPageSize && rightCount >= minPageSize))
                 {
-                    splitIndex = minPageSizeAfterSplit; //Math.Min(minPageSize, leftNode.keys.Count - minPageSize);
+                    leftNode.SetBalancedWith(rightNode, leftSize, rightSize);
+                    return false;
                 }
-                if (splitIndex >= leftNode.keys.Count)
-                {
-                    splitIndex = leftNode.keys.Count - 1;
-                }
+                // Too few keys to stay: that page gets eight
+                keep = leftCount < rightCount ? fewest : total - fewest;
+                MoveBetweenInternalNodes(leftNode, rightNode, parent, parentIndex, keep, mustFit: false);
+            }
+            return true;
+        }
 
+        // Both are built anew: a lost key takes its width along
+        private bool MoveBetweenInternalNodes(
+            InternalNode<K, V, TKeyContainer> leftNode,
+            InternalNode<K, V, TKeyContainer> rightNode,
+            InternalNode<K, V, TKeyContainer> parent,
+            int parentIndex,
+            int keep,
+            bool mustFit)
+        {
+            var leftCount = leftNode.keys.Count;
+            var rightKeep = leftCount + rightNode.keys.Count - keep;
+            var leftKeys = NewInternalKeys();
+            AddRangeOfBoth(ref leftKeys, leftNode, rightNode, parent, parentIndex, 0, keep);
+            var rightKeys = NewInternalKeys();
+            AddRangeOfBoth(ref rightKeys, leftNode, rightNode, parent, parentIndex, keep + 1, rightKeep);
 
-                var dataToMove = leftNode.keys.Count - splitIndex;
-
-                var rightKeys = NewInternalKeys(); // new List<K>(half);
-                var rightChildren = new PrimitiveList<long>(m_options.MemoryAllocator);
-
-                var remainder = dataToMove;
-
-
-                AddSeparatorFrom(ref leftNode.keys, parent.keys, parentIndex);
-                // Copy values from left to right at the beginning
-                AddSeparatorRangeFrom(ref rightKeys, leftNode.keys, leftNode.keys.Count - remainder, remainder);
-                AddSeparatorRangeFrom(ref rightKeys, rightNode.keys, 0, rightNode.keys.Count);
-
-                rightChildren.AddRangeFrom(leftNode.children, leftNode.children.Count - remainder, remainder);
-                rightChildren.AddRangeFrom(rightNode.children, 0, rightNode.children.Count);
-
-                leftNode.keys.RemoveRange(leftNode.keys.Count - remainder, remainder);
-                leftNode.children.RemoveRange(leftNode.children.Count - remainder, remainder);
-
-                // // Set the right node keys as disposable since it will no longer be used
-                rightNode.keys.Dispose();
-
-                rightNode.keys = rightKeys;
-                rightNode.children = rightChildren;
-                parent.EnterWriteLock();
-                UpdateSeparatorFrom(ref parent.keys, parentIndex, leftNode.keys, leftNode.keys.Count - 1);
-                parent.ExitWriteLock();
-
-                leftNode.keys.RemoveAt(leftNode.keys.Count - 1);
+            var pageSize = m_stateClient.Metadata!.PageSizeBytes;
+            if (mustFit &&
+                ((keep > minPageSizeBeforeSplit && InternalPageSize(leftKeys) > pageSize) ||
+                (rightKeep > minPageSizeBeforeSplit && InternalPageSize(rightKeys) > pageSize)))
+            {
+                leftKeys.Dispose();
+                rightKeys.Dispose();
+                return false;
             }
 
-            // TODO: Remove when comfortable
-            Debug.Assert(leftNode.keys.Count >= minPageSize && rightNode.keys.Count >= minPageSize, "Split did not work as expected");
+            leftNode.EnterWriteLock();
+            rightNode.EnterWriteLock();
+
+            parent.EnterWriteLock();
+            if (keep < leftCount)
+            {
+                UpdateSeparatorFrom(ref parent.keys, parentIndex, leftNode.keys, keep);
+            }
+            else
+            {
+                UpdateSeparatorFrom(ref parent.keys, parentIndex, rightNode.keys, keep - leftCount - 1);
+            }
+            parent.ExitWriteLock();
+
+            var rightChildren = new PrimitiveList<long>(m_options.MemoryAllocator);
+            if (keep < leftCount)
+            {
+                rightChildren.AddRangeFrom(leftNode.children, keep + 1, leftCount - keep);
+                rightChildren.AddRangeFrom(rightNode.children, 0, rightNode.children.Count);
+                leftNode.children.RemoveRange(keep + 1, leftCount - keep);
+            }
+            else
+            {
+                leftNode.children.AddRangeFrom(rightNode.children, 0, keep - leftCount);
+                rightChildren.AddRangeFrom(rightNode.children, keep - leftCount, rightKeep + 1);
+            }
+
+            leftNode.keys.Dispose();
+            leftNode.keys = leftKeys;
+            rightNode.keys.Dispose();
+            rightNode.keys = rightKeys;
+            rightNode.children.Dispose();
+            rightNode.children = rightChildren;
+            leftNode.SetBalancedWith(rightNode, leftNode.GetByteSize(), rightNode.GetByteSize());
 
             rightNode.ExitWriteLock();
             leftNode.ExitWriteLock();
+            return true;
         }
 
         private LeafNode<K, V, TKeyContainer, TValueContainer> SplitLeafNodeBasedOnBytes(

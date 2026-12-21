@@ -29,9 +29,19 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         private readonly IBPlusTreeKeySerializer<K, TKeyContainer> _internalKeySerializer;
         // Null: internal pages are always of type 3
         private readonly IBPlusTreeInternalKeySerializer<K, TKeyContainer>? _internalOperations;
+        // What pages are written with; null: plainly, as type 3
+        private volatile IBPlusTreeInternalKeySerializer<K, TKeyContainer>? _activeInternalOperations;
+        private volatile IBPlusTreeKeySerializer<K, TKeyContainer> _typeThreeKeySerializer;
         private readonly IBplusTreeValueSerializer<V, TValueContainer> _valueSerializer;
         private readonly IMemoryAllocator _memoryAllocator;
         private readonly BPlusTreeSerializerCheckpointContext _serializeContext;
+
+        // A tree of full keys does not use the internal operations
+        internal void UseInternalOperations(bool use)
+        {
+            _activeInternalOperations = use ? _internalOperations : null;
+            _typeThreeKeySerializer = use ? _internalKeySerializer : _keySerializer;
+        }
 
         // The key serializer this state's pages are read with
         internal IBPlusTreeKeySerializer<K, TKeyContainer> KeySerializer => _keySerializer;
@@ -45,6 +55,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             _keySerializer = keySerializer;
             _internalKeySerializer = InternalKeySerializerAdapter<K, TKeyContainer>.For(keySerializer);
             _internalOperations = keySerializer as IBPlusTreeInternalKeySerializer<K, TKeyContainer>;
+            _activeInternalOperations = _internalOperations;
+            _typeThreeKeySerializer = _internalKeySerializer;
             _valueSerializer = valueSerializer;
             _memoryAllocator = memoryAllocator;
             _serializeContext = new BPlusTreeSerializerCheckpointContext();
@@ -161,7 +173,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                     throw new Exception("Could not read id");
                 }
 
-                var keyContainer = _internalKeySerializer.Deserialize(ref sequenceReader);
+                var keyContainer = _typeThreeKeySerializer.Deserialize(ref sequenceReader);
                 try
                 {
                     if (!sequenceReader.TryReadLittleEndian(out int childrenByteLength))
@@ -299,7 +311,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             if (value is InternalNode<K, V, TKeyContainer> parent)
             {
                 var headerSpan = bufferWriter.GetSpan(9);
-                if (_internalOperations == null)
+                var internalOperations = _activeInternalOperations;
+                if (internalOperations == null)
                 {
                     headerSpan[0] = 3;
                     BinaryPrimitives.WriteInt64LittleEndian(headerSpan.Slice(1), parent.Id);
@@ -309,7 +322,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 else
                 {
                     // Read once: the header and the keys agree
-                    byte pageType = _internalOperations.InternalPageType;
+                    byte pageType = internalOperations.InternalPageType;
                     if (pageType != 3 && pageType != 4)
                     {
                         throw new InvalidOperationException($"An internal page of type {pageType} is not known.");
@@ -317,7 +330,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                     headerSpan[0] = pageType;
                     BinaryPrimitives.WriteInt64LittleEndian(headerSpan.Slice(1), parent.Id);
                     bufferWriter.Advance(9);
-                    _internalOperations.SerializeInternal(bufferWriter, parent.keys, pageType);
+                    internalOperations.SerializeInternal(bufferWriter, parent.keys, pageType);
                 }
 
                 var childrenLengthSpan = bufferWriter.GetSpan(4);

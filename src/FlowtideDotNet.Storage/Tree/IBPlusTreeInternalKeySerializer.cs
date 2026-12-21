@@ -17,7 +17,7 @@ namespace FlowtideDotNet.Storage.Tree
     /// <summary>
     /// A key serializer with its own operations for internal pages.
     /// Without it an internal page's keys are handled as a leaf's.
-    /// Until UseSeparators names a mode they act as the plain ones.
+    /// Used in a separator mode, not in full keys.
     /// </summary>
     public interface IBPlusTreeInternalKeySerializer<K, TKeyContainer>
         where TKeyContainer : IKeyContainer<K>

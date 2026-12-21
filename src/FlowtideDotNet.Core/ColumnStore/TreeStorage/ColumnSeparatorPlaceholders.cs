@@ -22,16 +22,41 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
     internal static class ColumnSeparatorPlaceholders
     {
         private static readonly IDataValue s_null = NullValue.Instance;
-        private static readonly IDataValue s_integer = new Int64Value(0);
-        private static readonly IDataValue s_false = BoolValue.False;
-        private static readonly IDataValue s_string = new StringValue(Array.Empty<byte>());
-        private static readonly IDataValue s_binary = new BinaryValue(ReadOnlyMemory<byte>.Empty);
-        private static readonly IDataValue s_double = new DoubleValue(0);
-        private static readonly IDataValue s_decimal = new DecimalValue(0m);
-        private static readonly IDataValue s_timestamp = new TimestampTzValue(0, 0);
-        private static readonly IDataValue s_rowReference = new RowRefValue(0);
+        private static IDataValue s_integer = new Int64Value(0);
+        private static IDataValue s_false = BoolValue.False;
+        private static IDataValue s_string = new StringValue(Array.Empty<byte>());
+        private static IDataValue s_binary = new BinaryValue(ReadOnlyMemory<byte>.Empty);
+        private static IDataValue s_double = new DoubleValue(0);
+        private static IDataValue s_decimal = new DecimalValue(0m);
+        private static IDataValue s_timestamp = new TimestampTzValue(0, 0);
+        private static IDataValue s_rowReference = new RowRefValue(0);
         private static readonly IDataValue s_list = new ListValue(Array.Empty<IDataValue>());
         private static readonly IDataValue s_map = new MapValue(Array.Empty<KeyValuePair<IDataValue, IDataValue>>());
+
+        private static int s_poisoned;
+
+        // True once a test process asked for poison
+        internal static bool Poisoned => Volatile.Read(ref s_poisoned) != 0;
+
+        /// <summary>
+        /// For a test process, before any tree: omitted cells get values
+        /// that would break the order if anything compared them.
+        /// </summary>
+        internal static void UsePoison()
+        {
+            if (Interlocked.Exchange(ref s_poisoned, 1) != 0)
+            {
+                return;
+            }
+            Volatile.Write(ref s_integer, new Int64Value(-1));
+            Volatile.Write(ref s_false, BoolValue.True);
+            Volatile.Write(ref s_string, new StringValue("\u0001poison"));
+            Volatile.Write(ref s_binary, new BinaryValue(new byte[] { 0x00, 0x01 }));
+            Volatile.Write(ref s_double, new DoubleValue(-1e300));
+            Volatile.Write(ref s_decimal, new DecimalValue(-1m));
+            Volatile.Write(ref s_timestamp, new TimestampTzValue(1, 0));
+            Volatile.Write(ref s_rowReference, new RowRefValue(1));
+        }
 
         public static IDataValue For(IColumn column)
         {

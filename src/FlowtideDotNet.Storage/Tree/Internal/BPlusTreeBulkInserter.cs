@@ -1043,6 +1043,24 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             return new SplitBoundary(leafAnchor, startBatchIdx, false);
         }
 
+        // The first key right of a split
+        private K RightNeighbour(LeafNode<K, V, TKeyContainer, TValueContainer> leaf, int split, int leafCount, int insertCount)
+        {
+            ref var point = ref _splitPointsBuffer[split];
+            if (point.BatchIndex >= insertCount)
+            {
+                Debug.Assert(point.LeafIndex < leafCount, "A split piece holds no row");
+                return leaf.keys.Get(point.LeafIndex);
+            }
+            var nextInsert = _keys[_insertSortedIndices[point.BatchIndex]];
+            if (point.LeafIndex >= leafCount)
+            {
+                return nextInsert;
+            }
+            var nextRow = leaf.keys.Get(point.LeafIndex);
+            return _tree.m_keyComparer.CompareTo(nextInsert, nextRow) < 0 ? nextInsert : nextRow;
+        }
+
         private async ValueTask NWaySplitAndMutate<TMutator>(
             LeafNode<K, V, TKeyContainer, TValueContainer> leaf,
             TMutator mutator,
@@ -1343,9 +1361,22 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 parent.EnterWriteLock();
                 parentWriteLocked = true;
 
+                _tree.RecordSeparatorLayout();
+                bool buildsSeparators = _tree.BuildsSeparators;
                 for (int s = 0; s < numNodes - 1; s++)
                 {
-                    parent.keys.Insert_Internal(indexInParent + s, GetSplitKey(leaf, s));
+                    var leftMax = GetSplitKey(leaf, s);
+                    if (buildsSeparators)
+                    {
+                        // The first leaf still holds every old row here
+                        var rightMin = RightNeighbour(leaf, s, leafCount, insertCount);
+                        Debug.Assert(_tree.m_keyComparer.CompareTo(leftMax, rightMin) < 0, "The pieces of a split are not in order");
+                        _tree.InsertBoundary(ref parent.keys, indexInParent + s, in leftMax, in rightMin);
+                    }
+                    else
+                    {
+                        parent.keys.Insert_Internal(indexInParent + s, leftMax);
+                    }
                     parent.children.InsertAt(indexInParent + s + 1, allLeaves[s + 1]!.Id);
                 }
 

@@ -341,7 +341,9 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
                 {
                     Comparer = _treeInsertComparer = new MergeJoinInsertComparer(treeKeyColumns, _treeColumnCount),
                     ValueSerializer = new PrimitiveListValueContainerSerializer<int>(MemoryAllocator),
-                    KeySerializer = new ColumnStoreSerializer(_treeColumnCount, MemoryAllocator),
+                    // Its own serializer: it may hold the tree's separator layout
+                    KeySerializer = new ColumnSeparatorStoreSerializer(_treeColumnCount, MemoryAllocator),
+                    SeparatorEligible = true,
                     MemoryAllocator = MemoryAllocator,
                     UseByteBasedPageSizes = true
                 });

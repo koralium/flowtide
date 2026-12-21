@@ -83,6 +83,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             int pageSizeBytes = metadata.PageSizeBytes;
             // Sized with the serializer the pages are read with
             var serializer = new BPlusTreeSerializer<K, V, TKeyContainer, TValueContainer>(m_pageKeySerializer, m_options.ValueSerializer, m_options.MemoryAllocator);
+            serializer.UseInternalOperations(m_separatorMode != SeparatorMode.FullKeys);
             var writer = new CountingBufferWriter();
             var leaves = new CensusCounts();
             var internals = new List<CensusCounts>();

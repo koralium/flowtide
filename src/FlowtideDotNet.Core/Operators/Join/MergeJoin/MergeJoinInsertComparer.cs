@@ -92,15 +92,42 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             return false;
         }
 
-        // Full length for now: the left leaf's last key
+        // The left key up to where the right key differs
         public void InsertSeparator(ColumnKeyStorageContainer destination, int destinationIndex, in ColumnRowReference leftMax, in ColumnRowReference rightMin)
         {
+            if (destination is ColumnSeparatorKeyContainer separators)
+            {
+                separators.InsertShortened(destinationIndex, leftMax, SeparatingPositions(in leftMax, in rightMin));
+                return;
+            }
             destination.Insert_Internal(destinationIndex, leftMax);
         }
 
         public void UpdateSeparator(ColumnKeyStorageContainer destination, int destinationIndex, in ColumnRowReference leftMax, in ColumnRowReference rightMin)
         {
+            if (destination is ColumnSeparatorKeyContainer separators)
+            {
+                separators.UpdateShortened(destinationIndex, leftMax, SeparatingPositions(in leftMax, in rightMin));
+                return;
+            }
             destination.Update(destinationIndex, leftMax);
+        }
+
+        // How many positions tell the left key from the right
+        private int SeparatingPositions(in ColumnRowReference leftMax, in ColumnRowReference rightMin)
+        {
+            for (int i = 0; i < _order.Length; i++)
+            {
+                var col = _order[i];
+                leftMax.referenceBatch.Columns[col].GetValueAt(leftMax.RowIndex, dataValueContainer, default);
+                rightMin.referenceBatch.Columns[col].GetValueAt(rightMin.RowIndex, _yDataValueContainer, default);
+                if (FlowtideDotNet.Core.ColumnStore.Comparers.DataValueComparer.CompareTo(dataValueContainer, _yDataValueContainer) != 0)
+                {
+                    return i + 1;
+                }
+            }
+            // Equal keys do not separate: the whole key is kept
+            return _order.Length;
         }
 
         public bool SeekNextPageForValue => false;
@@ -165,8 +192,11 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
 
         public FindBoundriesResult FindBoundries(in ColumnRowReference key, in ColumnKeyStorageContainer keyContainer, int startIndex, int endIndex)
         {
-            // Leaves only: prefixes are routed elsewhere
-            System.Diagnostics.Debug.Assert(ColumnSeparatorRouting.Shortened(keyContainer) == null);
+            var lengths = ColumnSeparatorRouting.Shortened(keyContainer);
+            if (lengths != null)
+            {
+                return FindBoundriesShortened(in key, in keyContainer, startIndex, endIndex, lengths);
+            }
             int start = startIndex;
             int end = endIndex;
             for (int i = 0; i < _order.Length; i++)
@@ -184,6 +214,41 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                     start = low;
                     end = high;
                 }
+            }
+            return new FindBoundriesResult(start, end);
+        }
+
+        // The same search over separators that may be prefixes
+        private FindBoundriesResult FindBoundriesShortened(in ColumnRowReference key, in ColumnKeyStorageContainer keyContainer, int start, int end, ColumnSeparatorLengths lengths)
+        {
+            if (start > end)
+            {
+                // An empty range: the key goes at its start
+                return new FindBoundriesResult(~start, ~start);
+            }
+            int limit = Math.Min(_order.Length, lengths.MaxLength);
+            for (int i = 0; i < limit; i++)
+            {
+                // A separator that ends here sorts after the key
+                if (!ColumnSeparatorRouting.Step(lengths, i, start, ref end, out int ended))
+                {
+                    return new FindBoundriesResult(ended, ended);
+                }
+                var column = _order[i];
+                key.referenceBatch.Columns[column].GetValueAt(key.RowIndex, dataValueContainer, default);
+                var (low, high) = keyContainer._data.Columns[column].SearchBoundries(dataValueContainer, start, end, default);
+                if (low < 0)
+                {
+                    return new FindBoundriesResult(low, low);
+                }
+                start = low;
+                end = high;
+            }
+            if (limit < _order.Length)
+            {
+                // Tied on every position held: the one separator left ends here
+                System.Diagnostics.Debug.Assert(start == end && lengths.GetRaw(end) == limit);
+                return new FindBoundriesResult(~end, ~end);
             }
             return new FindBoundriesResult(start, end);
         }

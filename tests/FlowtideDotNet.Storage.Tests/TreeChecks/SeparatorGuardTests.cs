@@ -418,8 +418,8 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             // The lender gave pages away, the boundary moved
             Assert.True(leftKeys < rightKeys ? left.keys.Count > leftKeys : right.keys.Count > rightKeys, $"{left.keys.Count} {right.keys.Count}");
             Assert.NotEqual(9000, parent.keys.Get(0));
-            // Each borrow moves four separators, all as stored
-            Assert.Equal(4, watch.MovesOutsideGuard);
+            // Both pages are built anew: five moves, all as stored
+            Assert.Equal(5, watch.MovesOutsideGuard);
         }
 
         [Fact]

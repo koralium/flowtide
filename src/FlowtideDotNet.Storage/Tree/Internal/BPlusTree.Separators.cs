@@ -78,11 +78,15 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             m_separatorComparer = mode == SeparatorMode.Truncated ? separators : null;
             // Told at every open: the mode may differ after a restore
             m_internalKeySerializer?.UseSeparators(mode, mode == SeparatorMode.FullKeys ? null : separators);
+            // Full keys: internal pages are handled as a leaf's
+            bool internalOperations = mode != SeparatorMode.FullKeys;
+            m_pageSerializer?.UseInternalOperations(internalOperations);
+            m_internalKeyFactory = internalOperations ? InternalKeySerializerAdapter<K, TKeyContainer>.For(m_pageKeySerializer) : m_pageKeySerializer;
         }
 
         // Recorded again after a restore to an older checkpoint
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void RecordSeparatorLayout()
+        internal void RecordSeparatorLayout()
         {
             // No metadata: restored to before the tree existed
             if (m_separatorFingerprint != null && m_stateClient.Metadata is { SeparatorFingerprint: null } metadata)
@@ -125,6 +129,23 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             if (m_separatorComparer != null)
             {
                 m_separatorComparer.InsertSeparator(parentKeys, index, in leftMax, rightKeys.Get(rightMin));
+            }
+            else
+            {
+                parentKeys.Insert_Internal(index, leftMax);
+            }
+        }
+
+        // True when new boundaries are built from both neighbours
+        internal bool BuildsSeparators => m_separatorComparer != null;
+
+        // A new separator between two keys that are both at hand
+        internal void InsertBoundary(ref TKeyContainer parentKeys, int index, in K leftMax, in K rightMin)
+        {
+            RecordSeparatorLayout();
+            if (m_separatorComparer != null)
+            {
+                m_separatorComparer.InsertSeparator(parentKeys, index, in leftMax, in rightMin);
             }
             else
             {

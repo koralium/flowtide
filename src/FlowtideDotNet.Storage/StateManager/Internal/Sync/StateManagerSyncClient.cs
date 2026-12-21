@@ -98,7 +98,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 options.PageSizeBytes = stateClient.BPlusTreePageSizeBytes;
             }
 
-            var tree = new BPlusTree<K, V, TKeyContainer, TValueContainer>(stateClient, options, managerSeparatorMode, pageKeySerializer);
+            var tree = new BPlusTree<K, V, TKeyContainer, TValueContainer>(stateClient, options, managerSeparatorMode, pageKeySerializer, pageSerializer);
             await tree.InitializeAsync();
             // Only a state manager given a recorder lists its trees
             stateManager.TreeDiagnostics?.Register($"{m_name}_{name}", tree, ephemeral);
