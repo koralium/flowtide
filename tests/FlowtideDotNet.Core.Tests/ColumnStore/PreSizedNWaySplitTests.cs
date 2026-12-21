@@ -1343,6 +1343,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                     Comparer = new ColumnComparer(1),
                     KeySerializer = spySerializer,
                     ValueSerializer = new PrimitiveListValueContainerSerializer<WideValue128>(valAlloc),
+                    // Its last check needs the even split's full last leaf
+                    InOrderSplits = false,
                     MemoryAllocator = valAlloc
                 });
 

@@ -175,7 +175,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                                 }
                             }
                             // The rule a write merges a page by
-                            if (depth > 0 && (logical <= byteMinSize || keys < minPageSize))
+                            if (depth > 0 && ((logical <= byteMinSize && (!m_inOrderSplits || node is not LeafNode<K, V, TKeyContainer, TValueContainer> { next: 0 })) || keys < minPageSize))
                             {
                                 counts.UnderMinimum++;
                             }

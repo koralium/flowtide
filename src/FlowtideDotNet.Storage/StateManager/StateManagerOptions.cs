@@ -53,6 +53,13 @@ namespace FlowtideDotNet.Storage.StateManager
         /// </summary>
         public SeparatorMode? SeparatorModeOverride { get; set; }
 
+        /// <summary>
+        /// When rows are added after the last row of a tree sized by bytes,
+        /// a full leaf keeps almost all its rows and the new ones start the next leaf.
+        /// False: a full leaf is split into even parts, wherever its rows came from.
+        /// </summary>
+        public bool InOrderLeafSplits { get; set; } = true;
+
         public IPersistentStorage? PersistentStorage { get; set; }
 
         /// <summary>

@@ -21,6 +21,17 @@ namespace FlowtideDotNet.Storage.Tree
     public interface IValueContainer<V> : IDisposable
     {
         /// <summary>
+        /// Bits a value here and an added value gain when stored in one page, as when the
+        /// added one makes a column wider. False, the default: not known for this container.
+        /// </summary>
+        bool TryGetSharedPageGrowth(in V added, out int storedGrowth, out int addedGrowth)
+        {
+            storedGrowth = 0;
+            addedGrowth = 0;
+            return false;
+        }
+
+        /// <summary>
         /// Inserts a value at the given index, shifting later values up.
         /// </summary>
         /// <param name="index">The index to insert at.</param>

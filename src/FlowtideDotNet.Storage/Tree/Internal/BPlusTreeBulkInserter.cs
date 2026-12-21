@@ -165,6 +165,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
         private ValueTask StartBatch(K[] keys, V[] values, int keyLength, int[] sortedIndices, int[] duplicateTags)
         {
+            ClearRepairs();
             _keys = keys;
             _values = values;
             _sortedIndices = sortedIndices;
@@ -184,6 +185,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
         private ValueTask StartBatch(K[] keys, V[] values, int keyLength)
         {
+            ClearRepairs();
             _keys = keys;
             _values = values;
             _mappings.Clear();
@@ -570,6 +572,13 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             }
         }
 
+        // A batch that threw may have left its repairs behind
+        private void ClearRepairs()
+        {
+            _requireSplitMappings.Clear();
+            _requireMergeMappings.Clear();
+        }
+
         private async ValueTask ApplySplitsAndMerges()
         {
             Debug.Assert(_keys != null);
@@ -578,6 +587,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             {
                 return;
             }
+
 
             // GenericWrite acquires UpperLevelGuard lazily only when a split or merge actually reaches
             // internal nodes at height >= 2 (or root/depth metadata), keeping leaf-only splits unguarded.
@@ -892,7 +902,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             }
             else if (
                 leaf.Id != _tree.m_stateClient.Metadata!.Root &&
-                (byteSize <= _tree.byteMinSize || leaf.keys.Count < BPlusTree<K, V, TKeyContainer, TValueContainer>.minPageSize))
+                _tree.IsLeafTooSmall(leaf, byteSize))
             {
                 _requireMergeMappings.Add(mapping);
             }
@@ -1117,9 +1127,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 totalSize - remaining * maxPageSize, before + maxPageSize, targetPerNode);
             if (adjusted != cut)
             {
-                int inserts = rows.InsertsBefore(adjusted);
-                int insertsBeforeLast = rows.InsertsBefore(adjusted - 1);
-                _splitPointsBuffer[split] = new SplitBoundary(adjusted - inserts, inserts, rows.IsInsert(adjusted - 1, insertsBeforeLast));
+                _splitPointsBuffer[split] = SplitAt(in rows, adjusted);
             }
         }
 
@@ -1139,6 +1147,93 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             }
             var nextRow = leaf.keys.Get(point.LeafIndex);
             return _tree.m_keyComparer.CompareTo(nextInsert, nextRow) < 0 ? nextInsert : nextRow;
+        }
+
+        // Fills leaf after leaf, the last one takes what is left.
+        // Zero when the sizes cannot be estimated or the last one would not fit.
+        private int PlanAppend(LeafNode<K, V, TKeyContainer, TValueContainer> leaf, int insertCount, int maxPageSize)
+        {
+            const int fewestRows = BPlusTree<K, V, TKeyContainer, TValueContainer>.minPageSizeAfterSplit;
+            var newRow = _keys![_insertSortedIndices[0]];
+            // Asked once, before anything is moved: only storage that knows its sizes
+            if (!leaf.keys.TryGetSharedPageGrowth(in newRow, out int oldGrowth, out int newGrowth) ||
+                !leaf.values.TryGetSharedPageGrowth(in _values![_insertSortedIndices[0]], out int oldValueGrowth, out int newValueGrowth))
+            {
+                return 0;
+            }
+            oldGrowth += oldValueGrowth;
+            newGrowth += newValueGrowth;
+            int slack = 0;
+            bool chooseCuts = _tree.m_cutComparer != null && _tree.m_cutComparer.TryGetSizeSlack(leaf.keys.Get(0), in newRow, out slack);
+            var rows = new MergedRows(this, leaf, insertCount);
+            int oldCount = leaf.keys.Count;
+            int count = oldCount + insertCount;
+            int fill = _tree.AppendFillBytes;
+            // A moved cut keeps the estimate's slack free too
+            int cutFill = Math.Min(fill, maxPageSize - slack);
+            int previous = 0;
+            int splits = 0;
+            // The caller measured more than a page, so there is one split at least
+            while (count - previous >= 2 * fewestRows && (splits == 0 || PieceBytes(in rows, previous, count, oldCount, oldGrowth, newGrowth) > maxPageSize))
+            {
+                int low = previous + fewestRows;
+                int high = count - fewestRows;
+                int cut = low;
+                while (low <= high)
+                {
+                    int middle = (low + high) / 2;
+                    if (PieceBytes(in rows, previous, middle, oldCount, oldGrowth, newGrowth) <= fill)
+                    {
+                        cut = middle;
+                        low = middle + 1;
+                    }
+                    else
+                    {
+                        high = middle - 1;
+                    }
+                }
+                if (chooseCuts)
+                {
+                    int chosen = SeparatorCut.Adjust(_tree.m_cutComparer!, in rows, cut, previous + fewestRows, count - fewestRows, 0, rows.BytesBetween(0, previous) + cutFill, fill);
+                    // Range sizes do not add up: the piece itself is measured
+                    if (chosen != cut && PieceBytes(in rows, previous, chosen, oldCount, oldGrowth, newGrowth) <= cutFill)
+                    {
+                        cut = chosen;
+                    }
+                }
+                if (splits == _splitPointsBuffer.Length)
+                {
+                    Array.Resize(ref _splitPointsBuffer, Math.Max(4, splits * 2));
+                }
+                _splitPointsBuffer[splits++] = SplitAt(in rows, cut);
+                previous = cut;
+            }
+            if (PieceBytes(in rows, previous, count, oldCount, oldGrowth, newGrowth) > maxPageSize)
+            {
+                // Too few heavy rows left to cut again: plan evenly
+                return 0;
+            }
+            return splits + 1;
+        }
+
+        // The estimate of a piece; old and new rows in one page take the wider form
+        private static int PieceBytes(in MergedRows rows, int from, int to, int oldCount, int oldGrowth, int newGrowth)
+        {
+            int bytes = rows.BytesBetween(from, to);
+            int oldRows = Math.Min(to, oldCount) - from;
+            int newRows = to - Math.Max(from, oldCount);
+            if (oldRows > 0 && newRows > 0)
+            {
+                // Growth is in bits a row
+                bytes += (int)(((long)oldRows * oldGrowth + (long)newRows * newGrowth + 7) / 8);
+            }
+            return bytes;
+        }
+
+        private static SplitBoundary SplitAt(in MergedRows rows, int cut)
+        {
+            int inserts = rows.InsertsBefore(cut);
+            return new SplitBoundary(cut - inserts, inserts, rows.IsInsert(cut - 1, rows.InsertsBefore(cut - 1)));
         }
 
         // Plans with chosen cuts; false when a piece would not fit its page
@@ -1295,7 +1390,15 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 _splitPointsBuffer = new SplitBoundary[numNodes - 1];
             }
 
-            if (_tree.m_cutComparer == null || !TryChooseSplitPoints(leaf, insertCount, totalSize, maxPageSize, ref numNodes))
+            // Every insert goes after the last row of the tree
+            // An empty tree has no last row to come after
+            bool appended = leafCount > 0 && leaf.next == 0 && _insertTargetPositions[0] >= leafCount && _tree.m_inOrderSplits;
+            int appendNodes = appended ? PlanAppend(leaf, insertCount, maxPageSize) : 0;
+            if (appendNodes > 0)
+            {
+                numNodes = appendNodes;
+            }
+            else if (_tree.m_cutComparer == null || !TryChooseSplitPoints(leaf, insertCount, totalSize, maxPageSize, ref numNodes))
             {
                 numNodes = PlanSplitPoints(leaf, insertCount, totalSize, maxPageSize, numNodes, chooseCuts: false);
             }

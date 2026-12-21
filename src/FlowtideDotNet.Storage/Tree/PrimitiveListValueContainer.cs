@@ -19,6 +19,14 @@ namespace FlowtideDotNet.Storage.Tree
     public class PrimitiveListValueContainer<T> : IValueContainer<T>
         where T : unmanaged
     {
+        // Values of one size each: nothing stored changes
+        public bool TryGetSharedPageGrowth(in T added, out int storedGrowth, out int addedGrowth)
+        {
+            storedGrowth = 0;
+            addedGrowth = 0;
+            return true;
+        }
+
         private readonly PrimitiveList<T> _values;
 
         public Memory<byte> Memory => _values.SlicedMemory;

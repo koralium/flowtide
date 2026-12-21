@@ -288,7 +288,20 @@ namespace FlowtideDotNet.Storage.Tests
             }
             Assert.Equal(pages.Where(x => !x.leaf).Sum(x => (long)x.bytes), census.InternalLogicalBytes);
             Assert.Equal(pages.Count(x => x.bytes > census.PageSizeBytes), census.Levels.Sum(x => x.PagesOverPageSize));
-            Assert.Equal(pages.Count(x => x.depth > 0 && (x.bytes <= census.PageSizeBytes / 3 || x.keys < 4)), census.Levels.Sum(x => x.PagesUnderMinimum));
+            // The last leaf is not under the minimum for its bytes
+            long lastId = tree.m_stateClient.Metadata!.Left;
+            int lastBytes = 0;
+            int lastKeys = 0;
+            while (lastId != 0)
+            {
+                var leaf = (LeafNode<KeyValuePair<long, long>, string, ListKeyContainerWithSize, ListValueContainer<string>>)(await tree.m_stateClient.GetValue(lastId))!;
+                lastBytes = leaf.GetByteSize();
+                lastKeys = leaf.keys.Count;
+                lastId = leaf.next;
+                leaf.Return();
+            }
+            int spared = lastBytes <= census.PageSizeBytes / 3 && lastKeys >= 4 ? 1 : 0;
+            Assert.Equal(pages.Count(x => x.depth > 0 && (x.bytes <= census.PageSizeBytes / 3 || x.keys < 4)) - spared, census.Levels.Sum(x => x.PagesUnderMinimum));
             double fill = census.Levels[0].Fill(census.PageSizeBytes);
             Assert.InRange(fill, 0.3, 1.0);
         }
@@ -622,8 +635,17 @@ namespace FlowtideDotNet.Storage.Tests
             var atMinimum = Leaf(tree, 0, 2730, 2731, 2731, minimum - 8191);
             var fewKeys = Leaf(tree, 100, 5000, 5000, 5000);
             var full = Leaf(tree, 200, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000);
+            // The last leaf is not merged for its bytes
+            var last = Leaf(tree, 300, 100, 100, 100, 100, 100);
             var rootId = tree.m_stateClient.GetNewPageId();
-            Internal(tree, rootId, atMinimum, fewKeys, full);
+            Internal(tree, rootId, atMinimum, fewKeys, full, last);
+            var chain = new[] { atMinimum, fewKeys, full, last };
+            for (int i = 0; i < chain.Length - 1; i++)
+            {
+                var page = (LeafNode<KeyValuePair<long, long>, string, ListKeyContainerWithSize, ListValueContainer<string>>)(await tree.m_stateClient.GetValue(chain[i]))!;
+                page.next = chain[i + 1];
+                page.Return();
+            }
             tree.m_stateClient.Metadata = tree.m_stateClient.Metadata!.UpdateRootAndDepth(rootId, 1);
 
             var census = await tree.TakeCensusAsync("t", false);

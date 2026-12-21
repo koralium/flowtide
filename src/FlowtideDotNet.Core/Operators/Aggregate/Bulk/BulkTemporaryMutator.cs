@@ -31,6 +31,11 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
             {
                 batch.Columns[i].GetPrefixSumByteSizes(indices, sizes);
             }
+            // Each row's value is an int
+            for (int i = 0; i < indices.Length; i++)
+            {
+                sizes[i] += (i + 1) * sizeof(int);
+            }
         }
 
         public GenericWriteOperation Process(ColumnRowReference key, bool exists, in int existingData, ref int incomingData, int sortedIndex)

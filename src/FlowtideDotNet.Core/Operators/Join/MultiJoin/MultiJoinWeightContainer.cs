@@ -36,6 +36,14 @@ namespace FlowtideDotNet.Core.Operators.Join.MultiJoin
     /// </summary>
     internal sealed class MultiJoinWeightContainer : IValueContainer<MultiJoinWeight>
     {
+        // Values of one size each: nothing stored changes
+        public bool TryGetSharedPageGrowth(in MultiJoinWeight added, out int storedGrowth, out int addedGrowth)
+        {
+            storedGrowth = 0;
+            addedGrowth = 0;
+            return true;
+        }
+
         private readonly PrimitiveList<MultiJoinWeight> _values;
 
         public MultiJoinWeightContainer(IMemoryAllocator memoryAllocator)

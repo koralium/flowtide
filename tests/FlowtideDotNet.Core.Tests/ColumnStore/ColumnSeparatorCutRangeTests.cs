@@ -169,7 +169,7 @@ public class ColumnSeparatorCutRangeTests
             int totalBytes = child.GetByteSize();
             Assert.Equal(618, totalBytes);
             var split = typeof(ColumnTree).GetMethod("SplitLeafNodeBasedOnBytes", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-            using var right = (ColumnLeaf)split.Invoke(tree, new object[] { parent, 0, child, totalBytes })!;
+            using var right = (ColumnLeaf)split.Invoke(tree, new object[] { parent, 0, child, totalBytes, false })!;
             Assert.True(child.GetByteSize() <= pageSize && right.GetByteSize() <= pageSize,
                 $"cutChoice={cutChoice}: left {child.keys.Count}/{child.GetByteSize()}, right {right.keys.Count}/{right.GetByteSize()}; pageSize={pageSize}");
         }

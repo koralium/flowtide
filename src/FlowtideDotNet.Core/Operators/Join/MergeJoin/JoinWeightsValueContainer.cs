@@ -19,6 +19,14 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
 {
     internal class JoinWeightsValueContainer : IValueContainer<JoinWeights>
     {
+        // Values of one size each: nothing stored changes
+        public bool TryGetSharedPageGrowth(in JoinWeights added, out int storedGrowth, out int addedGrowth)
+        {
+            storedGrowth = 0;
+            addedGrowth = 0;
+            return true;
+        }
+
         private PrimitiveList<JoinWeights> _values;
 
         public Memory<byte> Memory => _values.SlicedMemory;

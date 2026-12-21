@@ -29,6 +29,17 @@ namespace FlowtideDotNet.Storage.Tree
         int BinarySearch(K key, IComparer<K> comparer);
 
         /// <summary>
+        /// Bits a key here and an added key gain when stored in one page, as when the
+        /// added one makes a column wider. False, the default: not known for this container.
+        /// </summary>
+        bool TryGetSharedPageGrowth(in K added, out int storedGrowth, out int addedGrowth)
+        {
+            storedGrowth = 0;
+            addedGrowth = 0;
+            return false;
+        }
+
+        /// <summary>
         /// Appends a key to the end of the container.
         /// </summary>
         /// <param name="key">The key to append.</param>

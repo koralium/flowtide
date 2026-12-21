@@ -1478,7 +1478,8 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
             if (m_hasSentInitialData!.Value && count > 0)
             {
                 var tempMutator = new BulkTemporaryMutator();
-                await _temporaryTreeBulkInserter.ApplyBatch(_rowReferenceBuffer, _tempValues, count, _tempIndices, _tempDuplicateTags, tempMutator, totalBatchSize);
+                // The keys and an int a row for its value
+                await _temporaryTreeBulkInserter.ApplyBatch(_rowReferenceBuffer, _tempValues, count, _tempIndices, _tempDuplicateTags, tempMutator, totalBatchSize + count * sizeof(int));
             }
             
             // If there is any output here directly, we output it
@@ -1708,6 +1709,8 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Bulk
                     ValueSerializer = new ColumnAggregateValueSerializer(_measures.Length, MemoryAllocator),
                     Comparer = new AggregateInsertComparer(m_groupValues.Length),
                     UseByteBasedPageSizes = true,
+                    // Results are written into stored rows later: leaves need the room
+                    InOrderSplits = false,
                     MemoryAllocator = MemoryAllocator
                 });
 

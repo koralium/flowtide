@@ -74,5 +74,52 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 Assert.Equal(expected, slack);
             }
         }
+
+        private static EventBatchData Numbers(long first, string second)
+        {
+            var column = new Column(GlobalMemoryManager.Instance);
+            column.Add(new Int64Value(first));
+            return new EventBatchData(new[] { column, One(second) });
+        }
+
+        // A page stores a number column at its widest value; growth in bits a row
+        [Theory]
+        [InlineData(1, "string", 1, "string", 0, 0)]
+        [InlineData(1, "string", 1L << 40, "string", 56, 0)]
+        [InlineData(1L << 40, "string", 1, "string", 0, 56)]
+        [InlineData(1, "string", 1 << 20, "string", 24, 0)]
+        // A column of nulls only takes the other side's form
+        [InlineData(1, "null", 1, "integer", 9, 0)]
+        [InlineData(1, "string", 1, "null", 0, 33)]
+        [InlineData(1, "null", 1, "boolean", 2, 0)]
+        [InlineData(1, "null", 1, "list", -1, -1)]
+        [InlineData(1, "list", 1, "list", -1, -1)]
+        public void RowsThatShareAPageGrowToTheWiderNumber(long oldNumber, string oldSecond, long newNumber, string newSecond, int oldGrowth, int newGrowth)
+        {
+            using var oldRow = Numbers(oldNumber, oldSecond);
+            using var newRow = Numbers(newNumber, newSecond);
+            bool known = ColumnPageGrowth.TryGet(oldRow.Columns, newRow.Columns, 2, out int oldBytes, out int newBytes);
+            Assert.Equal(oldGrowth >= 0, known);
+            if (known)
+            {
+                Assert.Equal((oldGrowth, newGrowth), (oldBytes, newBytes));
+            }
+        }
+
+        // Values held in columns answer as keys do
+        [Fact]
+        public void ValuesInColumnsGrowToTheWiderNumberToo()
+        {
+            using var stored = new ColumnValueStorageContainer(1, GlobalMemoryManager.Instance);
+            using var narrow = Numbers(1, "string");
+            using var wide = Numbers(1L << 40, "string");
+            stored.Insert(0, new ColumnRowReference { referenceBatch = narrow, RowIndex = 0 });
+
+            Assert.True(stored.TryGetSharedPageGrowth(new ColumnRowReference { referenceBatch = wide, RowIndex = 0 }, out int storedGrowth, out int addedGrowth));
+            Assert.Equal((56, 0), (storedGrowth, addedGrowth));
+            Assert.True(stored.TryGetSharedPageGrowth(new ColumnRowReference { referenceBatch = narrow, RowIndex = 0 }, out storedGrowth, out addedGrowth));
+            Assert.Equal((0, 0), (storedGrowth, addedGrowth));
+            Assert.False(stored.TryGetSharedPageGrowth(default, out _, out _));
+        }
     }
 }

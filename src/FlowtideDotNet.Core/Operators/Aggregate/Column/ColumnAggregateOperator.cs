@@ -726,6 +726,8 @@ namespace FlowtideDotNet.Core.Operators.Aggregate.Column
                     ValueSerializer = new ColumnAggregateValueSerializer(m_measures.Count, MemoryAllocator),
                     Comparer = new AggregateInsertComparer(m_groupValues.Length),
                     UseByteBasedPageSizes = true,
+                    // Results are written into stored rows later: leaves need the room
+                    InOrderSplits = false,
                     MemoryAllocator = MemoryAllocator
                 });
             _treeIterator = _tree.CreateIterator();
