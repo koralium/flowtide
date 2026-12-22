@@ -37,6 +37,8 @@ using FlowtideDotNet.Storage.Persistence.Reservoir.Internal;
 using FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk;
 using FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk;
 using FlowtideDotNet.Storage.StateManager;
+using FlowtideDotNet.Storage.Tree;
+using FlowtideDotNet.Storage.Tree.Diagnostics;
 using FlowtideDotNet.Substrait.Relations;
 using FlowtideDotNet.Substrait.Sql;
 using FlowtideDotNet.Substrait.Type;
@@ -64,7 +66,7 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
             "[--window 250000] [--shape chain|chain-left|star|star-left|merge|merge-left|agg|agg-minmax|win|win-desc|sink] [--lookup-updates 5000] " +
             "[--checkpoint-every 0] [--staged on|off] [--staged-mb 0] [--min-swap-mb 32] [--drain-pages 32] " +
             "[--sequential] [--dim-order sequential|scattered] [--early-dim-load] [--sink-accounting auto|count-only|weighted] " +
-            "[--exec-mode onwatermark|oncheckpoint|hybrid] [--state-dir path] [--memory-state] [--seed 42] [--verify-harness]";
+            "[--exec-mode onwatermark|oncheckpoint|hybrid] [--separator-mode full|lengths|truncated] [--diagnostics] [--state-dir path] [--memory-state] [--seed 42] [--verify-harness]";
 
         internal sealed class Options
         {
@@ -88,6 +90,8 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
             public bool EarlyDimLoad { get; set; }
             public string SinkAccounting { get; set; } = "auto";
             public ExecutionMode ExecMode { get; set; } = ExecutionMode.OnWatermark;
+            public SeparatorMode? SeparatorModeOverride { get; set; }
+            public bool Diagnostics { get; set; }
             public string? StateDirectory { get; set; }
             public bool MemoryState { get; set; }
             public long Seed { get; set; } = 42;
@@ -124,6 +128,11 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                     if (arg == "--verify-harness")
                     {
                         opt.VerifyHarness = true;
+                        continue;
+                    }
+                    if (arg == "--diagnostics")
+                    {
+                        opt.Diagnostics = true;
                         continue;
                     }
                     if (arg == "--help" || arg == "-h")
@@ -229,6 +238,24 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                             else
                             {
                                 throw new ArgumentException($"Invalid --exec-mode value '{val}', expected 'onwatermark', 'oncheckpoint', or 'hybrid'.");
+                            }
+                            break;
+                        case "--separator-mode":
+                            if (val.Equals("full", StringComparison.OrdinalIgnoreCase) || val.Equals("fullkeys", StringComparison.OrdinalIgnoreCase))
+                            {
+                                opt.SeparatorModeOverride = SeparatorMode.FullKeys;
+                            }
+                            else if (val.Equals("lengths", StringComparison.OrdinalIgnoreCase))
+                            {
+                                opt.SeparatorModeOverride = SeparatorMode.Lengths;
+                            }
+                            else if (val.Equals("truncated", StringComparison.OrdinalIgnoreCase))
+                            {
+                                opt.SeparatorModeOverride = SeparatorMode.Truncated;
+                            }
+                            else
+                            {
+                                throw new ArgumentException($"Invalid --separator-mode value '{val}', expected 'full', 'lengths', or 'truncated'.");
                             }
                             break;
                         case "--state-dir":
@@ -1642,6 +1669,7 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
 
             var failures = new ConcurrentQueue<string>();
 
+            bool prevBEpsilonStatsEnabled = FlowtideDotNet.Core.Operators.BEpsilonStats.Enabled;
             try
             {
                 MultiJoinOperator.StagedTreeBuffering = options.Staged;
@@ -1680,6 +1708,13 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                         : new LocalDiskProvider(Path.Join(runDir, "state"))
                 });
 
+                var treeDiagnostics = options.Diagnostics ? new TreeDiagnosticsRecorder() : null;
+                if (options.Diagnostics)
+                {
+                    FlowtideDotNet.Core.Operators.BEpsilonStats.Reset();
+                    FlowtideDotNet.Core.Operators.BEpsilonStats.Enabled = true;
+                }
+
                 var builder = new FlowtideBuilder(streamName);
                 var stream = builder
                     .AddPlan(plan, false)
@@ -1691,6 +1726,8 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                     {
                         CachePageCount = options.CachePages,
                         MinCachePageCount = Math.Min(1000, options.CachePages),
+                        SeparatorModeOverride = options.SeparatorModeOverride,
+                        TreeDiagnostics = treeDiagnostics,
                         PersistentStorage = reservoir,
                         TemporaryStorageOptions = new FileCacheOptions()
                         {
@@ -1807,6 +1844,22 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                         proc.PeakWorkingSet64 / (1024.0 * 1024.0),
                         extraSuffix));
                     onLoadEndSnapshot?.Invoke(loadEndSnap);
+                    if (options.Diagnostics)
+                    {
+                        Console.WriteLine(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "BEpsilonStats    : rootFlushes={0} directLeaf={1} l1Flushes={2} cascades={3} pass1={4} bufPagesW={5} bufPagesR={6} peakBufMB={7:F1} upperRoutes={8} rfL1Waits={9}",
+                            FlowtideDotNet.Core.Operators.BEpsilonStats.RootFlushes,
+                            FlowtideDotNet.Core.Operators.BEpsilonStats.DirectLeafFlushes,
+                            FlowtideDotNet.Core.Operators.BEpsilonStats.L1NodeFlushes,
+                            FlowtideDotNet.Core.Operators.BEpsilonStats.InternalCascades,
+                            FlowtideDotNet.Core.Operators.BEpsilonStats.Pass1Compactions,
+                            FlowtideDotNet.Core.Operators.BEpsilonStats.BufferPagesWritten,
+                            FlowtideDotNet.Core.Operators.BEpsilonStats.BufferPagesRead,
+                            FlowtideDotNet.Core.Operators.BEpsilonStats.PeakBufferedBytes / (1024.0 * 1024.0),
+                            FlowtideDotNet.Core.Operators.BEpsilonStats.UpperLockRoutes,
+                            FlowtideDotNet.Core.Operators.BEpsilonStats.RootFlushL1Waits));
+                    }
 
                     if (!isSinkShape && control.Windows.Count >= 4)
                     {
@@ -1874,6 +1927,13 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                             lkpWeightSuffix));
                     }
 
+                    // Tree census after measured lookup phase.
+                    if (options.Diagnostics && treeDiagnostics != null)
+                    {
+                        var census = await treeDiagnostics.TakeCensusAsync();
+                        Console.WriteLine(FlowtideDotNet.Benchmarks.SeparatorStudy.TreeCensusReport.Write(census));
+                    }
+
                     return 0;
                 }
                 finally
@@ -1903,6 +1963,7 @@ namespace FlowtideDotNet.Benchmarks.MultiJoin
                 ColumnGroupedWriteOperator.StagedTreeMinSwapBytes = prevWriteMinSwap;
                 ColumnGroupedWriteOperator.StagedTreeMaxBytes = prevWriteMaxBytes;
                 ColumnGroupedWriteOperator.StagedTreeDrainPages = prevWriteDrainPages;
+                FlowtideDotNet.Core.Operators.BEpsilonStats.Enabled = prevBEpsilonStatsEnabled;
                 if (Directory.Exists(runDir))
                 {
                     try

@@ -331,12 +331,15 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
         public void TheProcessDefaultComesAfterTheStateManagersMode()
         {
             var options = Options(new ModeComparer("layout-1"), null, eligible: true);
+            Assert.Equal(SeparatorMode.Truncated, SeparatorModes.Requested(options, null, null));
+            Assert.Equal(SeparatorMode.FullKeys, SeparatorModes.Requested(options, null, SeparatorMode.FullKeys));
             Assert.Equal(SeparatorMode.Lengths, SeparatorModes.Requested(options, null, SeparatorMode.Lengths));
             Assert.Equal(SeparatorMode.Truncated, SeparatorModes.Requested(options, SeparatorMode.Truncated, SeparatorMode.Lengths));
             options.SeparatorMode = SeparatorMode.FullKeys;
             Assert.Equal(SeparatorMode.FullKeys, SeparatorModes.Requested(options, SeparatorMode.Truncated, SeparatorMode.Lengths));
-            // A tree that is not eligible takes neither
+            // An ineligible tree ignores manager, process, and automatic defaults
             var plain = Options(new ModeComparer("layout-1"), null);
+            Assert.Equal(SeparatorMode.FullKeys, SeparatorModes.Requested(plain, null, null));
             Assert.Equal(SeparatorMode.FullKeys, SeparatorModes.Requested(plain, SeparatorMode.Truncated, SeparatorMode.Lengths));
             // A value outside the three modes is refused
             plain.SeparatorMode = (SeparatorMode)7;

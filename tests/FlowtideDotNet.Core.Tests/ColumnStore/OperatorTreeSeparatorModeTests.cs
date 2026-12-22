@@ -40,7 +40,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         private readonly TreeDiagnosticsRecorder _recorder = new TreeDiagnosticsRecorder();
         private readonly List<IAsyncDisposable> _operators = new List<IAsyncDisposable>();
         private ReservoirPersistentStorage? _storage;
-        private SeparatorMode _mode = SeparatorMode.Truncated;
+        private SeparatorMode? _mode = SeparatorMode.Truncated;
 
         protected override StateManagerOptions CreateStateManagerOptions()
         {
@@ -136,6 +136,11 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         // Named trees take the mode, every other tree keeps full keys
         private void AssertModes(string eligiblePattern, int expectedEligible)
         {
+            var envMode = Environment.GetEnvironmentVariable("FLOWTIDE_TEST_SEPARATOR_MODE");
+            var automatic = string.IsNullOrWhiteSpace(envMode)
+                ? SeparatorMode.Truncated
+                : Enum.Parse<SeparatorMode>(envMode, ignoreCase: true);
+            var expected = _mode ?? automatic;
             var eligible = new Regex(eligiblePattern);
             int found = 0;
             foreach (var name in _recorder.TreeNames)
@@ -144,9 +149,9 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 if (eligible.IsMatch(name))
                 {
                     found++;
-                    Assert.True(mode == _mode, $"{name} runs {mode}, not {_mode}");
-                    Assert.True(builds == (_mode == SeparatorMode.Truncated), $"{name} builds separators: {builds}");
-                    Assert.True(holdsLengths, $"{name} makes internal pages without lengths");
+                    Assert.True(mode == expected, $"{name} runs {mode}, not {expected}");
+                    Assert.True(builds == (expected == SeparatorMode.Truncated), $"{name} builds separators: {builds}");
+                    Assert.True(holdsLengths == (expected != SeparatorMode.FullKeys), $"{name} internal lengths mismatch: {holdsLengths}");
                 }
                 else
                 {
@@ -159,9 +164,10 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         }
 
         [Theory]
+        [InlineData(null)]
         [InlineData(SeparatorMode.Truncated)]
         [InlineData(SeparatorMode.Lengths)]
-        public async Task TheBulkMergeJoinTreesTakeTheStateMode(SeparatorMode mode)
+        public async Task TheBulkMergeJoinTreesTakeTheStateMode(SeparatorMode? mode)
         {
             _mode = mode;
             var op = ColumnBulkMergeJoin.Create(Join(Read("left", 2), Read("right", 2), (0, 2)), FunctionsRegister, Options());
@@ -171,9 +177,10 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         }
 
         [Theory]
+        [InlineData(null)]
         [InlineData(SeparatorMode.Truncated)]
         [InlineData(SeparatorMode.Lengths)]
-        public async Task TheStoreMergeJoinTreesTakeTheStateMode(SeparatorMode mode)
+        public async Task TheStoreMergeJoinTreesTakeTheStateMode(SeparatorMode? mode)
         {
             _mode = mode;
             var op = new ColumnStoreMergeJoin(Join(Read("left", 2), Read("right", 2), (0, 2)), FunctionsRegister, Options());
@@ -183,9 +190,10 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         }
 
         [Theory]
+        [InlineData(null)]
         [InlineData(SeparatorMode.Truncated)]
         [InlineData(SeparatorMode.Lengths)]
-        public async Task TheMultiJoinPrimaryAndSecondaryTreesTakeTheStateMode(SeparatorMode mode)
+        public async Task TheMultiJoinPrimaryAndSecondaryTreesTakeTheStateMode(SeparatorMode? mode)
         {
             _mode = mode;
             var op = MultiJoinOperator.Create(MultiJoinPlanBuilder.Discover(Star3(), 9)!, FunctionsRegister, Options());
@@ -222,9 +230,10 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         }
 
         [Theory]
+        [InlineData(null)]
         [InlineData(SeparatorMode.Truncated)]
         [InlineData(SeparatorMode.Lengths)]
-        public async Task TheSinkOutputTreeTakesTheStateMode(SeparatorMode mode)
+        public async Task TheSinkOutputTreeTakesTheStateMode(SeparatorMode? mode)
         {
             _mode = mode;
             var sink = new KeySink(new WriteRelation()

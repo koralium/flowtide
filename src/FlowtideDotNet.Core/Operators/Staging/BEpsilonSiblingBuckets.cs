@@ -152,7 +152,7 @@ namespace FlowtideDotNet.Core.Operators
             out long productionL2ReadyBytes)
         {
             long baseDirectBytes = (long)BEpsilonTreeStage.MaxMergeRamPages * _bufferPageTargetBytes;
-            bool productionScale = _l1FlushBytes >= 1L * 1024 * 1024;
+            bool productionScale = _isProductionScale;
             hasDirectHeadroom = productionScale &&
                                 maxDirectBytes >= baseDirectBytes * 2 &&
                                 safeDirectL1Bytes < maxDirectBytes;
@@ -219,6 +219,12 @@ namespace FlowtideDotNet.Core.Operators
         private long _dynamicMaxBufferedBytes = DefaultMaxTotalBufferedBytes;
         private long _clampedL1MemberCount;
         private int _liveInternalBucketCount;
+        private int _persistedInternalBucketCount;
+        private int _activeL1BucketCount;
+        private long _totalL1DiskBytes;
+        private long _l1ArrivalEpoch;
+        private long _totalActiveCurrEpochL1Bytes;
+        private long _totalActivePrevEpochL1Bytes;
         private int _elevatorCursor;
         private long _pinnedInternalCascadeBucketId;
         private long _pinnedInternalCascadeInitialBytes;
@@ -323,6 +329,53 @@ namespace FlowtideDotNet.Core.Operators
             }
         }
 
+        internal void AssertIncrementalCountersConsistentForTests()
+        {
+            lock (_bufLock)
+            {
+                int liveInt = 0;
+                int persistedInt = 0;
+                int activeL1 = 0;
+                long totalL1Disk = 0;
+                long totalCurr = 0;
+                long totalPrev = 0;
+                long curEpoch = _l1ArrivalEpoch;
+                long prevEpoch = curEpoch - 1;
+                foreach (var kv in _buckets)
+                {
+                    var nb = kv.Value;
+                    if (nb.HeightAboveLeaves >= 2)
+                    {
+                        if (nb.Pages.Count > 0 || nb.MemSlices.Count > 0 || nb.PendingSpillCount > 0)
+                        {
+                            liveInt++;
+                        }
+                        if (nb.Pages.Count > 0 || nb.PendingSpillCount > 0)
+                        {
+                            persistedInt++;
+                        }
+                    }
+                    else if (nb.HeightAboveLeaves == 1 && nb.Pages.Count > 0)
+                    {
+                        activeL1++;
+                        totalL1Disk += nb.DiskBytes;
+                        totalCurr += GetBucketEpochBytes(nb, curEpoch);
+                        totalPrev += GetBucketEpochBytes(nb, prevEpoch);
+                    }
+                }
+                if (liveInt != _liveInternalBucketCount ||
+                    persistedInt != _persistedInternalBucketCount ||
+                    activeL1 != _activeL1BucketCount ||
+                    totalL1Disk != _totalL1DiskBytes ||
+                    totalCurr != _totalActiveCurrEpochL1Bytes ||
+                    totalPrev != _totalActivePrevEpochL1Bytes)
+                {
+                    throw new InvalidOperationException(
+                        $"Incremental counter mismatch: liveInt={_liveInternalBucketCount}/{liveInt}, persistedInt={_persistedInternalBucketCount}/{persistedInt}, activeL1={_activeL1BucketCount}/{activeL1}, totalL1Disk={_totalL1DiskBytes}/{totalL1Disk}, currEpoch={_totalActiveCurrEpochL1Bytes}/{totalCurr}, prevEpoch={_totalActivePrevEpochL1Bytes}/{totalPrev}");
+                }
+            }
+        }
+
         public bool IsOuterProducerParkedIdle
         {
             get
@@ -338,16 +391,115 @@ namespace FlowtideDotNet.Core.Operators
             // never from cumulative lifetime drained bytes.
         }
 
+        private static long GetBucketEpochBytes(BEpsilonBucket nb, long epoch)
+        {
+            if (epoch < 0)
+            {
+                return 0;
+            }
+            if (nb.CurrArrivalEpoch == epoch)
+            {
+                return nb.CurrEpochL1Bytes;
+            }
+            if (nb.PrevArrivalEpoch == epoch)
+            {
+                return nb.PrevEpochL1Bytes;
+            }
+            return 0;
+        }
+
+        private static long GetCountedEpochBytes(BEpsilonBucket nb, long epoch)
+        {
+            if (epoch < 0)
+            {
+                return 0;
+            }
+            if (nb.CountedCurrEpoch == epoch)
+            {
+                return nb.CountedCurrL1Bytes;
+            }
+            if (nb.CountedPrevEpoch == epoch)
+            {
+                return nb.CountedPrevL1Bytes;
+            }
+            return 0;
+        }
+
+        private void AddBucketEpochArrivalLocked(BEpsilonBucket nb, long bytes)
+        {
+            if (bytes <= 0)
+            {
+                return;
+            }
+            long curEpoch = _l1ArrivalEpoch;
+            if (nb.CurrArrivalEpoch != curEpoch)
+            {
+                long prevEpoch = curEpoch - 1;
+                long carryPrev = GetBucketEpochBytes(nb, prevEpoch);
+                nb.PrevArrivalEpoch = carryPrev > 0 ? prevEpoch : -1;
+                nb.PrevEpochL1Bytes = carryPrev;
+                nb.CurrArrivalEpoch = curEpoch;
+                nb.CurrEpochL1Bytes = 0;
+            }
+            nb.CurrEpochL1Bytes += bytes;
+        }
+
         private void SyncLiveInternalCountLocked(BEpsilonBucket nb)
         {
-            bool isLive = nb.HeightAboveLeaves >= 2 &&
-                          _buckets.TryGetValue(nb.BucketId, out var cur) &&
-                          ReferenceEquals(cur, nb) &&
-                          (nb.Pages.Count > 0 || nb.MemSlices.Count > 0 || nb.PendingSpillCount > 0);
+            bool isInBuckets = _buckets.TryGetValue(nb.BucketId, out var cur) &&
+                               ReferenceEquals(cur, nb);
+            bool isInternal = isInBuckets && nb.HeightAboveLeaves >= 2;
+            bool isLive = isInternal && (nb.Pages.Count > 0 || nb.MemSlices.Count > 0 || nb.PendingSpillCount > 0);
             if (isLive != nb.CountedAsLiveInternal)
             {
                 nb.CountedAsLiveInternal = isLive;
                 _liveInternalBucketCount += isLive ? 1 : -1;
+            }
+            bool isPersisted = isInternal && (nb.Pages.Count > 0 || nb.PendingSpillCount > 0);
+            if (isPersisted != nb.CountedAsPersistedInternal)
+            {
+                nb.CountedAsPersistedInternal = isPersisted;
+                _persistedInternalBucketCount += isPersisted ? 1 : -1;
+            }
+            bool isActiveL1 = isInBuckets && nb.HeightAboveLeaves == 1 && nb.Pages.Count > 0;
+            if (isActiveL1 != nb.CountedAsActiveL1)
+            {
+                nb.CountedAsActiveL1 = isActiveL1;
+                _activeL1BucketCount += isActiveL1 ? 1 : -1;
+            }
+            long nextL1Disk = isActiveL1 ? nb.DiskBytes : 0;
+            if (nextL1Disk != nb.CountedL1DiskBytes)
+            {
+                _totalL1DiskBytes += nextL1Disk - nb.CountedL1DiskBytes;
+                nb.CountedL1DiskBytes = nextL1Disk;
+            }
+            long curEpoch = _l1ArrivalEpoch;
+            long prevEpoch = curEpoch - 1;
+            long oldCurr = GetCountedEpochBytes(nb, curEpoch);
+            long oldPrev = GetCountedEpochBytes(nb, prevEpoch);
+            long nextCurr = isActiveL1 ? GetBucketEpochBytes(nb, curEpoch) : 0;
+            long nextPrev = isActiveL1 ? GetBucketEpochBytes(nb, prevEpoch) : 0;
+            if (nextCurr != oldCurr)
+            {
+                _totalActiveCurrEpochL1Bytes += nextCurr - oldCurr;
+            }
+            if (nextPrev != oldPrev)
+            {
+                _totalActivePrevEpochL1Bytes += nextPrev - oldPrev;
+            }
+            if (isActiveL1)
+            {
+                nb.CountedCurrEpoch = nextCurr > 0 ? curEpoch : -1;
+                nb.CountedCurrL1Bytes = nextCurr;
+                nb.CountedPrevEpoch = nextPrev > 0 ? prevEpoch : -1;
+                nb.CountedPrevL1Bytes = nextPrev;
+            }
+            else
+            {
+                nb.CountedCurrEpoch = -1;
+                nb.CountedCurrL1Bytes = 0;
+                nb.CountedPrevEpoch = -1;
+                nb.CountedPrevL1Bytes = 0;
             }
         }
 
@@ -481,7 +633,7 @@ namespace FlowtideDotNet.Core.Operators
             {
                 return 1;
             }
-            bool productionScale = _l1FlushBytes >= 1L * 1024 * 1024;
+            bool productionScale = _isProductionScale;
             if (!productionScale)
             {
                 return ComputeGroupSize(routedBytes, childCount);
@@ -1054,7 +1206,7 @@ namespace FlowtideDotNet.Core.Operators
             }
         }
 
-        private static void DetachBucketMemSlicesLocked(BEpsilonBucket nb, List<BEpsilonSpillWorkItem> spillWork, ref long pendingSpillBytes)
+        private void DetachBucketMemSlicesLocked(BEpsilonBucket nb, List<BEpsilonSpillWorkItem> spillWork, ref long pendingSpillBytes)
         {
             var slicesCopy = new List<BEpsilonMemSlice>(nb.MemSlices);
             long memBytes = nb.MemBytes;
@@ -1064,6 +1216,7 @@ namespace FlowtideDotNet.Core.Operators
             nb.MemRows = 0;
             nb.TotalRows = nb.DiskRows;
             nb.PendingSpillCount++;
+            SyncLiveInternalCountLocked(nb);
             pendingSpillBytes += memBytes;
             spillWork.Add(new BEpsilonSpillWorkItem(nb, slicesCopy, memBytes, memRows));
         }
@@ -1161,6 +1314,10 @@ namespace FlowtideDotNet.Core.Operators
                         target.DiskBytes += actualBytes;
                         target.DiskRows += addedRows;
                         target.TotalRows = target.DiskRows + target.MemRows;
+                        if (target.HeightAboveLeaves == 1)
+                        {
+                            AddBucketEpochArrivalLocked(target, actualBytes);
+                        }
                         if (!w.FromCascade)
                         {
                             if (target.LastTouchedTicks == 0)
@@ -1917,6 +2074,12 @@ namespace FlowtideDotNet.Core.Operators
                 _inFlightBytes = 0;
                 _spaceWakeLiveBytes = 0;
                 _liveInternalBucketCount = 0;
+                _persistedInternalBucketCount = 0;
+                _activeL1BucketCount = 0;
+                _totalL1DiskBytes = 0;
+                _l1ArrivalEpoch = 0;
+                _totalActiveCurrEpochL1Bytes = 0;
+                _totalActivePrevEpochL1Bytes = 0;
                 _clampedL1MemberCount = 0;
                 Volatile.Write(ref _dynamicMaxBufferedBytes, DefaultMaxTotalBufferedBytes);
                 _inFlightItems?.Clear();
@@ -1986,6 +2149,12 @@ namespace FlowtideDotNet.Core.Operators
                 _inFlightBytes = 0;
                 _spaceWakeLiveBytes = 0;
                 _liveInternalBucketCount = 0;
+                _persistedInternalBucketCount = 0;
+                _activeL1BucketCount = 0;
+                _totalL1DiskBytes = 0;
+                _l1ArrivalEpoch = 0;
+                _totalActiveCurrEpochL1Bytes = 0;
+                _totalActivePrevEpochL1Bytes = 0;
                 _clampedL1MemberCount = 0;
                 Volatile.Write(ref _dynamicMaxBufferedBytes, DefaultMaxTotalBufferedBytes);
                 _inFlightItems?.Clear();
@@ -3482,6 +3651,23 @@ namespace FlowtideDotNet.Core.Operators
                             bool curHadPages = cur.Pages.Count > 0;
                             if (curHadPages)
                             {
+                                long curEpoch = _l1ArrivalEpoch;
+                                long prevEpoch = curEpoch - 1;
+                                long curCurrBytes = GetBucketEpochBytes(cur, curEpoch);
+                                long curPrevBytes = GetBucketEpochBytes(cur, prevEpoch);
+                                if (curCurrBytes > 0 || curPrevBytes > 0)
+                                {
+                                    long mergedCurr = GetBucketEpochBytes(prevGroup!, curEpoch) + curCurrBytes;
+                                    long mergedPrev = GetBucketEpochBytes(prevGroup!, prevEpoch) + curPrevBytes;
+                                    prevGroup!.CurrArrivalEpoch = mergedCurr > 0 ? curEpoch : -1;
+                                    prevGroup.CurrEpochL1Bytes = mergedCurr;
+                                    prevGroup.PrevArrivalEpoch = mergedPrev > 0 ? prevEpoch : -1;
+                                    prevGroup.PrevEpochL1Bytes = mergedPrev;
+                                    cur.CurrArrivalEpoch = -1;
+                                    cur.CurrEpochL1Bytes = 0;
+                                    cur.PrevArrivalEpoch = -1;
+                                    cur.PrevEpochL1Bytes = 0;
+                                }
                                 if (cur.Pages[0].ContinuesPreviousRun)
                                 {
                                     cur.Pages[0] = cur.Pages[0].WithContinuesPreviousRun(false);
@@ -3608,6 +3794,8 @@ namespace FlowtideDotNet.Core.Operators
                             SyncClampedL1MemberCountLocked(prevGroup, prevOldCount);
                             SyncClampedL1MemberCountLocked(cur, curOldCount);
                             _buckets.Remove(cur.BucketId);
+                            SyncLiveInternalCountLocked(cur);
+                            SyncLiveInternalCountLocked(prevGroup);
                             cur = prevGroup;
                             prevGroup = cur;
                         }
@@ -3822,6 +4010,18 @@ namespace FlowtideDotNet.Core.Operators
         {
             if (useFilter)
             {
+                // Skip lookahead pre-steal if adding another large L1 bucket would exceed 25% of the reservoir cap.
+                if (_isProductionScale &&
+                    nb.HeightAboveLeaves == 1 &&
+                    _inFlightBytes > 0)
+                {
+                    long lookaheadInFlightCap = EffectiveMaxBufferedBytes / 4L;
+                    if (nb.DiskBytes > lookaheadInFlightCap - _inFlightBytes)
+                    {
+                        deferredByFilter = true;
+                        return null;
+                    }
+                }
                 int runCount = 0;
                 long streamingRamBytes = 0;
                 if (filter.CheckMergeBudget && nb.Pages.Count > 1)
@@ -3840,6 +4040,86 @@ namespace FlowtideDotNet.Core.Operators
                 _elevatorCursor = nextCursorIdx % orderedCount;
             }
             return StealBucketPagesLocked(nb, maxStealBytes, underBackpressure);
+        }
+
+        private bool IsL1BucketSkewedLocked(BEpsilonBucket nb, long totalL1Disk, int activeL1Buckets)
+        {
+            long bucketDiskBytes = nb.DiskBytes;
+            if (activeL1Buckets < 2 || bucketDiskBytes <= 0)
+            {
+                return false;
+            }
+            int otherCount = activeL1Buckets - 1;
+            long otherResidentDisk = Math.Max(0L, totalL1Disk - bucketDiskBytes);
+            // Require >= 4x both resident and recent active-window arrival share of peers.
+            if ((Int128)bucketDiskBytes * otherCount < (Int128)otherResidentDisk * 4)
+            {
+                return false;
+            }
+            long windowTotal;
+            long bucketWindowBytes;
+            if (_totalActiveCurrEpochL1Bytes > 0)
+            {
+                windowTotal = _totalActiveCurrEpochL1Bytes;
+                bucketWindowBytes = GetBucketEpochBytes(nb, _l1ArrivalEpoch);
+            }
+            else if (_totalActivePrevEpochL1Bytes > 0 && _l1ArrivalEpoch > 0)
+            {
+                windowTotal = _totalActivePrevEpochL1Bytes;
+                bucketWindowBytes = GetBucketEpochBytes(nb, _l1ArrivalEpoch - 1);
+            }
+            else
+            {
+                return false;
+            }
+            long otherWindowBytes = Math.Max(0L, windowTotal - bucketWindowBytes);
+            return bucketWindowBytes > 0 &&
+                   (Int128)bucketWindowBytes * otherCount >= (Int128)otherWindowBytes * 4;
+        }
+
+        private long ComputeMemberScaledBaseThresholdLocked(BEpsilonBucket b)
+        {
+            long baseThresh = b.FlushThresholdBytes > 0 ? b.FlushThresholdBytes : _l1FlushBytes;
+            int members = b.MemberChildIds.Count;
+            if (members > 1)
+            {
+                long memberThresh = _l1FlushBytes > _maxGroupFlushBytes / members
+                    ? _maxGroupFlushBytes
+                    : _l1FlushBytes * members;
+                if (memberThresh > baseThresh)
+                {
+                    baseThresh = memberThresh;
+                }
+            }
+            return baseThresh;
+        }
+
+        private long ComputeEffectiveL1FloorLocked(
+            BEpsilonBucket nb,
+            long effectiveCap,
+            bool l1OnlyProduction,
+            bool cruiseMode)
+        {
+            if (l1OnlyProduction && _activeL1BucketCount > 0)
+            {
+                long baseThresh = ComputeMemberScaledBaseThresholdLocked(nb);
+                if (IsL1BucketSkewedLocked(nb, _totalL1DiskBytes, _activeL1BucketCount))
+                {
+                    return baseThresh;
+                }
+                long maxSingleBucket = Math.Max(_l1FlushBytes, effectiveCap / 2);
+                long targetReservoir = effectiveCap > long.MaxValue / 85L
+                    ? (effectiveCap / 100L) * 85L
+                    : (effectiveCap * 85L) / 100L;
+                // Steady-state elevator-sweep peak over K uniform buckets holding targetReservoir is 2 * target / (K + 1).
+                long elevatorPeak = targetReservoir > long.MaxValue / 2L
+                    ? (targetReservoir / (_activeL1BucketCount + 1L)) * 2L
+                    : (targetReservoir * 2L) / (_activeL1BucketCount + 1L);
+                long raised = Math.Min(maxSingleBucket, elevatorPeak);
+                return Math.Max(baseThresh, raised);
+            }
+            long thresh = nb.FlushThresholdBytes > 0 ? nb.FlushThresholdBytes : _l1FlushBytes;
+            return cruiseMode ? Math.Max(_l1FlushBytes, (thresh * 3L) / 4L) : thresh;
         }
 
         private BEpsilonWorkItem? TryStealNextBucketLocked(bool isWatermark)
@@ -3893,7 +4173,8 @@ namespace FlowtideDotNet.Core.Operators
                 return null;
             }
 
-            bool productionScale = _l1FlushBytes >= 1L * 1024 * 1024;
+            bool productionScale = _isProductionScale;
+            bool l1OnlyProduction = productionScale && _persistedInternalBucketCount == 0;
             long effectiveCap = EffectiveMaxBufferedBytes;
             long mergeBudget = Math.Max(0, _mergeBudgetProvider?.Invoke() ?? 0);
             long maxDirectBytes = GetMaxDirectMergeBytes(mergeBudget);
@@ -3974,7 +4255,7 @@ namespace FlowtideDotNet.Core.Operators
                 }
             }
 
-            // 1. Hot-bucket preempt (normal mode): drain skewed L1 >= hotFloor; preserve Step 1b hot internal preempt when large L2 accumulation is inactive.
+            // 1. Hot-bucket preempt (normal mode): drain skewed or sole L1 >= hotFloor, then hot internal when large L2 is inactive.
             if (!isWatermark)
             {
                 BEpsilonBucket? hotBest = null;
@@ -3986,7 +4267,13 @@ namespace FlowtideDotNet.Core.Operators
                     }
                     long thresh = nb.FlushThresholdBytes > 0 ? nb.FlushThresholdBytes : _l1FlushBytes;
                     long hotFloor = productionScale ? Math.Max(thresh * 2, _maxGroupFlushBytes * 2) : thresh * 2;
-                    if (nb.DiskBytes >= hotFloor && (hotBest == null || nb.DiskBytes > hotBest.DiskBytes))
+                    if (nb.DiskBytes < hotFloor || (hotBest != null && nb.DiskBytes <= hotBest.DiskBytes))
+                    {
+                        continue;
+                    }
+                    if (!l1OnlyProduction ||
+                        _activeL1BucketCount <= 1 ||
+                        IsL1BucketSkewedLocked(nb, _totalL1DiskBytes, _activeL1BucketCount))
                     {
                         hotBest = nb;
                     }
@@ -4034,9 +4321,9 @@ namespace FlowtideDotNet.Core.Operators
                 }
             }
 
-            // 2. Soft-ramp cruise mode: phase-shift buckets smoothly once reservoir reaches 50%.
+            // 2. Compute compatibility cruise state for multi-level and non-production regimes.
             bool cruiseMode = false;
-            if (!isWatermark)
+            if (!isWatermark && !l1OnlyProduction)
             {
                 int activeGroups = Math.Max(1, _orderedGroupIds.Count);
                 long maxThresh = _l1FlushBytes;
@@ -4047,7 +4334,7 @@ namespace FlowtideDotNet.Core.Operators
                         maxThresh = kv.Value.FlushThresholdBytes;
                     }
                 }
-                long reservoirTarget = Math.Min(EffectiveMaxBufferedBytes, (long)activeGroups * maxThresh);
+                long reservoirTarget = Math.Min(effectiveCap, (long)activeGroups * maxThresh);
                 long softStart = activeGroups <= 16 ? _l1FlushBytes : reservoirTarget / 2;
                 cruiseMode = _totalBufferedBytes >= softStart;
             }
@@ -4070,8 +4357,7 @@ namespace FlowtideDotNet.Core.Operators
                     }
                     if (!isWatermark)
                     {
-                        long thresh = nb.FlushThresholdBytes > 0 ? nb.FlushThresholdBytes : _l1FlushBytes;
-                        long floor = cruiseMode ? Math.Max(_l1FlushBytes, (thresh * 3) / 4) : thresh;
+                        long floor = ComputeEffectiveL1FloorLocked(nb, effectiveCap, l1OnlyProduction, cruiseMode);
                         if (nb.DiskBytes < floor)
                         {
                             continue;
@@ -4133,7 +4419,10 @@ namespace FlowtideDotNet.Core.Operators
             if (!isWatermark && !hardBackpressure && _inFlightDoneTcs == null)
             {
                 long staleIdleWindowTicks = Volatile.Read(ref FreshIdleWindowTicks);
-                bool allowFreshIdleL1 = !_isProductionScale || staleIdleWindowTicks <= 0 || _totalBufferedBytes >= effectiveCap / 2;
+                // Hold fresh actively-written L1 buckets until Step 3 / Step 4b on L1-only production reservoirs.
+                bool allowFreshIdleL1 = !productionScale ||
+                                        staleIdleWindowTicks <= 0 ||
+                                        (_persistedInternalBucketCount > 0 && _totalBufferedBytes >= effectiveCap / 2);
                 long nowIdleTicks = allowFreshIdleL1 ? 0 : NowTicks();
                 long minRemainingFreshTicks = long.MaxValue;
                 BEpsilonBucket? bestIdleL1 = null;
@@ -4172,7 +4461,7 @@ namespace FlowtideDotNet.Core.Operators
 
                 BEpsilonBucket? heaviestL1 = null;
                 long maxL1Disk = 0;
-                long totalL1Disk = 0;
+                long totalL1Disk = _totalL1DiskBytes;
                 BEpsilonBucket? idleInternal = null;
                 int idleIntHeight = int.MaxValue;
                 BEpsilonBucket? pinnedIdle = null;
@@ -4192,7 +4481,6 @@ namespace FlowtideDotNet.Core.Operators
                     }
                     if (nb.HeightAboveLeaves == 1)
                     {
-                        totalL1Disk += nb.DiskBytes;
                         if (nb.DiskBytes > maxL1Disk)
                         {
                             maxL1Disk = nb.DiskBytes;
@@ -4426,6 +4714,9 @@ namespace FlowtideDotNet.Core.Operators
                     : nb.DiskBytes)
                 : nb.DiskBytes;
 
+            bool drainedCurrEpochActivity = !partialSteal &&
+                                            heightAboveLeaves == 1 &&
+                                            GetBucketEpochBytes(nb, _l1ArrivalEpoch) > 0;
             if (partialSteal)
             {
                 int takePages = 0;
@@ -4491,6 +4782,10 @@ namespace FlowtideDotNet.Core.Operators
                 nb.TotalRows = nb.MemRows;
                 nb.LastTouchedTicks = 0;
                 nb.BytesSinceTouch = 0;
+                nb.CurrArrivalEpoch = -1;
+                nb.CurrEpochL1Bytes = 0;
+                nb.PrevArrivalEpoch = -1;
+                nb.PrevEpochL1Bytes = 0;
                 nb.ClearKeyRange();
                 if (_pinnedInternalCascadeBucketId == nb.BucketId)
                 {
@@ -4508,6 +4803,12 @@ namespace FlowtideDotNet.Core.Operators
             {
                 SyncLiveInternalCountLocked(nb);
                 UpdateDynamicCapLocked();
+            }
+            if (!partialSteal && heightAboveLeaves == 1 && (drainedCurrEpochActivity || _totalActiveCurrEpochL1Bytes > 0))
+            {
+                _totalActivePrevEpochL1Bytes = _totalActiveCurrEpochL1Bytes;
+                _totalActiveCurrEpochL1Bytes = 0;
+                _l1ArrivalEpoch++;
             }
             BEpsilonWorkItem item = _trackKeyBounds
                 ? new BEpsilonBoundedWorkItem(stolen, stolenRows, stolenBytes, minKey, maxKey, unbounded, heightAboveLeaves, lastTouchedTicks, sourceBucketTotalBytes)

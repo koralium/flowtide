@@ -518,6 +518,17 @@ namespace FlowtideDotNet.Core.Operators
         public int PendingSpillCount;
         public int PendingCascadeSpillCount;
         public bool CountedAsLiveInternal;
+        public bool CountedAsPersistedInternal;
+        public bool CountedAsActiveL1;
+        public long CountedL1DiskBytes;
+        public long CurrArrivalEpoch = -1;
+        public long CurrEpochL1Bytes;
+        public long PrevArrivalEpoch = -1;
+        public long PrevEpochL1Bytes;
+        public long CountedCurrEpoch = -1;
+        public long CountedCurrL1Bytes;
+        public long CountedPrevEpoch = -1;
+        public long CountedPrevL1Bytes;
         public long LastTouchedTicks;
         public long BytesSinceTouch;
         public IDataValue[]? MinKey;

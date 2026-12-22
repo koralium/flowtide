@@ -21,6 +21,7 @@ using FlowtideDotNet.Storage;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Persistence.Reservoir;
 using FlowtideDotNet.Storage.Persistence.Reservoir.Internal;
+using FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk;
 using FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk;
 using FlowtideDotNet.Storage.Serializers;
 using FlowtideDotNet.Storage.StateManager;
@@ -615,7 +616,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                         UseByteBasedPageSizes = true
                     });
                 var started = Environment.GetEnvironmentVariable("FLOWTIDE_TEST_SEPARATOR_MODE");
-                var expected = string.IsNullOrWhiteSpace(started) ? SeparatorMode.FullKeys : Enum.Parse<SeparatorMode>(started, ignoreCase: true);
+                var expected = string.IsNullOrWhiteSpace(started) ? SeparatorMode.Truncated : Enum.Parse<SeparatorMode>(started, ignoreCase: true);
                 Assert.Equal(expected, tree.m_separatorMode);
             }
             finally
@@ -1210,6 +1211,222 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 if (Directory.Exists(directory))
                 {
                     Directory.Delete(directory, true);
+                }
+            }
+        }
+
+        // A multi-level columnar tree written in FullKeys upgrades cleanly to Truncated and survives FullKeys override as Lengths
+        [Fact]
+        public async Task MultiLevelColumnarTree_UpgradesFromFullKeysToTruncated_SurvivesInsertsDeletesAndFullKeysOverride()
+        {
+            string directory = $"./data/temp/truncated_upgrade_{Guid.NewGuid():N}";
+            string storageDirectory = $"{directory}_storage";
+            try
+            {
+                var model = new SortedDictionary<long[], int>(new KeyOrder());
+
+                async Task<(StateManagerSync<object> Manager, ReservoirPersistentStorage Storage, Meter Meter, ColumnTree Tree)> OpenPersistent(SeparatorMode? overrideMode)
+                {
+                    var storage = new ReservoirPersistentStorage(new ReservoirStorageOptions
+                    {
+                        FileProvider = new LocalDiskProvider(storageDirectory)
+                    });
+                    var meter = new Meter($"truncated_upgrade_{Guid.NewGuid():N}");
+                    var manager = new StateManagerSync<object>(new StateManagerOptions
+                    {
+                        CachePageCount = 1000,
+                        PersistentStorage = storage,
+                        TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = directory },
+                        SeparatorModeOverride = overrideMode
+                    }, NullLoggerFactory.Instance, meter, "truncated_upgrade", GlobalMemoryManager.Instance);
+                    await manager.InitializeAsync();
+                    var tree = (ColumnTree)await manager.GetOrCreateClient("node").GetOrCreateTree("col_upgrade",
+                        new BPlusTreeOptions<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>
+                        {
+                            Comparer = new MergeJoinInsertComparer(new List<int> { 1 }, Columns),
+                            SeparatorEligible = true,
+                            KeySerializer = new ColumnSeparatorStoreSerializer(Columns, GlobalMemoryManager.Instance),
+                            ValueSerializer = new PrimitiveListValueContainerSerializer<int>(GlobalMemoryManager.Instance),
+                            MemoryAllocator = GlobalMemoryManager.Instance,
+                            UseByteBasedPageSizes = true,
+                            PageSizeBytes = 512
+                        });
+                    return (manager, storage, meter, tree);
+                }
+
+                // 1. Write a multi-level columnar tree under FullKeys and checkpoint.
+                {
+                    var (manager, storage, meter, tree) = await OpenPersistent(SeparatorMode.FullKeys);
+                    try
+                    {
+                        Assert.Equal(SeparatorMode.FullKeys, tree.m_separatorMode);
+                        Assert.Null(tree.m_stateClient.Metadata!.SeparatorFingerprint);
+                        var initialKeys = new List<long[]>(4500);
+                        var initialVals = new int[4500];
+                        for (int i = 0; i < 4500; i++)
+                        {
+                            var key = new long[] { i * 10L, i % 17, i * 3L };
+                            initialKeys.Add(key);
+                            initialVals[i] = i + 1;
+                            model[key] = i + 1;
+                        }
+                        using (var batch = Rows(initialKeys))
+                        {
+                            var refs = Enumerable.Range(0, initialKeys.Count).Select(x => new ColumnRowReference { referenceBatch = batch, RowIndex = x }).ToArray();
+                            await tree.CreateBulkInserter().ApplyBatch(refs, initialVals, refs.Length, new SetMutator(), batch.GetByteSize() + refs.Length * sizeof(int));
+                        }
+                        Assert.True(tree.m_stateClient.Metadata!.Depth >= 2, $"Expected Depth >= 2, got {tree.m_stateClient.Metadata!.Depth}");
+                        Assert.Equal(0, (await Separators(tree)).cut);
+                        await tree.Commit();
+                        await manager.CheckpointAsync();
+                    }
+                    finally
+                    {
+                        manager.Dispose();
+                        storage.Dispose();
+                        meter.Dispose();
+                    }
+                }
+
+                // 2. Cold-reopen with defaults, insert inside existing ranges, delete a contiguous span to force merges, and checkpoint.
+                var envMode = Environment.GetEnvironmentVariable("FLOWTIDE_TEST_SEPARATOR_MODE");
+                var expectedDefault = string.IsNullOrWhiteSpace(envMode)
+                    ? SeparatorMode.Truncated
+                    : Enum.Parse<SeparatorMode>(envMode, ignoreCase: true);
+                async Task<int> CountInternalPages(ColumnTree t)
+                {
+                    int internalPages = 0;
+                    var pending = new Stack<long>();
+                    pending.Push(t.m_stateClient.Metadata!.Root);
+                    while (pending.Count > 0)
+                    {
+                        var node = (await t.m_stateClient.GetValue(pending.Pop()))!;
+                        if (node is InternalNode<ColumnRowReference, int, ColumnKeyStorageContainer> inner)
+                        {
+                            internalPages++;
+                            for (int c = 0; c < inner.children.Count; c++)
+                            {
+                                pending.Push(inner.children[c]);
+                            }
+                        }
+                        node.Return();
+                    }
+                    return internalPages;
+                }
+                {
+                    var (manager, storage, meter, tree) = await OpenPersistent(overrideMode: null);
+                    try
+                    {
+                        Assert.Equal(expectedDefault, tree.m_separatorMode);
+                        Assert.Equal(model.Count, (await Scan(tree)).Count);
+                        if (expectedDefault != SeparatorMode.FullKeys)
+                        {
+                            Assert.NotNull(tree.m_stateClient.Metadata!.SeparatorFingerprint);
+                        }
+                        for (int i = 0; i < 600; i++)
+                        {
+                            var key = new long[] { i * 10L + 5L, i % 13, i * 7L + 1L };
+                            using var row = Row(key);
+                            await tree.Upsert(new ColumnRowReference { referenceBatch = row, RowIndex = 0 }, 10000 + i);
+                            model[key] = 10000 + i;
+                        }
+                        int leavesBeforeDeletes = (await Cuts(tree)).leaves;
+                        int internalBeforeDeletes = await CountInternalPages(tree);
+                        // Delete a contiguous middle span so leaves and internal pages both merge while keeping Depth >= 2.
+                        var toDelete = model.Keys.Skip(800).Take(3000).ToList();
+                        foreach (var key in toDelete)
+                        {
+                            using var row = Row(key);
+                            await tree.Delete(new ColumnRowReference { referenceBatch = row, RowIndex = 0 });
+                            model.Remove(key);
+                        }
+                        int leavesAfterDeletes = (await Cuts(tree)).leaves;
+                        int internalAfterDeletes = await CountInternalPages(tree);
+                        Assert.True(leavesAfterDeletes < leavesBeforeDeletes, $"Expected leaf merges: {leavesBeforeDeletes} before, {leavesAfterDeletes} after");
+                        Assert.True(internalAfterDeletes < internalBeforeDeletes, $"Expected internal merges: {internalBeforeDeletes} before, {internalAfterDeletes} after");
+                        Assert.True(tree.m_stateClient.Metadata!.Depth >= 2, $"Expected Depth >= 2 after mutations, got {tree.m_stateClient.Metadata!.Depth}");
+                        if (expectedDefault == SeparatorMode.Truncated)
+                        {
+                            Assert.True((await Separators(tree)).cut > 0, "Expected upgraded tree to write cut separators on post-upgrade splits/merges.");
+                        }
+                        await AssertStructure(tree, "after upgrade mutations");
+                        await tree.Commit();
+                        await manager.CheckpointAsync();
+                    }
+                    finally
+                    {
+                        manager.Dispose();
+                        storage.Dispose();
+                        meter.Dispose();
+                    }
+                }
+
+                // 3. Cold-reopen with defaults and with FullKeys override (runs as Lengths once fingerprint is stored).
+                foreach (var reopenOverride in new SeparatorMode?[] { null, SeparatorMode.FullKeys })
+                {
+                    var (manager, storage, meter, tree) = await OpenPersistent(reopenOverride);
+                    try
+                    {
+                        var expectedReopen = reopenOverride == SeparatorMode.FullKeys
+                            ? (expectedDefault == SeparatorMode.FullKeys ? SeparatorMode.FullKeys : SeparatorMode.Lengths)
+                            : expectedDefault;
+                        Assert.Equal(expectedReopen, tree.m_separatorMode);
+                        if (expectedDefault == SeparatorMode.Truncated)
+                        {
+                            Assert.True((await Separators(tree)).cut > 0, "Expected cut separators to survive cold reopen.");
+                        }
+                        await AssertStructure(tree, $"reopen override={reopenOverride}");
+                        var scanned = await Scan(tree);
+                        Assert.Equal(model.Count, scanned.Count);
+                        int idx = 0;
+                        foreach (var kv in model)
+                        {
+                            Assert.Equal(kv.Key, scanned[idx].key);
+                            Assert.Equal(kv.Value, scanned[idx].value);
+                            idx++;
+                        }
+                        using var searcher = tree.CreateBulkSearcher(new MergeJoinSearchComparer(new List<int> { 1 }, new List<int> { 1 }));
+                        var allJoinKeys = model.Keys.Select(k => k[0]).Distinct().OrderBy(k => k).ToList();
+                        int stride = Math.Max(1, allJoinKeys.Count / 40);
+                        var probeKeys = allJoinKeys.Where((_, i) => i % stride == 0).ToList();
+                        var probeCols = new IColumn[Columns];
+                        for (int c = 0; c < Columns; c++)
+                        {
+                            probeCols[c] = new Column(GlobalMemoryManager.Instance);
+                        }
+                        foreach (var pk in probeKeys)
+                        {
+                            probeCols[1].Add(new Int64Value(pk));
+                            probeCols[0].Add(NullValue.Instance);
+                            probeCols[2].Add(NullValue.Instance);
+                        }
+                        using var probeBatch = new EventBatchData(probeCols);
+                        var (rowsFound, _) = await Search(searcher, probeBatch, probeKeys.Count, (keyIndex, foundKey) =>
+                        {
+                            Assert.Equal(probeKeys[keyIndex], foundKey[0]);
+                        });
+                        for (int i = 0; i < probeKeys.Count; i++)
+                        {
+                            int expectedCount = model.Keys.Count(k => k[0] == probeKeys[i]);
+                            Assert.Equal(expectedCount, rowsFound[i]);
+                        }
+                    }
+                    finally
+                    {
+                        manager.Dispose();
+                        storage.Dispose();
+                        meter.Dispose();
+                    }
+                }
+            }
+            finally
+            {
+                foreach (var dir in new[] { directory, storageDirectory })
+                {
+                    if (Directory.Exists(dir))
+                    {
+                        Directory.Delete(dir, true);
+                    }
                 }
             }
         }

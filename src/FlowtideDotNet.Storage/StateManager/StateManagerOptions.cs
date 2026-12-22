@@ -49,7 +49,7 @@ namespace FlowtideDotNet.Storage.StateManager
         public long MaxProcessMemory { get; set; } = -1;
 
         /// <summary>
-        /// The separator mode of trees marked eligible that set none themselves.
+        /// Overrides the default separator mode (<see cref="SeparatorMode.Truncated"/>) for eligible trees that set none; set <see cref="SeparatorMode.FullKeys"/> before upgrading to keep checkpoints downgradable (after a truncated run it opens as <see cref="SeparatorMode.Lengths"/>).
         /// </summary>
         public SeparatorMode? SeparatorModeOverride { get; set; }
 
