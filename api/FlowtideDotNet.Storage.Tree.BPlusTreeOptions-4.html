@@ -327,10 +327,10 @@
 
   <h3 id="FlowtideDotNet_Storage_Tree_BPlusTreeOptions_4_SeparatorEligible" data-uid="FlowtideDotNet.Storage.Tree.BPlusTreeOptions`4.SeparatorEligible">
     <span dir="auto">SeparatorEligible</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/BPlusTreeOptions.cs/#L63"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/BPlusTreeOptions.cs/#L62"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>True when the state manager's mode may apply.</p>
+  <div class="markdown level1 summary"><p>True when the default truncated separator mode and the state manager's mode may apply.</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
@@ -359,11 +359,10 @@
 
   <h3 id="FlowtideDotNet_Storage_Tree_BPlusTreeOptions_4_SeparatorMode" data-uid="FlowtideDotNet.Storage.Tree.BPlusTreeOptions`4.SeparatorMode">
     <span dir="auto">SeparatorMode</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/BPlusTreeOptions.cs/#L58"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/BPlusTreeOptions.cs/#L57"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>The separator mode; an unsupported one is refused.
-Null: full keys, or the state manager's mode.</p>
+  <div class="markdown level1 summary"><p>Separator mode (unsupported modes throw; null uses the state manager's mode, else truncated for eligible trees and full keys otherwise).</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 

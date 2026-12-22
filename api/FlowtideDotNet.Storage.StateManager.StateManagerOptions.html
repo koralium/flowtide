@@ -583,7 +583,7 @@ Setting this value increases cache page count if memory usage is low.</p>
   <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/StateManager/StateManagerOptions.cs/#L54"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>The separator mode of trees marked eligible that set none themselves.</p>
+  <div class="markdown level1 summary"><p>Overrides the default separator mode (<a class="xref" href="FlowtideDotNet.Storage.Tree.SeparatorMode.html#FlowtideDotNet_Storage_Tree_SeparatorMode_Truncated">Truncated</a>) for eligible trees that set none; set <a class="xref" href="FlowtideDotNet.Storage.Tree.SeparatorMode.html#FlowtideDotNet_Storage_Tree_SeparatorMode_FullKeys">FullKeys</a> before upgrading to keep checkpoints downgradable (after a truncated run it opens as <a class="xref" href="FlowtideDotNet.Storage.Tree.SeparatorMode.html#FlowtideDotNet_Storage_Tree_SeparatorMode_Lengths">Lengths</a>).</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
