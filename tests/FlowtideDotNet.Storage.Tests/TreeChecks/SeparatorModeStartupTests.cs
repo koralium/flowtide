@@ -19,7 +19,7 @@ public sealed class SeparatorModeStartupTests
     {
         var configured = Environment.GetEnvironmentVariable("FLOWTIDE_TEST_SEPARATOR_MODE");
         var startupMode = string.IsNullOrWhiteSpace(configured)
-            ? SeparatorMode.FullKeys
+            ? SeparatorMode.Truncated
             : Enum.Parse<SeparatorMode>(configured, ignoreCase: true);
         var expected = eligible && byteSized ? startupMode : SeparatorMode.FullKeys;
         var directory = $"./data/temp/separator_startup_mode_{Guid.NewGuid():N}";

@@ -772,6 +772,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
                     groupSize: 3,
                     oProd2);
                 Assert.Equal(2, prodBuckets.BucketCount);
+                prodBuckets.MarkDrainingToWatermark();
                 var taken = prodBuckets.TryTakeNextBucketImmediate();
                 Assert.NotNull(taken);
                 Assert.True(taken!.ByteSize <= 24L * 1024 * 1024, $"Normal merge exceeded 2x threshold: {taken.ByteSize}");

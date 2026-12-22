@@ -951,7 +951,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
             {
                 var buckets = new BEpsilonSiblingBuckets(
                     l1FlushBytes: 8L * mb,
-                    globalMaxBufferedBytes: 128L * mb,
+                    globalMaxBufferedBytes: 16L * mb,
                     bufferPageTargetBytes: 128 * 1024,
                     maxGroupFlushBytes: 24L * mb,
                     internalFlushBytes: 32L * mb);

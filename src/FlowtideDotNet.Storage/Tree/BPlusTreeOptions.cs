@@ -52,13 +52,12 @@ namespace FlowtideDotNet.Storage.Tree
         internal bool UseOverlappedFileCacheReads { get; set; }
 
         /// <summary>
-        /// The separator mode; an unsupported one is refused.
-        /// Null: full keys, or the state manager's mode.
+        /// Separator mode (unsupported modes throw; null uses the state manager's mode, else truncated for eligible trees and full keys otherwise).
         /// </summary>
         public SeparatorMode? SeparatorMode { get; set; }
 
         /// <summary>
-        /// True when the state manager's mode may apply.
+        /// True when the default truncated separator mode and the state manager's mode may apply.
         /// </summary>
         public bool SeparatorEligible { get; set; }
 

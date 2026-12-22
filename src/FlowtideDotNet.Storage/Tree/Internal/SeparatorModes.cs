@@ -126,7 +126,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             {
                 return SeparatorMode.FullKeys;
             }
-            var automatic = Defined(managerMode ?? processDefault ?? SeparatorMode.FullKeys);
+            var automatic = Defined(managerMode ?? processDefault ?? SeparatorMode.Truncated);
             if (automatic != SeparatorMode.FullKeys && (Unsupported(options) != null || !ReadsItsOwnSeparators(options)))
             {
                 return SeparatorMode.FullKeys;

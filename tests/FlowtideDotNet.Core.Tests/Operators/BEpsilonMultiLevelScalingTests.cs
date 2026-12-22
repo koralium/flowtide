@@ -2356,8 +2356,8 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 using var inc = WrapIncoming(batch, _allocator!, 64);
                 var slices = new List<BEpsilonMemSlice> { new(inc, 0, 1) };
 
-                // 1. Step 1 hot-preempt uses max(thresh * 2, _maxGroupFlushBytes * 2) at production scale (24 MiB, not 8 MiB).
-                var hotBuckets = new BEpsilonSiblingBuckets(l1FlushBytes: 4 * mb, globalMaxBufferedBytes: 0, bufferPageTargetBytes: 240 * 1024, maxGroupFlushBytes: 12 * mb);
+                // 1. Production hot-preempt floor separates 20 MiB from 24 MiB.
+                var hotBuckets = new BEpsilonSiblingBuckets(l1FlushBytes: 4 * mb, globalMaxBufferedBytes: 8 * mb, bufferPageTargetBytes: 240 * 1024, maxGroupFlushBytes: 12 * mb);
                 var hotOrder = new List<long>();
                 hotBuckets.AttachRoutedToL1Buckets(
                     slices,
@@ -2368,42 +2368,49 @@ namespace FlowtideDotNet.Core.Tests.Operators
                     hotOrder);
                 var hotSpill = new List<BEpsilonSpillWorkItem>();
                 hotBuckets.RefreshOrderAndDetachSpillWork(hotOrder, hotSpill, out _);
-                // Bucket 10 = 5 MiB (ready in elevator order), Bucket 20 = 10 MiB (>= 2 * 4 MiB, < 2 * 12 MiB).
                 hotBuckets.CommitSpilledPages(
                     hotSpill,
-                    new[] { new List<BEpsilonBufferPageRef> { new(1, 0, 5 * mb, 10) }, new List<BEpsilonBufferPageRef> { new(2, 0, 10 * mb, 10) } },
+                    new[] { new List<BEpsilonBufferPageRef> { new(1, 0, 4 * mb, 10) }, new List<BEpsilonBufferPageRef> { new(2, 0, 20 * mb, 10) } },
                     new long[] { 0, 0 },
-                    new[] { 5 * mb, 10 * mb },
+                    new[] { 4 * mb, 20 * mb },
                     false);
                 var elevFirst = hotBuckets.TryTakeNextBucketImmediate();
                 Assert.NotNull(elevFirst);
-                Assert.Equal(5 * mb, elevFirst!.ByteSize);
+                Assert.Equal(4 * mb, elevFirst!.ByteSize);
                 hotBuckets.ReleaseInFlightBytes(elevFirst.ByteSize, elevFirst);
                 hotBuckets.ResetForNextWatermark();
 
-                // Now push Bucket 20 to 24 MiB (== _maxGroupFlushBytes * 2): Step 1 hot-preempt wins over left bucket 10.
+                // Skewed 24 MiB bucket at cursor 0 preempts in Step 1 without advancing the elevator cursor.
+                var unboundedHotBuckets = new BEpsilonSiblingBuckets(l1FlushBytes: 4 * mb, globalMaxBufferedBytes: 0, bufferPageTargetBytes: 240 * 1024, maxGroupFlushBytes: 12 * mb);
                 hotOrder.Clear();
-                hotBuckets.AttachRoutedToL1Buckets(
+                unboundedHotBuckets.AttachRoutedToL1Buckets(
                     slices,
-                    new List<(int, long, long, int, int)> { (0, 10L, -1L, 0, 1), (0, 20L, 10L, 0, 1) },
-                    new List<long> { 10L, 20L },
+                    new List<(int, long, long, int, int)> { (0, 10L, -1L, 0, 1), (0, 20L, 10L, 0, 1), (0, 30L, 20L, 0, 1) },
+                    new List<long> { 10L, 20L, 30L },
                     1L,
                     groupSize: 1,
                     hotOrder);
                 hotSpill.Clear();
-                hotBuckets.RefreshOrderAndDetachSpillWork(hotOrder, hotSpill, out _);
-                hotBuckets.CommitSpilledPages(
+                unboundedHotBuckets.RefreshOrderAndDetachSpillWork(hotOrder, hotSpill, out _);
+                unboundedHotBuckets.CommitSpilledPages(
                     hotSpill,
-                    new[] { new List<BEpsilonBufferPageRef> { new(3, 0, 5 * mb, 10) }, new List<BEpsilonBufferPageRef> { new(4, 0, 24 * mb, 10) } },
-                    new long[] { 0, 0 },
-                    new[] { 5 * mb, 24 * mb },
+                    new[]
+                    {
+                        new List<BEpsilonBufferPageRef> { new(3, 0, 24 * mb, 10) },
+                        new List<BEpsilonBufferPageRef> { new(4, 0, 5 * mb, 10) },
+                        new List<BEpsilonBufferPageRef> { new(5, 0, 5 * mb, 10) }
+                    },
+                    new long[] { 0, 0, 0 },
+                    new[] { 24 * mb, 5 * mb, 5 * mb },
                     false);
-                var hotFirst = hotBuckets.TryTakeNextBucketImmediate();
+                Assert.Equal(0, unboundedHotBuckets.ElevatorCursorForTests);
+                var hotFirst = unboundedHotBuckets.TryTakeNextBucketImmediate();
                 Assert.NotNull(hotFirst);
                 Assert.Equal(24 * mb, hotFirst!.ByteSize);
-                hotBuckets.ReleaseInFlightBytes(hotFirst.ByteSize, hotFirst);
+                Assert.Equal(0, unboundedHotBuckets.ElevatorCursorForTests);
+                unboundedHotBuckets.ReleaseInFlightBytes(hotFirst.ByteSize, hotFirst);
 
-                // 2. Step 4a fresh-idle gate (deterministic + default production path): skips L1 < 2s old when reservoir < 50% cap; drains at >= 2s, >= 50% cap, watermark, or hard backpressure.
+                // 2. Step 4a fresh-idle gate: holds fresh L1 on L1-only reservoirs below 85% cap; drains at >= 2s, watermark, or hard backpressure.
                 var defaultPathBuckets = new BEpsilonSiblingBuckets(l1FlushBytes: 4 * mb, globalMaxBufferedBytes: 16 * mb, bufferPageTargetBytes: 240 * 1024);
                 CommitSingleBucket(defaultPathBuckets, slices, 10L, 1L, 1, 1, 3 * mb, 90);
                 Assert.Null(defaultPathBuckets.TryTakeNextBucketImmediate());
@@ -2446,15 +2453,18 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 }
                 Assert.True(bpWait.IsCompleted);
 
-                // With reservoir >= 50% cap (3 buckets x 3 MiB = 9 MiB >= 8 MiB), fresh L1 at +0s drains immediately.
+                // L1-only production reservoirs hold fresh buckets at 56% cap and drain at >= 85% cap.
                 fakeTicks = Stopwatch.Frequency * 20L;
                 CommitSingleBucket(idleBuckets, slices, 10L, 1L, 1, 1, 3 * mb, 101);
                 CommitSingleBucket(idleBuckets, slices, 20L, 1L, 1, 1, 3 * mb, 102);
                 CommitSingleBucket(idleBuckets, slices, 30L, 1L, 1, 1, 3 * mb, 103);
-                var halfCapDrain = idleBuckets.TryTakeNextBucketImmediate();
-                Assert.NotNull(halfCapDrain);
-                Assert.Equal(3 * mb, halfCapDrain!.ByteSize);
-                idleBuckets.ReleaseInFlightBytes(halfCapDrain.ByteSize, halfCapDrain);
+                Assert.Null(idleBuckets.TryTakeNextBucketImmediate());
+                CommitSingleBucket(idleBuckets, slices, 40L, 1L, 1, 1, 3 * mb, 104);
+                CommitSingleBucket(idleBuckets, slices, 50L, 1L, 1, 1, 3 * mb, 105);
+                var steadyCapDrain = idleBuckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(steadyCapDrain);
+                Assert.Equal(3 * mb, steadyCapDrain!.ByteSize);
+                idleBuckets.ReleaseInFlightBytes(steadyCapDrain.ByteSize, steadyCapDrain);
 
                 // 3. UpdateDynamicCapLocked caps capUnitBytes at 4 MiB even when _l1FlushBytes is 32 MiB.
                 var largeL1 = new BEpsilonSiblingBuckets(l1FlushBytes: 32 * mb, globalMaxBufferedBytes: 0, bufferPageTargetBytes: 240 * 1024);
@@ -6870,6 +6880,980 @@ namespace FlowtideDotNet.Core.Tests.Operators
                 Assert.NotSame(b7Owner, m7[160L]);
                 b7.DiscardUnspilledMemSlices();
                 b7.FreeAllPages(null);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void ElevatorPeakL1Floor_IsolatesStep3BelowBackpressureAndScalesWithBucketCount()
+        {
+            const long mb = 1024L * 1024L;
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1), (3L, "c", 1), (4L, "d", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, _allocator!, 256);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 4) };
+                long fakeTicks = Stopwatch.Frequency * 100L;
+
+                // Four-bucket elevator peak isolated below backpressure.
+                var k4 = new BEpsilonSiblingBuckets(32 * mb, 512 * mb, 240 * 1024, maxGroupFlushBytes: 128 * mb)
+                {
+                    TimestampProviderForTests = () => fakeTicks
+                };
+                var ord = new List<long>();
+                k4.AttachRoutedToL1Buckets(
+                    slices,
+                    new() { (0, 10L, -1L, 0, 1), (0, 20L, 10L, 1, 1), (0, 30L, 20L, 2, 1), (0, 40L, 30L, 3, 1) },
+                    new() { 10L, 20L, 30L, 40L },
+                    1L,
+                    1,
+                    ord);
+                var sp = new List<BEpsilonSpillWorkItem>();
+                k4.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                k4.CommitSpilledPages(
+                    sp,
+                    new[]
+                    {
+                        new List<BEpsilonBufferPageRef> { new(1, 0, 170 * mb, 100) },
+                        new List<BEpsilonBufferPageRef> { new(2, 0, 100 * mb, 100) },
+                        new List<BEpsilonBufferPageRef> { new(3, 0, 80 * mb, 100) },
+                        new List<BEpsilonBufferPageRef> { new(4, 0, 60 * mb, 100) }
+                    },
+                    new long[4],
+                    new[] { 170 * mb, 100 * mb, 80 * mb, 60 * mb },
+                    false);
+                Assert.Null(k4.TryTakeNextBucketImmediate());
+
+                CommitSingleBucket(k4, slices, 10L, 1L, 1, 1, 10 * mb, 5);
+                Assert.Equal(420 * mb, k4.TotalBufferedBytes);
+                var k4Taken = k4.TryTakeNextBucketImmediate();
+                Assert.NotNull(k4Taken);
+                Assert.Equal(180 * mb, k4Taken!.ByteSize);
+                Assert.Equal(1, k4.ElevatorCursorForTests);
+                k4.AssertIncrementalCountersConsistentForTests();
+                k4.ReleaseInFlightBytes(k4Taken.ByteSize, k4Taken);
+                k4.FreeAllPages(null);
+
+                // Eight-bucket elevator peak isolated below backpressure.
+                var k8 = new BEpsilonSiblingBuckets(32 * mb, 512 * mb, 240 * 1024, maxGroupFlushBytes: 128 * mb)
+                {
+                    TimestampProviderForTests = () => fakeTicks
+                };
+                var routed8 = new List<(int, long, long, int, int)>(8);
+                var children8 = new List<long>(8);
+                for (int i = 0; i < 8; i++)
+                {
+                    routed8.Add((0, 100L + i, i == 0 ? -1L : 99L + i, i % 4, 1));
+                    children8.Add(100L + i);
+                }
+                ord.Clear();
+                k8.AttachRoutedToL1Buckets(slices, routed8, children8, 1L, 1, ord);
+                sp.Clear();
+                k8.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                var pages8 = Enumerable.Range(0, 8)
+                    .Select(i => new List<BEpsilonBufferPageRef> { new(100 + i, 0, (i == 0 ? 90 : 40) * mb, 10) })
+                    .ToArray();
+                var sizes8 = Enumerable.Range(0, 8).Select(i => (i == 0 ? 90L : 40L) * mb).ToArray();
+                k8.CommitSpilledPages(sp, pages8, new long[8], sizes8, false);
+                Assert.Null(k8.TryTakeNextBucketImmediate());
+
+                CommitSingleBucket(k8, slices, 100L, 1L, 1, 1, 10 * mb, 109);
+                Assert.Equal(380 * mb, k8.TotalBufferedBytes);
+                var k8Taken = k8.TryTakeNextBucketImmediate();
+                Assert.NotNull(k8Taken);
+                Assert.Equal(100 * mb, k8Taken!.ByteSize);
+                k8.AssertIncrementalCountersConsistentForTests();
+                k8.ReleaseInFlightBytes(k8Taken.ByteSize, k8Taken);
+                k8.FreeAllPages(null);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void LookaheadInFlightGuard_EnforcesCumulativeQuarterCapBoundary()
+        {
+            const long mb = 1024L * 1024L;
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1), (3L, "c", 1), (4L, "d", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, _allocator!, 256);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 4) };
+                long fakeTicks = Stopwatch.Frequency * 100L;
+
+                // Exact-equality quarter-cap acceptance.
+                var eqBuckets = new BEpsilonSiblingBuckets(4 * mb, 512 * mb, 240 * 1024, maxGroupFlushBytes: 12 * mb)
+                {
+                    TimestampProviderForTests = () => fakeTicks
+                };
+                var routed8 = Enumerable.Range(0, 8).Select(i => (0, 10L + i, i == 0 ? -1L : 9L + i, i % 4, 1)).ToList();
+                var children8 = Enumerable.Range(0, 8).Select(i => 10L + i).ToList();
+                var ord = new List<long>();
+                eqBuckets.AttachRoutedToL1Buckets(slices, routed8, children8, 1L, 1, ord);
+                var sp = new List<BEpsilonSpillWorkItem>();
+                eqBuckets.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                var pages8 = Enumerable.Range(0, 8).Select(i => new List<BEpsilonBufferPageRef> { new(100 + i, 0, 64 * mb, 10) }).ToArray();
+                eqBuckets.CommitSpilledPages(sp, pages8, new long[8], Enumerable.Repeat(64 * mb, 8).ToArray(), false);
+                var eqFirst = eqBuckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(eqFirst);
+                Assert.Equal(64 * mb, eqFirst!.ByteSize);
+                var eqNext = eqBuckets.TryTakeNextBucketForLookahead();
+                Assert.NotNull(eqNext);
+                Assert.Equal(64 * mb, eqNext!.ByteSize);
+                eqBuckets.ReleaseInFlightBytes(eqFirst.ByteSize, eqFirst);
+                eqBuckets.ReleaseInFlightBytes(eqNext.ByteSize, eqNext);
+                eqBuckets.FreeAllPages(null);
+
+                // Cumulative crossing rejection with an older small candidate guarding OuterNullable non-fallthrough.
+                long crossTicks = Stopwatch.Frequency * 90L;
+                var crossBuckets = new BEpsilonSiblingBuckets(4 * mb, 512 * mb, 240 * 1024, maxGroupFlushBytes: 12 * mb)
+                {
+                    TimestampProviderForTests = () => crossTicks
+                };
+                var routed8Cross = Enumerable.Range(0, 8).Select(i => (0, 100L + i, i == 0 ? -1L : 99L + i, i % 4, 1)).ToList();
+                var children8Cross = Enumerable.Range(0, 8).Select(i => 100L + i).ToList();
+                ord.Clear();
+                crossBuckets.AttachRoutedToL1Buckets(slices, new() { (0, 107L, 106L, 0, 1) }, children8Cross, 1L, 1, ord);
+                sp.Clear();
+                crossBuckets.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                crossBuckets.CommitSpilledPages(sp, new[] { new List<BEpsilonBufferPageRef> { new(207, 0, 16 * mb, 10) } }, new long[1], new[] { 16 * mb }, false);
+
+                crossTicks = Stopwatch.Frequency * 100L;
+                ord.Clear();
+                crossBuckets.AttachRoutedToL1Buckets(slices, routed8Cross.Take(7).ToList(), children8Cross, 1L, 1, ord);
+                sp.Clear();
+                crossBuckets.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                var pages7 = Enumerable.Range(0, 7).Select(i => new List<BEpsilonBufferPageRef> { new(200 + i, 0, 80 * mb, 10) }).ToArray();
+                crossBuckets.CommitSpilledPages(sp, pages7, new long[7], Enumerable.Repeat(80 * mb, 7).ToArray(), false);
+                var crossFirst = crossBuckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(crossFirst);
+                Assert.Equal(80 * mb, crossFirst!.ByteSize);
+                Assert.Equal(1, crossBuckets.ElevatorCursorForTests);
+                Assert.Null(crossBuckets.TryTakeNextBucketForLookahead());
+                Assert.Null(crossBuckets.TryTakeNextBucketForLookaheadOuterNullable());
+                Assert.Equal(1, crossBuckets.ElevatorCursorForTests);
+                Assert.Equal(80 * mb, crossBuckets.InFlightBytes);
+
+                // Releasing in-flight bytes allows the next normal take.
+                crossBuckets.ReleaseInFlightBytes(crossFirst.ByteSize, crossFirst);
+                var crossSecond = crossBuckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(crossSecond);
+                Assert.Equal(80 * mb, crossSecond!.ByteSize);
+                Assert.Equal(2, crossBuckets.ElevatorCursorForTests);
+                crossBuckets.ReleaseInFlightBytes(crossSecond.ByteSize, crossSecond);
+                crossBuckets.FreeAllPages(null);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void Step1HotPreempt_HoldsBalancedBuckets_DrainsSoleAndSkewedBuckets()
+        {
+            const long mb = 1024L * 1024L;
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1), (3L, "c", 1), (4L, "d", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, _allocator!, 256);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 4) };
+                long fakeTicks = Stopwatch.Frequency * 100L;
+
+                // Balanced buckets above the hot floor stay buffered below the elevator peak.
+                var balanced = new BEpsilonSiblingBuckets(4 * mb, 512 * mb, 240 * 1024, maxGroupFlushBytes: 12 * mb)
+                {
+                    TimestampProviderForTests = () => fakeTicks
+                };
+                var ord = new List<long>();
+                balanced.AttachRoutedToL1Buckets(
+                    slices,
+                    new() { (0, 10L, -1L, 0, 1), (0, 20L, 10L, 1, 1), (0, 30L, 20L, 2, 1), (0, 40L, 30L, 3, 1) },
+                    new() { 10L, 20L, 30L, 40L },
+                    1L,
+                    1,
+                    ord);
+                var sp = new List<BEpsilonSpillWorkItem>();
+                balanced.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                balanced.CommitSpilledPages(
+                    sp,
+                    Enumerable.Range(0, 4).Select(i => new List<BEpsilonBufferPageRef> { new(501 + i, 0, 30 * mb, 10) }).ToArray(),
+                    new long[4],
+                    new[] { 30 * mb, 30 * mb, 30 * mb, 30 * mb },
+                    false);
+                Assert.Null(balanced.TryTakeNextBucketImmediate());
+                balanced.FreeAllPages(null);
+
+                // Sole active L1 bucket drains at the hot floor.
+                var sole = new BEpsilonSiblingBuckets(4 * mb, 512 * mb, 240 * 1024, maxGroupFlushBytes: 12 * mb)
+                {
+                    TimestampProviderForTests = () => fakeTicks
+                };
+                CommitSingleBucket(sole, slices, 10L, 1L, 1, 1, 30 * mb, 601);
+                var soleTaken = sole.TryTakeNextBucketImmediate();
+                Assert.NotNull(soleTaken);
+                Assert.Equal(30 * mb, soleTaken!.ByteSize);
+                sole.ReleaseInFlightBytes(soleTaken.ByteSize, soleTaken);
+                sole.FreeAllPages(null);
+
+                // Skewed bucket at cursor 0 preempts in Step 1 without advancing the elevator cursor.
+                var skewed = new BEpsilonSiblingBuckets(4 * mb, 512 * mb, 240 * 1024, maxGroupFlushBytes: 12 * mb)
+                {
+                    TimestampProviderForTests = () => fakeTicks
+                };
+                ord.Clear();
+                skewed.AttachRoutedToL1Buckets(
+                    slices,
+                    new() { (0, 10L, -1L, 0, 1), (0, 20L, 10L, 1, 1), (0, 30L, 20L, 2, 1), (0, 40L, 30L, 3, 1) },
+                    new() { 10L, 20L, 30L, 40L },
+                    1L,
+                    1,
+                    ord);
+                sp.Clear();
+                skewed.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                skewed.CommitSpilledPages(
+                    sp,
+                    new[]
+                    {
+                        new List<BEpsilonBufferPageRef> { new(701, 0, 30 * mb, 10) },
+                        new List<BEpsilonBufferPageRef> { new(702, 0, 5 * mb, 10) },
+                        new List<BEpsilonBufferPageRef> { new(703, 0, 5 * mb, 10) },
+                        new List<BEpsilonBufferPageRef> { new(704, 0, 5 * mb, 10) }
+                    },
+                    new long[4],
+                    new[] { 30 * mb, 5 * mb, 5 * mb, 5 * mb },
+                    false);
+                Assert.Equal(0, skewed.ElevatorCursorForTests);
+                var skewedTaken = skewed.TryTakeNextBucketImmediate();
+                Assert.NotNull(skewedTaken);
+                Assert.Equal(30 * mb, skewedTaken!.ByteSize);
+                Assert.Equal(0, skewed.ElevatorCursorForTests);
+                skewed.AssertIncrementalCountersConsistentForTests();
+                skewed.ReleaseInFlightBytes(skewedTaken.ByteSize, skewedTaken);
+                skewed.FreeAllPages(null);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void L1OnlyProductionSkewedAbsorbedBucket_ScalesBaseThresholdByMemberCount()
+        {
+            const long mb = 1024L * 1024L;
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1), (3L, "c", 1), (4L, "d", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, _allocator!, 256);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 4) };
+                var buckets = new BEpsilonSiblingBuckets(4 * mb, 512 * mb, 240 * 1024, maxGroupFlushBytes: 12 * mb)
+                {
+                    TimestampProviderForTests = () => Stopwatch.Frequency * 100L
+                };
+
+                // Absorb two tail children into bucket 10 so its member count reaches three.
+                var ord = new List<long>();
+                buckets.AttachRoutedToL1Buckets(
+                    slices,
+                    new() { (0, 10L, -1L, 0, 1), (0, 200L, 10L, 1, 1) },
+                    new() { 10L, 200L },
+                    1L,
+                    1,
+                    ord);
+                var sp = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                for (long split = 11; split <= 12; split++)
+                {
+                    ord.Clear();
+                    var children = split == 11 ? new List<long> { 10L, 11L, 200L } : new List<long> { 10L, 11L, 12L, 200L };
+                    buckets.AttachRoutedToL1Buckets(slices, new() { (0, split, split - 1, 0, 1) }, children, 1L, 1, ord);
+                    buckets.DiscardUnspilledMemSlices();
+                }
+                // Skewed bucket 10 stays buffered below its member-scaled floor.
+                buckets.CommitSpilledPages(
+                    sp,
+                    new[]
+                    {
+                        new List<BEpsilonBufferPageRef> { new(801, 0, 10 * mb, 10) },
+                        new List<BEpsilonBufferPageRef> { new(802, 0, 1 * mb, 10) }
+                    },
+                    new long[2],
+                    new[] { 10 * mb, 1 * mb },
+                    false);
+                Assert.Null(buckets.TryTakeNextBucketImmediate());
+
+                // Reaching the member-scaled floor drains bucket 10.
+                CommitSingleBucket(buckets, slices, 10L, 1L, 1, 1, 2 * mb, 803);
+                var taken = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(taken);
+                Assert.Equal(12 * mb, taken!.ByteSize);
+                buckets.AssertIncrementalCountersConsistentForTests();
+                buckets.ReleaseInFlightBytes(taken.ByteSize, taken);
+                buckets.FreeAllPages(null);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void MultiLevelFreshIdleSweep_DrainsAtHalfCapAndRevertsWhenL2Drains()
+        {
+            const long mb = 1024L * 1024L;
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, _allocator!, 64);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 1) };
+                long fakeTicks = Stopwatch.Frequency * 100L;
+                var buckets = new BEpsilonSiblingBuckets(4 * mb, 64 * mb, 240 * 1024, maxGroupFlushBytes: 12 * mb, internalFlushBytes: 16 * mb)
+                {
+                    TimestampProviderForTests = () => fakeTicks
+                };
+
+                // Persisted L2 with fresh sub-threshold L1 buckets below half cap.
+                var intSpill = new List<BEpsilonSpillWorkItem>();
+                buckets.PrepareChildSpillWorkForCascade(slices, new() { (0, 500L, -1L, 0, 1) }, new() { 500L }, 1L, 2, 64, intSpill, out _);
+                buckets.CommitSpilledPages(intSpill, new[] { new List<BEpsilonBufferPageRef> { new(900, 0, 2 * mb, 10) } }, new long[1], new[] { 2 * mb }, false);
+                for (int i = 0; i < 9; i++)
+                {
+                    CommitSingleBucket(buckets, slices, 100L + i, 500L, 1, 1, 3 * mb, 901 + i);
+                }
+                Assert.Null(buckets.TryTakeNextBucketImmediate());
+
+                // Reaching half cap triggers multi-level fresh-idle drain.
+                CommitSingleBucket(buckets, slices, 110L, 500L, 1, 1, 3 * mb, 910);
+                var idleTaken = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(idleTaken);
+                Assert.Equal(1, idleTaken!.HeightAboveLeaves);
+                Assert.Equal(3 * mb, idleTaken.ByteSize);
+                buckets.ReleaseInFlightBytes(idleTaken.ByteSize, idleTaken);
+
+                // Draining the last L2 normally restores L1-only fresh holding without a reset.
+                intSpill.Clear();
+                buckets.PrepareChildSpillWorkForCascade(slices, new() { (0, 500L, -1L, 0, 1) }, new() { 500L }, 1L, 2, 64, intSpill, out _);
+                buckets.CommitSpilledPages(intSpill, new[] { new List<BEpsilonBufferPageRef> { new(911, 0, 14 * mb, 10) } }, new long[1], new[] { 14 * mb }, false);
+                var l2Item = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(l2Item);
+                Assert.Equal(2, l2Item!.HeightAboveLeaves);
+                Assert.Equal(16 * mb, l2Item.ByteSize);
+                buckets.ReleaseInFlightBytes(l2Item.ByteSize, l2Item);
+                buckets.AssertIncrementalCountersConsistentForTests();
+
+                for (int i = 0; i < 3; i++)
+                {
+                    CommitSingleBucket(buckets, slices, 200L + i, 1L, 1, 1, 3 * mb, 920 + i);
+                }
+                Assert.Equal(36 * mb, buckets.TotalBufferedBytes);
+                Assert.Null(buckets.TryTakeNextBucketImmediate());
+                buckets.AssertIncrementalCountersConsistentForTests();
+                buckets.FreeAllPages(null);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void SkewDetectionAtK2_RejectsBalancedTwoToOneAndDrainsFourToOne()
+        {
+            const long mb = 1024L * 1024L;
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, _allocator!, 128);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 2) };
+                var skewK2 = new BEpsilonSiblingBuckets(32 * mb, 512 * mb, 240 * 1024, maxGroupFlushBytes: 128 * mb)
+                {
+                    TimestampProviderForTests = () => Stopwatch.Frequency * 100L
+                };
+                var ord = new List<long>();
+                skewK2.AttachRoutedToL1Buckets(
+                    slices,
+                    new() { (0, 10L, -1L, 0, 1), (0, 20L, 10L, 1, 1) },
+                    new() { 10L, 20L },
+                    1L,
+                    1,
+                    ord);
+                var sp = new List<BEpsilonSpillWorkItem>();
+                skewK2.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                skewK2.CommitSpilledPages(
+                    sp,
+                    new[]
+                    {
+                        new List<BEpsilonBufferPageRef> { new(301, 0, 60 * mb, 100) },
+                        new List<BEpsilonBufferPageRef> { new(302, 0, 30 * mb, 100) }
+                    },
+                    new long[2],
+                    new[] { 60 * mb, 30 * mb },
+                    false);
+                Assert.Null(skewK2.TryTakeNextBucketImmediate());
+
+                CommitSingleBucket(skewK2, slices, 10L, 1L, 1, 1, 60 * mb, 303);
+                var skewedDrain = skewK2.TryTakeNextBucketImmediate();
+                Assert.NotNull(skewedDrain);
+                Assert.Equal(120 * mb, skewedDrain!.ByteSize);
+                skewK2.ReleaseInFlightBytes(skewedDrain.ByteSize, skewedDrain);
+                skewK2.FreeAllPages(null);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void TransientInternalRoutingFrontier_DoesNotCollapseL1OnlyReservoirDrainPolicy()
+        {
+            const long mb = 1024L * 1024L;
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1), (3L, "c", 1), (4L, "d", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, _allocator!, 256);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 4) };
+                long fakeTicks = Stopwatch.Frequency * 100L;
+
+                var buckets = new BEpsilonSiblingBuckets(
+                    l1FlushBytes: 4 * mb,
+                    globalMaxBufferedBytes: 512 * mb,
+                    bufferPageTargetBytes: 240 * 1024,
+                    maxGroupFlushBytes: 12 * mb)
+                {
+                    TimestampProviderForTests = () => fakeTicks
+                };
+
+                var ord = new List<long>();
+                buckets.AttachRoutedToL1Buckets(
+                    slices,
+                    new List<(int, long, long, int, int)>
+                    {
+                        (0, 10L, -1L, 0, 1),
+                        (0, 20L, 10L, 1, 1),
+                        (0, 30L, 20L, 2, 1),
+                        (0, 40L, 30L, 3, 1)
+                    },
+                    new List<long> { 10L, 20L, 30L, 40L },
+                    parentId: 1L,
+                    groupSize: 1,
+                    ord);
+                var sp = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                buckets.CommitSpilledPages(
+                    sp,
+                    new[]
+                    {
+                        new List<BEpsilonBufferPageRef> { new(1, 0, 40 * mb, 100) },
+                        new List<BEpsilonBufferPageRef> { new(2, 0, 40 * mb, 100) },
+                        new List<BEpsilonBufferPageRef> { new(3, 0, 40 * mb, 100) },
+                        new List<BEpsilonBufferPageRef> { new(4, 0, 40 * mb, 100) }
+                    },
+                    new long[4],
+                    new[] { 40 * mb, 40 * mb, 40 * mb, 40 * mb },
+                    false);
+                Assert.Null(buckets.TryTakeNextBucketImmediate());
+
+                // Attach a transient MemSlices-only L2 routing frontier without persisted or pending spill pages.
+                var frontier = new List<BEpsilonBucket>();
+                var frontierSet = new HashSet<long>();
+                buckets.AttachRoutedInternalSlices(
+                    slices,
+                    new List<(int, long, long, int, int)> { (0, 500L, -1L, 0, 1) },
+                    parentId: -1L,
+                    childHeight: 2,
+                    frontier,
+                    frontierSet);
+                try
+                {
+                    Assert.Null(buckets.TryTakeNextBucketImmediate());
+                }
+                finally
+                {
+                    buckets.DiscardUnspilledMemSlices();
+                    buckets.FreeAllPages(null);
+                }
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void MultiLevelAbsorbedL1Bucket_DrainsAtStoredGroupThreshold()
+        {
+            const long mb = 1024L * 1024L;
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1), (3L, "c", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, _allocator!, 256);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 3) };
+                long fakeTicks = Stopwatch.Frequency * 100L;
+
+                // Case 1: Three children at groupSize 2 drain at the cruise-discounted group threshold under a live L2.
+                var buckets = new BEpsilonSiblingBuckets(4 * mb, 64 * mb, 240 * 1024, maxGroupFlushBytes: 12 * mb, internalFlushBytes: 32 * mb)
+                {
+                    TimestampProviderForTests = () => fakeTicks
+                };
+                var intSpill = new List<BEpsilonSpillWorkItem>();
+                buckets.PrepareChildSpillWorkForCascade(
+                    slices,
+                    new List<(int, long, long, int, int)> { (0, 500L, -1L, 0, 1) },
+                    new List<long> { 500L },
+                    1L,
+                    2,
+                    64,
+                    intSpill,
+                    out _);
+                buckets.CommitSpilledPages(intSpill, new[] { new List<BEpsilonBufferPageRef> { new(401, 0, 2 * mb, 10) } }, new long[1], new[] { 2 * mb }, false);
+                var ord = new List<long>();
+                buckets.AttachRoutedToL1Buckets(
+                    slices,
+                    new List<(int, long, long, int, int)> { (0, 10L, -1L, 0, 1), (0, 20L, 10L, 1, 1), (0, 30L, 20L, 2, 1) },
+                    new List<long> { 10L, 20L, 30L },
+                    parentId: 500L,
+                    groupSize: 2,
+                    ord);
+                var sp = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                Assert.Single(sp);
+                buckets.CommitSpilledPages(sp, new[] { new List<BEpsilonBufferPageRef> { new(402, 0, 7 * mb, 10) } }, new long[1], new[] { 7 * mb }, false);
+                var taken = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(taken);
+                Assert.Equal(1, taken!.HeightAboveLeaves);
+                Assert.Equal(7 * mb, taken.ByteSize);
+                buckets.ReleaseInFlightBytes(taken.ByteSize, taken);
+                buckets.FreeAllPages(null);
+
+                // Case 2: Three-member absorbed group drains at its stored 4 MiB threshold under a live L2.
+                var absorbed = new BEpsilonSiblingBuckets(4 * mb, 64 * mb, 240 * 1024, maxGroupFlushBytes: 12 * mb, internalFlushBytes: 32 * mb)
+                {
+                    TimestampProviderForTests = () => fakeTicks
+                };
+                ord.Clear();
+                absorbed.AttachRoutedToL1Buckets(slices, new() { (0, 100L, -1L, 0, 1) }, new() { 100L }, 500L, 1, ord, isRightmostParent: true);
+                sp.Clear();
+                absorbed.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                for (int child = 101; child <= 102; child++)
+                {
+                    ord.Clear();
+                    var children = child == 101 ? new List<long> { 100L, 101L } : new List<long> { 100L, 101L, 102L };
+                    absorbed.AttachRoutedToL1Buckets(slices, new() { (0, (long)child, child - 1L, 0, 1) }, children, 500L, 1, ord, isRightmostParent: true);
+                    absorbed.DiscardUnspilledMemSlices();
+                }
+                absorbed.CommitSpilledPages(sp, new[] { new List<BEpsilonBufferPageRef> { new(1, 0, 5 * mb, 1) } }, new long[1], new[] { 5 * mb }, false);
+                intSpill.Clear();
+                absorbed.PrepareChildSpillWorkForCascade(slices, new() { (0, 500L, -1L, 0, 1) }, new() { 500L }, 1L, 2, 64, intSpill, out _);
+                absorbed.CommitSpilledPages(intSpill, new[] { new List<BEpsilonBufferPageRef> { new(2, 0, 2 * mb, 1) } }, new long[1], new[] { 2 * mb }, false);
+                var absorbedTaken = absorbed.TryTakeNextBucketImmediate();
+                Assert.NotNull(absorbedTaken);
+                Assert.Equal(5 * mb, absorbedTaken!.ByteSize);
+                absorbed.ReleaseInFlightBytes(absorbedTaken.ByteSize, absorbedTaken);
+                absorbed.FreeAllPages(null);
+
+                // Case 3: No-cruise multi-level three-member group holds at 7 MiB and drains at its stored 8 MiB threshold.
+                var noCruise = new BEpsilonSiblingBuckets(4 * mb, 512 * mb, 240 * 1024, maxGroupFlushBytes: 12 * mb, internalFlushBytes: 32 * mb)
+                {
+                    TimestampProviderForTests = () => fakeTicks
+                };
+                ord.Clear();
+                noCruise.AttachRoutedToL1Buckets(
+                    slices,
+                    new List<(int, long, long, int, int)> { (0, 10L, -1L, 0, 1), (0, 20L, 10L, 1, 1), (0, 30L, 20L, 2, 1) },
+                    new List<long> { 10L, 20L, 30L },
+                    parentId: 500L,
+                    groupSize: 2,
+                    ord);
+                sp.Clear();
+                noCruise.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                Assert.Single(sp);
+                noCruise.CommitSpilledPages(sp, new[] { new List<BEpsilonBufferPageRef> { new(450, 0, 7 * mb, 10) } }, new long[1], new[] { 7 * mb }, false);
+                for (int i = 0; i < 16; i++)
+                {
+                    long cid = 1000L + i;
+                    ord.Clear();
+                    noCruise.AttachRoutedToL1Buckets(slices, new() { (0, cid, -1L, 0, 1) }, new() { cid }, 6000L + i, 1, ord);
+                    sp.Clear();
+                    noCruise.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                    noCruise.CommitSpilledPages(sp, new[] { new List<BEpsilonBufferPageRef> { new(451 + i, 0, 1 * mb, 1) } }, new long[1], new[] { 1 * mb }, false);
+                }
+                intSpill.Clear();
+                noCruise.PrepareChildSpillWorkForCascade(slices, new() { (0, 500L, -1L, 0, 1) }, new() { 500L }, 1L, 2, 64, intSpill, out _);
+                noCruise.CommitSpilledPages(intSpill, new[] { new List<BEpsilonBufferPageRef> { new(490, 0, 2 * mb, 1) } }, new long[1], new[] { 2 * mb }, false);
+                Assert.Null(noCruise.TryTakeNextBucketImmediate());
+                ord.Clear();
+                noCruise.AttachRoutedToL1Buckets(
+                    slices,
+                    new List<(int, long, long, int, int)> { (0, 10L, -1L, 0, 1) },
+                    new List<long> { 10L, 20L, 30L },
+                    parentId: 500L,
+                    groupSize: 2,
+                    ord);
+                sp.Clear();
+                noCruise.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                noCruise.CommitSpilledPages(sp, new[] { new List<BEpsilonBufferPageRef> { new(491, 0, 1 * mb, 1) } }, new long[1], new[] { 1 * mb }, false);
+                var noCruiseTaken = noCruise.TryTakeNextBucketImmediate();
+                Assert.NotNull(noCruiseTaken);
+                Assert.Equal(8 * mb, noCruiseTaken!.ByteSize);
+                noCruise.ReleaseInFlightBytes(noCruiseTaken.ByteSize, noCruiseTaken);
+                noCruise.FreeAllPages(null);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void MultiLevelCruiseStart_IncludesInternalBucketThresholdsAndOrderedGroupCount()
+        {
+            const long mb = 1024L * 1024L;
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, _allocator!, 64);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 1) };
+                var buckets = new BEpsilonSiblingBuckets(4 * mb, 512 * mb, 240 * 1024, maxGroupFlushBytes: 12 * mb, internalFlushBytes: 32 * mb)
+                {
+                    TimestampProviderForTests = () => Stopwatch.Frequency * 100L
+                };
+                // Sixteen committed groups plus one pending ordered group keep activeGroups above 16.
+                var extraPending = new List<BEpsilonSpillWorkItem>();
+                long extraPendingBytes = 0;
+                for (int i = 0; i < 16; i++)
+                {
+                    long firstChild = 100L + i * 3;
+                    var ord = new List<long>();
+                    buckets.AttachRoutedToL1Buckets(
+                        slices,
+                        new() { (0, firstChild, -1L, 0, 1), (0, firstChild + 1, firstChild, 0, 1), (0, firstChild + 2, firstChild + 1, 0, 1) },
+                        new() { firstChild, firstChild + 1, firstChild + 2 },
+                        5000L + i,
+                        3,
+                        ord);
+                    var sp = new List<BEpsilonSpillWorkItem>();
+                    buckets.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                    buckets.CommitSpilledPages(sp, new[] { new List<BEpsilonBufferPageRef> { new(1000L + i, 0, 10 * mb, 3) } }, new long[1], new[] { 10 * mb }, false);
+                }
+                {
+                    long firstChild = 100L + 16 * 3;
+                    var ord = new List<long>();
+                    buckets.AttachRoutedToL1Buckets(
+                        slices,
+                        new() { (0, firstChild, -1L, 0, 1), (0, firstChild + 1, firstChild, 0, 1), (0, firstChild + 2, firstChild + 1, 0, 1) },
+                        new() { firstChild, firstChild + 1, firstChild + 2 },
+                        5016L,
+                        3,
+                        ord);
+                    buckets.RefreshOrderAndDetachSpillWork(ord, extraPending, out extraPendingBytes);
+                }
+                var intSpill = new List<BEpsilonSpillWorkItem>();
+                buckets.PrepareChildSpillWorkForCascade(slices, new() { (0, 500L, -1L, 0, 1) }, new() { 500L }, 1L, 2, 64, intSpill, out _);
+                buckets.CommitSpilledPages(intSpill, new[] { new List<BEpsilonBufferPageRef> { new(2000L, 0, 2 * mb, 1) } }, new long[1], new[] { 2 * mb }, false);
+
+                try
+                {
+                    // Internal threshold and ordered group count keep cruise off.
+                    Assert.Null(buckets.TryTakeNextBucketImmediate());
+                    buckets.AssertIncrementalCountersConsistentForTests();
+                }
+                finally
+                {
+                    buckets.RollbackPendingSpillBytes(extraPendingBytes, extraPending);
+                    buckets.FreeAllPages(null);
+                }
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void UniformTwoBucketRefill_AfterOneDrain_PreservesElevatorFloor()
+        {
+            const long mb = 1024L * 1024L;
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, _allocator!, 64);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 1) };
+                var buckets = new BEpsilonSiblingBuckets(32 * mb, 512 * mb, 240 * 1024, maxGroupFlushBytes: 128 * mb)
+                {
+                    TimestampProviderForTests = () => Stopwatch.Frequency * 100L
+                };
+
+                void CommitUniformPair(long bytes, long firstPageId)
+                {
+                    var ord = new List<long>();
+                    buckets.AttachRoutedToL1Buckets(slices, new() { (0, 10L, -1L, 0, 1), (0, 20L, 10L, 0, 1) }, new() { 10L, 20L }, 1L, 1, ord);
+                    var sp = new List<BEpsilonSpillWorkItem>();
+                    buckets.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                    buckets.CommitSpilledPages(
+                        sp,
+                        new[]
+                        {
+                            new List<BEpsilonBufferPageRef> { new(firstPageId, 0, bytes, 1) },
+                            new List<BEpsilonBufferPageRef> { new(firstPageId + 1, 0, bytes, 1) }
+                        },
+                        new long[2],
+                        new[] { bytes, bytes },
+                        false);
+                }
+
+                CommitUniformPair(218 * mb, 10);
+                var first = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(first);
+                Assert.Equal(218 * mb, first!.ByteSize);
+
+                // Uniform post-drain refill across both buckets.
+                CommitUniformPair(16 * mb, 12);
+                buckets.ReleaseInFlightBytes(first.ByteSize, first);
+
+                // Remaining bucket stays buffered below the elevator floor.
+                Assert.Null(buckets.TryTakeNextBucketImmediate());
+                buckets.AssertIncrementalCountersConsistentForTests();
+                buckets.FreeAllPages(null);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void PendingInternalSpillFromDetach_ActivatesMultiLevelDrainPolicy()
+        {
+            const long mb = 1024L * 1024L;
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1), (2L, "b", 1), (3L, "c", 1), (4L, "d", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, _allocator!, 256);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 4) };
+                long fakeTicks = Stopwatch.Frequency * 100L;
+                var buckets = new BEpsilonSiblingBuckets(4 * mb, 512 * mb, 240 * 1024, maxGroupFlushBytes: 12 * mb)
+                {
+                    TimestampProviderForTests = () => fakeTicks
+                };
+                var ord = new List<long>();
+                buckets.AttachRoutedToL1Buckets(
+                    slices,
+                    new() { (0, 10L, -1L, 0, 1), (0, 20L, 10L, 1, 1), (0, 30L, 20L, 2, 1), (0, 40L, 30L, 3, 1) },
+                    new() { 10L, 20L, 30L, 40L },
+                    1L,
+                    1,
+                    ord);
+                var sp = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                buckets.CommitSpilledPages(
+                    sp,
+                    Enumerable.Range(0, 4).Select(i => new List<BEpsilonBufferPageRef> { new(1 + i, 0, 40 * mb, 100) }).ToArray(),
+                    new long[4],
+                    new[] { 40 * mb, 40 * mb, 40 * mb, 40 * mb },
+                    false);
+                Assert.Null(buckets.TryTakeNextBucketImmediate());
+
+                // Root-flush internal slices detached into a pending spill.
+                buckets.AttachRoutedInternalSlices(slices, new() { (0, 500L, -1L, 0, 1) }, -1L, 2, new List<BEpsilonBucket>(), new HashSet<long>());
+                Assert.Null(buckets.TryTakeNextBucketImmediate());
+                var l2Spill = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(new List<long>(), l2Spill, out long l2PendingBytes);
+                try
+                {
+                    Assert.Single(l2Spill);
+                    Assert.Equal(2, l2Spill[0].Target.HeightAboveLeaves);
+                    Assert.Equal(1, l2Spill[0].Target.PendingSpillCount);
+                    var pendingTaken = buckets.TryTakeNextBucketImmediate();
+                    Assert.NotNull(pendingTaken);
+                    Assert.Equal(40 * mb, pendingTaken!.ByteSize);
+                    buckets.ReleaseInFlightBytes(pendingTaken.ByteSize, pendingTaken);
+                }
+                finally
+                {
+                    buckets.RollbackPendingSpillBytes(l2PendingBytes, l2Spill);
+                    buckets.FreeAllPages(null);
+                }
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void HotRangeChange_AfterAnotherHotRangeDrain_PreservesSkewPreemption()
+        {
+            const long mb = 1024L * 1024L;
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, _allocator!, 64);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 1) };
+                var buckets = new BEpsilonSiblingBuckets(4 * mb, 512 * mb, 240 * 1024, maxGroupFlushBytes: 12 * mb)
+                {
+                    TimestampProviderForTests = () => Stopwatch.Frequency * 100L
+                };
+                long pageId = 1;
+
+                void Commit(long[] bucketIds, long bytes)
+                {
+                    var routing = new List<(int, long, long, int, int)>(bucketIds.Length);
+                    foreach (long id in bucketIds)
+                    {
+                        routing.Add((0, id, id == 10L ? -1L : id - 10L, 0, 1));
+                    }
+                    var ord = new List<long>();
+                    buckets.AttachRoutedToL1Buckets(slices, routing, new() { 10L, 20L, 30L, 40L }, 1L, 1, ord);
+                    var sp = new List<BEpsilonSpillWorkItem>();
+                    buckets.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                    Assert.Equal(bucketIds.Length, sp.Count);
+                    var pages = sp.Select(_ => new List<BEpsilonBufferPageRef> { new(pageId++, 0, bytes, 1) }).ToArray();
+                    buckets.CommitSpilledPages(sp, pages, new long[sp.Count], Enumerable.Repeat(bytes, sp.Count).ToArray(), false);
+                }
+
+                Commit(new[] { 10L, 20L, 30L, 40L }, 4 * mb);
+                Assert.Null(buckets.TryTakeNextBucketImmediate());
+
+                // First hot range preempts and drains.
+                Commit(new[] { 10L }, 26 * mb);
+                var firstHot = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(firstHot);
+                Assert.Equal(30 * mb, firstHot!.ByteSize);
+                buckets.ReleaseInFlightBytes(firstHot.ByteSize, firstHot);
+
+                // Second hot range preempts after the first has drained.
+                Commit(new[] { 20L }, 26 * mb);
+                var secondHot = buckets.TryTakeNextBucketImmediate();
+                if (secondHot != null)
+                {
+                    buckets.ReleaseInFlightBytes(secondHot.ByteSize, secondHot);
+                }
+                Assert.NotNull(secondHot);
+                Assert.Equal(30 * mb, secondHot!.ByteSize);
+
+                // Third hot range also preempts after the second has drained.
+                Commit(new[] { 30L }, 26 * mb);
+                var thirdHot = buckets.TryTakeNextBucketImmediate();
+                if (thirdHot != null)
+                {
+                    buckets.ReleaseInFlightBytes(thirdHot.ByteSize, thirdHot);
+                }
+                Assert.NotNull(thirdHot);
+                Assert.Equal(30 * mb, thirdHot!.ByteSize);
+                buckets.FreeAllPages(null);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void BalancedBucketRefill_WithSeparateInitialCommits_PreservesElevatorFloor()
+        {
+            const long mb = 1024L * 1024L;
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, _allocator!, 64);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 1) };
+                var buckets = new BEpsilonSiblingBuckets(32 * mb, 512 * mb, 240 * 1024, maxGroupFlushBytes: 128 * mb)
+                {
+                    TimestampProviderForTests = () => Stopwatch.Frequency * 100L
+                };
+
+                void CommitOne(long bucketId, long bytes, long pageId)
+                {
+                    var ord = new List<long>();
+                    buckets.AttachRoutedToL1Buckets(slices, new() { (0, bucketId, bucketId == 10L ? -1L : 10L, 0, 1) }, new() { 10L, 20L }, 1L, 1, ord);
+                    var sp = new List<BEpsilonSpillWorkItem>();
+                    buckets.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                    Assert.Single(sp);
+                    buckets.CommitSpilledPages(sp, new[] { new List<BEpsilonBufferPageRef> { new(pageId, 0, bytes, 1) } }, new long[1], new[] { bytes }, false);
+                }
+
+                // Separate initial commits to two balanced buckets.
+                CommitOne(10L, 218 * mb, 10);
+                CommitOne(20L, 218 * mb, 11);
+                var first = buckets.TryTakeNextBucketImmediate();
+                Assert.NotNull(first);
+                Assert.Equal(218 * mb, first!.ByteSize);
+
+                // Separate equal post-drain refill commits keep the remaining bucket buffered.
+                CommitOne(10L, 16 * mb, 12);
+                CommitOne(20L, 16 * mb, 13);
+                buckets.ReleaseInFlightBytes(first.ByteSize, first);
+
+                var second = buckets.TryTakeNextBucketImmediate();
+                if (second != null)
+                {
+                    buckets.ReleaseInFlightBytes(second.ByteSize, second);
+                }
+                Assert.Null(second);
+                buckets.AssertIncrementalCountersConsistentForTests();
+                buckets.FreeAllPages(null);
+            }
+            finally
+            {
+                batch.Return();
+            }
+            Assert.Equal(0L, _streamMemory!.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void ConcurrentHotBuckets_DrainSequentiallyWithoutNewCommits()
+        {
+            const long mb = 1024L * 1024L;
+            var batch = CreateIntStringBatch(new[] { (1L, "a", 1) }, _allocator!);
+            try
+            {
+                using var inc = WrapIncoming(batch, _allocator!, 64);
+                var slices = new List<BEpsilonMemSlice> { new(inc, 0, 1) };
+                var buckets = new BEpsilonSiblingBuckets(4 * mb, 512 * mb, 240 * 1024, maxGroupFlushBytes: 12 * mb)
+                {
+                    TimestampProviderForTests = () => Stopwatch.Frequency * 100L
+                };
+                var routed = Enumerable.Range(0, 10).Select(i => (0, 10L + i, i == 0 ? -1L : 9L + i, 0, 1)).ToList();
+                var children = Enumerable.Range(0, 10).Select(i => 10L + i).ToList();
+                var ord = new List<long>();
+                buckets.AttachRoutedToL1Buckets(slices, routed, children, 1L, 1, ord);
+                var sp = new List<BEpsilonSpillWorkItem>();
+                buckets.RefreshOrderAndDetachSpillWork(ord, sp, out _);
+                var sizes = new[] { 30 * mb, 28 * mb, 26 * mb, 1 * mb, 1 * mb, 1 * mb, 1 * mb, 1 * mb, 1 * mb, 1 * mb };
+                var pages = sizes.Select((s, idx) => new List<BEpsilonBufferPageRef> { new(100 + idx, 0, s, 10) }).ToArray();
+                buckets.CommitSpilledPages(sp, pages, new long[10], sizes, false);
+
+                // Three hot buckets preempt back-to-back via previous-epoch fallback before remaining cold peers hold.
+                foreach (long expected in new[] { 30 * mb, 28 * mb, 26 * mb })
+                {
+                    var hot = buckets.TryTakeNextBucketImmediate();
+                    Assert.NotNull(hot);
+                    Assert.Equal(expected, hot!.ByteSize);
+                    buckets.ReleaseInFlightBytes(hot.ByteSize, hot);
+                    buckets.AssertIncrementalCountersConsistentForTests();
+                }
+                Assert.Null(buckets.TryTakeNextBucketImmediate());
+                buckets.FreeAllPages(null);
             }
             finally
             {
