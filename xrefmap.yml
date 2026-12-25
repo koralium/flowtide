@@ -54018,6 +54018,23 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTree(Of K, V, TKeyContainer, TValueContainer).GetKey
   nameWithType: IBPlusTree<K, V, TKeyContainer, TValueContainer>.GetKey
   nameWithType.vb: IBPlusTree(Of K, V, TKeyContainer, TValueContainer).GetKey
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTree`4.GetLastKeyAsync
+  name: GetLastKeyAsync()
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_GetLastKeyAsync
+  commentId: M:FlowtideDotNet.Storage.Tree.IBPlusTree`4.GetLastKeyAsync
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTree<K, V, TKeyContainer, TValueContainer>.GetLastKeyAsync()
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTree(Of K, V, TKeyContainer, TValueContainer).GetLastKeyAsync()
+  nameWithType: IBPlusTree<K, V, TKeyContainer, TValueContainer>.GetLastKeyAsync()
+  nameWithType.vb: IBPlusTree(Of K, V, TKeyContainer, TValueContainer).GetLastKeyAsync()
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTree`4.GetLastKeyAsync*
+  name: GetLastKeyAsync
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_GetLastKeyAsync_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.IBPlusTree`4.GetLastKeyAsync
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTree<K, V, TKeyContainer, TValueContainer>.GetLastKeyAsync
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTree(Of K, V, TKeyContainer, TValueContainer).GetLastKeyAsync
+  nameWithType: IBPlusTree<K, V, TKeyContainer, TValueContainer>.GetLastKeyAsync
+  nameWithType.vb: IBPlusTree(Of K, V, TKeyContainer, TValueContainer).GetLastKeyAsync
 - uid: FlowtideDotNet.Storage.Tree.IBPlusTree`4.GetValue(`0@)
   name: GetValue(in K)
   href: api/FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_GetValue__0__
