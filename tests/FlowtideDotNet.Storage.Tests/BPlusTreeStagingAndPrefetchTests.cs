@@ -204,6 +204,9 @@ namespace FlowtideDotNet.Storage.Tests
             public ValueTask Commit() => throw new NotSupportedException();
             public void Delete(in long key) => throw new NotSupportedException();
             public ValueTask Reset(bool clearMetadata) => throw new NotSupportedException();
+            public ValueTask<bool> PrepareClearAsync() => throw new NotSupportedException();
+            public bool IsStored(long pageId) => throw new NotSupportedException();
+            public ValueTask ClearAsync(List<long>? storedPages) => throw new NotSupportedException();
             public int BPlusTreePageSize => 8;
             public int BPlusTreePageSizeBytes => 128;
             public long CacheMisses => 0;

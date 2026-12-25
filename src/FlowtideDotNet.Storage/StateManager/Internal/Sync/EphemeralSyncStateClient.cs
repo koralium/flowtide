@@ -48,6 +48,9 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
 
         ValueTask IStateClient<V, TMetadata>.Commit() => ValueTask.CompletedTask;
 
+        // Never stored, so there is nothing to join or delete
+        ValueTask<bool> IStateClient<V, TMetadata>.PrepareClearAsync() => ValueTask.FromResult(false);
+
         void IStateClient<V, TMetadata>.Delete(in long key) => ForgetPage(key, BeforeCacheDeleteHookForTests);
     }
 }

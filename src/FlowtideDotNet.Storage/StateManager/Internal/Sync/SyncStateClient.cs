@@ -54,6 +54,9 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             public long[] Keys = Array.Empty<long>();
             public readonly List<long> HeldKeys = new List<long>();
             public int Count;
+
+            // Stored pages of a cleared tree, deleted after the walk
+            public List<long>? ClearedPages;
             private int _smallGenerations;
 
             /// <summary>
@@ -70,10 +73,11 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             /// </summary>
             public Exception? Failure;
 
-            public void Capture(ref Dictionary<long, Modified> modified, long newPages)
+            public void Capture(ref Dictionary<long, Modified> modified, ref List<long>? clearedPages, long newPages)
             {
-                Debug.Assert(Pending.Count == 0 && WritingKey == -1);
+                Debug.Assert(Pending.Count == 0 && WritingKey == -1 && ClearedPages == null);
                 (Pending, modified) = (modified, Pending);
+                (ClearedPages, clearedPages) = (clearedPages, null);
                 Count = Pending.Count;
                 NewPages = newPages;
                 if (Keys.Length < Count)
@@ -146,6 +150,12 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         /// Set by a structure reset, the next commit writes the metadata whatever its Updated flag says.
         /// </summary>
         private bool m_metadataReplaced;
+
+        // Pages below this id may be stored, 0 for none
+        private long m_storedBelow;
+
+        // Stored pages of a cleared tree, the next commit deletes them
+        private List<long>? m_clearedPages;
 
         private readonly object m_lock = new object();
 
@@ -231,6 +241,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             this.memoryAllocator = memoryAllocator;
             m_sessionLock = session.SupportsConcurrentReads ? null : new SemaphoreSlim(1, 1);
             m_modified = new Dictionary<long, Modified>();
+            m_storedBelow = metadata.CommitedOnce ? stateManager.NextPageId : 0;
             if (!string.IsNullOrEmpty(name))
             {
                 m_persistenceReadMsHistogram = meter.CreateHistogram<float>("flowtide_persistence_read_ms");
@@ -701,12 +712,14 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 {
                     await options.ValueSerializer.CheckpointAsync(this, metadata);
                     await WriteMetadata();
+                    var nextPageId = stateManager.NextPageId;
 
                     lock (m_lock)
                     {
                         // Re-check lock-free MarkCommitFault before Capture so a concurrent FailStorage aborts cleanly.
                         ThrowIfFailed(generation);
-                        generation.Capture(ref m_modified, Interlocked.Exchange(ref newPages, 0));
+                        generation.Capture(ref m_modified, ref m_clearedPages, Interlocked.Exchange(ref newPages, 0));
+                        m_storedBelow = nextPageId;
                         m_generation = generation;
                         m_lifecycleEpoch++;
                     }
@@ -826,6 +839,11 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                         }
                     }
                 }
+                var clearedPages = generation.ClearedPages;
+                if (clearedPages != null)
+                {
+                    await DeleteClearedPages(clearedPages, generation, lockHeld);
+                }
                 ThrowIfStopRequested();
 
                 // An on-fetch write still in flight holds the lock, it lands before the commit.
@@ -846,13 +864,14 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                     await SessionCommit();
 
                     // Update metadata counters only after commit succeeds.
-                    Interlocked.Add(ref stateManager.m_metadata.PageCommits, (ulong)generation.Count);
+                    Interlocked.Add(ref stateManager.m_metadata.PageCommits, (ulong)(generation.Count + (clearedPages?.Count ?? 0)));
                     Interlocked.Add(ref stateManager.m_metadata.PageCount, generation.NewPages);
 
                     lock (m_lock)
                     {
                         // Completed dictionaries must forget removed slots before reuse.
                         generation.Pending.Clear();
+                        generation.ClearedPages = null;
                         m_generation = null;
                         m_lifecycleEpoch++;
                     }
@@ -880,6 +899,35 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 // A failure past the pages, the session commit, leaves the generation marked too.
                 generation.Failure ??= e;
                 throw;
+            }
+        }
+
+        private async Task DeleteClearedPages(List<long> pages, CommitGeneration generation, bool lockHeld)
+        {
+            for (int i = 0; i < pages.Count; i++)
+            {
+                if (!lockHeld)
+                {
+                    await m_commitEvictLock.WaitAsync();
+                }
+                try
+                {
+                    ThrowIfStopRequested();
+                    ThrowIfFailed(generation);
+                    await SessionDelete(pages[i]);
+                    generation.NewPages--;
+                }
+                finally
+                {
+                    if (!lockHeld)
+                    {
+                        m_commitEvictLock.Release();
+                    }
+                }
+                if (!lockHeld && (i & 255) == 255)
+                {
+                    await Task.Yield();
+                }
             }
         }
 
@@ -2333,7 +2381,31 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             GC.SuppressFinalize(this);
         }
 
-        public override async ValueTask Reset(bool clearMetadata)
+        public async ValueTask<bool> PrepareClearAsync()
+        {
+            await WaitForCommitAsync();
+            // A commit can also fail outside its walk
+            ThrowIfFailed(m_commit);
+            return m_storedBelow != 0;
+        }
+
+        public bool IsStored(long pageId)
+        {
+            return pageId < m_storedBelow;
+        }
+
+        public ValueTask ClearAsync(List<long>? storedPages)
+        {
+            // A second clear before the commit keeps the first one's
+            return Reset(true, storedPages ?? m_clearedPages);
+        }
+
+        public override ValueTask Reset(bool clearMetadata)
+        {
+            return Reset(clearMetadata, null);
+        }
+
+        private async ValueTask Reset(bool clearMetadata, List<long>? clearedPages)
         {
             // A structure clearing itself between checkpoints may still have a walk in flight.
             // A failed walk surfaces here, recovery consumed it in PauseCommitsAsync already.
@@ -2351,9 +2423,22 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 // The fault stays for the checkpoint to see, only a completed recovery reset clears it.
                 lock (m_lock)
                 {
-                    foreach (var key in m_modified.Keys)
+                    foreach (var (key, change) in m_modified)
                     {
+                        // Deleted since the commit, no walk sees it
+                        if (clearedPages != null && change.Sequence == -1 && IsStored(key))
+                        {
+                            clearedPages.Add(key);
+                        }
                         stateManager.DeleteFromCache(key);
+                    }
+                    // Only the first clear after a commit has them cached
+                    if (clearedPages != null && m_storedBelow != 0)
+                    {
+                        foreach (var key in clearedPages)
+                        {
+                            stateManager.DeleteFromCache(key);
+                        }
                     }
                     if (m_generation != null)
                     {
@@ -2381,6 +2466,9 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                     m_commit.WritingKey = -1;
                     m_commit.HeldKeys.Clear();
                     m_commit.Count = 0;
+                    m_commit.ClearedPages = null;
+                    m_clearedPages = clearedPages;
+                    m_storedBelow = 0;
                     m_generation = null;
                     m_lifecycleEpoch++;
                     // Reset clears uncommitted new page counter.
@@ -2402,6 +2490,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                     var bytes = await SessionRead(metadataId);
                     metadata = StateClientMetadataSerializer.Deserialize<TMetadata>(bytes, bytes.Length);
                     m_metadataReplaced = false;
+                    m_storedBelow = stateManager.NextPageId;
                 }
                 m_spillTree.ClearTemporaryAllocations();
                 if (options.ValueSerializer != null)

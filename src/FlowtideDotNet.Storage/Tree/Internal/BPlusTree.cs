@@ -285,20 +285,87 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             }
             try
             {
+                // A failed commit throws here, before the tree changes
+                var hasStoredPages = await m_stateClient.PrepareClearAsync();
+                var metadata = m_stateClient.Metadata;
+                List<long>? storedPages = null;
+                if (hasStoredPages && metadata != null)
+                {
+                    storedPages = new List<long>();
+                    await StoredPageWalk.CollectAsync<K, V, TKeyContainer, BPlusTreeMetadata>(m_stateClient, metadata.Root, metadata.Depth, storedPages);
+                }
                 // Clear the current state from the state storage
-                await m_stateClient.Reset(true);
+                await m_stateClient.ClearAsync(storedPages);
 
                 // Create a new root leaf
                 var rootId = m_stateClient.GetNewPageId();
                 var emptyKeys = m_options.KeySerializer.CreateEmpty();
                 var emptyValues = m_options.ValueSerializer.CreateEmpty();
                 var root = new LeafNode<K, V, TKeyContainer, TValueContainer>(rootId, emptyKeys, emptyValues);
-                PublishMetadata(BPlusTreeMetadata.Create(m_options.BucketSize.Value, rootId, rootId, m_options.PageSizeBytes.Value, new List<long>(), new List<long>(), 0, m_separatorFingerprint));
+                // The serializers live on, and so do their pages
+                var keyMetadataPages = metadata?.KeyMetadataPages ?? new List<long>();
+                var valueMetadataPages = metadata?.ValueMetadataPages ?? new List<long>();
+                PublishMetadata(BPlusTreeMetadata.Create(m_options.BucketSize.Value, rootId, rootId, m_options.PageSizeBytes.Value, keyMetadataPages, valueMetadataPages, 0, m_separatorFingerprint));
                 m_stateClient.AddOrUpdate(rootId, root);
             }
             finally
             {
                 guard?.ExitUpperWrite();
+            }
+        }
+
+        public async ValueTask<TKeyContainer> GetLastKeyAsync()
+        {
+            Debug.Assert(m_stateClient.Metadata != null);
+            // Not passed on, a struct container would be copied
+            var lastKey = m_options.KeySerializer.CreateEmpty();
+            LeafNode<K, V, TKeyContainer, TValueContainer>? leaf = null;
+            try
+            {
+                leaf = await RentLastLeafWithRows(m_stateClient.Metadata.Root);
+                if (leaf != null)
+                {
+                    lastKey.AddRangeFrom(leaf.keys, leaf.keys.Count - 1, 1);
+                }
+                return lastKey;
+            }
+            catch
+            {
+                lastKey.Dispose();
+                throw;
+            }
+            finally
+            {
+                leaf?.Return();
+            }
+        }
+
+        // Null when there is no row at or below the page
+        private async ValueTask<LeafNode<K, V, TKeyContainer, TValueContainer>?> RentLastLeafWithRows(long pageId)
+        {
+            var node = (await m_stateClient.GetValue(pageId))!;
+            if (node is LeafNode<K, V, TKeyContainer, TValueContainer> leaf && leaf.keys.Count > 0)
+            {
+                return leaf;
+            }
+            try
+            {
+                if (node is InternalNode<K, V, TKeyContainer> internalNode)
+                {
+                    for (int i = internalNode.children.Count - 1; i >= 0; i--)
+                    {
+                        var lastLeaf = await RentLastLeafWithRows(internalNode.children[i]);
+                        if (lastLeaf != null)
+                        {
+                            return lastLeaf;
+                        }
+                    }
+                }
+                return null;
+            }
+            finally
+            {
+                node.Return();
             }
         }
 

@@ -90,31 +90,13 @@ namespace FlowtideDotNet.Storage.SqlServer
             }
         }
 
-        public async ValueTask CompactAsync(ulong changesSinceLastCompact, ulong pageCount)
+        public ValueTask CompactAsync(ulong changesSinceLastCompact, ulong pageCount)
         {
 #if DEBUG_WRITE
             _debugWriter!.WriteCall();
 #endif
-
-            // todo: We might not actually need to do anything on compact as it's already done in checkpoint?
-            Debug.Assert(_storageRepository != null, "Stream repository should be initialized");
-            using var connection = new SqlConnection(_settings.ConnectionStringFunc());
-            await connection.OpenAsync().ExecutePipeline(_settings);
-            using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
-
-            try
-            {
-                var deletedPages = _sessionRepositories.SelectMany(s => s.GetDeletedPages());
-
-                await _storageRepository.DeleteOldVersionsInDbAsync(transaction);
-                await _storageRepository.DeleteOldVersionsInDbFromPagesAsync(deletedPages, transaction);
-                await transaction.CommitAsync().ExecutePipeline(_settings);
-            }
-            catch
-            {
-                await transaction.RollbackAsync().ExecutePipeline(_settings);
-                throw;
-            }
+            // Pages only go with a checkpoint, the last one needs them
+            return ValueTask.CompletedTask;
         }
 
         public IPersistentStorageSession CreateSession()

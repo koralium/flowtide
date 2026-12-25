@@ -76,10 +76,9 @@ namespace FlowtideDotNet.Connector.DeltaLake.Tests
         }
 
         [Fact]
-        public async Task HaltEpisodesOrphanAtMostOneEmptyRootEach()
+        public async Task HaltEpisodesLeaveNoBufferedPageBehind()
         {
-            // Clear does not delete committed pages, every buffered page must be deleted before the tree is emptied
-            var testName = nameof(HaltEpisodesOrphanAtMostOneEmptyRootEach);
+            var testName = nameof(HaltEpisodesLeaveNoBufferedPageBehind);
             var inner = Files.Of.InternalMemory($"./{testName}");
             var storage = new HookFileStorage(inner);
             var state = default(CountingPersistentStorage);
@@ -123,8 +122,8 @@ namespace FlowtideDotNet.Connector.DeltaLake.Tests
                 await RunCheckpoints(stream, 3);
             }
 
-            // The tree metadata, its current root and the root each earlier episode left behind
-            Assert.InRange(SinkTreePages(state!), 2, episodes + 1);
+            // The tree's metadata and its empty root
+            Assert.Equal(2, SinkTreePages(state!));
         }
 
         private static int SinkTreePages(CountingPersistentStorage state)

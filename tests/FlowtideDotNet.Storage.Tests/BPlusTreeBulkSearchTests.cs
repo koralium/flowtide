@@ -821,6 +821,9 @@ namespace FlowtideDotNet.Storage.Tests
             public ValueTask Commit() => _inner.Commit();
             public void Delete(in long key) => _inner.Delete(in key);
             public ValueTask Reset(bool clearMetadata) => _inner.Reset(clearMetadata);
+            public ValueTask<bool> PrepareClearAsync() => _inner.PrepareClearAsync();
+            public bool IsStored(long pageId) => _inner.IsStored(pageId);
+            public ValueTask ClearAsync(List<long>? storedPages) => _inner.ClearAsync(storedPages);
             public int BPlusTreePageSize => _inner.BPlusTreePageSize;
             public int BPlusTreePageSizeBytes => _inner.BPlusTreePageSizeBytes;
             public long CacheMisses => _inner.CacheMisses;

@@ -157,7 +157,7 @@ namespace FlowtideDotNet.Connector.DeltaLake.Tests
         [Fact]
         public async Task TemporaryTreeIsCommittedOnlyWhileRowsWait()
         {
-            // Clear does not delete committed pages, so a commit per checkpoint would leak one per checkpoint
+            // An empty tree is not written again at every checkpoint
             var testName = nameof(TemporaryTreeIsCommittedOnlyWhileRowsWait);
             const string table = "tree_commit_count";
             var inner = Files.Of.InternalMemory($"./{testName}");

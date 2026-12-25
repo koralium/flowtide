@@ -53,6 +53,9 @@ public class BPlusTreeBulkSearchWaveCapReviewTests
         public ValueTask Commit() => inner.Commit();
         public void Delete(in long key) => inner.Delete(key);
         public ValueTask Reset(bool clearMetadata) => inner.Reset(clearMetadata);
+        public ValueTask<bool> PrepareClearAsync() => inner.PrepareClearAsync();
+        public bool IsStored(long pageId) => inner.IsStored(pageId);
+        public ValueTask ClearAsync(List<long>? storedPages) => inner.ClearAsync(storedPages);
         public Task InitializeSerializerAsync() => inner.InitializeSerializerAsync();
         public bool TryGetCachedValue(in long key, out IBPlusTreeNode? value)
             => inner.TryGetCachedValue(key, out value);

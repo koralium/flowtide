@@ -3026,6 +3026,7 @@ namespace FlowtideDotNet.Core.Tests.MergeJoin
             public ValueTask<(GenericWriteOperation operation, JoinWeights result)> RMW(in ColumnRowReference key, in JoinWeights value, in GenericWriteFunction<JoinWeights> function) => _inner.RMW(in key, in value, in function);
             public ValueTask<(bool found, JoinWeights value)> GetValue(in ColumnRowReference key) => _inner.GetValue(in key);
             public ValueTask<(bool found, ColumnRowReference key)> GetKey(in ColumnRowReference key) => _inner.GetKey(in key);
+            public ValueTask<ColumnKeyStorageContainer> GetLastKeyAsync() => _inner.GetLastKeyAsync();
             public IBPlusTreeIterator<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer> CreateIterator() => _inner.CreateIterator();
             public IBPlusTreeIterator<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer> CreateBackwardIterator() => _inner.CreateBackwardIterator();
             Task<string> IBPlusTree<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer>.Print() => _inner.Print();

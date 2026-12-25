@@ -661,6 +661,9 @@ public class BPlusTreeBulkSearchRentCleanupReviewTests
         public ValueTask Commit() => ValueTask.CompletedTask;
         public void Delete(in long key) => throw new NotSupportedException();
         public ValueTask Reset(bool clearMetadata) => throw new NotSupportedException();
+        public ValueTask<bool> PrepareClearAsync() => throw new NotSupportedException();
+        public bool IsStored(long pageId) => throw new NotSupportedException();
+        public ValueTask ClearAsync(List<long>? storedPages) => throw new NotSupportedException();
         public Task InitializeSerializerAsync() => Task.CompletedTask;
 
         public ValueTask<IBPlusTreeNode?> GetValue(in long key)

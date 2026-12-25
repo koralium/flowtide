@@ -609,6 +609,19 @@ namespace FlowtideDotNet.Storage.StateManager
             return id;
         }
 
+        // Every page id handed out so far is lower
+        internal long NextPageId
+        {
+            get
+            {
+                lock (m_lock)
+                {
+                    Debug.Assert(m_metadata != null);
+                    return m_metadata.PageCounter;
+                }
+            }
+        }
+
         internal bool AddOrUpdate<V>(in long key, in V value, in ICacheEvictHandler evictHandler)
             where V : ICacheObject
         {

@@ -12,6 +12,52 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks;
 
 public class StructKeyContainerTests
 {
+    [Theory]
+    [InlineData(1)]
+    [InlineData(128)]
+    public async Task TheLastKeyOfMutableStructKeysIsReturned(int rows)
+    {
+        string directory = $"./data/temp/struct_last_key_{Guid.NewGuid():N}";
+        try
+        {
+            using var storage = new FileCachePersistentStorage(new FileCacheOptions { DirectoryPath = directory });
+            using var meter = new Meter("struct_last_key");
+            using var manager = new StateManagerSync<object>(new StateManagerOptions
+            {
+                CachePageCount = 1000000,
+                PersistentStorage = storage,
+                TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = directory + "_spill" }
+            }, NullLoggerFactory.Instance, meter, "struct_last_key", GlobalMemoryManager.Instance);
+            await manager.InitializeAsync();
+            var tree = await manager.GetOrCreateClient("node").GetOrCreateTree("tree",
+                new BPlusTreeOptions<long, long, StructKeys, ListValueContainer<long>>
+                {
+                    BucketSize = 8,
+                    PageSizeBytes = 512,
+                    UseByteBasedPageSizes = false,
+                    Comparer = new StructComparer(),
+                    KeySerializer = new StructKeySerializer(),
+                    ValueSerializer = new ValueListSerializer<long>(new LongSerializer()),
+                    MemoryAllocator = GlobalMemoryManager.Instance
+                });
+            for (long key = 0; key < rows; key++)
+            {
+                await tree.Upsert(key, key);
+            }
+
+            Assert.Equal((true, rows - 1L), await tree.GetValue(rows - 1L));
+            using var lastKey = await tree.GetLastKeyAsync();
+
+            Assert.Equal(1, lastKey.Count);
+            Assert.Equal(rows - 1L, lastKey.Get(0));
+        }
+        finally
+        {
+            if (Directory.Exists(directory)) Directory.Delete(directory, true);
+            if (Directory.Exists(directory + "_spill")) Directory.Delete(directory + "_spill", true);
+        }
+    }
+
     // Leaf splits and borrows keep a struct parent's separators
     [Fact]
     public async Task ByteSizedTreeWithStructKeysKeepsLeafBoundaries()

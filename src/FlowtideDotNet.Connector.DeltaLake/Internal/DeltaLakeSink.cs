@@ -552,50 +552,13 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal
             Debug.Assert(_temporaryTree != null);
             Debug.Assert(_bufferDurable != null);
 
-            if (!_bufferDurable.Value)
+            await _temporaryTree.Clear();
+            if (_bufferDurable.Value)
             {
-                await _temporaryTree.Clear();
-                _deletesSeen = false;
-                return;
+                TemporaryTreeCommitHookForTests?.Invoke(_tableName);
+                await _temporaryTree.Commit();
+                _bufferDurable.Value = false;
             }
-
-            // Clear would orphan the committed pages, deletes release them
-            while (true)
-            {
-                EventBatchData? keys = null;
-                using (var iterator = _temporaryTree.CreateIterator())
-                {
-                    await iterator.SeekFirst();
-                    await foreach (var page in iterator)
-                    {
-                        if (page.Keys.Data.Count > 0)
-                        {
-                            var columns = new IColumn[page.Keys.Data.Columns.Count];
-                            for (int i = 0; i < columns.Length; i++)
-                            {
-                                columns[i] = page.Keys.Data.Columns[i].Copy(MemoryAllocator);
-                            }
-                            keys = new EventBatchData(columns);
-                            break;
-                        }
-                    }
-                }
-                if (keys == null)
-                {
-                    break;
-                }
-                using (keys)
-                {
-                    for (int i = 0; i < keys.Count; i++)
-                    {
-                        var key = new ColumnRowReference() { referenceBatch = keys, RowIndex = i };
-                        await _temporaryTree.Delete(in key);
-                    }
-                }
-            }
-            TemporaryTreeCommitHookForTests?.Invoke(_tableName);
-            await _temporaryTree.Commit();
-            _bufferDurable.Value = false;
             _deletesSeen = false;
         }
 
@@ -1149,7 +1112,10 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal
             }
 
             // Last thing we do is clear the temporary tree, if the write fails we might need the tree again to recompute the files
-            await ClearRows();
+            if (!metadataOnly)
+            {
+                await ClearRows();
+            }
             // Set that the first insert is done, this is used to determine if we need to write delete files for overwrite writes
             _firstInsertDone.Value = true;
         }
