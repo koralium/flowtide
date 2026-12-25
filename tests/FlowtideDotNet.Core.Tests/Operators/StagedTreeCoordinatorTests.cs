@@ -2958,6 +2958,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
             public ValueTask<(GenericWriteOperation operation, V? result)> RMW(in K key, in V? value, in GenericWriteFunction<V> function) => _inner.RMW(in key, in value, in function);
             public ValueTask<(bool found, V? value)> GetValue(in K key) => _inner.GetValue(in key);
             public ValueTask<(bool found, K? key)> GetKey(in K key) => _inner.GetKey(in key);
+            public ValueTask<TKeyContainer> GetLastKeyAsync() => _inner.GetLastKeyAsync();
             public IBPlusTreeIterator<K, V, TKeyContainer, TValueContainer> CreateIterator() =>
                 _owner.SeekFirstGate != null
                     ? new GatedSeekIterator<K, V, TKeyContainer, TValueContainer>(_inner.CreateIterator(), _owner.SeekFirstGate, _name)

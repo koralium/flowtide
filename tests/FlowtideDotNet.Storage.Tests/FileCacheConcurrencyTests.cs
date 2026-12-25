@@ -920,6 +920,9 @@ namespace FlowtideDotNet.Storage.Tests
                 return _inner.GetValue(in key);
             }
             public ValueTask Reset(bool clearMetadata) => _inner.Reset(clearMetadata);
+            public ValueTask<bool> PrepareClearAsync() => _inner.PrepareClearAsync();
+            public bool IsStored(long pageId) => _inner.IsStored(pageId);
+            public ValueTask ClearAsync(List<long>? storedPages) => _inner.ClearAsync(storedPages);
             public bool TryGetCachedValue(in long key, out IBPlusTreeNode? value) => _inner.TryGetCachedValue(in key, out value);
             public Task WaitForNotFullAsync() => _inner.WaitForNotFullAsync();
             public long AllocateTempPageId() => _inner.AllocateTempPageId();

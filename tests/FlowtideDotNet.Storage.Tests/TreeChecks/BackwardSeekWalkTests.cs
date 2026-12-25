@@ -216,6 +216,9 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             public void Delete(in long key) => _inner.Delete(in key);
             public long GetNewPageId() => _inner.GetNewPageId();
             public ValueTask Reset(bool clearMetadata) => _inner.Reset(clearMetadata);
+            public ValueTask<bool> PrepareClearAsync() => _inner.PrepareClearAsync();
+            public bool IsStored(long pageId) => _inner.IsStored(pageId);
+            public ValueTask ClearAsync(List<long>? storedPages) => _inner.ClearAsync(storedPages);
             public bool TryGetCachedValue(in long key, out IBPlusTreeNode? value) => _inner.TryGetCachedValue(in key, out value);
             public Task WaitForNotFullAsync() => _inner.WaitForNotFullAsync();
 

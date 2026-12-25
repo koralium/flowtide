@@ -157,6 +157,7 @@ namespace FlowtideDotNet.Storage.Tests
                 {
                     ReadDuringWrite = true;
                 }
+                BeforeRead?.Invoke(key);
                 return _inner.Read(key, stateSerializer);
             }
 
@@ -169,7 +170,16 @@ namespace FlowtideDotNet.Storage.Tests
                 return _inner.Read(key);
             }
 
-            public Task Delete(long key) => _inner.Delete(key);
+            // Run before a page read or delete, may throw or wait
+            public Action<long>? BeforeRead { get; set; }
+
+            public Action<long>? BeforeDelete { get; set; }
+
+            public Task Delete(long key)
+            {
+                BeforeDelete?.Invoke(key);
+                return _inner.Delete(key);
+            }
 
             public volatile bool FaultCommit;
 
@@ -368,9 +378,20 @@ namespace FlowtideDotNet.Storage.Tests
 
             public long CurrentVersion => _inner.CurrentVersion;
 
-            public Task InitializeAsync(StorageInitializationMetadata metadata) => _inner.InitializeAsync(metadata);
+            // Run when a checkpoint or a recovery reaches the storage
+            public Action? BeforeCheckpointOrInitialize { get; set; }
 
-            public ValueTask CheckpointAsync(byte[] metadata, bool includeIndex) => _inner.CheckpointAsync(metadata, includeIndex);
+            public Task InitializeAsync(StorageInitializationMetadata metadata)
+            {
+                BeforeCheckpointOrInitialize?.Invoke();
+                return _inner.InitializeAsync(metadata);
+            }
+
+            public ValueTask CheckpointAsync(byte[] metadata, bool includeIndex)
+            {
+                BeforeCheckpointOrInitialize?.Invoke();
+                return _inner.CheckpointAsync(metadata, includeIndex);
+            }
 
             public ValueTask CompactAsync(ulong changesSinceLastCompact, ulong pageCount) => _inner.CompactAsync(changesSinceLastCompact, pageCount);
 

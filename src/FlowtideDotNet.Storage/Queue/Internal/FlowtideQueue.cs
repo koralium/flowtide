@@ -30,7 +30,7 @@ namespace FlowtideDotNet.Storage.Queue.Internal
     internal class FlowtideQueue<V, TValueContainer> : IFlowtideQueue<V, TValueContainer>
         where TValueContainer : IValueContainer<V>
     {
-        private readonly IStateClient<IBPlusTreeNode, FlowtideQueueMetadata> _stateClient;
+        internal readonly IStateClient<IBPlusTreeNode, FlowtideQueueMetadata> _stateClient;
         private readonly FlowtideQueueOptions<V, TValueContainer> _options;
         public QueueNode<V, TValueContainer>? _leftNode;
         public QueueNode<V, TValueContainer>? _rightNode;
@@ -268,19 +268,55 @@ namespace FlowtideDotNet.Storage.Queue.Internal
         {
             Debug.Assert(_rightNode != null);
             Debug.Assert(_leftNode != null);
+            // A failed commit throws here, before the queue changes
+            List<long>? storedPages = null;
+            if (await _stateClient.PrepareClearAsync())
+            {
+                storedPages = await FindStoredPages(_leftNode, _rightNode.Id);
+            }
             // Cached like Commit does it, so the reset returns the cache rents and the queue's own go below.
             _stateClient.AddOrUpdate(_rightNode.Id, _rightNode);
             if (!ReferenceEquals(_leftNode, _rightNode))
             {
                 _stateClient.AddOrUpdate(_leftNode.Id, _leftNode);
             }
-            await _stateClient.Reset(true);
+            await _stateClient.ClearAsync(storedPages);
             if (!ReferenceEquals(_leftNode, _rightNode))
             {
                 _leftNode.Return();
             }
             _rightNode.Return();
             CreateEmptyRoot();
+        }
+
+        private async ValueTask<List<long>> FindStoredPages(QueueNode<V, TValueContainer> left, long rightId)
+        {
+            var storedPages = new List<long>();
+            var id = left.Id;
+            // Ids rise along the queue, so the stored pages come first
+            while (_stateClient.IsStored(id))
+            {
+                storedPages.Add(id);
+                if (id == rightId)
+                {
+                    break;
+                }
+                id = id == left.Id ? left.next : await ReadNextId(id);
+            }
+            return storedPages;
+        }
+
+        private async ValueTask<long> ReadNextId(long pageId)
+        {
+            var node = (await _stateClient.GetValue(pageId))!;
+            try
+            {
+                return ((QueueNode<V, TValueContainer>)node).next;
+            }
+            finally
+            {
+                node.Return();
+            }
         }
 
         private void CreateEmptyRoot()

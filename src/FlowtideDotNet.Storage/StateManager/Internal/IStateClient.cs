@@ -36,6 +36,17 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
         ValueTask Commit();
         void Delete(in long key);
         ValueTask Reset(bool clearMetadata);
+
+        // Joins the commit in flight, throws before any change if it failed
+        // True when pages of the tree may be stored
+        ValueTask<bool> PrepareClearAsync();
+
+        // True when the storage may hold the page
+        bool IsStored(long pageId);
+
+        // Drops every page, the next commit deletes the stored ones given
+        ValueTask ClearAsync(List<long>? storedPages);
+
         int BPlusTreePageSize { get; }
         int BPlusTreePageSizeBytes { get; }
 

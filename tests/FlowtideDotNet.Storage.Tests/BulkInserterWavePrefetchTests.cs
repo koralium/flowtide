@@ -2054,6 +2054,9 @@ namespace FlowtideDotNet.Storage.Tests
             public virtual ValueTask<IBPlusTreeNode?> GetValue(in long key) => Inner.GetValue(in key);
             public Task InitializeSerializerAsync() => Inner.InitializeSerializerAsync();
             public ValueTask Reset(bool clearMetadata) => Inner.Reset(clearMetadata);
+            public ValueTask<bool> PrepareClearAsync() => Inner.PrepareClearAsync();
+            public bool IsStored(long pageId) => Inner.IsStored(pageId);
+            public ValueTask ClearAsync(List<long>? storedPages) => Inner.ClearAsync(storedPages);
             public bool TryGetCachedValue(in long key, out IBPlusTreeNode? value) => Inner.TryGetCachedValue(in key, out value);
             public Task WaitForNotFullAsync() => Inner.WaitForNotFullAsync();
             public void SetFetchCounters(PageFetchCounters counters, Func<IBPlusTreeNode, int> kindOf) => Inner.SetFetchCounters(counters, kindOf);

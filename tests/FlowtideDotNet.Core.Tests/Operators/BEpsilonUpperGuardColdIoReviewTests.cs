@@ -136,6 +136,9 @@ namespace FlowtideDotNet.Core.Tests.Operators
             public Task WaitForNotFullAsync() => Task.CompletedTask;
             public ValueTask Commit() => ValueTask.CompletedTask;
             public ValueTask Reset(bool clearMetadata) => throw new NotSupportedException();
+            public ValueTask<bool> PrepareClearAsync() => throw new NotSupportedException();
+            public bool IsStored(long pageId) => throw new NotSupportedException();
+            public ValueTask ClearAsync(List<long>? storedPages) => throw new NotSupportedException();
             public int BPlusTreePageSize => 8;
             public int BPlusTreePageSizeBytes => Metadata!.PageSizeBytes;
             public long CacheMisses => 0;

@@ -169,13 +169,21 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
         public async ValueTask Clear()
         {
             Debug.Assert(m_options.BucketSize.HasValue);
+            Debug.Assert(m_stateClient.Metadata != null);
+            // A failed commit throws here, before the tree changes
+            List<long>? storedPages = null;
+            if (await m_stateClient.PrepareClearAsync())
+            {
+                storedPages = new List<long>();
+                await StoredPageWalk.CollectAsync<K, V, TKeyContainer, AppendTreeMetadata>(m_stateClient, m_stateClient.Metadata.Root, m_rightInternalNodes.Count, storedPages);
+            }
             if (m_rightNode != null)
             {
                 // Cached like Commit does it, so the reset disposes a right leaf the cache never saw.
                 m_stateClient.AddOrUpdate(m_rightNode.Id, m_rightNode);
             }
             // Clear the current state from the state storage
-            await m_stateClient.Reset(true);
+            await m_stateClient.ClearAsync(storedPages);
 
             // Create a new root leaf
             var rootId = m_stateClient.GetNewPageId();

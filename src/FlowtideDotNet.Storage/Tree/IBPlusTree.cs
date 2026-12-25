@@ -105,6 +105,12 @@ namespace FlowtideDotNet.Storage.Tree
         ValueTask<(bool found, K? key)> GetKey(in K key);
 
         /// <summary>
+        /// Copies the last key of the tree into a container of its own, empty when the tree has no rows.
+        /// The caller disposes it.
+        /// </summary>
+        ValueTask<TKeyContainer> GetLastKeyAsync();
+
+        /// <summary>
         /// Creates an iterator that walks the tree in ascending key order.
         /// </summary>
         IBPlusTreeIterator<K, V, TKeyContainer, TValueContainer> CreateIterator();

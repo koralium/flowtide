@@ -151,6 +151,9 @@ namespace FlowtideDotNet.Storage.Tests.Spill
             public ValueTask<IBPlusTreeNode?> GetValue(in long key) => ValueTask.FromResult<IBPlusTreeNode?>(null);
             public Task InitializeSerializerAsync() => Task.CompletedTask;
             public ValueTask Reset(bool clearMetadata) => ValueTask.CompletedTask;
+            public ValueTask<bool> PrepareClearAsync() => throw new NotSupportedException();
+            public bool IsStored(long pageId) => throw new NotSupportedException();
+            public ValueTask ClearAsync(List<long>? storedPages) => throw new NotSupportedException();
             public bool TryGetCachedValue(in long key, out IBPlusTreeNode? value) { value = null; return false; }
             public Task WaitForNotFullAsync() => Task.CompletedTask;
             public ValueTask ReadAndFreeBatchFromTempFileCacheAsync(ReadOnlyMemory<long> keys, IBPlusTreeNode?[] results, CancellationToken cancellationToken = default)

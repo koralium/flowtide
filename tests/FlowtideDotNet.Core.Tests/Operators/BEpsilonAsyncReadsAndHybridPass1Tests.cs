@@ -323,6 +323,7 @@ namespace FlowtideDotNet.Core.Tests.Operators
             public ValueTask<(GenericWriteOperation operation, MultiJoinWeight result)> RMW(in ColumnRowReference key, in MultiJoinWeight value, in GenericWriteFunction<MultiJoinWeight> function) => _innerTree.RMW(in key, in value, in function);
             public ValueTask<(bool found, MultiJoinWeight value)> GetValue(in ColumnRowReference key) => _innerTree.GetValue(in key);
             public ValueTask<(bool found, ColumnRowReference key)> GetKey(in ColumnRowReference key) => _innerTree.GetKey(in key);
+            public ValueTask<ColumnKeyStorageContainer> GetLastKeyAsync() => _innerTree.GetLastKeyAsync();
             public IBPlusTreeIterator<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer> CreateIterator() => _innerTree.CreateIterator();
             public IBPlusTreeIterator<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer> CreateBackwardIterator() => _innerTree.CreateBackwardIterator();
             Task<string> IBPlusTree<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>.Print() => _innerTree.Print();

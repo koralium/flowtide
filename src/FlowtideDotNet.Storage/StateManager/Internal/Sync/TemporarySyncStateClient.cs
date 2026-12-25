@@ -83,6 +83,13 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             return baseClient.Reset(clearMetadata);
         }
 
+        // Never stored, so there is nothing to join or delete
+        public ValueTask<bool> PrepareClearAsync() => ValueTask.FromResult(false);
+
+        public bool IsStored(long pageId) => false;
+
+        public ValueTask ClearAsync(List<long>? storedPages) => baseClient.Reset(true);
+
         public Task WaitForNotFullAsync()
         {
             return baseClient.WaitForNotFullAsync();

@@ -826,6 +826,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             public ValueTask<(GenericWriteOperation operation, MultiJoinWeight result)> RMW(in ColumnRowReference key, in MultiJoinWeight value, in GenericWriteFunction<MultiJoinWeight> function) => _inner.RMW(in key, in value, in function);
             public ValueTask<(bool found, MultiJoinWeight value)> GetValue(in ColumnRowReference key) => _inner.GetValue(in key);
             public ValueTask<(bool found, ColumnRowReference key)> GetKey(in ColumnRowReference key) => _inner.GetKey(in key);
+            public ValueTask<ColumnKeyStorageContainer> GetLastKeyAsync() => _inner.GetLastKeyAsync();
             public IBPlusTreeIterator<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer> CreateIterator() => _inner.CreateIterator();
             public IBPlusTreeIterator<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer> CreateBackwardIterator() => _inner.CreateBackwardIterator();
             Task<string> IBPlusTree<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>.Print() => _inner.Print();
@@ -4668,6 +4669,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             public ValueTask<(GenericWriteOperation operation, MultiJoinWeight result)> RMW(in ColumnRowReference key, in MultiJoinWeight value, in GenericWriteFunction<MultiJoinWeight> function) => _inner.RMW(in key, in value, in function);
             public ValueTask<(bool found, MultiJoinWeight value)> GetValue(in ColumnRowReference key) => _inner.GetValue(in key);
             public ValueTask<(bool found, ColumnRowReference key)> GetKey(in ColumnRowReference key) => _inner.GetKey(in key);
+            public ValueTask<ColumnKeyStorageContainer> GetLastKeyAsync() => _inner.GetLastKeyAsync();
             public IBPlusTreeIterator<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer> CreateIterator() => _inner.CreateIterator();
             public IBPlusTreeIterator<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer> CreateBackwardIterator() => _inner.CreateBackwardIterator();
             Task<string> IBPlusTree<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer>.Print() => _inner.Print();
