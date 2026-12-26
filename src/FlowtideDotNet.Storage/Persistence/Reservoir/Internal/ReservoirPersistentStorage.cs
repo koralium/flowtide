@@ -61,7 +61,17 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
         /// </summary>
         private ConcurrentDictionary<long, PageWriteLocation> _temporaryPageLocations = new ConcurrentDictionary<long, PageWriteLocation>();
 
+        private readonly IReservoirStorageProvider _rawFileProvider;
+        private readonly IReservoirStorageProvider? _rawCacheProvider;
         internal LocalCacheProvider? CacheProvider { get; }
+        internal IReservoirStorageProvider FileProvider => _fileProvider;
+
+        internal bool UsesStorageProvider(IReservoirStorageProvider provider)
+        {
+            return ReferenceEquals(_fileProvider, provider)
+                || ReferenceEquals(_rawFileProvider, provider)
+                || ReferenceEquals(_rawCacheProvider, provider);
+        }
 
         public bool SupportsDistributedCheckpoints => _fileProvider.SupportsFileListing;
 
@@ -80,6 +90,8 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             {
                 throw new ArgumentNullException(nameof(blobStorageOptions.FileProvider), "FileProvider must be provided in BlobStorageOptions.");
             }
+            this._rawFileProvider = blobStorageOptions.FileProvider;
+            this._rawCacheProvider = blobStorageOptions.CacheProvider;
             this._fileProvider = blobStorageOptions.FileProvider;
             IsTemporary = blobStorageOptions.FileProvider is TemporaryDisk.TemporaryDiskProvider;
             _loggerFactory = NullLoggerFactory.Instance;

@@ -19,7 +19,7 @@ using System.Text.RegularExpressions;
 
 namespace FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk
 {
-    public class LocalDiskProvider : IReservoirStorageProvider
+    public class LocalDiskProvider : IReservoirStorageProvider, IReservoirRangeReadProvider
     {
         private const string CheckpointRegistryFileName = "checkpoints.registry";
         private readonly string optionDataDirectory;
@@ -30,6 +30,7 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk
         private string? _streamVersion;
 
         public bool SupportsFileListing => true;
+        internal string DataDirectoryRoot => optionDataDirectory;
 
         public LocalDiskProvider(string dataDirectory)
         {
@@ -166,6 +167,59 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk
             Debug.Assert(localDiskReadManager != null);
             var path = GetDataFileName(fileId);
             return localDiskReadManager.Read(path, offset, length, crc32);
+        }
+
+        public ValueTask ReadDataFileRangeAsync(
+            ulong fileId,
+            long offset,
+            Memory<byte> destination,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(offset);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (destination.IsEmpty)
+            {
+                return ValueTask.CompletedTask;
+            }
+
+            if (offset > long.MaxValue - destination.Length)
+            {
+                throw new EndOfStreamException($"Requested range offset {offset} with length {destination.Length} overflows file length.");
+            }
+
+            return ReadDataFileRangeCoreAsync(fileId, offset, destination, cancellationToken);
+        }
+
+        private async ValueTask ReadDataFileRangeCoreAsync(
+            ulong fileId,
+            long offset,
+            Memory<byte> destination,
+            CancellationToken cancellationToken)
+        {
+            var filePath = GetDataFileName(fileId);
+            // FileShare.Delete prevents Windows sharing violations on concurrent deletion.
+            using var handle = File.OpenHandle(
+                filePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                FileOptions.Asynchronous | FileOptions.RandomAccess);
+
+            int totalRead = 0;
+            while (totalRead < destination.Length)
+            {
+                int read = await RandomAccess.ReadAsync(
+                    handle,
+                    destination.Slice(totalRead),
+                    offset + totalRead,
+                    cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    throw new EndOfStreamException($"Unexpected end of stream reading file {fileId} at offset {offset + totalRead}.");
+                }
+                totalRead += read;
+            }
         }
 
         public Task<PipeReader> ReadDataFileAsync(ulong fileId, int fileSize, CancellationToken cancellationToken = default)

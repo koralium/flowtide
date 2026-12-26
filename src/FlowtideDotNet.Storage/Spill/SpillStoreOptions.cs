@@ -10,6 +10,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using FlowtideDotNet.Storage.Persistence.Reservoir;
+
 namespace FlowtideDotNet.Storage.Spill
 {
     /// <summary>
@@ -24,12 +26,12 @@ namespace FlowtideDotNet.Storage.Spill
         public const long DefaultMaxRecordBytes = 256L * 1024 * 1024;
 
         /// <summary>
-        /// Directory for local spill files, opened during <c>InitializeAsync</c>; defaults to <c>&lt;TemporaryStorageOptions.DirectoryPath&gt;/spill</c>.
+        /// Directory for local spill files and OS-locked remote run journals, opened during <c>InitializeAsync</c>; defaults to <c>&lt;TemporaryStorageOptions.DirectoryPath&gt;/spill</c> (deleting a dead local journal file is the operator escape hatch if a dead remote run is permanently undeletable).
         /// </summary>
         public string? LocalDirectory { get; set; }
 
         /// <summary>
-        /// Soft local disk target used only when a remote spill store is configured (reserved for Tier-2 cloud offload).
+        /// Soft local disk target used when a remote spill store is configured.
         /// </summary>
         public long LocalOffloadTargetBytes { get; set; } = DefaultLocalOffloadTargetBytes;
 
@@ -39,9 +41,19 @@ namespace FlowtideDotNet.Storage.Spill
         public long MaxLocalDiskBytes { get; set; } = -1;
 
         /// <summary>
-        /// Optional hard cap on remote spill bytes; -1 is unbounded (reserved for Tier-2 cloud offload).
+        /// Optional hard cap on remote spill bytes; -1 is unbounded.
         /// </summary>
         public long MaxRemoteBytes { get; set; } = -1;
+
+        /// <summary>
+        /// Caller-owned Reservoir storage provider dedicated to one live SpillStore at a time; must not be shared with ReservoirPersistentStorage, is not disposed by SpillStore, and non-listing namespaced providers should use RemoteStorageProviderFactory.
+        /// </summary>
+        public IReservoirStorageProvider? RemoteStorageProvider { get; set; }
+
+        /// <summary>
+        /// Factory returning a fresh, independent Reservoir storage provider on every call (owned and disposed by SpillStore).
+        /// </summary>
+        public Func<IReservoirStorageProvider>? RemoteStorageProviderFactory { get; set; }
 
         /// <summary>
         /// Memory budget for in-flight spill write chunks (default 8 MiB; values &gt; 8 MiB enable write-back ring hysteresis).
@@ -74,7 +86,7 @@ namespace FlowtideDotNet.Storage.Spill
         public int MaxOneOffWorkspaces { get; set; } = Math.Max(4, Environment.ProcessorCount);
 
         /// <summary>
-        /// Forces local-disk-only spill mode even when remote storage is configured (reserved for Tier-2 cloud offload).
+        /// Forces local-disk-only spill mode even when remote storage is configured.
         /// </summary>
         public bool DisableRemoteSpill { get; set; }
 
@@ -89,6 +101,13 @@ namespace FlowtideDotNet.Storage.Spill
         internal Func<string, IRawFileTransport>? TransportFactoryForTests { get; set; }
 
         internal const string UseSpillStoreSwitchName = "Flowtide.UseSpillStore";
+
+        internal int RemoteBlobTargetBytesForTests { get; set; } = 4 * 1024 * 1024;
+        internal long RemoteMaxDeletionDebtBytesForTests { get; set; } = -1;
+        internal int RemoteMaxConsecutiveFailuresForTests { get; set; } = 3;
+        internal TimeSpan RemoteHardCapProgressTimeoutForTests { get; set; } = TimeSpan.FromMinutes(3);
+        internal bool DisableProactiveRemoteOffloadForTests { get; set; }
+        internal bool? FileLockingProbeOverrideForTests { get; set; }
 
         internal bool ResolveUseSpillStore()
         {

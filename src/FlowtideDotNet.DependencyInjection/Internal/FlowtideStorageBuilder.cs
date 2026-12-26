@@ -13,6 +13,7 @@
 using FlowtideDotNet.Storage;
 using FlowtideDotNet.Storage.FileCache;
 using FlowtideDotNet.Storage.Persistence;
+using FlowtideDotNet.Storage.Spill;
 using FlowtideDotNet.Storage.StateManager;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -22,6 +23,7 @@ namespace FlowtideDotNet.DependencyInjection.Internal
     {
         private readonly string name;
         private readonly IServiceCollection services;
+        private readonly List<Action<SpillStoreOptions>> _spillStoreConfigurators = new();
 
         public FlowtideStorageBuilder(string name, IServiceCollection services)
         {
@@ -32,6 +34,13 @@ namespace FlowtideDotNet.DependencyInjection.Internal
         public IFlowtideStorageBuilder SetCompression(StateSerializeOptions serializeOptions)
         {
             services.AddKeyedSingleton(name, serializeOptions);
+            return this;
+        }
+
+        public IFlowtideStorageBuilder ConfigureSpillStore(Action<SpillStoreOptions> configure)
+        {
+            ArgumentNullException.ThrowIfNull(configure);
+            _spillStoreConfigurators.Add(configure);
             return this;
         }
 
@@ -97,11 +106,26 @@ namespace FlowtideDotNet.DependencyInjection.Internal
                 serializeOptions = new StateSerializeOptions();
             }
 
+            var spillOptions = new SpillStoreOptions();
+            for (int i = 0; i < _spillStoreConfigurators.Count; i++)
+            {
+                _spillStoreConfigurators[i](spillOptions);
+            }
+            var defaultRemoteFactory = serviceProvider.GetKeyedService<DefaultRemoteSpillFactoryRegistration>(name);
+            if (defaultRemoteFactory != null &&
+                !spillOptions.DisableRemoteSpill &&
+                spillOptions.RemoteStorageProvider == null &&
+                spillOptions.RemoteStorageProviderFactory == null)
+            {
+                spillOptions.RemoteStorageProviderFactory = defaultRemoteFactory.Factory;
+            }
+
             var options = new StateManagerOptions()
             {
                 PersistentStorage = persistentStorage,
                 SerializeOptions = serializeOptions,
                 TemporaryStorageOptions = fileCacheOptions,
+                SpillStoreOptions = spillOptions,
                 MaxProcessMemory = MaxProcessMemory ?? -1,
                 MinCachePageCount = MinPageCount,
                 FileCacheFactory = fileCacheFactory,

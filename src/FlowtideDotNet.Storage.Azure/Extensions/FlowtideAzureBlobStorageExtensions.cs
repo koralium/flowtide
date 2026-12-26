@@ -166,6 +166,14 @@ namespace FlowtideDotNet.DependencyInjection
                 return new ReservoirPersistentStorage(reservoirBuilder);
             });
 
+            string? trimmedSpill = blobOptions.SpillDirectoryPath?.Trim().Trim('/');
+            string? trimmedDir = blobOptions.DirectoryPath?.Trim().Trim('/');
+            string spillPrefix = !string.IsNullOrEmpty(trimmedSpill)
+                ? trimmedSpill
+                : (!string.IsNullOrEmpty(trimmedDir) ? $"{trimmedDir}-spill" : "flowtide-spill");
+            var spillBlobOptions = blobOptions.CloneForSpill(spillPrefix);
+            storageBuilder.SetDefaultRemoteSpillStorageProviderFactory(() => new AzureFileProvider(spillBlobOptions));
+
             storageBuilder.ZstdPageCompression();
             return reservoirBuilder;
         }

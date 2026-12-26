@@ -64,10 +64,32 @@ namespace FlowtideDotNet.Storage.AzureBlobs
         public string? DirectoryPath { get; set; }
 
         /// <summary>
+        /// Optional isolated blob prefix for remote spill files; defaults to a sibling '{DirectoryPath}-spill' or 'flowtide-spill' prefix.
+        /// </summary>
+        public string? SpillDirectoryPath { get; set; }
+
+        /// <summary>
         /// Gets or sets the path to the local directory used for caching data.
         /// </summary>
         /// <remarks>If not set, a temporary folder will be setup.</remarks>
         public string? LocalCacheDirectory { get; set; }
+
+        internal FlowtideAzureBlobOptions CloneForSpill(string spillDirectoryPath)
+        {
+            return new FlowtideAzureBlobOptions
+            {
+                ContainerName = ContainerName,
+                ConnectionString = ConnectionString,
+                ServiceUri = ServiceUri,
+                TokenCredential = TokenCredential,
+                SasCredential = SasCredential,
+                SharedKeyCredential = SharedKeyCredential,
+                ClientFactory = ClientFactory,
+                DirectoryPath = spillDirectoryPath,
+                SpillDirectoryPath = null,
+                LocalCacheDirectory = LocalCacheDirectory
+            };
+        }
 
         internal BlobContainerClient GetClient()
         {
