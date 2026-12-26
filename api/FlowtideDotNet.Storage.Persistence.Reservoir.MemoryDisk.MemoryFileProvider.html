@@ -107,7 +107,7 @@ The MemoryFileProvider can be used to simulate file storage behavior in unit tes
   <div class="markdown conceptual"></div>
 
   <div class="codewrapper">
-    <pre><code class="lang-csharp hljs">public class MemoryFileProvider : IReservoirStorageProvider, IDisposable</code></pre>
+    <pre><code class="lang-csharp hljs">public class MemoryFileProvider : IReservoirStorageProvider, IDisposable, IReservoirRangeReadProvider</code></pre>
   </div>
 
 
@@ -126,6 +126,7 @@ The MemoryFileProvider can be used to simulate file storage behavior in unit tes
     <dd>
       <div><a class="xref" href="FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirStorageProvider.html">IReservoirStorageProvider</a></div>
       <div><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.idisposable">IDisposable</a></div>
+      <div><a class="xref" href="FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirRangeReadProvider.html">IReservoirRangeReadProvider</a></div>
     </dd>
   </dl>
 
@@ -323,7 +324,7 @@ The MemoryFileProvider can be used to simulate file storage behavior in unit tes
 
   <h3 id="FlowtideDotNet_Storage_Persistence_Reservoir_MemoryDisk_MemoryFileProvider_DeleteStreamVersionAsync_System_String_System_String_System_Threading_CancellationToken_" data-uid="FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.DeleteStreamVersionAsync(System.String,System.String,System.Threading.CancellationToken)">
     <span dir="auto">DeleteStreamVersionAsync(string, string, CancellationToken)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L237"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L271"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -363,7 +364,7 @@ The MemoryFileProvider can be used to simulate file storage behavior in unit tes
 
   <h3 id="FlowtideDotNet_Storage_Persistence_Reservoir_MemoryDisk_MemoryFileProvider_Dispose" data-uid="FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.Dispose">
     <span dir="auto">Dispose()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L250"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L284"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Performs application-defined tasks associated with freeing, releasing, or resetting unmanaged resources.</p>
@@ -441,7 +442,7 @@ the requested bytes.</p>
 
   <h3 id="FlowtideDotNet_Storage_Persistence_Reservoir_MemoryDisk_MemoryFileProvider_GetStoredDataFileIdsAsync_System_Threading_CancellationToken_" data-uid="FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.GetStoredDataFileIdsAsync(System.Threading.CancellationToken)">
     <span dir="auto">GetStoredDataFileIdsAsync(CancellationToken)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L190"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L224"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Returns all data file ids that exist in the storage.
@@ -479,7 +480,7 @@ It is used to populate the local cache after a restart so existing files are not
 
   <h3 id="FlowtideDotNet_Storage_Persistence_Reservoir_MemoryDisk_MemoryFileProvider_InitializeAsync_FlowtideDotNet_Storage_Persistence_Reservoir_StorageProviderContext_System_Threading_CancellationToken_" data-uid="FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.InitializeAsync(FlowtideDotNet.Storage.Persistence.Reservoir.StorageProviderContext,System.Threading.CancellationToken)">
     <span dir="auto">InitializeAsync(StorageProviderContext, CancellationToken)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L206"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L240"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Asynchronously performs any necessary initialization.</p>
@@ -520,7 +521,7 @@ It is used to populate the local cache after a restart so existing files are not
 
   <h3 id="FlowtideDotNet_Storage_Persistence_Reservoir_MemoryDisk_MemoryFileProvider_ListCheckpointFilesAsync_System_Threading_CancellationToken_" data-uid="FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.ListCheckpointFilesAsync(System.Threading.CancellationToken)">
     <span dir="auto">ListCheckpointFilesAsync(CancellationToken)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L242"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L276"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Asynchronously retrieves a collection of checkpoint file identifiers.</p>
@@ -560,7 +561,7 @@ checkpoint identifiers. The collection is empty if no checkpoint files are found
 
   <h3 id="FlowtideDotNet_Storage_Persistence_Reservoir_MemoryDisk_MemoryFileProvider_ListDataFilesAboveVersionAsync_System_UInt64_System_Threading_CancellationToken_" data-uid="FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.ListDataFilesAboveVersionAsync(System.UInt64,System.Threading.CancellationToken)">
     <span dir="auto">ListDataFilesAboveVersionAsync(ulong, CancellationToken)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L198"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L232"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -737,7 +738,7 @@ that can be used to read the contents of the checkpoint file.</p>
 
   <h3 id="FlowtideDotNet_Storage_Persistence_Reservoir_MemoryDisk_MemoryFileProvider_ReadDataFileAsync_System_UInt64_System_Int32_System_Threading_CancellationToken_" data-uid="FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.ReadDataFileAsync(System.UInt64,System.Int32,System.Threading.CancellationToken)">
     <span dir="auto">ReadDataFileAsync(ulong, int, CancellationToken)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L141"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L175"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Asynchronously reads the file corresponding to the given file ID and returns a PipeReader that can be used to read the contents of the file.</p>
@@ -774,11 +775,54 @@ that can be used to read the contents of the checkpoint file.</p>
 
 
 
+  <a id="FlowtideDotNet_Storage_Persistence_Reservoir_MemoryDisk_MemoryFileProvider_ReadDataFileRangeAsync_" data-uid="FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.ReadDataFileRangeAsync*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Storage_Persistence_Reservoir_MemoryDisk_MemoryFileProvider_ReadDataFileRangeAsync_System_UInt64_System_Int64_System_Memory_System_Byte__System_Threading_CancellationToken_" data-uid="FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.ReadDataFileRangeAsync(System.UInt64,System.Int64,System.Memory{System.Byte},System.Threading.CancellationToken)">
+    <span dir="auto">ReadDataFileRangeAsync(ulong, long, Memory&lt;byte&gt;, CancellationToken)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L141"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>Reads exactly <code class="paramref">destination</code>.Length bytes from <code class="paramref">fileId</code> starting at <code class="paramref">offset</code>, or throws <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.io.endofstreamexception">EndOfStreamException</a>.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public virtual ValueTask ReadDataFileRangeAsync(ulong fileId, long offset, Memory&lt;byte&gt; destination, CancellationToken cancellationToken = default)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>fileId</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.uint64">ulong</a></dt>
+    <dd></dd>
+    <dt><code>offset</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int64">long</a></dt>
+    <dd></dd>
+    <dt><code>destination</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.memory-1">Memory</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.byte">byte</a>&gt;</dt>
+    <dd></dd>
+    <dt><code>cancellationToken</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.cancellationtoken">CancellationToken</a></dt>
+    <dd></dd>
+  </dl>
+
+  <h4 class="section">Returns</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.tasks.valuetask">ValueTask</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
   <a id="FlowtideDotNet_Storage_Persistence_Reservoir_MemoryDisk_MemoryFileProvider_ReadStreamsMetadataFileAsync_" data-uid="FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.ReadStreamsMetadataFileAsync*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Storage_Persistence_Reservoir_MemoryDisk_MemoryFileProvider_ReadStreamsMetadataFileAsync_System_String_System_Threading_CancellationToken_" data-uid="FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.ReadStreamsMetadataFileAsync(System.String,System.Threading.CancellationToken)">
     <span dir="auto">ReadStreamsMetadataFileAsync(string, CancellationToken)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L211"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L245"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Fetches streams metadata file that contains information of all streams and their versions.
@@ -820,7 +864,7 @@ This is used to determine of older versions of the stream exist and if so what a
 
   <h3 id="FlowtideDotNet_Storage_Persistence_Reservoir_MemoryDisk_MemoryFileProvider_WriteCheckpointFileAsync_FlowtideDotNet_Storage_Persistence_Reservoir_CheckpointId_System_IO_Pipelines_PipeReader_System_Threading_CancellationToken_" data-uid="FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.WriteCheckpointFileAsync(FlowtideDotNet.Storage.Persistence.Reservoir.CheckpointId,System.IO.Pipelines.PipeReader,System.Threading.CancellationToken)">
     <span dir="auto">WriteCheckpointFileAsync(CheckpointId, PipeReader, CancellationToken)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L156"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L190"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Asynchronously writes the contents of the specified PipeReader to a checkpoint file corresponding to the given checkpoint version.</p>
@@ -864,7 +908,7 @@ This is used to determine of older versions of the stream exist and if so what a
 
   <h3 id="FlowtideDotNet_Storage_Persistence_Reservoir_MemoryDisk_MemoryFileProvider_WriteCheckpointRegistryFile_System_IO_Pipelines_PipeReader_System_Threading_CancellationToken_" data-uid="FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.WriteCheckpointRegistryFile(System.IO.Pipelines.PipeReader,System.Threading.CancellationToken)">
     <span dir="auto">WriteCheckpointRegistryFile(PipeReader, CancellationToken)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L167"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L201"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Writes a checkpoint registry file using the provided data stream.</p>
@@ -906,7 +950,7 @@ must be positioned at the start of the data to be written.</p>
 
   <h3 id="FlowtideDotNet_Storage_Persistence_Reservoir_MemoryDisk_MemoryFileProvider_WriteDataFileAsync_System_UInt64_System_UInt64_System_Int32_System_Boolean_System_IO_Pipelines_PipeReader_System_Threading_CancellationToken_" data-uid="FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.WriteDataFileAsync(System.UInt64,System.UInt64,System.Int32,System.Boolean,System.IO.Pipelines.PipeReader,System.Threading.CancellationToken)">
     <span dir="auto">WriteDataFileAsync(ulong, ulong, int, bool, PipeReader, CancellationToken)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L178"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L212"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Asynchronously writes the contents of the specified PipeReader to a file corresponding to the given file ID.</p>
@@ -953,7 +997,7 @@ must be positioned at the start of the data to be written.</p>
 
   <h3 id="FlowtideDotNet_Storage_Persistence_Reservoir_MemoryDisk_MemoryFileProvider_WriteStreamsMetadataFileAsync_System_String_System_IO_Pipelines_PipeReader_System_Threading_CancellationToken_" data-uid="FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.WriteStreamsMetadataFileAsync(System.String,System.IO.Pipelines.PipeReader,System.Threading.CancellationToken)">
     <span dir="auto">WriteStreamsMetadataFileAsync(string, PipeReader, CancellationToken)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L226"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Persistence/Reservoir/MemoryDisk/MemoryFileProvider.cs/#L260"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Writes a streams metadata file that contains information of all streams and their versions.</p>

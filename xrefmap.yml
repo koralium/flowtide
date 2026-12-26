@@ -39716,6 +39716,22 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.DependencyInjection.FlowtideStorageExtensions.NoCompression
   nameWithType: FlowtideStorageExtensions.NoCompression
+- uid: FlowtideDotNet.DependencyInjection.FlowtideStorageExtensions.SetDefaultRemoteSpillStorageProviderFactory(FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder,System.Func{FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirStorageProvider})
+  name: SetDefaultRemoteSpillStorageProviderFactory(IFlowtideStorageBuilder, Func<IReservoirStorageProvider>)
+  href: api/FlowtideDotNet.DependencyInjection.FlowtideStorageExtensions.html#FlowtideDotNet_DependencyInjection_FlowtideStorageExtensions_SetDefaultRemoteSpillStorageProviderFactory_FlowtideDotNet_DependencyInjection_IFlowtideStorageBuilder_System_Func_FlowtideDotNet_Storage_Persistence_Reservoir_IReservoirStorageProvider__
+  commentId: M:FlowtideDotNet.DependencyInjection.FlowtideStorageExtensions.SetDefaultRemoteSpillStorageProviderFactory(FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder,System.Func{FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirStorageProvider})
+  name.vb: SetDefaultRemoteSpillStorageProviderFactory(IFlowtideStorageBuilder, Func(Of IReservoirStorageProvider))
+  fullName: FlowtideDotNet.DependencyInjection.FlowtideStorageExtensions.SetDefaultRemoteSpillStorageProviderFactory(FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder, System.Func<FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirStorageProvider>)
+  fullName.vb: FlowtideDotNet.DependencyInjection.FlowtideStorageExtensions.SetDefaultRemoteSpillStorageProviderFactory(FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder, System.Func(Of FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirStorageProvider))
+  nameWithType: FlowtideStorageExtensions.SetDefaultRemoteSpillStorageProviderFactory(IFlowtideStorageBuilder, Func<IReservoirStorageProvider>)
+  nameWithType.vb: FlowtideStorageExtensions.SetDefaultRemoteSpillStorageProviderFactory(IFlowtideStorageBuilder, Func(Of IReservoirStorageProvider))
+- uid: FlowtideDotNet.DependencyInjection.FlowtideStorageExtensions.SetDefaultRemoteSpillStorageProviderFactory*
+  name: SetDefaultRemoteSpillStorageProviderFactory
+  href: api/FlowtideDotNet.DependencyInjection.FlowtideStorageExtensions.html#FlowtideDotNet_DependencyInjection_FlowtideStorageExtensions_SetDefaultRemoteSpillStorageProviderFactory_
+  commentId: Overload:FlowtideDotNet.DependencyInjection.FlowtideStorageExtensions.SetDefaultRemoteSpillStorageProviderFactory
+  isSpec: "True"
+  fullName: FlowtideDotNet.DependencyInjection.FlowtideStorageExtensions.SetDefaultRemoteSpillStorageProviderFactory
+  nameWithType: FlowtideStorageExtensions.SetDefaultRemoteSpillStorageProviderFactory
 - uid: FlowtideDotNet.DependencyInjection.FlowtideStorageExtensions.ZstdPageCompression(FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder,System.Int32)
   name: ZstdPageCompression(IFlowtideStorageBuilder, int)
   href: api/FlowtideDotNet.DependencyInjection.FlowtideStorageExtensions.html#FlowtideDotNet_DependencyInjection_FlowtideStorageExtensions_ZstdPageCompression_FlowtideDotNet_DependencyInjection_IFlowtideStorageBuilder_System_Int32_
@@ -39959,6 +39975,22 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.BackgroundCommit
   nameWithType: IFlowtideStorageBuilder.BackgroundCommit
+- uid: FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.ConfigureSpillStore(System.Action{FlowtideDotNet.Storage.Spill.SpillStoreOptions})
+  name: ConfigureSpillStore(Action<SpillStoreOptions>)
+  href: api/FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.html#FlowtideDotNet_DependencyInjection_IFlowtideStorageBuilder_ConfigureSpillStore_System_Action_FlowtideDotNet_Storage_Spill_SpillStoreOptions__
+  commentId: M:FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.ConfigureSpillStore(System.Action{FlowtideDotNet.Storage.Spill.SpillStoreOptions})
+  name.vb: ConfigureSpillStore(Action(Of SpillStoreOptions))
+  fullName: FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.ConfigureSpillStore(System.Action<FlowtideDotNet.Storage.Spill.SpillStoreOptions>)
+  fullName.vb: FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.ConfigureSpillStore(System.Action(Of FlowtideDotNet.Storage.Spill.SpillStoreOptions))
+  nameWithType: IFlowtideStorageBuilder.ConfigureSpillStore(Action<SpillStoreOptions>)
+  nameWithType.vb: IFlowtideStorageBuilder.ConfigureSpillStore(Action(Of SpillStoreOptions))
+- uid: FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.ConfigureSpillStore*
+  name: ConfigureSpillStore
+  href: api/FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.html#FlowtideDotNet_DependencyInjection_IFlowtideStorageBuilder_ConfigureSpillStore_
+  commentId: Overload:FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.ConfigureSpillStore
+  isSpec: "True"
+  fullName: FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.ConfigureSpillStore
+  nameWithType: IFlowtideStorageBuilder.ConfigureSpillStore
 - uid: FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.DrainSmallQueueEarly
   name: DrainSmallQueueEarly
   href: api/FlowtideDotNet.DependencyInjection.IFlowtideStorageBuilder.html#FlowtideDotNet_DependencyInjection_IFlowtideStorageBuilder_DrainSmallQueueEarly
@@ -42555,6 +42587,19 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Storage.AzureBlobs.FlowtideAzureBlobOptions.SharedKeyCredential
   nameWithType: FlowtideAzureBlobOptions.SharedKeyCredential
+- uid: FlowtideDotNet.Storage.AzureBlobs.FlowtideAzureBlobOptions.SpillDirectoryPath
+  name: SpillDirectoryPath
+  href: api/FlowtideDotNet.Storage.AzureBlobs.FlowtideAzureBlobOptions.html#FlowtideDotNet_Storage_AzureBlobs_FlowtideAzureBlobOptions_SpillDirectoryPath
+  commentId: P:FlowtideDotNet.Storage.AzureBlobs.FlowtideAzureBlobOptions.SpillDirectoryPath
+  fullName: FlowtideDotNet.Storage.AzureBlobs.FlowtideAzureBlobOptions.SpillDirectoryPath
+  nameWithType: FlowtideAzureBlobOptions.SpillDirectoryPath
+- uid: FlowtideDotNet.Storage.AzureBlobs.FlowtideAzureBlobOptions.SpillDirectoryPath*
+  name: SpillDirectoryPath
+  href: api/FlowtideDotNet.Storage.AzureBlobs.FlowtideAzureBlobOptions.html#FlowtideDotNet_Storage_AzureBlobs_FlowtideAzureBlobOptions_SpillDirectoryPath_
+  commentId: Overload:FlowtideDotNet.Storage.AzureBlobs.FlowtideAzureBlobOptions.SpillDirectoryPath
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.AzureBlobs.FlowtideAzureBlobOptions.SpillDirectoryPath
+  nameWithType: FlowtideAzureBlobOptions.SpillDirectoryPath
 - uid: FlowtideDotNet.Storage.AzureBlobs.FlowtideAzureBlobOptions.TokenCredential
   name: TokenCredential
   href: api/FlowtideDotNet.Storage.AzureBlobs.FlowtideAzureBlobOptions.html#FlowtideDotNet_Storage_AzureBlobs_FlowtideAzureBlobOptions_TokenCredential
@@ -46815,6 +46860,28 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirBuilder.SetStorage
   nameWithType: IReservoirBuilder.SetStorage
+- uid: FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirRangeReadProvider
+  name: IReservoirRangeReadProvider
+  href: api/FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirRangeReadProvider.html
+  commentId: T:FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirRangeReadProvider
+  fullName: FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirRangeReadProvider
+  nameWithType: IReservoirRangeReadProvider
+- uid: FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirRangeReadProvider.ReadDataFileRangeAsync(System.UInt64,System.Int64,System.Memory{System.Byte},System.Threading.CancellationToken)
+  name: ReadDataFileRangeAsync(ulong, long, Memory<byte>, CancellationToken)
+  href: api/FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirRangeReadProvider.html#FlowtideDotNet_Storage_Persistence_Reservoir_IReservoirRangeReadProvider_ReadDataFileRangeAsync_System_UInt64_System_Int64_System_Memory_System_Byte__System_Threading_CancellationToken_
+  commentId: M:FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirRangeReadProvider.ReadDataFileRangeAsync(System.UInt64,System.Int64,System.Memory{System.Byte},System.Threading.CancellationToken)
+  name.vb: ReadDataFileRangeAsync(ULong, Long, Memory(Of Byte), CancellationToken)
+  fullName: FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirRangeReadProvider.ReadDataFileRangeAsync(ulong, long, System.Memory<byte>, System.Threading.CancellationToken)
+  fullName.vb: FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirRangeReadProvider.ReadDataFileRangeAsync(ULong, Long, System.Memory(Of Byte), System.Threading.CancellationToken)
+  nameWithType: IReservoirRangeReadProvider.ReadDataFileRangeAsync(ulong, long, Memory<byte>, CancellationToken)
+  nameWithType.vb: IReservoirRangeReadProvider.ReadDataFileRangeAsync(ULong, Long, Memory(Of Byte), CancellationToken)
+- uid: FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirRangeReadProvider.ReadDataFileRangeAsync*
+  name: ReadDataFileRangeAsync
+  href: api/FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirRangeReadProvider.html#FlowtideDotNet_Storage_Persistence_Reservoir_IReservoirRangeReadProvider_ReadDataFileRangeAsync_
+  commentId: Overload:FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirRangeReadProvider.ReadDataFileRangeAsync
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirRangeReadProvider.ReadDataFileRangeAsync
+  nameWithType: IReservoirRangeReadProvider.ReadDataFileRangeAsync
 - uid: FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirStorageProvider
   name: IReservoirStorageProvider
   href: api/FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirStorageProvider.html
@@ -47591,6 +47658,22 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk.LocalDiskProvider.ReadDataFileAsync
   nameWithType: LocalDiskProvider.ReadDataFileAsync
+- uid: FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk.LocalDiskProvider.ReadDataFileRangeAsync(System.UInt64,System.Int64,System.Memory{System.Byte},System.Threading.CancellationToken)
+  name: ReadDataFileRangeAsync(ulong, long, Memory<byte>, CancellationToken)
+  href: api/FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk.LocalDiskProvider.html#FlowtideDotNet_Storage_Persistence_Reservoir_LocalDisk_LocalDiskProvider_ReadDataFileRangeAsync_System_UInt64_System_Int64_System_Memory_System_Byte__System_Threading_CancellationToken_
+  commentId: M:FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk.LocalDiskProvider.ReadDataFileRangeAsync(System.UInt64,System.Int64,System.Memory{System.Byte},System.Threading.CancellationToken)
+  name.vb: ReadDataFileRangeAsync(ULong, Long, Memory(Of Byte), CancellationToken)
+  fullName: FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk.LocalDiskProvider.ReadDataFileRangeAsync(ulong, long, System.Memory<byte>, System.Threading.CancellationToken)
+  fullName.vb: FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk.LocalDiskProvider.ReadDataFileRangeAsync(ULong, Long, System.Memory(Of Byte), System.Threading.CancellationToken)
+  nameWithType: LocalDiskProvider.ReadDataFileRangeAsync(ulong, long, Memory<byte>, CancellationToken)
+  nameWithType.vb: LocalDiskProvider.ReadDataFileRangeAsync(ULong, Long, Memory(Of Byte), CancellationToken)
+- uid: FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk.LocalDiskProvider.ReadDataFileRangeAsync*
+  name: ReadDataFileRangeAsync
+  href: api/FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk.LocalDiskProvider.html#FlowtideDotNet_Storage_Persistence_Reservoir_LocalDisk_LocalDiskProvider_ReadDataFileRangeAsync_
+  commentId: Overload:FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk.LocalDiskProvider.ReadDataFileRangeAsync
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk.LocalDiskProvider.ReadDataFileRangeAsync
+  nameWithType: LocalDiskProvider.ReadDataFileRangeAsync
 - uid: FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk.LocalDiskProvider.ReadStreamsMetadataFileAsync(System.String,System.Threading.CancellationToken)
   name: ReadStreamsMetadataFileAsync(string, CancellationToken)
   href: api/FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk.LocalDiskProvider.html#FlowtideDotNet_Storage_Persistence_Reservoir_LocalDisk_LocalDiskProvider_ReadStreamsMetadataFileAsync_System_String_System_Threading_CancellationToken_
@@ -47893,6 +47976,22 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.ReadDataFileAsync
   nameWithType: MemoryFileProvider.ReadDataFileAsync
+- uid: FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.ReadDataFileRangeAsync(System.UInt64,System.Int64,System.Memory{System.Byte},System.Threading.CancellationToken)
+  name: ReadDataFileRangeAsync(ulong, long, Memory<byte>, CancellationToken)
+  href: api/FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.html#FlowtideDotNet_Storage_Persistence_Reservoir_MemoryDisk_MemoryFileProvider_ReadDataFileRangeAsync_System_UInt64_System_Int64_System_Memory_System_Byte__System_Threading_CancellationToken_
+  commentId: M:FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.ReadDataFileRangeAsync(System.UInt64,System.Int64,System.Memory{System.Byte},System.Threading.CancellationToken)
+  name.vb: ReadDataFileRangeAsync(ULong, Long, Memory(Of Byte), CancellationToken)
+  fullName: FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.ReadDataFileRangeAsync(ulong, long, System.Memory<byte>, System.Threading.CancellationToken)
+  fullName.vb: FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.ReadDataFileRangeAsync(ULong, Long, System.Memory(Of Byte), System.Threading.CancellationToken)
+  nameWithType: MemoryFileProvider.ReadDataFileRangeAsync(ulong, long, Memory<byte>, CancellationToken)
+  nameWithType.vb: MemoryFileProvider.ReadDataFileRangeAsync(ULong, Long, Memory(Of Byte), CancellationToken)
+- uid: FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.ReadDataFileRangeAsync*
+  name: ReadDataFileRangeAsync
+  href: api/FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.html#FlowtideDotNet_Storage_Persistence_Reservoir_MemoryDisk_MemoryFileProvider_ReadDataFileRangeAsync_
+  commentId: Overload:FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.ReadDataFileRangeAsync
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.ReadDataFileRangeAsync
+  nameWithType: MemoryFileProvider.ReadDataFileRangeAsync
 - uid: FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.ReadStreamsMetadataFileAsync(System.String,System.Threading.CancellationToken)
   name: ReadStreamsMetadataFileAsync(string, CancellationToken)
   href: api/FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk.MemoryFileProvider.html#FlowtideDotNet_Storage_Persistence_Reservoir_MemoryDisk_MemoryFileProvider_ReadStreamsMetadataFileAsync_System_String_System_Threading_CancellationToken_
@@ -49726,6 +49825,32 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MetadataBytes
   nameWithType: SpillStoreOptions.MetadataBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.RemoteStorageProvider
+  name: RemoteStorageProvider
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_RemoteStorageProvider
+  commentId: P:FlowtideDotNet.Storage.Spill.SpillStoreOptions.RemoteStorageProvider
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.RemoteStorageProvider
+  nameWithType: SpillStoreOptions.RemoteStorageProvider
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.RemoteStorageProvider*
+  name: RemoteStorageProvider
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_RemoteStorageProvider_
+  commentId: Overload:FlowtideDotNet.Storage.Spill.SpillStoreOptions.RemoteStorageProvider
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.RemoteStorageProvider
+  nameWithType: SpillStoreOptions.RemoteStorageProvider
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.RemoteStorageProviderFactory
+  name: RemoteStorageProviderFactory
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_RemoteStorageProviderFactory
+  commentId: P:FlowtideDotNet.Storage.Spill.SpillStoreOptions.RemoteStorageProviderFactory
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.RemoteStorageProviderFactory
+  nameWithType: SpillStoreOptions.RemoteStorageProviderFactory
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.RemoteStorageProviderFactory*
+  name: RemoteStorageProviderFactory
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_RemoteStorageProviderFactory_
+  commentId: Overload:FlowtideDotNet.Storage.Spill.SpillStoreOptions.RemoteStorageProviderFactory
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.RemoteStorageProviderFactory
+  nameWithType: SpillStoreOptions.RemoteStorageProviderFactory
 - uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.ScratchBytes
   name: ScratchBytes
   href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_ScratchBytes

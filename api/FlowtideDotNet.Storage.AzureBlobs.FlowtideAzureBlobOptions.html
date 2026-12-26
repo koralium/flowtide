@@ -289,7 +289,7 @@
 
   <h3 id="FlowtideDotNet_Storage_AzureBlobs_FlowtideAzureBlobOptions_LocalCacheDirectory" data-uid="FlowtideDotNet.Storage.AzureBlobs.FlowtideAzureBlobOptions.LocalCacheDirectory">
     <span dir="auto">LocalCacheDirectory</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage.Azure/FlowtideAzureBlobOptions.cs/#L70"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage.Azure/FlowtideAzureBlobOptions.cs/#L75"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Gets or sets the path to the local directory used for caching data.</p>
@@ -406,6 +406,38 @@
   <h4 class="section">Property Value</h4>
   <dl class="parameters">
     <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/azure.storage.storagesharedkeycredential">StorageSharedKeyCredential</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+  <a id="FlowtideDotNet_Storage_AzureBlobs_FlowtideAzureBlobOptions_SpillDirectoryPath_" data-uid="FlowtideDotNet.Storage.AzureBlobs.FlowtideAzureBlobOptions.SpillDirectoryPath*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Storage_AzureBlobs_FlowtideAzureBlobOptions_SpillDirectoryPath" data-uid="FlowtideDotNet.Storage.AzureBlobs.FlowtideAzureBlobOptions.SpillDirectoryPath">
+    <span dir="auto">SpillDirectoryPath</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage.Azure/FlowtideAzureBlobOptions.cs/#L69"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>Optional isolated blob prefix for remote spill files; defaults to a sibling '{DirectoryPath}-spill' or 'flowtide-spill' prefix.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public string? SpillDirectoryPath { get; set; }</code></pre>
+  </div>
+
+
+
+
+
+  <h4 class="section">Property Value</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.string">string</a></dt>
     <dd></dd>
   </dl>
 
