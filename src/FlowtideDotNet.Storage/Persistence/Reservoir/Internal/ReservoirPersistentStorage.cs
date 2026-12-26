@@ -887,21 +887,7 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
 
             _mergedBlobLock.Dispose();
             _mergedBlobLock = new SemaphoreSlim(1);
-            await _mergedBlobLock.WaitAsync();
-            try
-            {
-                // Create a new merged blob file writer to make sure there is no old data in it, and return the old one so it can be disposed when all readers are done with it
-                if (_mergedBlobFileWriter != null)
-                {
-                    _mergedBlobFileWriter.Return();
-                }
-                _mergedBlobFileWriter = new MergedBlobFileWriter(_memoryPool, _memoryAllocator);
-            }
-            finally
-            {
-                _mergedBlobLock.Release();
-            }
-            
+            await StartNewMergedFile();
 
             // No read reaches them once the locations are cleared below
             ReturnRejectedFiles(closing: false);
@@ -942,6 +928,26 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             
         }
 
+        private async Task StartNewMergedFile()
+        {
+            Debug.Assert(_memoryAllocator != null, "Memory allocator must be initialized before creating a merged file");
+
+            await _mergedBlobLock.WaitAsync();
+            try
+            {
+                // Disposed when the last reader is done
+                if (_mergedBlobFileWriter != null)
+                {
+                    _mergedBlobFileWriter.Return();
+                }
+                _mergedBlobFileWriter = new MergedBlobFileWriter(_memoryPool, _memoryAllocator);
+            }
+            finally
+            {
+                _mergedBlobLock.Release();
+            }
+        }
+
         public async ValueTask RecoverAsync(long checkpointVersion)
         {
             Debug.Assert(_checkpointHandler != null, "Persistent storage must be initialized before recovering");
@@ -961,27 +967,9 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
                 await _checkpointHandler.DisposeAsync();
             }
 
-            // The reset starts version numbering from 1 again. Files from a previous timeline
-            // must be removed, an old checkpoint bundle with a higher version would otherwise
-            // be picked up as the newest registry on a later restart and reference files this
-            // timeline overwrites with different content, permanently failing recovery on
-            // checksum mismatches.
-            if (_fileProvider.SupportsFileListing)
-            {
-                var staleCheckpointIds = await _fileProvider.ListCheckpointFilesAsync(default);
-                foreach (var staleCheckpointId in staleCheckpointIds)
-                {
-                    await _fileProvider.DeleteCheckpointFileAsync(staleCheckpointId, default);
-                }
-                var staleDataFileIds = await _fileProvider.GetStoredDataFileIdsAsync(default);
-                foreach (var staleDataFileId in staleDataFileIds)
-                {
-                    await _fileProvider.DeleteDataFileAsync(staleDataFileId, default);
-                }
-            }
-
             var checkpointHandlerLogger = _loggerFactory.CreateLogger("ReservoirCheckpointHandler");
             _checkpointHandler = new CheckpointHandler(_fileProvider, _memoryPool, _memoryAllocator, _blobStorageOptions.SnapshotCheckpointInterval, checkpointHandlerLogger, CacheProvider);
+            await StartNewMergedFile();
             _temporaryPageLocations.Clear();
             lock (_sessionsLock)
             {
@@ -990,6 +978,17 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
                     session.Reset();
                 }
             }
+            _adminSession?.Reset();
+            if (CacheProvider != null)
+            {
+                await CacheProvider.EvictAllDataFilesAsync();
+            }
+            // The reset starts version numbering from 1 again. Files from a previous timeline
+            // must be removed, an old checkpoint bundle with a higher version would otherwise
+            // be picked up as the newest registry on a later restart and reference files this
+            // timeline overwrites with different content, permanently failing recovery on
+            // checksum mismatches.
+            await _checkpointHandler.DeleteAllFiles(default);
         }
             
         public bool TryGetValue(long key, [NotNullWhen(true)] out ReadOnlyMemory<byte>? value)

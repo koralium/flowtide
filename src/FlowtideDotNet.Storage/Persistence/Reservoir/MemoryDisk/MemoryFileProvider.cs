@@ -189,12 +189,18 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk
 
         public Task<IEnumerable<ulong>> GetStoredDataFileIdsAsync(CancellationToken cancellationToken = default)
         {
-            return Task.FromResult<IEnumerable<ulong>>(_dataFiles.Keys.ToList());
+            lock (_lock)
+            {
+                return Task.FromResult<IEnumerable<ulong>>(_dataFiles.Keys.ToList());
+            }
         }
 
         public Task<IEnumerable<ulong>> ListDataFilesAboveVersionAsync(ulong minVersion, CancellationToken cancellationToken = default)
         {
-            return Task.FromResult<IEnumerable<ulong>>(_dataFiles.Keys.Where(x => x > minVersion));
+            lock (_lock)
+            {
+                return Task.FromResult<IEnumerable<ulong>>(_dataFiles.Keys.Where(x => x > minVersion).ToList());
+            }
         }
 
         public Task InitializeAsync(StorageProviderContext providerContext, CancellationToken cancellationToken = default)
@@ -235,7 +241,10 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk
 
         public Task<IEnumerable<CheckpointId>> ListCheckpointFilesAsync(CancellationToken cancellationToken = default)
         {
-            return Task.FromResult<IEnumerable<CheckpointId>>(_checkpointFiles.Keys.ToList());
+            lock (_lock)
+            {
+                return Task.FromResult<IEnumerable<CheckpointId>>(_checkpointFiles.Keys.ToList());
+            }
         }
 
         public void Dispose()
