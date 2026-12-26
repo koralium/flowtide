@@ -12,6 +12,7 @@
 
 using FlowtideDotNet.Storage;
 using FlowtideDotNet.Storage.Persistence;
+using FlowtideDotNet.Storage.Spill;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace FlowtideDotNet.DependencyInjection
@@ -61,6 +62,11 @@ namespace FlowtideDotNet.DependencyInjection
         IFlowtideStorageBuilder SetPersistentStorage(Func<IServiceProvider, IPersistentStorage> func);
 
         IFlowtideStorageBuilder SetCompression(StateSerializeOptions serializeOptions);
+
+        /// <summary>
+        /// Configures options for the per-stream native spill store.
+        /// </summary>
+        IFlowtideStorageBuilder ConfigureSpillStore(Action<SpillStoreOptions> configure);
 
         IServiceCollection ServiceCollection { get; }
 

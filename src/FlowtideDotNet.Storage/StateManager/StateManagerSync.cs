@@ -544,6 +544,14 @@ namespace FlowtideDotNet.Storage.StateManager
             if (m_spillStore == null && options.FileCacheFactory == null && SpillStoreOptions.ResolveUseSpillStore())
             {
                 var spillOpts = SpillStoreOptions;
+                var reservoir = m_persistentStorage as ReservoirPersistentStorage;
+                if (!spillOpts.DisableRemoteSpill &&
+                    reservoir != null &&
+                    spillOpts.RemoteStorageProvider != null &&
+                    reservoir.UsesStorageProvider(spillOpts.RemoteStorageProvider))
+                {
+                    throw new ArgumentException("SpillStoreOptions.RemoteStorageProvider must not share the same IReservoirStorageProvider instance as ReservoirPersistentStorage.", nameof(options));
+                }
                 string spillDir = !string.IsNullOrWhiteSpace(spillOpts.LocalDirectory)
                     ? spillOpts.LocalDirectory
                     : Path.Combine(m_fileCacheOptions.DirectoryPath, "spill");
@@ -558,7 +566,8 @@ namespace FlowtideDotNet.Storage.StateManager
                     logger: logger,
                     meter: meter,
                     streamName: streamName,
-                    maxProcessMemory: options.MaxProcessMemory);
+                    maxProcessMemory: options.MaxProcessMemory,
+                    isDisallowedRemoteProvider: reservoir != null ? reservoir.UsesStorageProvider : null);
             }
         }
 
@@ -1192,6 +1201,10 @@ namespace FlowtideDotNet.Storage.StateManager
                 }
 
                 Setup();
+                if (m_spillStore != null)
+                {
+                    await m_spillStore.InitializeRemoteAsync(default, throwOnProviderFailure: false).ConfigureAwait(false);
+                }
                 // The trees of the run before are made again
                 options?.TreeDiagnostics?.Clear();
                 Debug.Assert(m_cacheTable != null);

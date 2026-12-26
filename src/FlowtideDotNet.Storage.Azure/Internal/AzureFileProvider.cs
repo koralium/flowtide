@@ -10,7 +10,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using Azure;
 using Azure.Storage.Blobs;
+using Azure.Storage.Blobs.Models;
 using FlowtideDotNet.Storage.Persistence.Reservoir;
 using FlowtideDotNet.Storage.StateManager.Internal;
 using Microsoft.VisualBasic;
@@ -25,7 +27,7 @@ using System.Threading.Tasks;
 
 namespace FlowtideDotNet.Storage.AzureBlobs
 {
-    internal class AzureFileProvider : IReservoirStorageProvider
+    internal class AzureFileProvider : IReservoirStorageProvider, IReservoirRangeReadProvider
     {
         private const string checkpointsDirectory = "checkpoints/";
         private const string checkpointRegistryFile = checkpointsDirectory + "checkpoints.registry";
@@ -41,6 +43,7 @@ namespace FlowtideDotNet.Storage.AzureBlobs
 
 
         public bool SupportsFileListing => true;
+        internal string BackendHint => $"{_blobContainerClient.Uri.GetLeftPart(UriPartial.Path)}|{_optionsDirectoryPath ?? string.Empty}";
 
         public AzureFileProvider(FlowtideAzureBlobOptions options)
         {
@@ -132,6 +135,69 @@ namespace FlowtideDotNet.Storage.AzureBlobs
                 return PipeReader.Create(result.Value.Content, new StreamPipeReaderOptions(leaveOpen: false));
             }
             return default;
+        }
+
+        public ValueTask ReadDataFileRangeAsync(
+            ulong fileId,
+            long offset,
+            Memory<byte> destination,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(offset);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (destination.IsEmpty)
+            {
+                return ValueTask.CompletedTask;
+            }
+
+            if (offset > long.MaxValue - destination.Length)
+            {
+                throw new EndOfStreamException($"Requested range offset {offset} with length {destination.Length} overflows blob length.");
+            }
+
+            return ReadDataFileRangeCoreAsync(fileId, offset, destination, cancellationToken);
+        }
+
+        private async ValueTask ReadDataFileRangeCoreAsync(
+            ulong fileId,
+            long offset,
+            Memory<byte> destination,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                var blobClient = _blobContainerClient.GetBlobClient(GetDataFileName(fileId));
+                var options = new BlobDownloadOptions
+                {
+                    Range = new HttpRange(offset, destination.Length)
+                };
+                var response = await blobClient.DownloadStreamingAsync(options, cancellationToken).ConfigureAwait(false);
+                using var download = response.Value;
+                var content = download.Content;
+                int totalRead = 0;
+                while (totalRead < destination.Length)
+                {
+                    int read = await content.ReadAsync(destination.Slice(totalRead), cancellationToken).ConfigureAwait(false);
+                    if (read == 0)
+                    {
+                        throw new EndOfStreamException($"Unexpected end of stream reading Azure blob {fileId} at offset {offset + totalRead}.");
+                    }
+                    totalRead += read;
+                }
+            }
+            catch (RequestFailedException ex) when (ex.Status == 404)
+            {
+                throw new FileNotFoundException($"Azure blob {fileId} was not found.", ex);
+            }
+            catch (RequestFailedException ex) when (ex.Status == 416)
+            {
+                throw new EndOfStreamException($"Requested range [{offset}, {offset + destination.Length}) is out of bounds for Azure blob {fileId}.", ex);
+            }
+            catch (RequestFailedException ex)
+            {
+                throw new IOException($"Azure Blob range read failed for file {fileId} at offset {offset} (status {ex.Status}).", ex);
+            }
         }
 
         public async Task<PipeReader> ReadDataFileAsync(ulong fileId, int fileSize, CancellationToken cancellationToken = default)

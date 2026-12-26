@@ -108,6 +108,7 @@ namespace FlowtideDotNet.Storage.Tests.Spill
     {
         private readonly IRawFileTransport _inner;
         public Action<long>? BeforeSetLengthHook { get; set; }
+        public Action<long>? BeforeReadHook { get; set; }
 
         public InterceptingRawFileTransport(IRawFileTransport inner) => _inner = inner;
 
@@ -117,9 +118,17 @@ namespace FlowtideDotNet.Storage.Tests.Spill
         public bool SupportsOverlappedAsyncReads => _inner.SupportsOverlappedAsyncReads;
         public bool SupportsOverlappedAsyncWrites => _inner.SupportsOverlappedAsyncWrites;
         public bool IsRetired => _inner.IsRetired;
-        public int ReadAt(long offset, Span<byte> destination) => _inner.ReadAt(offset, destination);
+        public int ReadAt(long offset, Span<byte> destination)
+        {
+            BeforeReadHook?.Invoke(offset);
+            return _inner.ReadAt(offset, destination);
+        }
         public int WriteAt(long offset, ReadOnlySpan<byte> source) => _inner.WriteAt(offset, source);
-        public ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken = default) => _inner.ReadAtAsync(offset, destination, cancellationToken);
+        public ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken = default)
+        {
+            BeforeReadHook?.Invoke(offset);
+            return _inner.ReadAtAsync(offset, destination, cancellationToken);
+        }
         public ValueTask<int> WriteAtAsync(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default) => _inner.WriteAtAsync(offset, source, cancellationToken);
         public void SetLength(long length)
         {
@@ -128,9 +137,17 @@ namespace FlowtideDotNet.Storage.Tests.Spill
         }
         public void EnterTransfer() => _inner.EnterTransfer();
         public void ExitTransfer() => _inner.ExitTransfer();
-        public int ReadAtInTransfer(long offset, Span<byte> destination) => _inner.ReadAtInTransfer(offset, destination);
+        public int ReadAtInTransfer(long offset, Span<byte> destination)
+        {
+            BeforeReadHook?.Invoke(offset);
+            return _inner.ReadAtInTransfer(offset, destination);
+        }
         public int WriteAtInTransfer(long offset, ReadOnlySpan<byte> source) => _inner.WriteAtInTransfer(offset, source);
-        public ValueTask<int> ReadAtAsyncInTransfer(long offset, Memory<byte> destination, CancellationToken cancellationToken = default) => _inner.ReadAtAsyncInTransfer(offset, destination, cancellationToken);
+        public ValueTask<int> ReadAtAsyncInTransfer(long offset, Memory<byte> destination, CancellationToken cancellationToken = default)
+        {
+            BeforeReadHook?.Invoke(offset);
+            return _inner.ReadAtAsyncInTransfer(offset, destination, cancellationToken);
+        }
         public ValueTask<int> WriteAtAsyncInTransfer(long offset, ReadOnlyMemory<byte> source, CancellationToken cancellationToken = default) => _inner.WriteAtAsyncInTransfer(offset, source, cancellationToken);
         public void BeginRetire() => _inner.BeginRetire();
         public void Dispose() => _inner.Dispose();

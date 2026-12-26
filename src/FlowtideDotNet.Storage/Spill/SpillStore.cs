@@ -11,6 +11,7 @@
 // limitations under the License.
 
 using FlowtideDotNet.Storage.Memory;
+using FlowtideDotNet.Storage.Persistence.Reservoir;
 using FlowtideDotNet.Storage.StateManager.Internal;
 using Microsoft.Extensions.Logging;
 using System.Buffers;
@@ -37,6 +38,7 @@ namespace FlowtideDotNet.Storage.Spill
     /// 5. <c>SpillTreeRegistry._lock</c> (lease acquisition/release).
     /// 6. <c>SpillTable.SyncRoot</c> (per-tree innermost table lock).
     /// 7. Leaf locks: <c>_chunkPinLock</c>, <c>SpillTileAllocator._lock</c>, <c>SpillScatterRegistry._lock</c>,
+    ///    <c>SpillRemoteTier._opGateLock</c> (nesting <c>SpillRemoteBlobDirectory._lock</c>),
     ///    <c>SpillBufferPool._lock</c>, <c>SpillMetadataBudget</c>.
     /// </summary>
     internal sealed partial class SpillStore : IDisposable
@@ -148,6 +150,9 @@ namespace FlowtideDotNet.Storage.Spill
 
         private static readonly ConditionalWeakTable<Meter, SharedStoreMetricsRegistration> s_storeMeterRegistrations = new();
 
+        [ThreadStatic]
+        private static SpillStore? t_inAsyncFailureCallbackStore;
+
         private readonly IMemoryAllocator _allocator;
         private readonly SpillStoreOptions _options;
         private string? _spillFilePath;
@@ -161,6 +166,7 @@ namespace FlowtideDotNet.Storage.Spill
         private readonly SpillTreeRegistry _treeRegistry;
         private readonly SpillTileAllocator _tileAllocator;
         private readonly SpillScatterRegistry _scatterRegistry;
+        private readonly SpillRemoteTier? _remoteTier;
         private readonly SharedStoreMetricsRegistration? _storeMetricsRegistration;
         private readonly StoreMetricsNode? _storeMetricsNode;
 
@@ -180,6 +186,7 @@ namespace FlowtideDotNet.Storage.Spill
         // Sealed chunks queued for background flush (FIFO for live flushes; dead chunks reclaimed from any position first).
         private readonly List<SpillChunk> _flushQueue = new List<SpillChunk>(64);
         private int _flushingCount;
+        private int _pendingAsyncFailureCallbacks;
         private long _flushCompletionSequence;
         private List<TaskCompletionSource>? _flushIdleWaiters;
 
@@ -233,6 +240,11 @@ namespace FlowtideDotNet.Storage.Spill
         internal int RentChunkBufferWaitTimeoutMsForTests { get; set; } = 1000;
         internal Action? OnAfterFlushingCountZeroForTests { get; set; }
         internal Action? OnAfterRecoveryEnteredCriticalSectionForTests { get; set; }
+        internal Action? OnAfterRecoveryReleasedStoreLockForTests { get; set; }
+        internal Action? OnBeforeAsyncFailureCallbackFenceForTests { get; set; }
+        internal Action? OnBeforeAsyncCallbackDrainForTests { get; set; }
+        internal Action? OnBeforeRemotePinForTests { get; set; }
+        internal Action? OnBeforeStartRemoteReadForTests { get; set; }
         internal Action? OnAfterDisposeFlusherJoinedForTests { get; set; }
         internal Action? OnForegroundScatterWaitingForFlushesForTests { get; set; }
         internal Action<SpillTileReservationOutcome>? OnAfterForegroundScatterReservationAttemptForTests { get; set; }
@@ -255,13 +267,19 @@ namespace FlowtideDotNet.Storage.Spill
             Meter? meter = null,
             string? streamName = null,
             IRawFileTransport? transportOverride = null,
-            long maxProcessMemory = -1)
+            long maxProcessMemory = -1,
+            Func<IReservoirStorageProvider, bool>? isDisallowedRemoteProvider = null)
         {
             _allocator = allocator ?? throw new ArgumentNullException(nameof(allocator));
             _options = options ?? throw new ArgumentNullException(nameof(options));
             _spillFilePath = spillFilePath;
             _onTerminalFailure = onTerminalFailure;
             _logger = logger;
+
+            if (!options.DisableRemoteSpill && options.RemoteStorageProvider != null && options.RemoteStorageProviderFactory != null)
+            {
+                throw new ArgumentException("RemoteStorageProvider and RemoteStorageProviderFactory cannot both be configured simultaneously.", nameof(options));
+            }
 
             if (transportOverride != null)
             {
@@ -310,6 +328,10 @@ namespace FlowtideDotNet.Storage.Spill
                 _treeRegistry = new SpillTreeRegistry(_allocator, _metadataBudget);
                 _tileAllocator = new SpillTileAllocator(_allocator, _metadataBudget, options.MaxLocalDiskBytes, SpillLayout.DefaultEmergencyReserveTiles);
                 _scatterRegistry = new SpillScatterRegistry(_allocator, _metadataBudget);
+                if (!options.DisableRemoteSpill && (options.RemoteStorageProvider != null || options.RemoteStorageProviderFactory != null))
+                {
+                    _remoteTier = new SpillRemoteTier(this, _allocator, _metadataBudget, options, _spillFilePath, _logger, meter, streamName, isDisallowedRemoteProvider);
+                }
                 _knownFileLength = _transport.Length;
 
                 if (meter != null)
@@ -326,6 +348,8 @@ namespace FlowtideDotNet.Storage.Spill
                         CancellationToken.None,
                         TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach,
                         TaskScheduler.Default);
+
+                _remoteTier?.StartWorker();
             }
             catch
             {
@@ -333,6 +357,8 @@ namespace FlowtideDotNet.Storage.Spill
                 {
                     _storeMetricsRegistration.Unregister(_storeMetricsNode);
                 }
+                _remoteTier?.StopAndDrain();
+                _remoteTier?.DisposeDirectory();
                 _scatterRegistry?.Dispose();
                 _tileAllocator?.Dispose();
                 _treeRegistry?.Dispose();
@@ -354,7 +380,24 @@ namespace FlowtideDotNet.Storage.Spill
         internal SpillBufferPool ScratchPool => _scratchPool;
         internal SpillTreeRegistry TreeRegistry => _treeRegistry;
         internal SpillScatterRegistry ScatterRegistry => _scatterRegistry;
+        internal SpillRemoteTier? RemoteTier => _remoteTier;
         internal SpillMetadataBudget MetadataBudget => _metadataBudget;
+
+        internal Task InitializeRemoteAsync(CancellationToken cancellationToken = default, bool throwOnProviderFailure = true)
+            => _remoteTier != null ? _remoteTier.InitializeAsync(cancellationToken, throwOnProviderFailure) : Task.CompletedTask;
+        internal long LocalInUseBytes => _tileAllocator.InUseTiles * SpillLayout.TileSizeBytes;
+        internal long MaxLocalDiskBytes => _tileAllocator.MaxDiskBytes;
+        internal bool IsRecovering => Volatile.Read(ref _recovering) != 0;
+        internal bool HasLocalCapacityForEmergencyTiles(int tileCount)
+        {
+            long maxTiles = _tileAllocator.MaxDiskTiles;
+            if (maxTiles <= 0)
+            {
+                return true;
+            }
+            long available = maxTiles - _tileAllocator.EmergencyReserveTiles - _tileAllocator.InUseTiles;
+            return available >= tileCount;
+        }
         internal IRawFileTransport Transport => Volatile.Read(ref _transport);
         internal Exception? TerminalFailure => Volatile.Read(ref _terminalFailure);
         internal long CollectedTilesTotal => Volatile.Read(ref _collectedTilesTotal);
@@ -1122,7 +1165,7 @@ namespace FlowtideDotNet.Storage.Spill
                     int srcOffset = i * SpillLayout.MaxPackedPayloadBytes;
                     int partLen = Math.Min(SpillLayout.MaxPackedPayloadBytes, payloadLen - srcOffset);
                     int frameBytes = SpillLayout.ComputeRecordFrameBytes(partLen);
-                    _tileAllocator.PublishTile(tileIds[i], SpillTileKind.ScatterPart, placementClass, frameBytes, tileGens[i], liveRecordCount: 1);
+                    _tileAllocator.PublishTile(tileIds[i], SpillTileKind.ScatterPart, placementClass, frameBytes, tileGens[i], liveRecordCount: 1, isScatterHead: i == 0);
                     publishedCount++;
                 }
 
@@ -1194,6 +1237,7 @@ namespace FlowtideDotNet.Storage.Spill
             {
                 ReleaseStorageForEntry(in previous);
             }
+            _remoteTier?.OnLocalTilesChanged();
         }
 
         private void CleanupFailedScatter(
@@ -1588,11 +1632,26 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
+        private enum ReadAttemptOutcome : byte
+        {
+            Missing = 0,
+            Completed = 1,
+            RemotePending = 2
+        }
+
         internal ValueTask<OwnedSpillBytes> ReadOwnedAsync(SpillTreeHandle handle, long key, long expectedVersion, bool checkVersion)
         {
             ThrowIfDisposedOrFaulted();
-            var owned = ReadRecordOwnedSync(handle, key, expectedVersion, checkVersion, removeAfterRead: false);
-            return new ValueTask<OwnedSpillBytes>(owned);
+            var outcome = TryReadRecordOwnedSync(handle, key, expectedVersion, checkVersion, removeAfterRead: false, out var owned);
+            if (outcome == ReadAttemptOutcome.Completed)
+            {
+                return new ValueTask<OwnedSpillBytes>(owned);
+            }
+            if (outcome == ReadAttemptOutcome.RemotePending)
+            {
+                return ReadRemoteOwnedAsync(handle, key, expectedVersion, checkVersion, removeAfterRead: false);
+            }
+            throw new InvalidOperationException($"Spill entry not found for key '{key}' (handle={handle.HandleId}).");
         }
 
         internal bool TryRead<T>(
@@ -1603,13 +1662,19 @@ namespace FlowtideDotNet.Storage.Spill
             out ValueTask<T> readTask) where T : ICacheObject
         {
             ThrowIfDisposedOrFaulted();
-            if (!TryReadAndDeserialize(handle, key, serializer, removeAfterRead, out var value))
+            var outcome = TryReadAndDeserialize(handle, key, serializer, removeAfterRead, out var value);
+            if (outcome == ReadAttemptOutcome.Completed)
+            {
+                readTask = ValueTask.FromResult(value!);
+                return true;
+            }
+            if (outcome == ReadAttemptOutcome.Missing)
             {
                 readTask = default;
                 return false;
             }
-            readTask = ValueTask.FromResult(value);
-            return true;
+            OnBeforeStartRemoteReadForTests?.Invoke();
+            return TryStartRemoteRead(handle, key, serializer, removeAfterRead, out readTask);
         }
 
         internal ValueTask<T> Read<T>(
@@ -1618,7 +1683,17 @@ namespace FlowtideDotNet.Storage.Spill
             IStateSerializer<T> serializer,
             bool removeAfterRead) where T : ICacheObject
         {
-            return ValueTask.FromResult(ReadSync(handle, key, serializer, removeAfterRead));
+            ThrowIfDisposedOrFaulted();
+            var outcome = TryReadAndDeserialize<T, NoReadEpochGuard>(handle, key, serializer, removeAfterRead, out var value, default);
+            if (outcome == ReadAttemptOutcome.Completed)
+            {
+                return ValueTask.FromResult(value!);
+            }
+            if (outcome == ReadAttemptOutcome.RemotePending)
+            {
+                return ReadRemoteAsync<T, NoReadEpochGuard>(handle, key, serializer, removeAfterRead, default, CancellationToken.None);
+            }
+            throw new InvalidOperationException($"Spill entry not found for key '{key}' (handle={handle.HandleId}).");
         }
 
         private interface ISpillReadEpochGuard
@@ -1678,36 +1753,7 @@ namespace FlowtideDotNet.Storage.Spill
                    handle.CurrentIncarnation == _expectedHandleIncarnation;
         }
 
-        internal T ReadSync<T>(
-            SpillTreeHandle handle,
-            long key,
-            IStateSerializer<T> serializer,
-            bool removeAfterRead) where T : ICacheObject
-        {
-            ThrowIfDisposedOrFaulted();
-            if (!TryReadAndDeserialize<T, NoReadEpochGuard>(handle, key, serializer, removeAfterRead, out var value, default))
-            {
-                throw new InvalidOperationException($"Spill entry not found for key '{key}' (handle={handle.HandleId}).");
-            }
-            return value;
-        }
-
-        private T ReadSyncWithEpochGuard<T>(
-            SpillTreeHandle handle,
-            long key,
-            IStateSerializer<T> serializer,
-            bool removeAfterRead,
-            BatchReadEpochGuard epochGuard) where T : ICacheObject
-        {
-            ThrowIfDisposedOrFaulted();
-            if (!TryReadAndDeserialize<T, BatchReadEpochGuard>(handle, key, serializer, removeAfterRead, out var value, epochGuard))
-            {
-                throw new InvalidOperationException($"Spill entry not found for key '{key}' (handle={handle.HandleId}).");
-            }
-            return value;
-        }
-
-        private bool TryReadAndDeserialize<T>(
+        private ReadAttemptOutcome TryReadAndDeserialize<T>(
             SpillTreeHandle handle,
             long key,
             IStateSerializer<T> serializer,
@@ -1715,7 +1761,7 @@ namespace FlowtideDotNet.Storage.Spill
             [MaybeNullWhen(false)] out T value) where T : ICacheObject
             => TryReadAndDeserialize<T, NoReadEpochGuard>(handle, key, serializer, removeAfterRead, out value, default);
 
-        private bool TryReadAndDeserialize<T, TEpochGuard>(
+        private ReadAttemptOutcome TryReadAndDeserialize<T, TEpochGuard>(
             SpillTreeHandle handle,
             long key,
             IStateSerializer<T> serializer,
@@ -1749,8 +1795,8 @@ namespace FlowtideDotNet.Storage.Spill
 
                     if (!handle.Table.TryGet_Locked(key, out entry))
                     {
-                        value = default;
-                        return false;
+                        value = default!;
+                        return ReadAttemptOutcome.Missing;
                     }
 
                     if (entry.LocationKind == SpillLocationKind.Chunk)
@@ -1807,6 +1853,11 @@ namespace FlowtideDotNet.Storage.Spill
                         {
                             continue;
                         }
+                    }
+                    else if (_remoteTier != null && entry.LocationKind == SpillLocationKind.RemoteBlob)
+                    {
+                        value = default!;
+                        return ReadAttemptOutcome.RemotePending;
                     }
                     else
                     {
@@ -1962,10 +2013,490 @@ namespace FlowtideDotNet.Storage.Spill
                 }
 
                 value = deserialized;
+                return ReadAttemptOutcome.Completed;
+            }
+
+            throw new InvalidOperationException($"Spill read exceeded {MaxReadRetryLoops} retries due to concurrent relocation for key {key}.");
+        }
+
+        private enum RemotePinLookupOutcome : byte
+        {
+            Missing = 0,
+            MovedLocal = 1,
+            Pinned = 2
+        }
+
+        private readonly struct RemoteReadPin
+        {
+            public readonly SpillTableEntry Entry;
+            public readonly long ReadEpoch;
+            public readonly int CapturedIncarnation;
+            public readonly ulong FileId;
+            public readonly int BlobTotalBytes;
+            public readonly CancellationToken OpToken;
+
+            public RemoteReadPin(SpillTableEntry entry, long readEpoch, int capturedIncarnation, ulong fileId, int blobTotalBytes, CancellationToken opToken)
+            {
+                Entry = entry;
+                ReadEpoch = readEpoch;
+                CapturedIncarnation = capturedIncarnation;
+                FileId = fileId;
+                BlobTotalBytes = blobTotalBytes;
+                OpToken = opToken;
+            }
+        }
+
+        private RemotePinLookupOutcome TryResolveAndPinRemote<TEpochGuard>(
+            SpillRemoteTier remote,
+            SpillTreeHandle handle,
+            long key,
+            bool checkVersion,
+            long expectedVersion,
+            TEpochGuard epochGuard,
+            out RemoteReadPin pin)
+            where TEpochGuard : struct, ISpillReadEpochGuard
+        {
+            for (int retry = 0; retry < MaxReadRetryLoops; retry++)
+            {
+                if (retry >= 4)
+                {
+                    Thread.Yield();
+                }
+                ThrowIfDisposedOrFaulted();
+
+                InvalidDataException? staleSlotCorruption = null;
+                long staleSlotEpoch = 0;
+                lock (handle.Table.SyncRoot)
+                {
+                    epochGuard.ValidateUnderTableLock(this, handle);
+                    ThrowIfDisposedOrFaulted();
+                    if (handle.IsDisposed)
+                    {
+                        throw new ObjectDisposedException(nameof(SpillTreeHandle));
+                    }
+                    if (handle.IsResetting || Volatile.Read(ref _recovering) != 0)
+                    {
+                        throw new InvalidOperationException("Spill store recovered or tree was reset during read.");
+                    }
+                    if (!handle.Table.TryGet_Locked(key, out var entry))
+                    {
+                        pin = default;
+                        return RemotePinLookupOutcome.Missing;
+                    }
+                    if (checkVersion && entry.SpillVersion != expectedVersion)
+                    {
+                        throw new InvalidOperationException(
+                            $"Spill version mismatch for key '{key}': expected {expectedVersion}, stored {entry.SpillVersion}.");
+                    }
+                    if (entry.LocationKind != SpillLocationKind.RemoteBlob)
+                    {
+                        pin = default;
+                        return RemotePinLookupOutcome.MovedLocal;
+                    }
+
+                    long readEpoch = epochGuard.ResolveReadEpoch(this);
+                    int capturedIncarnation = handle.CurrentIncarnation;
+                    OnBeforeRemotePinForTests?.Invoke();
+                    var outcome = remote.TryPinAndEnterReadOp(entry.Location, entry.ChunkGeneration, out ulong fileId, out int blobTotalBytes, out CancellationToken opToken);
+                    if (outcome == RemotePinAttemptOutcome.StaleSlot)
+                    {
+                        staleSlotEpoch = readEpoch;
+                        staleSlotCorruption = new InvalidDataException(
+                            $"Remote spill slot {entry.Location} (gen={entry.ChunkGeneration}) was not live while referenced by table entry for key '{key}'.");
+                    }
+                    else if (outcome == RemotePinAttemptOutcome.Disposed)
+                    {
+                        throw new ObjectDisposedException(nameof(SpillStore));
+                    }
+                    else if (outcome == RemotePinAttemptOutcome.Recovering)
+                    {
+                        throw new InvalidOperationException("Spill store is recovering.");
+                    }
+                    else
+                    {
+                        // Re-verify epoch and incarnation after op admission so a concurrent recovery cannot leave a stale readEpoch.
+                        if (Volatile.Read(ref _recoveryEpoch) != readEpoch ||
+                            Volatile.Read(ref _recovering) != 0 ||
+                            handle.CurrentIncarnation != capturedIncarnation ||
+                            handle.IsResetting)
+                        {
+                            remote.Unpin(entry.Location, entry.ChunkGeneration);
+                            remote.ExitRemoteOp();
+                            epochGuard.ValidateUnderTableLock(this, handle);
+                            continue;
+                        }
+
+                        pin = new RemoteReadPin(entry, readEpoch, capturedIncarnation, fileId, blobTotalBytes, opToken);
+                        return RemotePinLookupOutcome.Pinned;
+                    }
+                }
+
+                if (staleSlotCorruption != null)
+                {
+                    TriggerTerminalFailure(staleSlotCorruption, staleSlotEpoch);
+                    throw staleSlotCorruption;
+                }
+            }
+
+            throw new InvalidOperationException($"Spill read exceeded {MaxReadRetryLoops} retries due to concurrent relocation for key {key}.");
+        }
+
+        private bool TryStartRemoteRead<T>(
+            SpillTreeHandle handle,
+            long key,
+            IStateSerializer<T> serializer,
+            bool removeAfterRead,
+            out ValueTask<T> readTask) where T : ICacheObject
+        {
+            var remote = _remoteTier ?? throw new InvalidOperationException("Remote spill tier is not configured.");
+            for (int retry = 0; retry < MaxReadRetryLoops; retry++)
+            {
+                if (retry >= 4)
+                {
+                    Thread.Yield();
+                }
+
+                var lookup = TryResolveAndPinRemote(remote, handle, key, checkVersion: false, expectedVersion: 0, new NoReadEpochGuard(), out var pin);
+                if (lookup == RemotePinLookupOutcome.Missing)
+                {
+                    readTask = default;
+                    return false;
+                }
+                if (lookup == RemotePinLookupOutcome.MovedLocal)
+                {
+                    var localOutcome = TryReadAndDeserialize(handle, key, serializer, removeAfterRead, out var localValue);
+                    if (localOutcome == ReadAttemptOutcome.Completed)
+                    {
+                        readTask = ValueTask.FromResult(localValue!);
+                        return true;
+                    }
+                    if (localOutcome == ReadAttemptOutcome.Missing)
+                    {
+                        readTask = default;
+                        return false;
+                    }
+                    continue;
+                }
+
+                readTask = ReadRemotePinnedDeserializedAsync(remote, handle, key, pin, serializer, yieldFirst: true, removeAfterRead, new NoReadEpochGuard(), CancellationToken.None);
                 return true;
             }
 
             throw new InvalidOperationException($"Spill read exceeded {MaxReadRetryLoops} retries due to concurrent relocation for key {key}.");
+        }
+
+        private async ValueTask<T> ReadRemoteAsync<T, TEpochGuard>(
+            SpillTreeHandle handle,
+            long key,
+            IStateSerializer<T> serializer,
+            bool removeAfterRead,
+            TEpochGuard epochGuard,
+            CancellationToken cancellationToken)
+            where T : ICacheObject
+            where TEpochGuard : struct, ISpillReadEpochGuard
+        {
+            var (found, value) = await TryReadRemoteAsync(handle, key, serializer, removeAfterRead, epochGuard, cancellationToken).ConfigureAwait(false);
+            if (!found)
+            {
+                throw new InvalidOperationException($"Spill entry not found for key '{key}' (handle={handle.HandleId}).");
+            }
+            return value!;
+        }
+
+        private async ValueTask<(bool Found, T? Value)> TryReadRemoteAsync<T, TEpochGuard>(
+            SpillTreeHandle handle,
+            long key,
+            IStateSerializer<T> serializer,
+            bool removeAfterRead,
+            TEpochGuard epochGuard,
+            CancellationToken cancellationToken)
+            where T : ICacheObject
+            where TEpochGuard : struct, ISpillReadEpochGuard
+        {
+            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+
+            var remote = _remoteTier ?? throw new InvalidOperationException("Remote spill tier is not configured.");
+            for (int retry = 0; retry < MaxReadRetryLoops; retry++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (retry >= 4)
+                {
+                    Thread.Yield();
+                }
+
+                var lookup = TryResolveAndPinRemote(remote, handle, key, checkVersion: false, expectedVersion: 0, epochGuard, out var pin);
+                if (lookup == RemotePinLookupOutcome.Missing)
+                {
+                    return (false, default);
+                }
+                if (lookup == RemotePinLookupOutcome.MovedLocal)
+                {
+                    var localOutcome = TryReadAndDeserialize(handle, key, serializer, removeAfterRead, out var localValue, epochGuard);
+                    if (localOutcome == ReadAttemptOutcome.Completed)
+                    {
+                        return (true, localValue);
+                    }
+                    if (localOutcome == ReadAttemptOutcome.Missing)
+                    {
+                        return (false, default);
+                    }
+                    continue;
+                }
+
+                var value = await ReadRemotePinnedDeserializedAsync(remote, handle, key, pin, serializer, yieldFirst: false, removeAfterRead, epochGuard, cancellationToken).ConfigureAwait(false);
+                return (true, value);
+            }
+
+            throw new InvalidOperationException($"Spill read exceeded {MaxReadRetryLoops} retries due to concurrent relocation for key {key}.");
+        }
+
+        private async ValueTask<OwnedSpillBytes> ReadRemoteOwnedAsync(
+            SpillTreeHandle handle,
+            long key,
+            long expectedVersion,
+            bool checkVersion,
+            bool removeAfterRead,
+            CancellationToken cancellationToken = default)
+        {
+            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+
+            var remote = _remoteTier ?? throw new InvalidOperationException("Remote spill tier is not configured.");
+            for (int retry = 0; retry < MaxReadRetryLoops; retry++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (retry >= 4)
+                {
+                    Thread.Yield();
+                }
+
+                var lookup = TryResolveAndPinRemote(remote, handle, key, checkVersion, expectedVersion, new NoReadEpochGuard(), out var pin);
+                if (lookup == RemotePinLookupOutcome.Missing)
+                {
+                    throw new InvalidOperationException($"Spill entry not found for key '{key}' (handle={handle.HandleId}).");
+                }
+                if (lookup == RemotePinLookupOutcome.MovedLocal)
+                {
+                    var localOutcome = TryReadRecordOwnedSync(handle, key, expectedVersion, checkVersion, removeAfterRead, out var localOwned);
+                    if (localOutcome == ReadAttemptOutcome.Completed)
+                    {
+                        return localOwned;
+                    }
+                    if (localOutcome == ReadAttemptOutcome.Missing)
+                    {
+                        throw new InvalidOperationException($"Spill entry not found for key '{key}' (handle={handle.HandleId}).");
+                    }
+                    continue;
+                }
+
+                SpillPooledBuffer readBuf = default;
+                bool ownsBuf = false;
+                bool readSucceeded = false;
+                bool exitedOp = false;
+                try
+                {
+                    readBuf = await ReadPinnedRemoteFrameAsync(remote, handle, key, pin, yieldFirst: false, removeAfterRead, new NoReadEpochGuard(), cancellationToken).ConfigureAwait(false);
+                    ownsBuf = true;
+                    readSucceeded = true;
+                    int payloadLen = (int)pin.Entry.Length;
+                    if (payloadLen == 0)
+                    {
+                        return new OwnedSpillBytes(ReadOnlyMemory<byte>.Empty);
+                    }
+                    var owner = new PooledBytesOwner(readBuf);
+                    ownsBuf = false;
+                    return new OwnedSpillBytes(readBuf.Memory.Slice(SpillLayout.RecordHeaderSize, payloadLen), owner);
+                }
+                catch (Exception ex) when (!readSucceeded && IsTerminalStorageException(ex))
+                {
+                    // Exit active-op count before TriggerTerminalFailure so synchronous failure callbacks cannot self-deadlock.
+                    exitedOp = true;
+                    remote.ExitRemoteOp();
+                    TriggerTerminalFailure(ex, pin.ReadEpoch);
+                    throw;
+                }
+                finally
+                {
+                    if (ownsBuf)
+                    {
+                        readBuf.Dispose();
+                    }
+                    if (!exitedOp)
+                    {
+                        remote.ExitRemoteOp();
+                    }
+                }
+            }
+
+            throw new InvalidOperationException($"Spill read exceeded {MaxReadRetryLoops} retries due to concurrent relocation for key {key}.");
+        }
+
+        private async ValueTask<T> ReadRemotePinnedDeserializedAsync<T, TEpochGuard>(
+            SpillRemoteTier remote,
+            SpillTreeHandle handle,
+            long key,
+            RemoteReadPin pin,
+            IStateSerializer<T> serializer,
+            bool yieldFirst,
+            bool removeAfterRead,
+            TEpochGuard epochGuard,
+            CancellationToken cancellationToken)
+            where T : ICacheObject
+            where TEpochGuard : struct, ISpillReadEpochGuard
+        {
+            SpillPooledBuffer readBuf = default;
+            bool hasBuf = false;
+            bool readSucceeded = false;
+            bool exitedOp = false;
+            try
+            {
+                readBuf = await ReadPinnedRemoteFrameAsync(remote, handle, key, pin, yieldFirst, removeAfterRead, epochGuard, cancellationToken).ConfigureAwait(false);
+                hasBuf = true;
+                readSucceeded = true;
+                int payloadLen = (int)pin.Entry.Length;
+                return payloadLen == 0
+                    ? serializer.Deserialize(ReadOnlySequence<byte>.Empty, 0)
+                    : serializer.Deserialize(new ReadOnlySequence<byte>(readBuf.Memory.Slice(SpillLayout.RecordHeaderSize, payloadLen)), payloadLen);
+            }
+            catch (Exception ex) when (!readSucceeded && IsTerminalStorageException(ex))
+            {
+                // Exit active-op count before TriggerTerminalFailure so synchronous failure callbacks cannot self-deadlock.
+                exitedOp = true;
+                remote.ExitRemoteOp();
+                TriggerTerminalFailure(ex, pin.ReadEpoch);
+                throw;
+            }
+            finally
+            {
+                if (hasBuf)
+                {
+                    readBuf.Dispose();
+                }
+                if (!exitedOp)
+                {
+                    remote.ExitRemoteOp();
+                }
+            }
+        }
+
+        private async ValueTask<SpillPooledBuffer> ReadPinnedRemoteFrameAsync<TEpochGuard>(
+            SpillRemoteTier remote,
+            SpillTreeHandle handle,
+            long key,
+            RemoteReadPin pin,
+            bool yieldFirst,
+            bool removeAfterRead,
+            TEpochGuard epochGuard,
+            CancellationToken cancellationToken)
+            where TEpochGuard : struct, ISpillReadEpochGuard
+        {
+            bool pinned = true;
+            SpillPooledBuffer readBuf = default;
+            bool ownsBuf = false;
+
+            try
+            {
+                if (yieldFirst)
+                {
+                    await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                }
+
+                int payloadLen = (int)pin.Entry.Length;
+                int frameBytes = SpillLayout.ComputeRecordFrameBytes(payloadLen);
+                if (!_scratchPool.TryRent(frameBytes, allowOutOfBudget: true, out readBuf))
+                {
+                    throw new InvalidOperationException($"Unable to allocate remote read buffer of {frameBytes} bytes.");
+                }
+                ownsBuf = true;
+
+                using var linked = cancellationToken.CanBeCanceled
+                    ? CancellationTokenSource.CreateLinkedTokenSource(pin.OpToken, cancellationToken)
+                    : null;
+                var ct = linked?.Token ?? pin.OpToken;
+                ct.ThrowIfCancellationRequested();
+
+                await remote.ReadRangeAsync(pin.FileId, pin.BlobTotalBytes, (long)pin.Entry.Offset, readBuf.Memory.Slice(0, frameBytes), ct).ConfigureAwait(false);
+                ValidateRemoteRecordHeader(readBuf.Span, handle.HandleId, key, in pin.Entry, pin.FileId);
+
+                // Unpin remote blob once frame bytes are verified in scratch memory.
+                pinned = false;
+                remote.Unpin(pin.Entry.Location, pin.Entry.ChunkGeneration);
+
+                ValidateRemoteReadPostIoAndMaybeRemove(handle, key, in pin, removeAfterRead, epochGuard);
+
+                ownsBuf = false;
+                return readBuf;
+            }
+            finally
+            {
+                if (ownsBuf)
+                {
+                    readBuf.Dispose();
+                }
+                if (pinned)
+                {
+                    remote.Unpin(pin.Entry.Location, pin.Entry.ChunkGeneration);
+                }
+            }
+        }
+
+        private void ValidateRemoteReadPostIoAndMaybeRemove<TEpochGuard>(
+            SpillTreeHandle handle,
+            long key,
+            in RemoteReadPin pin,
+            bool removeAfterRead,
+            TEpochGuard epochGuard)
+            where TEpochGuard : struct, ISpillReadEpochGuard
+        {
+            SpillTableEntry removed = default;
+            bool hadRemoved = false;
+
+            lock (handle.Table.SyncRoot)
+            {
+                ThrowIfDisposedOrFaulted();
+                if (handle.IsDisposed)
+                {
+                    throw new ObjectDisposedException(nameof(SpillTreeHandle));
+                }
+                if (Volatile.Read(ref _recoveryEpoch) != pin.ReadEpoch ||
+                    handle.CurrentIncarnation != pin.CapturedIncarnation ||
+                    Volatile.Read(ref _recovering) != 0 ||
+                    handle.IsResetting)
+                {
+                    throw new InvalidOperationException("Spill store recovered or tree was reset during remote read.");
+                }
+                epochGuard.ValidateUnderTableLock(this, handle);
+
+                if (removeAfterRead && epochGuard.CanRemoveUnderTableLock(this, handle))
+                {
+                    hadRemoved = handle.Table.TryRemove_Locked(key, checkVersion: true, expectedVersion: pin.Entry.SpillVersion, out removed);
+                    if (hadRemoved)
+                    {
+                        if (removed.PlacementClass != SpillPlacementClass.StagingBuffer)
+                        {
+                            handle.OnRegularEntryRemoved_UnderTableLock();
+                        }
+                        if (removed.LocationKind == SpillLocationKind.Chunk)
+                        {
+                            DecrementChunkLiveBytesById_UnderTableLock(removed.Location, removed.ChunkGeneration, SpillLayout.ComputeRecordFrameBytes((int)removed.Length));
+                        }
+                    }
+                }
+            }
+
+            if (hadRemoved && removed.LocationKind != SpillLocationKind.Chunk)
+            {
+                ReleaseStorageForEntry(in removed);
+            }
+        }
+
+        private static void ValidateRemoteRecordHeader(ReadOnlySpan<byte> frameSpan, int handleId, long key, in SpillTableEntry entry, ulong fileId)
+        {
+            var hdr = SpillRecordHeader.ReadFrom(frameSpan.Slice(0, SpillLayout.RecordHeaderSize));
+            if (hdr.HandleId != handleId || hdr.PageId != key || hdr.SpillVersion != entry.SpillVersion || hdr.PayloadLength != (int)entry.Length)
+            {
+                throw new InvalidDataException(
+                    $"Corrupt remote spill record header in blob {fileId}+{entry.Offset}: expected (h={handleId}, k={key}, v={entry.SpillVersion}, len={entry.Length}), got (h={hdr.HandleId}, k={hdr.PageId}, v={hdr.SpillVersion}, len={hdr.PayloadLength}).");
+            }
         }
 
         private void UnpinAndReturnRunTiles(uint firstTile, uint[] gens, int count)
@@ -2013,16 +2544,7 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
-        private OwnedSpillBytes ReadRecordOwnedSync(SpillTreeHandle handle, long key, long expectedVersion, bool checkVersion, bool removeAfterRead)
-        {
-            if (!TryReadRecordOwnedSync(handle, key, expectedVersion, checkVersion, removeAfterRead, out var owned))
-            {
-                throw new InvalidOperationException($"Spill entry not found for key '{key}' (handle={handle.HandleId}).");
-            }
-            return owned;
-        }
-
-        private bool TryReadRecordOwnedSync(
+        private ReadAttemptOutcome TryReadRecordOwnedSync(
             SpillTreeHandle handle,
             long key,
             long expectedVersion,
@@ -2052,7 +2574,7 @@ namespace FlowtideDotNet.Storage.Spill
                     if (!handle.Table.TryGet_Locked(key, out entry))
                     {
                         result = default;
-                        return false;
+                        return ReadAttemptOutcome.Missing;
                     }
                     if (checkVersion && entry.SpillVersion != expectedVersion)
                     {
@@ -2113,6 +2635,11 @@ namespace FlowtideDotNet.Storage.Spill
                         {
                             continue;
                         }
+                    }
+                    else if (_remoteTier != null && entry.LocationKind == SpillLocationKind.RemoteBlob)
+                    {
+                        result = default;
+                        return ReadAttemptOutcome.RemotePending;
                     }
                     else
                     {
@@ -2185,7 +2712,7 @@ namespace FlowtideDotNet.Storage.Spill
                 }
 
                 result = owned;
-                return true;
+                return ReadAttemptOutcome.Completed;
             }
 
             throw new InvalidOperationException($"Spill read exceeded {MaxReadRetryLoops} retries due to concurrent relocation for key {key}.");
@@ -2589,6 +3116,10 @@ namespace FlowtideDotNet.Storage.Spill
             {
                 _scatterRegistry.Release(entry.Location, entry.Offset, tid => _tileAllocator.ReleaseExclusiveTile(tid));
             }
+            else if (_remoteTier != null && entry.LocationKind == SpillLocationKind.RemoteBlob)
+            {
+                _remoteTier.ReleaseRecord(entry.Location, entry.ChunkGeneration, SpillLayout.ComputeRecordFrameBytes((int)entry.Length));
+            }
         }
 
         internal int ResetTree(SpillTreeHandle handle)
@@ -2645,9 +3176,12 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
-        internal void TriggerTerminalFailure(Exception error, long expectedEpoch = -1)
+        internal void TriggerTerminalFailure(Exception error, long expectedEpoch = -1, bool dispatchCallbackAsync = false)
         {
             bool won = false;
+            long wonEpoch = -1;
+            var callback = _onTerminalFailure;
+            bool dispatchAsync = dispatchCallbackAsync && callback != null;
             lock (_storeLock)
             {
                 if (Volatile.Read(ref _disposed) != 0)
@@ -2661,23 +3195,108 @@ namespace FlowtideDotNet.Storage.Spill
                 if (Volatile.Read(ref _terminalFailure) == null)
                 {
                     Volatile.Write(ref _terminalFailure, error);
+                    wonEpoch = _recoveryEpoch;
                     won = true;
                 }
             }
 
             if (won)
             {
-                _logger?.LogError(error, "SpillStore entered terminal failure state.");
-                // Wake blocked waiters with the exact captured error BEFORE notifying StateManagerSync.FailStorage.
-                SignalChunkReturned();
-                NotifyFlushIdleWaiters(error);
                 try
                 {
-                    _onTerminalFailure?.Invoke(error);
+                    _logger?.LogError(error, "SpillStore entered terminal failure state.");
                 }
                 catch
                 {
-                    // Never allow callback failure to mask storage error.
+                    // Never allow a failing log provider to abort waiter wakeups or callback dispatch.
+                }
+                // Wake blocked waiters with the exact captured error BEFORE notifying StateManagerSync.FailStorage.
+                SignalChunkReturned();
+                NotifyFlushIdleWaiters(error);
+                if (callback != null)
+                {
+                    if (dispatchAsync)
+                    {
+                        bool registered = false;
+                        lock (_storeLock)
+                        {
+                            if (Volatile.Read(ref _disposed) == 0 &&
+                                _recoveryEpoch == wonEpoch &&
+                                ReferenceEquals(Volatile.Read(ref _terminalFailure), error))
+                            {
+                                _pendingAsyncFailureCallbacks++;
+                                registered = true;
+                            }
+                        }
+
+                        if (!registered)
+                        {
+                            return;
+                        }
+
+                        // Dispatch worker-originated failure notifications off the worker thread, fenced by epoch and disposal.
+                        try
+                        {
+                            ThreadPool.UnsafeQueueUserWorkItem(static state =>
+                            {
+                                var prev = t_inAsyncFailureCallbackStore;
+                                t_inAsyncFailureCallbackStore = state.Store;
+                                try
+                                {
+                                    state.Store.OnBeforeAsyncFailureCallbackFenceForTests?.Invoke();
+                                    bool shouldInvoke;
+                                    lock (state.Store._storeLock)
+                                    {
+                                        shouldInvoke = Volatile.Read(ref state.Store._disposed) == 0 &&
+                                            state.Store._recoveryEpoch == state.Epoch &&
+                                            ReferenceEquals(Volatile.Read(ref state.Store._terminalFailure), state.Error);
+                                    }
+                                    if (shouldInvoke)
+                                    {
+                                        state.Callback(state.Error);
+                                    }
+                                }
+                                catch
+                                {
+                                    // Never allow callback failure to mask storage error.
+                                }
+                                finally
+                                {
+                                    t_inAsyncFailureCallbackStore = prev;
+                                    lock (state.Store._storeLock)
+                                    {
+                                        state.Store._pendingAsyncFailureCallbacks--;
+                                        if (state.Store._pendingAsyncFailureCallbacks == 0)
+                                        {
+                                            Monitor.PulseAll(state.Store._storeLock);
+                                        }
+                                    }
+                                }
+                            }, (Store: this, Callback: callback, Error: error, Epoch: wonEpoch), preferLocal: false);
+                        }
+                        catch
+                        {
+                            lock (_storeLock)
+                            {
+                                _pendingAsyncFailureCallbacks--;
+                                if (_pendingAsyncFailureCallbacks == 0)
+                                {
+                                    Monitor.PulseAll(_storeLock);
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        try
+                        {
+                            callback(error);
+                        }
+                        catch
+                        {
+                            // Never allow callback failure to mask storage error.
+                        }
+                    }
                 }
             }
         }
@@ -2710,6 +3329,7 @@ namespace FlowtideDotNet.Storage.Spill
                 }
 
                 List<SpillChunk>? staleChunks = null;
+                CancellationTokenSource? oldRemoteEpochCts = null;
                 lock (_storeLock)
                 {
                     if (Volatile.Read(ref _disposed) != 0)
@@ -2718,6 +3338,7 @@ namespace FlowtideDotNet.Storage.Spill
                     }
                     Volatile.Write(ref _recovering, 1);
                     Interlocked.Increment(ref _recoveryEpoch);
+                    oldRemoteEpochCts = _remoteTier?.BeginRecoveryEpoch_UnderStoreLock();
                     for (int c = 0; c < PlacementClassCount; c++)
                     {
                         if (_openChunks[c] != null)
@@ -2730,6 +3351,19 @@ namespace FlowtideDotNet.Storage.Spill
                     {
                         (staleChunks ??= new List<SpillChunk>()).AddRange(_flushQueue);
                         _flushQueue.Clear();
+                    }
+                }
+
+                // Cancel old-epoch remote operations strictly outside _storeLock.
+                if (oldRemoteEpochCts != null)
+                {
+                    try
+                    {
+                        oldRemoteEpochCts.Cancel();
+                    }
+                    catch
+                    {
+                        // Cancellation callback errors must not abort recovery.
                     }
                 }
 
@@ -2761,6 +3395,9 @@ namespace FlowtideDotNet.Storage.Spill
                         }
                     }
                     WaitForDetachedBatchDrains();
+                    _remoteTier?.WaitForOldEpochOperations();
+                    oldRemoteEpochCts?.Dispose();
+                    oldRemoteEpochCts = null;
 
                     // Serialize with collector and file truncation; reopen a fresh local file for owned transports when empty.
                     lock (_collectorLock)
@@ -2823,6 +3460,11 @@ namespace FlowtideDotNet.Storage.Spill
                 }
                 finally
                 {
+                    if (oldRemoteEpochCts != null)
+                    {
+                        _remoteTier?.WaitForOldEpochOperations();
+                        oldRemoteEpochCts.Dispose();
+                    }
                     lock (_storeLock)
                     {
                         if (Volatile.Read(ref _disposed) == 0)
@@ -2830,23 +3472,47 @@ namespace FlowtideDotNet.Storage.Spill
                             if (restartSucceeded)
                             {
                                 Volatile.Write(ref _terminalFailure, null);
+                                _remoteTier?.EndRecoveryEpoch_UnderStoreLock();
                             }
-                            else if (restartFailure != null && Volatile.Read(ref _terminalFailure) == null)
+                            else
                             {
-                                Volatile.Write(ref _terminalFailure, restartFailure);
+                                if (restartFailure != null && Volatile.Read(ref _terminalFailure) == null)
+                                {
+                                    Volatile.Write(ref _terminalFailure, restartFailure);
+                                }
+                                // Old-epoch ops have already drained above; reopen admission so subsequent recovery retries can re-initialize.
+                                _remoteTier?.ReopenAdmissionAfterFailedRecovery_UnderStoreLock();
                             }
                         }
                         Volatile.Write(ref _recovering, 0);
                         Monitor.PulseAll(_storeLock);
                     }
+                    OnAfterRecoveryReleasedStoreLockForTests?.Invoke();
                     if (restartSucceeded && Volatile.Read(ref _disposed) == 0)
                     {
                         SignalFlusher();
+                        _remoteTier?.WakeWorkerAfterRecovery();
                     }
                     else if (!restartSucceeded && restartFailure != null)
                     {
                         SignalChunkReturned();
                         NotifyFlushIdleWaiters(restartFailure);
+                    }
+                }
+            }
+
+            // Drain already-dispatched old-epoch async callbacks strictly outside _recoveryLock and never on the callback thread itself.
+            if (!ReferenceEquals(t_inAsyncFailureCallbackStore, this))
+            {
+                lock (_storeLock)
+                {
+                    if (_pendingAsyncFailureCallbacks > 0 && Volatile.Read(ref _disposed) == 0)
+                    {
+                        OnBeforeAsyncCallbackDrainForTests?.Invoke();
+                    }
+                    while (_pendingAsyncFailureCallbacks > 0 && Volatile.Read(ref _disposed) == 0)
+                    {
+                        Monitor.Wait(_storeLock, 50);
                     }
                 }
             }
@@ -2945,74 +3611,80 @@ namespace FlowtideDotNet.Storage.Spill
                 return;
             }
 
-            List<SpillChunk> chunksToRetire = new List<SpillChunk>();
-            lock (_storeLock)
-            {
-                for (int c = 0; c < PlacementClassCount; c++)
-                {
-                    if (_openChunks[c] != null)
-                    {
-                        chunksToRetire.Add(_openChunks[c]!);
-                        _openChunks[c] = null;
-                    }
-                }
-                if (_flushQueue.Count > 0)
-                {
-                    chunksToRetire.AddRange(_flushQueue);
-                    _flushQueue.Clear();
-                }
-            }
-
-            _shutdownCts.Cancel();
-            SignalFlusher();
-            SignalChunkReturned();
-            NotifyFlushIdleWaiters();
-
-            OnBeforeDisposeWaitForFlusherForTests?.Invoke();
             try
             {
-                _flusherTask.GetAwaiter().GetResult();
-            }
-            catch
-            {
-                // Flusher shutdown exceptions are already observed/recorded.
-            }
-
-            for (int i = 0; i < chunksToRetire.Count; i++)
-            {
-                RetireChunk(chunksToRetire[i]);
-            }
-
-            // Retire any remaining chunk slots cleanly.
-            List<SpillChunk> leftoverChunks = new List<SpillChunk>();
-            lock (_chunkPinLock)
-            {
-                for (int i = 0; i < _chunkSlotCount; i++)
+                List<SpillChunk> chunksToRetire = new List<SpillChunk>();
+                lock (_storeLock)
                 {
-                    if (_chunkSlots[i].Active && _chunkSlots[i].Chunk != null)
+                    for (int c = 0; c < PlacementClassCount; c++)
                     {
-                        leftoverChunks.Add(_chunkSlots[i].Chunk!);
+                        if (_openChunks[c] != null)
+                        {
+                            chunksToRetire.Add(_openChunks[c]!);
+                            _openChunks[c] = null;
+                        }
+                    }
+                    if (_flushQueue.Count > 0)
+                    {
+                        chunksToRetire.AddRange(_flushQueue);
+                        _flushQueue.Clear();
+                    }
+                    Monitor.PulseAll(_storeLock);
+                }
+
+                _shutdownCts.Cancel();
+                SignalFlusher();
+                SignalChunkReturned();
+                NotifyFlushIdleWaiters();
+
+                OnBeforeDisposeWaitForFlusherForTests?.Invoke();
+                try
+                {
+                    _flusherTask.GetAwaiter().GetResult();
+                }
+                catch
+                {
+                    // Flusher shutdown exceptions are already observed/recorded.
+                }
+
+                for (int i = 0; i < chunksToRetire.Count; i++)
+                {
+                    RetireChunk(chunksToRetire[i]);
+                }
+
+                // Retire any remaining chunk slots cleanly.
+                List<SpillChunk> leftoverChunks = new List<SpillChunk>();
+                lock (_chunkPinLock)
+                {
+                    for (int i = 0; i < _chunkSlotCount; i++)
+                    {
+                        if (_chunkSlots[i].Active && _chunkSlots[i].Chunk != null)
+                        {
+                            leftoverChunks.Add(_chunkSlots[i].Chunk!);
+                        }
                     }
                 }
-            }
-            for (int i = 0; i < leftoverChunks.Count; i++)
-            {
-                RetireChunk(leftoverChunks[i]);
-            }
+                for (int i = 0; i < leftoverChunks.Count; i++)
+                {
+                    RetireChunk(leftoverChunks[i]);
+                }
 
-            for (int i = 0; i < _scratchWriterSlots.Length; i++)
-            {
-                Interlocked.Exchange(ref _scratchWriterSlots[i], null)?.Dispose();
-            }
+                for (int i = 0; i < _scratchWriterSlots.Length; i++)
+                {
+                    Interlocked.Exchange(ref _scratchWriterSlots[i], null)?.Dispose();
+                }
 
-            if (_storeMetricsRegistration != null && _storeMetricsNode != null)
-            {
-                _storeMetricsRegistration.Unregister(_storeMetricsNode);
-            }
+                if (_storeMetricsRegistration != null && _storeMetricsNode != null)
+                {
+                    _storeMetricsRegistration.Unregister(_storeMetricsNode);
+                }
 
-            // Wait for any detached batch-read start-failure drains to complete before disposing pools,
-            // transport, or deleting the spill file so no in-flight DMA/worker leaks native buffers or OS handles.
-            WaitForDetachedBatchDrains();
+                WaitForDetachedBatchDrains();
+            }
+            finally
+            {
+                _remoteTier?.StopAndDrain();
+            }
             OnAfterDisposeFlusherJoinedForTests?.Invoke();
 
             // Serialize teardown of allocator, registries, pools, and transport with ResetAfterRecovery and collector passes
@@ -3024,6 +3696,7 @@ namespace FlowtideDotNet.Storage.Spill
                 {
                     lock (_fileLengthLock)
                     {
+                        _remoteTier?.DisposeDirectory();
                         _treeRegistry.Dispose();
                         _scatterRegistry.Dispose();
                         _tileAllocator.Dispose();

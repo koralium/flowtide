@@ -23,7 +23,7 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk
     /// This is primarily intended for testing purposes, allowing for fast and efficient storage operations without the overhead of disk I/O. 
     /// The MemoryFileProvider can be used to simulate file storage behavior in unit tests or other scenarios where a lightweight, in-memory storage solution is sufficient.
     /// </summary>
-    public class MemoryFileProvider : IReservoirStorageProvider
+    public class MemoryFileProvider : IReservoirStorageProvider, IReservoirRangeReadProvider
     {
         private object _lock = new object();
         private Dictionary<ulong, byte[]> _dataFiles = new Dictionary<ulong, byte[]>();
@@ -138,6 +138,40 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk
             }
         }
 
+        public virtual ValueTask ReadDataFileRangeAsync(
+            ulong fileId,
+            long offset,
+            Memory<byte> destination,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(offset);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (destination.IsEmpty)
+            {
+                return ValueTask.CompletedTask;
+            }
+
+            byte[]? data;
+            lock (_lock)
+            {
+                _dataFiles.TryGetValue(fileId, out data);
+            }
+
+            if (data == null)
+            {
+                throw new FileNotFoundException($"Data file {fileId} was not found.");
+            }
+
+            if (offset > data.Length || destination.Length > data.Length - offset)
+            {
+                throw new EndOfStreamException($"Requested range [{offset}, {offset}+{destination.Length}) exceeds file {fileId} length {data.Length}.");
+            }
+
+            data.AsSpan((int)offset, destination.Length).CopyTo(destination.Span);
+            return ValueTask.CompletedTask;
+        }
+
         public virtual Task<PipeReader> ReadDataFileAsync(ulong fileId, int fileSize, CancellationToken cancellationToken = default)
         {
             lock (_lock)
@@ -189,7 +223,10 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk
 
         public Task<IEnumerable<ulong>> GetStoredDataFileIdsAsync(CancellationToken cancellationToken = default)
         {
-            return Task.FromResult<IEnumerable<ulong>>(_dataFiles.Keys.ToList());
+            lock (_lock)
+            {
+                return Task.FromResult<IEnumerable<ulong>>(_dataFiles.Keys.ToList());
+            }
         }
 
         public Task<IEnumerable<ulong>> ListDataFilesAboveVersionAsync(ulong minVersion, CancellationToken cancellationToken = default)

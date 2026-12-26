@@ -15,9 +15,20 @@ using FlowtideDotNet.Storage.Persistence.Reservoir;
 using FlowtideDotNet.Storage.Persistence.Reservoir.Internal;
 using FlowtideDotNet.Storage.Persistence.Reservoir.LocalDisk;
 using FlowtideDotNet.Storage.Persistence.Reservoir.TemporaryDisk;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace FlowtideDotNet.DependencyInjection
 {
+    internal sealed class DefaultRemoteSpillFactoryRegistration
+    {
+        public Func<IReservoirStorageProvider> Factory { get; }
+
+        public DefaultRemoteSpillFactoryRegistration(Func<IReservoirStorageProvider> factory)
+        {
+            Factory = factory;
+        }
+    }
+
     public static class FlowtideStorageExtensions
     {
         /// <summary>
@@ -104,6 +115,19 @@ namespace FlowtideDotNet.DependencyInjection
 
             storageBuilder.ZstdPageCompression();
             return reservoirBuilder;
+        }
+
+        /// <summary>
+        /// Registers a default factory creating an isolated remote spill provider unless disabled or overridden via ConfigureSpillStore.
+        /// </summary>
+        public static IFlowtideStorageBuilder SetDefaultRemoteSpillStorageProviderFactory(
+            this IFlowtideStorageBuilder storageBuilder,
+            Func<IReservoirStorageProvider> factory)
+        {
+            ArgumentNullException.ThrowIfNull(storageBuilder);
+            ArgumentNullException.ThrowIfNull(factory);
+            storageBuilder.ServiceCollection.AddKeyedSingleton(storageBuilder.Name, new DefaultRemoteSpillFactoryRegistration(factory));
+            return storageBuilder;
         }
     }
 }

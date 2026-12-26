@@ -25,6 +25,24 @@ namespace FlowtideDotNet.Storage.Spill
         Impossible = 2
     }
 
+    internal readonly struct SpillOffloadVictim
+    {
+        public readonly uint TileIndex;
+        public readonly uint Generation;
+        public readonly SpillTileKind Kind;
+        public readonly SpillPlacementClass PlacementClass;
+        public readonly int LiveBytes;
+
+        public SpillOffloadVictim(uint tileIndex, uint generation, SpillTileKind kind, SpillPlacementClass placementClass, int liveBytes)
+        {
+            TileIndex = tileIndex;
+            Generation = generation;
+            Kind = kind;
+            PlacementClass = placementClass;
+            LiveBytes = liveBytes;
+        }
+    }
+
     /// <summary>
     /// 16-byte unmanaged per-tile metadata matching the plan layout:
     /// state, kind, placement class, flags, live record frame bytes, pin count, live record count, and monotonic reuse generation.
@@ -61,6 +79,8 @@ namespace FlowtideDotNet.Storage.Spill
         private const int AffinityNoneBucket = PlacementClasses;
         private const byte AffinityNone = 0xFF;
         private const byte FlagCollectorPinned = 1;
+        private const byte FlagOffloadSecondChance = 2;
+        private const byte FlagScatterHead = 4;
         private const byte PinWordStateTruncated = 5;
         private const byte PinWordStateDisposed = 6;
 
@@ -154,7 +174,7 @@ namespace FlowtideDotNet.Storage.Spill
         public long TotalTiles { get { lock (_lock) return _totalTiles; } }
         public long FreeTiles { get { lock (_lock) return _freeTiles; } }
         public long ReservedTiles { get { lock (_lock) return _reservedTiles; } }
-        public long InUseTiles { get { lock (_lock) return _inUseTiles; } }
+        public long InUseTiles => Volatile.Read(ref _inUseTiles);
         public long PinnedPendingReturnTiles { get { lock (_lock) return _pinnedPendingReturnTiles; } }
         internal int ActiveEmergencyCollectorTiles { get { lock (_lock) return _activeEmergencyCollectorTiles; } }
         public long LivePackedTiles { get { lock (_lock) return _livePackedTiles; } }
@@ -453,7 +473,7 @@ namespace FlowtideDotNet.Storage.Spill
                 {
                     _freeTiles -= count;
                 }
-                _inUseTiles += count;
+                Volatile.Write(ref _inUseTiles, _inUseTiles + count);
                 return true;
             }
         }
@@ -608,7 +628,7 @@ namespace FlowtideDotNet.Storage.Spill
                 }
 
                 _freeTiles -= count;
-                _inUseTiles += count;
+                Volatile.Write(ref _inUseTiles, _inUseTiles + count);
                 _activeEmergencyCollectorTiles += count;
                 return true;
             }
@@ -643,7 +663,8 @@ namespace FlowtideDotNet.Storage.Spill
             SpillPlacementClass placementClass,
             int liveBytes,
             uint expectedGeneration = 0,
-            int liveRecordCount = 0)
+            int liveRecordCount = 0,
+            bool isScatterHead = false)
         {
             if (liveBytes < 0)
             {
@@ -682,6 +703,7 @@ namespace FlowtideDotNet.Storage.Spill
                 }
                 meta.Kind = kind;
                 meta.PlacementClass = placementClass;
+                meta.Flags = isScatterHead ? FlagScatterHead : (byte)0;
                 meta.LiveBytes = liveBytes;
                 meta.LiveRecordCount = (ushort)Math.Min(liveRecordCount, ushort.MaxValue);
 
@@ -1782,6 +1804,198 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
+        /// <summary>
+        /// Scans a bounded slice of tiles for a single placement class, advancing <paramref name="cursorTile"/>
+        /// and decrementing <paramref name="tilesRemaining"/> by exact visited slots so callers can traverse
+        /// the entire tile ring across bounded lock acquisitions without premature exits or class starvation.
+        /// </summary>
+        public int TrySelectOffloadVictimsSlice(
+            SpillPlacementClass targetClass,
+            bool emergency,
+            int secondChancePass,
+            int maxTiles,
+            int maxLiveBytesBudget,
+            int maxSingleVictimLiveBytes,
+            int maxExtentsToScan,
+            ref long cursorTile,
+            ref long tilesRemaining,
+            ref long observedTotalTiles,
+            List<SpillOffloadVictim> output,
+            out int minSkippedLiveBytes,
+            out bool markedSecondChance)
+        {
+            output.Clear();
+            minSkippedLiveBytes = int.MaxValue;
+            markedSecondChance = false;
+            if (maxTiles <= 0 || tilesRemaining <= 0)
+            {
+                tilesRemaining = 0;
+                return 0;
+            }
+
+            lock (_lock)
+            {
+                int extentCount = _extentMetadata.Count;
+                if (_disposed || _totalTiles == 0 || extentCount == 0)
+                {
+                    tilesRemaining = 0;
+                    return 0;
+                }
+
+                long total = _totalTiles;
+                if (observedTotalTiles > 0 && total > observedTotalTiles)
+                {
+                    tilesRemaining += total - observedTotalTiles;
+                }
+                observedTotalTiles = total;
+                if (cursorTile < 0 || cursorTile >= total)
+                {
+                    cursorTile = 0;
+                }
+                if (tilesRemaining > total)
+                {
+                    tilesRemaining = total;
+                }
+
+                int extentsBudget = maxExtentsToScan <= 0 ? extentCount : maxExtentsToScan;
+                int extentsVisited = 0;
+                int accumulatedBytes = 0;
+                bool stoppedEarlyByBudget = false;
+
+                while (tilesRemaining > 0 && extentsVisited < extentsBudget && output.Count < maxTiles && !stoppedEarlyByBudget)
+                {
+                    int ext = (int)(cursorTile / SpillLayout.TilesPerExtent);
+                    int slotStart = (int)(cursorTile % SpillLayout.TilesPerExtent);
+                    int extTiles = _extentTileCounts[ext];
+                    int availableInExt = extTiles - slotStart;
+                    int toScanInExt = (int)Math.Min(availableInExt, tilesRemaining);
+
+                    if (_extentFreeCounts[ext] >= extTiles)
+                    {
+                        cursorTile = (cursorTile + toScanInExt) % total;
+                        tilesRemaining -= toScanInExt;
+                        extentsVisited++;
+                        continue;
+                    }
+
+                    int slotEnd = slotStart + toScanInExt;
+                    var words = _extentPinWords[ext];
+                    SpillTileMetadata* extMetaPtr = (SpillTileMetadata*)_extentMetadata[ext].Pointer;
+
+                    int slot = slotStart;
+                    for (; slot < slotEnd && output.Count < maxTiles; slot++)
+                    {
+                        ref var meta = ref extMetaPtr[slot];
+                        if (meta.State != SpillTileState.Live || meta.PlacementClass != targetClass || meta.LiveBytes <= 0)
+                        {
+                            continue;
+                        }
+
+                        var kind = meta.Kind;
+                        if (kind != SpillTileKind.Packed &&
+                            kind != SpillTileKind.RunStart &&
+                            !(kind == SpillTileKind.ScatterPart && (meta.Flags & FlagScatterHead) != 0))
+                        {
+                            continue;
+                        }
+
+                        // meta.LiveBytes is exact for Packed tiles and a sound lower bound for RunStart/ScatterPart heads.
+                        if (maxSingleVictimLiveBytes >= 0 && meta.LiveBytes > maxSingleVictimLiveBytes)
+                        {
+                            if (meta.LiveBytes < minSkippedLiveBytes)
+                            {
+                                minSkippedLiveBytes = meta.LiveBytes;
+                            }
+                            continue;
+                        }
+
+                        if (!emergency && secondChancePass == 0 && (meta.Flags & FlagOffloadSecondChance) == 0)
+                        {
+                            meta.Flags |= FlagOffloadSecondChance;
+                            markedSecondChance = true;
+                            continue;
+                        }
+
+                        bool pinned = false;
+                        uint pinnedGen = 0;
+
+                        if (kind == SpillTileKind.Packed)
+                        {
+                            while (true)
+                            {
+                                long current = Volatile.Read(ref words[slot]);
+                                if (UnpackState(current) != (byte)SpillTileState.Live)
+                                {
+                                    break;
+                                }
+                                ushort pins = UnpackPinCount(current);
+                                if (pins == ushort.MaxValue)
+                                {
+                                    break;
+                                }
+                                uint gen = UnpackGeneration(current);
+                                long updated = PackPinWord(gen, (ushort)(pins + 1), (byte)SpillTileState.Collecting);
+                                if (Interlocked.CompareExchange(ref words[slot], updated, current) == current)
+                                {
+                                    meta.State = SpillTileState.Collecting;
+                                    meta.Flags |= FlagCollectorPinned;
+                                    pinnedGen = gen;
+                                    pinned = true;
+                                    break;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            while (true)
+                            {
+                                long current = Volatile.Read(ref words[slot]);
+                                if (UnpackState(current) != (byte)SpillTileState.Live)
+                                {
+                                    break;
+                                }
+                                ushort pins = UnpackPinCount(current);
+                                if (pins == ushort.MaxValue)
+                                {
+                                    break;
+                                }
+                                uint gen = UnpackGeneration(current);
+                                long updated = PackPinWord(gen, (ushort)(pins + 1), (byte)SpillTileState.Live);
+                                if (Interlocked.CompareExchange(ref words[slot], updated, current) == current)
+                                {
+                                    pinnedGen = gen;
+                                    pinned = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (!pinned)
+                        {
+                            continue;
+                        }
+
+                        long tileIdxLong = ((long)ext * SpillLayout.TilesPerExtent) + slot;
+                        output.Add(new SpillOffloadVictim((uint)tileIdxLong, pinnedGen, kind, meta.PlacementClass, meta.LiveBytes));
+                        accumulatedBytes += meta.LiveBytes;
+                        if (maxLiveBytesBudget > 0 && accumulatedBytes >= maxLiveBytesBudget)
+                        {
+                            slot++;
+                            stoppedEarlyByBudget = true;
+                            break;
+                        }
+                    }
+
+                    int visitedInExt = slot - slotStart;
+                    cursorTile = (cursorTile + visitedInExt) % total;
+                    tilesRemaining -= visitedInExt;
+                    extentsVisited++;
+                }
+
+                return output.Count;
+            }
+        }
+
         public int GetTrailingFreeExtentCount()
         {
             lock (_lock)
@@ -1955,7 +2169,7 @@ namespace FlowtideDotNet.Storage.Spill
                 _totalTiles = 0;
                 _freeTiles = 0;
                 _reservedTiles = 0;
-                _inUseTiles = 0;
+                Volatile.Write(ref _inUseTiles, 0);
                 _pinnedPendingReturnTiles = 0;
                 _activeEmergencyCollectorTiles = 0;
                 _livePackedTiles = 0;
@@ -2579,7 +2793,7 @@ namespace FlowtideDotNet.Storage.Spill
                     _preferredRunMissMinCount[curAff] = int.MaxValue;
                 }
             }
-            _inUseTiles = Math.Max(0, _inUseTiles - 1);
+            Volatile.Write(ref _inUseTiles, Math.Max(0, _inUseTiles - 1));
             _freeTiles++;
         }
 

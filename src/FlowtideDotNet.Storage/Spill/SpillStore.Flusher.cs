@@ -371,6 +371,7 @@ namespace FlowtideDotNet.Storage.Spill
                             if (flushedSynchronously && Volatile.Read(ref _terminalFailure) == null && Volatile.Read(ref _recovering) == 0)
                             {
                                 TryTriggerBackgroundCollectionSafe(flushEpoch);
+                                _remoteTier?.OnLocalTilesChanged();
                             }
                             continue;
                         }
@@ -766,6 +767,7 @@ namespace FlowtideDotNet.Storage.Spill
             if (flushedAnyLive && Volatile.Read(ref _terminalFailure) == null && Volatile.Read(ref _recovering) == 0)
             {
                 TryTriggerBackgroundCollectionSafe(lastLiveEpoch);
+                _remoteTier?.OnLocalTilesChanged();
             }
             return completedAny;
         }
@@ -1158,7 +1160,7 @@ namespace FlowtideDotNet.Storage.Spill
                 for (int t = 0; t < tileCount; t++)
                 {
                     int partLen = Math.Min(SpillLayout.MaxPackedPayloadBytes, rem2);
-                    _tileAllocator.PublishTile(slot.TileIds[t], SpillTileKind.ScatterPart, chunk.PlacementClass, SpillLayout.ComputeRecordFrameBytes(partLen), slot.TileGens[t], 1);
+                    _tileAllocator.PublishTile(slot.TileIds[t], SpillTileKind.ScatterPart, chunk.PlacementClass, SpillLayout.ComputeRecordFrameBytes(partLen), slot.TileGens[t], 1, isScatterHead: t == 0);
                     publishedCount++;
                     rem2 -= partLen;
                 }
@@ -1746,6 +1748,7 @@ namespace FlowtideDotNet.Storage.Spill
             {
                 // Opportunistic local collection when sealed packed tiles exceed 35% dead bytes across multiple extents.
                 MaybeTriggerBackgroundCollection();
+                _remoteTier?.OnLocalTilesChanged();
             }
         }
 
@@ -1975,7 +1978,7 @@ namespace FlowtideDotNet.Storage.Spill
                 for (int t = 0; t < tileCount; t++)
                 {
                     int partLen = Math.Min(SpillLayout.MaxPackedPayloadBytes, rem2);
-                    _tileAllocator.PublishTile(ids[t], SpillTileKind.ScatterPart, chunk.PlacementClass, SpillLayout.ComputeRecordFrameBytes(partLen), gens[t], 1);
+                    _tileAllocator.PublishTile(ids[t], SpillTileKind.ScatterPart, chunk.PlacementClass, SpillLayout.ComputeRecordFrameBytes(partLen), gens[t], 1, isScatterHead: t == 0);
                     publishedCount++;
                     rem2 -= partLen;
                 }
@@ -2143,6 +2146,19 @@ namespace FlowtideDotNet.Storage.Spill
                 {
                     outcome = SpillTileReservationOutcome.Declined;
                 }
+                else if (outcome == SpillTileReservationOutcome.Impossible &&
+                    !backgroundFlushesActive &&
+                    _remoteTier != null)
+                {
+                    if (TryRequestRemoteHardCapRelief(tileCount, out bool remoteFailed, out var remoteCapEx))
+                    {
+                        outcome = SpillTileReservationOutcome.Declined;
+                    }
+                    else if (remoteFailed && remoteCapEx != null)
+                    {
+                        throw remoteCapEx;
+                    }
+                }
                 if (declinable || outcome == SpillTileReservationOutcome.Impossible)
                 {
                     return outcome;
@@ -2234,6 +2250,24 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
+        private bool TryRequestRemoteHardCapRelief(int tileCount, out bool remotePermanentlyFailed, out SpillCapacityException? remoteFailureException)
+        {
+            remotePermanentlyFailed = false;
+            remoteFailureException = null;
+            var remote = _remoteTier;
+            if (remote == null)
+            {
+                return false;
+            }
+            long maxDiskTiles = _tileAllocator.MaxDiskTiles;
+            if (maxDiskTiles > 0 && tileCount > maxDiskTiles - _tileAllocator.EmergencyReserveTiles)
+            {
+                // Single record exceeds empty usable local disk; fall through to MaxLocalDiskBytes immediately.
+                return false;
+            }
+            return remote.RequestEmergencyOffloadAndCheckProgress(tileCount, pageKey: null, out remotePermanentlyFailed, out remoteFailureException);
+        }
+
         private bool TryReserveTilesOrCollectStep(
             int tileCount,
             bool useEmergencyReserve,
@@ -2257,6 +2291,7 @@ namespace FlowtideDotNet.Storage.Spill
 
             if (outcome == SpillTileReservationOutcome.Reserved)
             {
+                _remoteTier?.ClearEmergencyRequestIfResolved();
                 return true;
             }
             if (waitForBackgroundFlushes && !flushesActiveStep1 && flushCompletedStep1)
@@ -2276,6 +2311,18 @@ namespace FlowtideDotNet.Storage.Spill
                     OnForegroundScatterWaitingForFlushesForTests?.Invoke();
                     shouldSleep = true;
                     return false;
+                }
+                if (TryRequestRemoteHardCapRelief(tileCount, out bool remoteFailed1, out var remoteCapEx1))
+                {
+                    sweepClass = 0;
+                    consecutiveZeroGainPasses = 0;
+                    classesSweptWithZeroGain = 0;
+                    shouldSleep = true;
+                    return false;
+                }
+                if (remoteFailed1 && remoteCapEx1 != null)
+                {
+                    throw remoteCapEx1;
                 }
                 return true;
             }
@@ -2338,7 +2385,8 @@ namespace FlowtideDotNet.Storage.Spill
                 _scatterRegistry.RetiredPendingUnpinTiles > 0 ||
                 _metadataBudget.TransientBytes > 0 ||
                 _tileAllocator.ActiveEmergencyCollectorTiles > 0 ||
-                backgroundFlushesPending;
+                backgroundFlushesPending ||
+                (_remoteTier != null && _remoteTier.IsHealthyAndProgressingForHardCap);
 
             if (hasTransientPending)
             {
@@ -2365,6 +2413,7 @@ namespace FlowtideDotNet.Storage.Spill
 
             if (outcome == SpillTileReservationOutcome.Reserved)
             {
+                _remoteTier?.ClearEmergencyRequestIfResolved();
                 return true;
             }
             if (waitForBackgroundFlushes && !flushesActiveStep2 && flushCompletedStep2)
@@ -2385,6 +2434,18 @@ namespace FlowtideDotNet.Storage.Spill
                     shouldSleep = true;
                     return false;
                 }
+                if (TryRequestRemoteHardCapRelief(tileCount, out bool remoteFailed2, out var remoteCapEx2))
+                {
+                    sweepClass = 0;
+                    consecutiveZeroGainPasses = 0;
+                    classesSweptWithZeroGain = 0;
+                    shouldSleep = true;
+                    return false;
+                }
+                if (remoteFailed2 && remoteCapEx2 != null)
+                {
+                    throw remoteCapEx2;
+                }
                 return true;
             }
 
@@ -2395,7 +2456,8 @@ namespace FlowtideDotNet.Storage.Spill
                 _scatterRegistry.RetiredPendingUnpinTiles > 0 ||
                 _metadataBudget.TransientBytes > 0 ||
                 _tileAllocator.ActiveEmergencyCollectorTiles > 0 ||
-                flushesPendingAfterStep2)
+                flushesPendingAfterStep2 ||
+                (_remoteTier != null && _remoteTier.IsHealthyAndProgressingForHardCap))
             {
                 if (flushesPendingAfterStep2)
                 {
