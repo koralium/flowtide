@@ -661,6 +661,14 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.LocalCache
             }
         }
 
+        public async Task EvictAllDataFilesAsync()
+        {
+            foreach (var fileId in _fileStates.Keys)
+            {
+                await EvictDataFileAsync(fileId);
+            }
+        }
+
         // The eviction loop may be stopped, so look here
         private async Task WaitForDeletionAsync(CacheFileState state)
         {

@@ -91,6 +91,11 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.LocalCache
             return _localCacheManager.EvictDataFileAsync(fileId);
         }
 
+        internal Task EvictAllDataFilesAsync()
+        {
+            return _localCacheManager.EvictAllDataFilesAsync();
+        }
+
         public async Task DeleteDataFileAsync(ulong fileId, CancellationToken cancellationToken = default)
         {
             _metricValues.AddPersistentDelete();

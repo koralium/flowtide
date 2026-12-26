@@ -98,7 +98,7 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
 
         private async Task ReadCheckpointRegistryFile(CancellationToken cancellationToken)
         {
-            
+            ulong lastVersion = 0;
             if (_fileProvider.SupportsFileListing)
             {
                 // List checkpoint files
@@ -120,6 +120,8 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
                                 _checkpointRegistryFile.Dispose();
                             }
                             _checkpointRegistryFile = await CheckpointRegistryFile.DeserializeFromBundle(checkpointBundlePipeReader, _memoryAllocator, cancellationToken).ConfigureAwait(false);
+                            // Not from the registry, it can end earlier
+                            lastVersion = checkpoint.Version;
                             foundRegistry = true;
                             break;
                         }
@@ -169,8 +171,7 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             // in case there are bundled checkpoint files which contains later versions than the registry file
             if (_fileProvider.SupportsFileListing)
             {
-                var lastVersion = _checkpointRegistryFile.LastOrDefault()?.Version ?? 0;
-                var fileId = (1UL << 63) | (ulong)lastVersion;
+                var fileId = (1UL << 63) | lastVersion;
                 var bundledDataFileIds = (await _fileProvider.ListDataFilesAboveVersionAsync(fileId)).ToList();
 
                 if (bundledDataFileIds.Count > 0)
@@ -196,7 +197,9 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
                         {
                             try
                             {
-                                _checkpointRegistryFile = await ReadBundleRegistry(bundledDataFileIds[i], cancellationToken);
+                                var bundleRegistry = await ReadBundleRegistry(bundledDataFileIds[i], cancellationToken);
+                                _checkpointRegistryFile.Dispose();
+                                _checkpointRegistryFile = bundleRegistry;
                                 return;
                             }
                             catch(InvalidOperationException e)
@@ -271,13 +274,6 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
 
             var lastVersion = checkpointVersions[checkpointVersions.Count - 1];
 
-            // Files above the recovered version can exist here as well: when the newest
-            // checkpoint file is torn, for example from a crash mid upload, the registry
-            // recovery skips it and falls back to an older one. The torn file must be
-            // deleted, new checkpoints reuse its version number with different content and
-            // it would otherwise be picked up as the newest registry on a later restart.
-            await DeleteFilesAboveVersion(lastVersion.Version, cancellationToken);
-
             // Clear all in-memory state before replaying checkpoints
             _pageFileLocations.Clear();
             _fileInformations.Clear();
@@ -291,6 +287,13 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
 
             await ReadCheckpointFiles(checkpointVersions);
 
+            // Files above the recovered version can exist here as well: when the newest
+            // checkpoint file is torn, for example from a crash mid upload, the registry
+            // recovery skips it and falls back to an older one. The torn file must be
+            // deleted, new checkpoints reuse its version number with different content and
+            // it would otherwise be picked up as the newest registry on a later restart.
+            await DeleteFilesAfterVersion(lastVersion.Version, false, cancellationToken);
+
             _currentCheckpointVersion = lastVersion.Version;
             _checkpointVersion = lastVersion.Version + 1;
             Volatile.Write(ref _modifiedSinceLastCheckpoint, false);
@@ -303,6 +306,9 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
                 // If we are already at the checkpoint version and there is no modification since last checkpoint, we can skip recovery
                 return;
             }
+
+            // No early return after a failure below
+            Volatile.Write(ref _modifiedSinceLastCheckpoint, true);
 
             await ReadCheckpointRegistryFile(cancellationToken);
             Debug.Assert(_checkpointRegistryFile != null);
@@ -328,8 +334,6 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
                 throw new InvalidOperationException($"Checkpoint file with version {version} not found for recovery.");
             }
 
-            await DeleteFilesAboveVersion(version, cancellationToken);
-
             // Clear all in-memory state before replaying checkpoints
             _pageFileLocations.Clear();
             _fileInformations.Clear();
@@ -342,19 +346,16 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
             lock (_modifiedFileIdsLock) { _modifiedFileIds.Clear(); _deletedFileIds.Clear(); }
 
             await ReadCheckpointFiles(checkpointVersions);
+            await DeleteFilesAfterVersion(version, true, cancellationToken);
             _currentCheckpointVersion = version;
             _checkpointVersion = version + 1;
             Volatile.Write(ref _modifiedSinceLastCheckpoint, false);
         }
 
         /// <summary>
-        /// Deletes checkpoint files and bundled checkpoint data files above the given version.
-        /// Checkpoints written after a recovery reuse those version numbers with different
-        /// content. A file left behind from the abandoned timeline would be picked up as the
-        /// newest registry on a later restart and reference overwritten files whose checksums
-        /// no longer match, which permanently prevents the stream from restoring.
+        /// Deletes the files after the given version, later checkpoints reuse their names.
         /// </summary>
-        private async Task DeleteFilesAboveVersion(long version, CancellationToken cancellationToken)
+        private async Task DeleteFilesAfterVersion(long version, bool newerCanBeRead, CancellationToken cancellationToken)
         {
             if (!_fileProvider.SupportsFileListing)
             {
@@ -363,26 +364,78 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
                 return;
             }
 
-            var storedCheckpointIds = await _fileProvider.ListCheckpointFilesAsync(cancellationToken);
-            foreach (var storedCheckpointId in storedCheckpointIds)
+            var staleCheckpoints = (await _fileProvider.ListCheckpointFilesAsync(cancellationToken))
+                .Where(x => x.Version > (ulong)version)
+                .OrderBy(x => x.Version)
+                .ToList();
+            var storedFileIds = (await _fileProvider.GetStoredDataFileIdsAsync(cancellationToken)).ToHashSet();
+            var staleFileIds = storedFileIds
+                .Where(x => IsBundleFile(x) ? GetBundleVersion(x) > (ulong)version : x >= _nextFileId)
+                .ToList();
+
+            if (newerCanBeRead)
             {
-                if (storedCheckpointId.Version > (ulong)version)
+                // By page, a snapshot also lists deleted bundles without pages
+                if (_pageFileLocations.Any(x => !storedFileIds.Contains(x.Value.FileId)))
                 {
-                    _logger.LogInformation("Deleting stale checkpoint file with version {Version} above recovered version {RecoveredVersion}", storedCheckpointId.Version, version);
-                    await _fileProvider.DeleteCheckpointFileAsync(storedCheckpointId, cancellationToken);
+                    throw new InvalidOperationException($"Checkpoint {version} is too old to recover, its data files are deleted.");
+                }
+                var newestVersion = staleCheckpoints.Select(x => x.Version)
+                    .Concat(staleFileIds.Where(IsBundleFile).Select(GetBundleVersion))
+                    .DefaultIfEmpty()
+                    .Max();
+                if (newestVersion > 0)
+                {
+                    // A start now reads this registry, it ends at the version
+                    var registryCheckpoint = new CheckpointId(newestVersion + 1, false);
+                    await WriteRegistryCheckpoint(registryCheckpoint, cancellationToken);
+                    staleCheckpoints.Add(registryCheckpoint);
                 }
             }
 
-            var bundleFileIdAtVersion = (1UL << 63) | (ulong)version;
-            var staleBundleFileIds = await _fileProvider.ListDataFilesAboveVersionAsync(bundleFileIdAtVersion, cancellationToken);
-            foreach (var staleBundleFileId in staleBundleFileIds)
+            foreach (var fileId in staleFileIds)
             {
-                if (staleBundleFileId > bundleFileIdAtVersion)
-                {
-                    _logger.LogInformation("Deleting stale bundled checkpoint data file {FileId} above recovered version {RecoveredVersion}", staleBundleFileId, version);
-                    await _fileProvider.DeleteDataFileAsync(staleBundleFileId, cancellationToken);
-                }
+                _logger.LogDebug("Deleting data file {FileId} written after version {Version}", fileId, version);
+                await _fileProvider.DeleteDataFileAsync(fileId, cancellationToken);
             }
+            // Oldest first, the newest can hold the registry
+            foreach (var checkpointId in staleCheckpoints)
+            {
+                _logger.LogInformation("Deleting checkpoint file {CheckpointVersion} written after version {Version}", checkpointId.Version, version);
+                await _fileProvider.DeleteCheckpointFileAsync(checkpointId, cancellationToken);
+            }
+        }
+
+        /// <summary>
+        /// Writes a checkpoint file with the current registry and no pages.
+        /// </summary>
+        private async Task WriteRegistryCheckpoint(CheckpointId checkpointId, CancellationToken cancellationToken)
+        {
+            using var noPages = new BlobNewCheckpoint(_memoryPool, _memoryAllocator);
+            noPages.FinishForWriting();
+            _checkpointRegistryFile.FinishForWriting();
+            await _fileProvider.WriteCheckpointFileAsync(checkpointId, new CheckpointRegistryBundleFile(noPages, _checkpointRegistryFile), cancellationToken);
+        }
+
+        /// <summary>
+        /// Deletes every file, only called before anything is read or written.
+        /// </summary>
+        public async Task DeleteAllFiles(CancellationToken cancellationToken)
+        {
+            if (_fileProvider.SupportsFileListing)
+            {
+                await DeleteFilesAfterVersion(0, true, cancellationToken);
+                return;
+            }
+
+            var storedRegistry = await _fileProvider.ReadCheckpointRegistryFileAsync(cancellationToken);
+            if (storedRegistry != null)
+            {
+                await storedRegistry.CompleteAsync();
+                _logger.LogWarning("The storage cannot list files, the files from before the reset are not deleted.");
+            }
+            _checkpointRegistryFile.FinishForWriting();
+            await _fileProvider.WriteCheckpointRegistryFile(_checkpointRegistryFile, cancellationToken);
         }
 
         private async Task ReadCheckpointFiles(List<CheckpointVersion> checkpointFiles)
@@ -404,6 +457,9 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
                 checkpointFiles.RemoveRange(0, lastSnapshot);
             }
 
+            // A rollback can go back to before the last snapshot
+            _lastSnapshotVersion = 0;
+            _countSinceLastSnapshot = 0;
             foreach (var checkpointFile in checkpointFiles)
             {
                 if (checkpointFile.IsSnapshot)
@@ -759,6 +815,11 @@ namespace FlowtideDotNet.Storage.Persistence.Reservoir.Internal
         private bool IsBundleFile(ulong fileId)
         {
             return (fileId & (1UL << 63)) > 0;
+        }
+
+        private static ulong GetBundleVersion(ulong fileId)
+        {
+            return fileId & ~(1UL << 63);
         }
         
         public async Task FinishCheckpoint(MergedBlobFileWriter? mergedFile)

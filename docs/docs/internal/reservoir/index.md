@@ -209,6 +209,16 @@ If a checkpoint file ends with ".snapshot.checkpoint" it means that it is a snap
 
 During recovery, the engine finds the latest snapshot and only reads incremental checkpoints from that point forward. This bounds recovery time regardless of how many total checkpoints exist. Snapshots are created every `SnapshotCheckpointInterval` checkpoints (default 20).
 
+### Rollback and reset
+
+A rollback goes back to an older version, a reset removes all state. Newer checkpoints are built on older ones, so deleting them one by one could leave a checkpoint that cannot be read. Both therefore start by writing a checkpoint file with a higher version than all the others. It has no pages, and its registry ends at the version to go back to. After a reset the registry is empty. The files written after that version are then deleted, and the new checkpoint file is deleted last.
+
+If the stream crashes before the new checkpoint file is written, the next start uses the last checkpoint. If it crashes after, the next start uses the older version and deletes the files that are left.
+
+Data files that are no longer used are deleted after three versions. A rollback to a checkpoint that needs one of them fails, and nothing is deleted.
+
+A storage that cannot list its files keeps the old files after a reset, and a warning is logged.
+
 ### Header layout
 
 The header of the checkpoint file contains offsets to all different arrays of data.
