@@ -133,10 +133,10 @@ await tree.Upsert(1, &quot;Hello&quot;);
     return (inputValue, GenericWriteOperation.Upsert);
 });
 </code></pre>
-<h2 id="get-value">Get Value</h2>
-<p>Returns the value for a key.</p>
+<h2 id="read-value">Read Value</h2>
+<p>Reads the value for a key inside a callback while the leaf page is pinned.</p>
 <p>Example:</p>
-<pre><code class="lang-csharp">var (found, value) = await tree.GetValue(1);
+<pre><code class="lang-csharp">var (found, value) = await tree.ReadValue(1, static (exists, val) =&gt; (exists, val));
 </code></pre>
 <h2 id="iterating-over-the-values">Iterating over the values</h2>
 <p>Since this is a B+ tree, one of the main uses is to iterate over the values in the tree.

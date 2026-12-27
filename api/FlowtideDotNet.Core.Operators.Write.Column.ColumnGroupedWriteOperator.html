@@ -617,42 +617,6 @@ associated with this vertex.</p>
 
 
 
-  <a id="FlowtideDotNet_Core_Operators_Write_Column_ColumnGroupedWriteOperator_GetExistingDataRow_" data-uid="FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.GetExistingDataRow*" data-overload></a>
-
-  <h3 id="FlowtideDotNet_Core_Operators_Write_Column_ColumnGroupedWriteOperator_GetExistingDataRow_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnRowReference_" data-uid="FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.GetExistingDataRow(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference)">
-    <span dir="auto">GetExistingDataRow(ColumnRowReference)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Operators/Write/Column/ColumnGroupedWriteOperator.cs/#L842"><i class="bi bi-code-slash"></i></a>
-  </h3>
-
-  <div class="markdown level1 summary"></div>
-  <div class="markdown level1 conceptual"></div>
-
-  <div class="codewrapper">
-    <pre><code class="lang-csharp hljs">protected ValueTask&lt;(bool found, ColumnRowReference key)&gt; GetExistingDataRow(ColumnRowReference e)</code></pre>
-  </div>
-
-  <h4 class="section">Parameters</h4>
-  <dl class="parameters">
-    <dt><code>e</code> <a class="xref" href="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference.html">ColumnRowReference</a></dt>
-    <dd></dd>
-  </dl>
-
-  <h4 class="section">Returns</h4>
-  <dl class="parameters">
-    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.tasks.valuetask-1">ValueTask</a>&lt;(<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.boolean,flowtidedotnet.core.columnstore.treestorage.columnrowreference-.found">found</a>, <a class="xref" href="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference.html">ColumnRowReference</a> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.boolean,flowtidedotnet.core.columnstore.treestorage.columnrowreference-.value">value</a>)&gt;</dt>
-    <dd></dd>
-  </dl>
-
-
-
-
-
-
-
-
-
-
-
   <a id="FlowtideDotNet_Core_Operators_Write_Column_ColumnGroupedWriteOperator_GetPrimaryKeyColumns_" data-uid="FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.GetPrimaryKeyColumns*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Core_Operators_Write_Column_ColumnGroupedWriteOperator_GetPrimaryKeyColumns" data-uid="FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.GetPrimaryKeyColumns">
@@ -769,7 +733,7 @@ associated with this vertex.</p>
 
   <h3 id="FlowtideDotNet_Core_Operators_Write_Column_ColumnGroupedWriteOperator_OnInitialDataSent" data-uid="FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.OnInitialDataSent">
     <span dir="auto">OnInitialDataSent()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Operators/Write/Column/ColumnGroupedWriteOperator.cs/#L884"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Operators/Write/Column/ColumnGroupedWriteOperator.cs/#L887"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -800,7 +764,7 @@ associated with this vertex.</p>
 
   <h3 id="FlowtideDotNet_Core_Operators_Write_Column_ColumnGroupedWriteOperator_OnRecieve_FlowtideDotNet_Core_StreamEventBatch_System_Int64_" data-uid="FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.OnRecieve(FlowtideDotNet.Core.StreamEventBatch,System.Int64)">
     <span dir="auto">OnRecieve(StreamEventBatch, long)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Operators/Write/Column/ColumnGroupedWriteOperator.cs/#L1092"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Operators/Write/Column/ColumnGroupedWriteOperator.cs/#L1095"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Called when the vertex receives data from upstream. Derived classes implement the actual sink logic here,
@@ -921,6 +885,53 @@ react to watermark advancement, for example to flush buffered output per time bo
 
 
 
+  <a id="FlowtideDotNet_Core_Operators_Write_Column_ColumnGroupedWriteOperator_ReadExistingDataRow_" data-uid="FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.ReadExistingDataRow*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Core_Operators_Write_Column_ColumnGroupedWriteOperator_ReadExistingDataRow__2_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnRowReference___0_System_Func___0_System_Boolean_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnRowReference___1__" data-uid="FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.ReadExistingDataRow``2(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference,``0,System.Func{``0,System.Boolean,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference,``1})">
+    <span dir="auto">ReadExistingDataRow&lt;TState, TResult&gt;(ColumnRowReference, TState, Func&lt;TState, bool, ColumnRowReference, TResult&gt;)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Operators/Write/Column/ColumnGroupedWriteOperator.cs/#L842"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"></div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">protected ValueTask&lt;TResult&gt; ReadExistingDataRow&lt;TState, TResult&gt;(ColumnRowReference e, TState state, Func&lt;TState, bool, ColumnRowReference, TResult&gt; reader)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>e</code> <a class="xref" href="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference.html">ColumnRowReference</a></dt>
+    <dd></dd>
+    <dt><code>state</code> <span class="xref">TState</span></dt>
+    <dd></dd>
+    <dt><code>reader</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.func-4">Func</a>&lt;TState, <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a>, <a class="xref" href="FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference.html">ColumnRowReference</a>, TResult&gt;</dt>
+    <dd></dd>
+  </dl>
+
+  <h4 class="section">Returns</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.tasks.valuetask-1">ValueTask</a>&lt;TResult&gt;</dt>
+    <dd></dd>
+  </dl>
+
+  <h4 class="section">Type Parameters</h4>
+  <dl class="parameters">
+    <dt><code>TState</code></dt>
+    <dd></dd>
+    <dt><code>TResult</code></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
   <a id="FlowtideDotNet_Core_Operators_Write_Column_ColumnGroupedWriteOperator_SendInBackground_" data-uid="FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.SendInBackground*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Core_Operators_Write_Column_ColumnGroupedWriteOperator_SendInBackground_System_Threading_Tasks_Task_" data-uid="FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.SendInBackground(System.Threading.Tasks.Task)">
@@ -957,7 +968,7 @@ react to watermark advancement, for example to flush buffered output per time bo
 
   <h3 id="FlowtideDotNet_Core_Operators_Write_Column_ColumnGroupedWriteOperator_UploadChanges_System_Collections_Generic_IAsyncEnumerable_FlowtideDotNet_Core_Operators_Write_Column_ColumnWriteOperation__FlowtideDotNet_Base_Watermark_System_Boolean_System_Threading_CancellationToken_" data-uid="FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.UploadChanges(System.Collections.Generic.IAsyncEnumerable{FlowtideDotNet.Core.Operators.Write.Column.ColumnWriteOperation},FlowtideDotNet.Base.Watermark,System.Boolean,System.Threading.CancellationToken)">
     <span dir="auto">UploadChanges(IAsyncEnumerable&lt;ColumnWriteOperation&gt;, Watermark, bool, CancellationToken)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Operators/Write/Column/ColumnGroupedWriteOperator.cs/#L889"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Core/Operators/Write/Column/ColumnGroupedWriteOperator.cs/#L892"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>

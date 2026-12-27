@@ -145,7 +145,7 @@ Reads and writes are asynchronous because a lookup may need to load pages from s
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_CacheMisses" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.CacheMisses">
     <span dir="auto">CacheMisses</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L149"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L160"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>The number of reads that missed the in-memory cache and had to load a page from storage.</p>
@@ -181,7 +181,7 @@ Reads and writes are asynchronous because a lookup may need to load pages from s
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_Clear" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.Clear">
     <span dir="auto">Clear()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L144"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L155"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Clears the tree and returns a blank new tree.</p>
@@ -214,7 +214,7 @@ Reads and writes are asynchronous because a lookup may need to load pages from s
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_Commit" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.Commit">
     <span dir="auto">Commit()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L136"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L147"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Captures pending changes for the next checkpoint. With background commits enabled,
@@ -248,7 +248,7 @@ page writes may continue after this returns. Durability requires
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_CreateBackwardIterator" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.CreateBackwardIterator">
     <span dir="auto">CreateBackwardIterator()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L123"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L134"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Creates an iterator that walks the tree in descending key order.
@@ -282,7 +282,7 @@ Throws for a tree made without previous pointers.</p>
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_CreateBulkInserter" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.CreateBulkInserter">
     <span dir="auto">CreateBulkInserter()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L167"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L178"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Creates an inserter that applies a batch of rows in one pass, more efficiently than inserting each row on its own.</p>
@@ -314,11 +314,11 @@ Throws for a tree made without previous pointers.</p>
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_CreateBulkSearcher__1___0_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.CreateBulkSearcher``1(``0)">
     <span dir="auto">CreateBulkSearcher&lt;TComparer&gt;(TComparer)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L157"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L168"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Creates a searcher that looks up many keys in one pass across the leaves, using the given comparer.
-More efficient than calling <a class="xref" href="FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_GetValue__0__">GetValue(in K)</a> per key for a large, sorted batch.</p>
+More efficient than calling <a class="xref" href="FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_ReadValue__1__0__System_Func_System_Boolean__1___0__">ReadValue&lt;TResult&gt;(in K, Func&lt;bool, V?, TResult&gt;)</a> per key for a large, sorted batch.</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
@@ -359,7 +359,7 @@ More efficient than calling <a class="xref" href="FlowtideDotNet.Storage.Tree.IB
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_CreateFirstMatchBulkSearcher__1___0_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.CreateFirstMatchBulkSearcher``1(``0)">
     <span dir="auto">CreateFirstMatchBulkSearcher&lt;TComparer&gt;(TComparer)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L161"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L172"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>A bulk searcher that answers each key by its first row.</p>
@@ -401,7 +401,7 @@ More efficient than calling <a class="xref" href="FlowtideDotNet.Storage.Tree.IB
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_CreateIterator" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.CreateIterator">
     <span dir="auto">CreateIterator()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L116"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L127"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Creates an iterator that walks the tree in ascending key order.</p>
@@ -467,51 +467,11 @@ More efficient than calling <a class="xref" href="FlowtideDotNet.Storage.Tree.IB
 
 
 
-  <a id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_GetKey_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.GetKey*" data-overload></a>
-
-  <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_GetKey__0__" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.GetKey(`0@)">
-    <span dir="auto">GetKey(in K)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L105"><i class="bi bi-code-slash"></i></a>
-  </h3>
-
-  <div class="markdown level1 summary"><p>Looks up the stored key that matches the given key. Useful when the stored key carries more data than the
-part used for lookup.</p>
-</div>
-  <div class="markdown level1 conceptual"></div>
-
-  <div class="codewrapper">
-    <pre><code class="lang-csharp hljs">ValueTask&lt;(bool found, K? key)&gt; GetKey(in K key)</code></pre>
-  </div>
-
-  <h4 class="section">Parameters</h4>
-  <dl class="parameters">
-    <dt><code>key</code> <span class="xref">K</span></dt>
-    <dd><p>The key to look up.</p>
-</dd>
-  </dl>
-
-  <h4 class="section">Returns</h4>
-  <dl class="parameters">
-    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.tasks.valuetask-1">ValueTask</a>&lt;(<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.boolean,-0-.found">found</a>, K <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.boolean,-0-.key">key</a>)&gt;</dt>
-    <dd><p>Whether a matching key was found and, if so, the stored key.</p>
-</dd>
-  </dl>
-
-
-
-
-
-
-
-
-
-
-
   <a id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_GetLastKeyAsync_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.GetLastKeyAsync*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_GetLastKeyAsync" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.GetLastKeyAsync">
     <span dir="auto">GetLastKeyAsync()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L111"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L122"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Copies the last key of the tree into a container of its own, empty when the tree has no rows.
@@ -540,19 +500,19 @@ The caller disposes it.</p>
 
 
 
-  <a id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_GetValue_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.GetValue*" data-overload></a>
+  <a id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_ReadKey_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.ReadKey*" data-overload></a>
 
-  <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_GetValue__0__" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.GetValue(`0@)">
-    <span dir="auto">GetValue(in K)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L97"><i class="bi bi-code-slash"></i></a>
+  <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_ReadKey__1__0__System_Func_System_Boolean__0___0__" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.ReadKey``1(`0@,System.Func{System.Boolean,`0,``0})">
+    <span dir="auto">ReadKey&lt;TResult&gt;(in K, Func&lt;bool, K?, TResult&gt;)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L116"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"><p>Looks up the value stored for a key.</p>
+  <div class="markdown level1 summary"><p>Looks up a matching stored key and runs <code class="paramref">reader</code> while the leaf page is pinned.</p>
 </div>
   <div class="markdown level1 conceptual"></div>
 
   <div class="codewrapper">
-    <pre><code class="lang-csharp hljs">ValueTask&lt;(bool found, V? value)&gt; GetValue(in K key)</code></pre>
+    <pre><code class="lang-csharp hljs">ValueTask&lt;TResult&gt; ReadKey&lt;TResult&gt;(in K key, Func&lt;bool, K?, TResult&gt; reader)</code></pre>
   </div>
 
   <h4 class="section">Parameters</h4>
@@ -560,15 +520,174 @@ The caller disposes it.</p>
     <dt><code>key</code> <span class="xref">K</span></dt>
     <dd><p>The key to look up.</p>
 </dd>
+    <dt><code>reader</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.func-3">Func</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a>, K, TResult&gt;</dt>
+    <dd><p>Callback invoked with whether a matching key was found and the stored key if found.</p>
+</dd>
   </dl>
 
   <h4 class="section">Returns</h4>
   <dl class="parameters">
-    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.tasks.valuetask-1">ValueTask</a>&lt;(<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.boolean,-1-.found">found</a>, V <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.valuetuple-system.boolean,-1-.value">value</a>)&gt;</dt>
-    <dd><p>Whether the key was found and, if so, its value.</p>
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.tasks.valuetask-1">ValueTask</a>&lt;TResult&gt;</dt>
+    <dd><p>The value returned by <code class="paramref">reader</code>.</p>
 </dd>
   </dl>
 
+  <h4 class="section">Type Parameters</h4>
+  <dl class="parameters">
+    <dt><code>TResult</code></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+  <a id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_ReadKey_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.ReadKey*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_ReadKey__2__0____0_System_Func___0_System_Boolean__0___1__" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.ReadKey``2(`0@,``0,System.Func{``0,System.Boolean,`0,``1})">
+    <span dir="auto">ReadKey&lt;TState, TResult&gt;(in K, TState, Func&lt;TState, bool, K?, TResult&gt;)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L110"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>Looks up a matching stored key and runs <code class="paramref">reader</code> while the leaf page is pinned.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">ValueTask&lt;TResult&gt; ReadKey&lt;TState, TResult&gt;(in K key, TState state, Func&lt;TState, bool, K?, TResult&gt; reader)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>key</code> <span class="xref">K</span></dt>
+    <dd><p>The key to look up.</p>
+</dd>
+    <dt><code>state</code> <span class="xref">TState</span></dt>
+    <dd><p>Caller state passed to <code class="paramref">reader</code> to avoid closure allocations.</p>
+</dd>
+    <dt><code>reader</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.func-4">Func</a>&lt;TState, <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a>, K, TResult&gt;</dt>
+    <dd><p>Callback invoked with <code class="paramref">state</code>, whether a matching key was found, and the stored key if found.</p>
+</dd>
+  </dl>
+
+  <h4 class="section">Returns</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.tasks.valuetask-1">ValueTask</a>&lt;TResult&gt;</dt>
+    <dd><p>The value returned by <code class="paramref">reader</code>.</p>
+</dd>
+  </dl>
+
+  <h4 class="section">Type Parameters</h4>
+  <dl class="parameters">
+    <dt><code>TState</code></dt>
+    <dd></dd>
+    <dt><code>TResult</code></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+  <a id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_ReadValue_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.ReadValue*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_ReadValue__1__0__System_Func_System_Boolean__1___0__" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.ReadValue``1(`0@,System.Func{System.Boolean,`1,``0})">
+    <span dir="auto">ReadValue&lt;TResult&gt;(in K, Func&lt;bool, V?, TResult&gt;)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L103"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>Looks up a key's value and runs <code class="paramref">reader</code> while the leaf page is pinned.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">ValueTask&lt;TResult&gt; ReadValue&lt;TResult&gt;(in K key, Func&lt;bool, V?, TResult&gt; reader)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>key</code> <span class="xref">K</span></dt>
+    <dd><p>The key to look up.</p>
+</dd>
+    <dt><code>reader</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.func-3">Func</a>&lt;<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a>, V, TResult&gt;</dt>
+    <dd><p>Callback invoked with whether the key was found and the value if found.</p>
+</dd>
+  </dl>
+
+  <h4 class="section">Returns</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.tasks.valuetask-1">ValueTask</a>&lt;TResult&gt;</dt>
+    <dd><p>The value returned by <code class="paramref">reader</code>.</p>
+</dd>
+  </dl>
+
+  <h4 class="section">Type Parameters</h4>
+  <dl class="parameters">
+    <dt><code>TResult</code></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+  <a id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_ReadValue_" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.ReadValue*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Storage_Tree_IBPlusTree_4_ReadValue__2__0____0_System_Func___0_System_Boolean__1___1__" data-uid="FlowtideDotNet.Storage.Tree.IBPlusTree`4.ReadValue``2(`0@,``0,System.Func{``0,System.Boolean,`1,``1})">
+    <span dir="auto">ReadValue&lt;TState, TResult&gt;(in K, TState, Func&lt;TState, bool, V?, TResult&gt;)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Storage/Tree/IBPlusTree.cs/#L97"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>Looks up a key's value and runs <code class="paramref">reader</code> while the leaf page is pinned.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">ValueTask&lt;TResult&gt; ReadValue&lt;TState, TResult&gt;(in K key, TState state, Func&lt;TState, bool, V?, TResult&gt; reader)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>key</code> <span class="xref">K</span></dt>
+    <dd><p>The key to look up.</p>
+</dd>
+    <dt><code>state</code> <span class="xref">TState</span></dt>
+    <dd><p>Caller state passed to <code class="paramref">reader</code> to avoid closure allocations.</p>
+</dd>
+    <dt><code>reader</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.func-4">Func</a>&lt;TState, <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a>, V, TResult&gt;</dt>
+    <dd><p>Callback invoked with <code class="paramref">state</code>, whether the key was found, and the value if found.</p>
+</dd>
+  </dl>
+
+  <h4 class="section">Returns</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.tasks.valuetask-1">ValueTask</a>&lt;TResult&gt;</dt>
+    <dd><p>The value returned by <code class="paramref">reader</code>.</p>
+</dd>
+  </dl>
+
+  <h4 class="section">Type Parameters</h4>
+  <dl class="parameters">
+    <dt><code>TState</code></dt>
+    <dd></dd>
+    <dt><code>TResult</code></dt>
+    <dd></dd>
+  </dl>
 
 
 

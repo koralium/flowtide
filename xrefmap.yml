@@ -35998,32 +35998,19 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.InitializeOrRestore
   nameWithType: ColumnBatchReadBaseOperator.InitializeOrRestore
-- uid: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.LookupRowIsOwned
-  name: LookupRowIsOwned
-  href: api/FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.html#FlowtideDotNet_Core_Operators_Read_ColumnBatchReadBaseOperator_LookupRowIsOwned
-  commentId: P:FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.LookupRowIsOwned
-  fullName: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.LookupRowIsOwned
-  nameWithType: ColumnBatchReadBaseOperator.LookupRowIsOwned
-- uid: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.LookupRowIsOwned*
-  name: LookupRowIsOwned
-  href: api/FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.html#FlowtideDotNet_Core_Operators_Read_ColumnBatchReadBaseOperator_LookupRowIsOwned_
-  commentId: Overload:FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.LookupRowIsOwned
+- uid: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.LookupRowIsHosted
+  name: LookupRowIsHosted
+  href: api/FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.html#FlowtideDotNet_Core_Operators_Read_ColumnBatchReadBaseOperator_LookupRowIsHosted
+  commentId: P:FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.LookupRowIsHosted
+  fullName: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.LookupRowIsHosted
+  nameWithType: ColumnBatchReadBaseOperator.LookupRowIsHosted
+- uid: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.LookupRowIsHosted*
+  name: LookupRowIsHosted
+  href: api/FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.html#FlowtideDotNet_Core_Operators_Read_ColumnBatchReadBaseOperator_LookupRowIsHosted_
+  commentId: Overload:FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.LookupRowIsHosted
   isSpec: "True"
-  fullName: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.LookupRowIsOwned
-  nameWithType: ColumnBatchReadBaseOperator.LookupRowIsOwned
-- uid: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.LookupRowValue(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference)
-  name: LookupRowValue(ColumnRowReference)
-  href: api/FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.html#FlowtideDotNet_Core_Operators_Read_ColumnBatchReadBaseOperator_LookupRowValue_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnRowReference_
-  commentId: M:FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.LookupRowValue(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference)
-  fullName: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.LookupRowValue(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference)
-  nameWithType: ColumnBatchReadBaseOperator.LookupRowValue(ColumnRowReference)
-- uid: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.LookupRowValue*
-  name: LookupRowValue
-  href: api/FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.html#FlowtideDotNet_Core_Operators_Read_ColumnBatchReadBaseOperator_LookupRowValue_
-  commentId: Overload:FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.LookupRowValue
-  isSpec: "True"
-  fullName: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.LookupRowValue
-  nameWithType: ColumnBatchReadBaseOperator.LookupRowValue
+  fullName: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.LookupRowIsHosted
+  nameWithType: ColumnBatchReadBaseOperator.LookupRowIsHosted
 - uid: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.OnCheckpoint(System.Int64)
   name: OnCheckpoint(long)
   href: api/FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.html#FlowtideDotNet_Core_Operators_Read_ColumnBatchReadBaseOperator_OnCheckpoint_System_Int64_
@@ -36056,6 +36043,31 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.OnTrigger
   nameWithType: ColumnBatchReadBaseOperator.OnTrigger
+- uid: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.ReadRowValue*
+  name: ReadRowValue
+  href: api/FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.html#FlowtideDotNet_Core_Operators_Read_ColumnBatchReadBaseOperator_ReadRowValue_
+  commentId: Overload:FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.ReadRowValue
+  isSpec: "True"
+  fullName: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.ReadRowValue
+  nameWithType: ColumnBatchReadBaseOperator.ReadRowValue
+- uid: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.ReadRowValue``1(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference,System.Func{System.Boolean,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference,``0})
+  name: ReadRowValue<TResult>(ColumnRowReference, Func<bool, ColumnRowReference, TResult>)
+  href: api/FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.html#FlowtideDotNet_Core_Operators_Read_ColumnBatchReadBaseOperator_ReadRowValue__1_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnRowReference_System_Func_System_Boolean_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnRowReference___0__
+  commentId: M:FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.ReadRowValue``1(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference,System.Func{System.Boolean,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference,``0})
+  name.vb: ReadRowValue(Of TResult)(ColumnRowReference, Func(Of Boolean, ColumnRowReference, TResult))
+  fullName: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.ReadRowValue<TResult>(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference, System.Func<bool, FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference, TResult>)
+  fullName.vb: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.ReadRowValue(Of TResult)(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference, System.Func(Of Boolean, FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference, TResult))
+  nameWithType: ColumnBatchReadBaseOperator.ReadRowValue<TResult>(ColumnRowReference, Func<bool, ColumnRowReference, TResult>)
+  nameWithType.vb: ColumnBatchReadBaseOperator.ReadRowValue(Of TResult)(ColumnRowReference, Func(Of Boolean, ColumnRowReference, TResult))
+- uid: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.ReadRowValue``2(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference,``0,System.Func{``0,System.Boolean,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference,``1})
+  name: ReadRowValue<TState, TResult>(ColumnRowReference, TState, Func<TState, bool, ColumnRowReference, TResult>)
+  href: api/FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.html#FlowtideDotNet_Core_Operators_Read_ColumnBatchReadBaseOperator_ReadRowValue__2_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnRowReference___0_System_Func___0_System_Boolean_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnRowReference___1__
+  commentId: M:FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.ReadRowValue``2(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference,``0,System.Func{``0,System.Boolean,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference,``1})
+  name.vb: ReadRowValue(Of TState, TResult)(ColumnRowReference, TState, Func(Of TState, Boolean, ColumnRowReference, TResult))
+  fullName: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.ReadRowValue<TState, TResult>(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference, TState, System.Func<TState, bool, FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference, TResult>)
+  fullName.vb: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.ReadRowValue(Of TState, TResult)(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference, TState, System.Func(Of TState, Boolean, FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference, TResult))
+  nameWithType: ColumnBatchReadBaseOperator.ReadRowValue<TState, TResult>(ColumnRowReference, TState, Func<TState, bool, ColumnRowReference, TResult>)
+  nameWithType.vb: ColumnBatchReadBaseOperator.ReadRowValue(Of TState, TResult)(ColumnRowReference, TState, Func(Of TState, Boolean, ColumnRowReference, TResult))
 - uid: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.SendInitial(FlowtideDotNet.Base.Vertices.IngressOutput{FlowtideDotNet.Core.StreamEventBatch})
   name: SendInitial(IngressOutput<StreamEventBatch>)
   href: api/FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.html#FlowtideDotNet_Core_Operators_Read_ColumnBatchReadBaseOperator_SendInitial_FlowtideDotNet_Base_Vertices_IngressOutput_FlowtideDotNet_Core_StreamEventBatch__
@@ -36581,19 +36593,6 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.GetExistingData
   nameWithType: ColumnGroupedWriteOperator.GetExistingData
-- uid: FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.GetExistingDataRow(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference)
-  name: GetExistingDataRow(ColumnRowReference)
-  href: api/FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.html#FlowtideDotNet_Core_Operators_Write_Column_ColumnGroupedWriteOperator_GetExistingDataRow_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnRowReference_
-  commentId: M:FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.GetExistingDataRow(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference)
-  fullName: FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.GetExistingDataRow(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference)
-  nameWithType: ColumnGroupedWriteOperator.GetExistingDataRow(ColumnRowReference)
-- uid: FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.GetExistingDataRow*
-  name: GetExistingDataRow
-  href: api/FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.html#FlowtideDotNet_Core_Operators_Write_Column_ColumnGroupedWriteOperator_GetExistingDataRow_
-  commentId: Overload:FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.GetExistingDataRow
-  isSpec: "True"
-  fullName: FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.GetExistingDataRow
-  nameWithType: ColumnGroupedWriteOperator.GetExistingDataRow
 - uid: FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.GetPrimaryKeyColumns
   name: GetPrimaryKeyColumns()
   href: api/FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.html#FlowtideDotNet_Core_Operators_Write_Column_ColumnGroupedWriteOperator_GetPrimaryKeyColumns
@@ -36710,6 +36709,22 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.PrimaryKeyColumns
   nameWithType: ColumnGroupedWriteOperator.PrimaryKeyColumns
+- uid: FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.ReadExistingDataRow*
+  name: ReadExistingDataRow
+  href: api/FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.html#FlowtideDotNet_Core_Operators_Write_Column_ColumnGroupedWriteOperator_ReadExistingDataRow_
+  commentId: Overload:FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.ReadExistingDataRow
+  isSpec: "True"
+  fullName: FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.ReadExistingDataRow
+  nameWithType: ColumnGroupedWriteOperator.ReadExistingDataRow
+- uid: FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.ReadExistingDataRow``2(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference,``0,System.Func{``0,System.Boolean,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference,``1})
+  name: ReadExistingDataRow<TState, TResult>(ColumnRowReference, TState, Func<TState, bool, ColumnRowReference, TResult>)
+  href: api/FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.html#FlowtideDotNet_Core_Operators_Write_Column_ColumnGroupedWriteOperator_ReadExistingDataRow__2_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnRowReference___0_System_Func___0_System_Boolean_FlowtideDotNet_Core_ColumnStore_TreeStorage_ColumnRowReference___1__
+  commentId: M:FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.ReadExistingDataRow``2(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference,``0,System.Func{``0,System.Boolean,FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference,``1})
+  name.vb: ReadExistingDataRow(Of TState, TResult)(ColumnRowReference, TState, Func(Of TState, Boolean, ColumnRowReference, TResult))
+  fullName: FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.ReadExistingDataRow<TState, TResult>(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference, TState, System.Func<TState, bool, FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference, TResult>)
+  fullName.vb: FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.ReadExistingDataRow(Of TState, TResult)(FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference, TState, System.Func(Of TState, Boolean, FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnRowReference, TResult))
+  nameWithType: ColumnGroupedWriteOperator.ReadExistingDataRow<TState, TResult>(ColumnRowReference, TState, Func<TState, bool, ColumnRowReference, TResult>)
+  nameWithType.vb: ColumnGroupedWriteOperator.ReadExistingDataRow(Of TState, TResult)(ColumnRowReference, TState, Func(Of TState, Boolean, ColumnRowReference, TResult))
 - uid: FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.SendInBackground(System.Threading.Tasks.Task)
   name: SendInBackground(Task)
   href: api/FlowtideDotNet.Core.Operators.Write.Column.ColumnGroupedWriteOperator.html#FlowtideDotNet_Core_Operators_Write_Column_ColumnGroupedWriteOperator_SendInBackground_System_Threading_Tasks_Task_
@@ -54125,24 +54140,6 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTree(Of K, V, TKeyContainer, TValueContainer).Delete
   nameWithType: IBPlusTree<K, V, TKeyContainer, TValueContainer>.Delete
   nameWithType.vb: IBPlusTree(Of K, V, TKeyContainer, TValueContainer).Delete
-- uid: FlowtideDotNet.Storage.Tree.IBPlusTree`4.GetKey(`0@)
-  name: GetKey(in K)
-  href: api/FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_GetKey__0__
-  commentId: M:FlowtideDotNet.Storage.Tree.IBPlusTree`4.GetKey(`0@)
-  name.vb: GetKey(K)
-  fullName: FlowtideDotNet.Storage.Tree.IBPlusTree<K, V, TKeyContainer, TValueContainer>.GetKey(in K)
-  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTree(Of K, V, TKeyContainer, TValueContainer).GetKey(K)
-  nameWithType: IBPlusTree<K, V, TKeyContainer, TValueContainer>.GetKey(in K)
-  nameWithType.vb: IBPlusTree(Of K, V, TKeyContainer, TValueContainer).GetKey(K)
-- uid: FlowtideDotNet.Storage.Tree.IBPlusTree`4.GetKey*
-  name: GetKey
-  href: api/FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_GetKey_
-  commentId: Overload:FlowtideDotNet.Storage.Tree.IBPlusTree`4.GetKey
-  isSpec: "True"
-  fullName: FlowtideDotNet.Storage.Tree.IBPlusTree<K, V, TKeyContainer, TValueContainer>.GetKey
-  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTree(Of K, V, TKeyContainer, TValueContainer).GetKey
-  nameWithType: IBPlusTree<K, V, TKeyContainer, TValueContainer>.GetKey
-  nameWithType.vb: IBPlusTree(Of K, V, TKeyContainer, TValueContainer).GetKey
 - uid: FlowtideDotNet.Storage.Tree.IBPlusTree`4.GetLastKeyAsync
   name: GetLastKeyAsync()
   href: api/FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_GetLastKeyAsync
@@ -54160,24 +54157,6 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTree(Of K, V, TKeyContainer, TValueContainer).GetLastKeyAsync
   nameWithType: IBPlusTree<K, V, TKeyContainer, TValueContainer>.GetLastKeyAsync
   nameWithType.vb: IBPlusTree(Of K, V, TKeyContainer, TValueContainer).GetLastKeyAsync
-- uid: FlowtideDotNet.Storage.Tree.IBPlusTree`4.GetValue(`0@)
-  name: GetValue(in K)
-  href: api/FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_GetValue__0__
-  commentId: M:FlowtideDotNet.Storage.Tree.IBPlusTree`4.GetValue(`0@)
-  name.vb: GetValue(K)
-  fullName: FlowtideDotNet.Storage.Tree.IBPlusTree<K, V, TKeyContainer, TValueContainer>.GetValue(in K)
-  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTree(Of K, V, TKeyContainer, TValueContainer).GetValue(K)
-  nameWithType: IBPlusTree<K, V, TKeyContainer, TValueContainer>.GetValue(in K)
-  nameWithType.vb: IBPlusTree(Of K, V, TKeyContainer, TValueContainer).GetValue(K)
-- uid: FlowtideDotNet.Storage.Tree.IBPlusTree`4.GetValue*
-  name: GetValue
-  href: api/FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_GetValue_
-  commentId: Overload:FlowtideDotNet.Storage.Tree.IBPlusTree`4.GetValue
-  isSpec: "True"
-  fullName: FlowtideDotNet.Storage.Tree.IBPlusTree<K, V, TKeyContainer, TValueContainer>.GetValue
-  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTree(Of K, V, TKeyContainer, TValueContainer).GetValue
-  nameWithType: IBPlusTree<K, V, TKeyContainer, TValueContainer>.GetValue
-  nameWithType.vb: IBPlusTree(Of K, V, TKeyContainer, TValueContainer).GetValue
 - uid: FlowtideDotNet.Storage.Tree.IBPlusTree`4.RMW(`0@,`1@,FlowtideDotNet.Storage.Tree.GenericWriteFunction{`1}@)
   name: RMW(in K, in V?, in GenericWriteFunction<V>)
   href: api/FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_RMW__0___1__FlowtideDotNet_Storage_Tree_GenericWriteFunction__1___
@@ -54214,6 +54193,60 @@ references:
   fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTree(Of K, V, TKeyContainer, TValueContainer).RMWNoResult
   nameWithType: IBPlusTree<K, V, TKeyContainer, TValueContainer>.RMWNoResult
   nameWithType.vb: IBPlusTree(Of K, V, TKeyContainer, TValueContainer).RMWNoResult
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTree`4.ReadKey*
+  name: ReadKey
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_ReadKey_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.IBPlusTree`4.ReadKey
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTree<K, V, TKeyContainer, TValueContainer>.ReadKey
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTree(Of K, V, TKeyContainer, TValueContainer).ReadKey
+  nameWithType: IBPlusTree<K, V, TKeyContainer, TValueContainer>.ReadKey
+  nameWithType.vb: IBPlusTree(Of K, V, TKeyContainer, TValueContainer).ReadKey
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTree`4.ReadKey``1(`0@,System.Func{System.Boolean,`0,``0})
+  name: ReadKey<TResult>(in K, Func<bool, K?, TResult>)
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_ReadKey__1__0__System_Func_System_Boolean__0___0__
+  commentId: M:FlowtideDotNet.Storage.Tree.IBPlusTree`4.ReadKey``1(`0@,System.Func{System.Boolean,`0,``0})
+  name.vb: ReadKey(Of TResult)(K, Func(Of Boolean, K, TResult))
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTree<K, V, TKeyContainer, TValueContainer>.ReadKey<TResult>(in K, System.Func<bool, K?, TResult>)
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTree(Of K, V, TKeyContainer, TValueContainer).ReadKey(Of TResult)(K, System.Func(Of Boolean, K, TResult))
+  nameWithType: IBPlusTree<K, V, TKeyContainer, TValueContainer>.ReadKey<TResult>(in K, Func<bool, K?, TResult>)
+  nameWithType.vb: IBPlusTree(Of K, V, TKeyContainer, TValueContainer).ReadKey(Of TResult)(K, Func(Of Boolean, K, TResult))
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTree`4.ReadKey``2(`0@,``0,System.Func{``0,System.Boolean,`0,``1})
+  name: ReadKey<TState, TResult>(in K, TState, Func<TState, bool, K?, TResult>)
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_ReadKey__2__0____0_System_Func___0_System_Boolean__0___1__
+  commentId: M:FlowtideDotNet.Storage.Tree.IBPlusTree`4.ReadKey``2(`0@,``0,System.Func{``0,System.Boolean,`0,``1})
+  name.vb: ReadKey(Of TState, TResult)(K, TState, Func(Of TState, Boolean, K, TResult))
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTree<K, V, TKeyContainer, TValueContainer>.ReadKey<TState, TResult>(in K, TState, System.Func<TState, bool, K?, TResult>)
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTree(Of K, V, TKeyContainer, TValueContainer).ReadKey(Of TState, TResult)(K, TState, System.Func(Of TState, Boolean, K, TResult))
+  nameWithType: IBPlusTree<K, V, TKeyContainer, TValueContainer>.ReadKey<TState, TResult>(in K, TState, Func<TState, bool, K?, TResult>)
+  nameWithType.vb: IBPlusTree(Of K, V, TKeyContainer, TValueContainer).ReadKey(Of TState, TResult)(K, TState, Func(Of TState, Boolean, K, TResult))
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTree`4.ReadValue*
+  name: ReadValue
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_ReadValue_
+  commentId: Overload:FlowtideDotNet.Storage.Tree.IBPlusTree`4.ReadValue
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTree<K, V, TKeyContainer, TValueContainer>.ReadValue
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTree(Of K, V, TKeyContainer, TValueContainer).ReadValue
+  nameWithType: IBPlusTree<K, V, TKeyContainer, TValueContainer>.ReadValue
+  nameWithType.vb: IBPlusTree(Of K, V, TKeyContainer, TValueContainer).ReadValue
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTree`4.ReadValue``1(`0@,System.Func{System.Boolean,`1,``0})
+  name: ReadValue<TResult>(in K, Func<bool, V?, TResult>)
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_ReadValue__1__0__System_Func_System_Boolean__1___0__
+  commentId: M:FlowtideDotNet.Storage.Tree.IBPlusTree`4.ReadValue``1(`0@,System.Func{System.Boolean,`1,``0})
+  name.vb: ReadValue(Of TResult)(K, Func(Of Boolean, V, TResult))
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTree<K, V, TKeyContainer, TValueContainer>.ReadValue<TResult>(in K, System.Func<bool, V?, TResult>)
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTree(Of K, V, TKeyContainer, TValueContainer).ReadValue(Of TResult)(K, System.Func(Of Boolean, V, TResult))
+  nameWithType: IBPlusTree<K, V, TKeyContainer, TValueContainer>.ReadValue<TResult>(in K, Func<bool, V?, TResult>)
+  nameWithType.vb: IBPlusTree(Of K, V, TKeyContainer, TValueContainer).ReadValue(Of TResult)(K, Func(Of Boolean, V, TResult))
+- uid: FlowtideDotNet.Storage.Tree.IBPlusTree`4.ReadValue``2(`0@,``0,System.Func{``0,System.Boolean,`1,``1})
+  name: ReadValue<TState, TResult>(in K, TState, Func<TState, bool, V?, TResult>)
+  href: api/FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_ReadValue__2__0____0_System_Func___0_System_Boolean__1___1__
+  commentId: M:FlowtideDotNet.Storage.Tree.IBPlusTree`4.ReadValue``2(`0@,``0,System.Func{``0,System.Boolean,`1,``1})
+  name.vb: ReadValue(Of TState, TResult)(K, TState, Func(Of TState, Boolean, V, TResult))
+  fullName: FlowtideDotNet.Storage.Tree.IBPlusTree<K, V, TKeyContainer, TValueContainer>.ReadValue<TState, TResult>(in K, TState, System.Func<TState, bool, V?, TResult>)
+  fullName.vb: FlowtideDotNet.Storage.Tree.IBPlusTree(Of K, V, TKeyContainer, TValueContainer).ReadValue(Of TState, TResult)(K, TState, System.Func(Of TState, Boolean, V, TResult))
+  nameWithType: IBPlusTree<K, V, TKeyContainer, TValueContainer>.ReadValue<TState, TResult>(in K, TState, Func<TState, bool, V?, TResult>)
+  nameWithType.vb: IBPlusTree(Of K, V, TKeyContainer, TValueContainer).ReadValue(Of TState, TResult)(K, TState, Func(Of TState, Boolean, V, TResult))
 - uid: FlowtideDotNet.Storage.Tree.IBPlusTree`4.Upsert(`0@,`1@)
   name: Upsert(in K, in V)
   href: api/FlowtideDotNet.Storage.Tree.IBPlusTree-4.html#FlowtideDotNet_Storage_Tree_IBPlusTree_4_Upsert__0___1__
