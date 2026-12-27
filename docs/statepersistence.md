@@ -19,7 +19,7 @@ Reservoir storage packs pages into large immutable files (default 64 MB), uses C
 
 Store persistent state in Azure Blob Storage. This is the recommended configuration for production deployments.
 
-Install the `FlowtideDotNet.Storage.Azure` NuGet package and use one of the `AddAzureBlobStorage` extension methods.
+Install the `FlowtideDotNet.Storage.AzureBlobs` NuGet package and use one of the `AddAzureBlobStorage` extension methods.
 
 **Connection string:**
 
@@ -94,14 +94,15 @@ s.AddAzureBlobStorage(opt =>
 | `ConnectionString`    | —                  | Azure Storage connection string. |
 | `ServiceUri`          | —                  | Blob service endpoint URI (used with credential options). |
 | `ContainerName`       | —                  | Name of the blob container. |
-| `DirectoryPath`       | `null`             | Sub-directory within the container. |
-| `LocalCacheDirectory` | System temp folder | Local directory for the disk cache. |
+| `DirectoryPath`       | `null`                                     | Sub-directory within the container. |
+| `SpillDirectoryPath`  | `{DirectoryPath}-spill` or `flowtide-spill` | Optional isolated blob prefix for remote spill files. |
+| `LocalCacheDirectory` | System temp folder                         | Local directory for the disk cache. |
 | `TokenCredential`     | —                  | Azure token credential (e.g. `DefaultAzureCredential`). |
 | `SasCredential`       | —                  | SAS credential for authentication. |
 | `SharedKeyCredential` | —                  | Shared key credential for authentication. |
 | `ClientFactory`       | —                  | Factory function that returns a custom `BlobContainerClient`. Takes priority over all other authentication options. |
 
-`AddAzureBlobStorage` returns an `IReservoirBuilder` for further tuning — see [Reservoir Builder Options](#reservoir-builder-options) below.
+`AddAzureBlobStorage` returns an `IReservoirBuilder` for further tuning — see [Reservoir Builder Options](#reservoir-builder-options) below. It also automatically configures Azure Blob Storage as the default remote spill tier under `SpillDirectoryPath` (or `{DirectoryPath}-spill` / `flowtide-spill`) — see [Spill Store](#spill-store).
 
 ### Local File Storage
 
@@ -195,6 +196,60 @@ builder.WithStateOptions(new StateManagerOptions()
     }
 });
 ```
+
+## Spill Store
+
+When active stream state exceeds available RAM, Flowtide evicts pages to the per-stream **Spill Store** (`SpillStore`). It is enabled by default whenever no custom `IFileCacheFactory` is configured (overridable via `SpillStoreOptions.UseSpillStore` or the `Flowtide.UseSpillStore` `AppContext` switch).
+
+When using `AddAzureBlobStorage`, a remote spill tier is automatically wired using the same container under an isolated blob prefix (`SpillDirectoryPath`, defaulting to `{DirectoryPath}-spill` or `flowtide-spill`). Once local spill usage exceeds `LocalOffloadTargetBytes` (default 16 GiB), cold pages are packed and offloaded to remote storage and fetched back with range reads. Remote spill objects are scoped per stream and run, and deleted automatically on clean shutdown or stream reset.
+
+> [!NOTE]
+> Post-crash cleanup of abandoned remote spill blobs is **best-effort**: on startup, Flowtide scans run journals in `LocalDirectory` to delete remote blobs from previous dead runs. For automatic crash cleanup to work, keep `LocalDirectory` on storage that survives restarts with OS exclusive file locking enabled, and ensure the restarted stream uses the same stream name and remote storage configuration.
+>
+> If `LocalDirectory` must live on ephemeral local storage (such as container-local disk or Kubernetes `emptyDir`), any object-storage lifecycle expiration rule on the spill prefix **must use an age longer than the maximum uptime of a running stream process** and **must include a trailing slash** (for example `mystream-spill/`, so a `mystream` prefix does not match live Reservoir state). A live run can hold cold spill blobs (such as ephemeral-tree pages) for its entire uptime; deleting a blob still referenced by a live run causes a terminal storage failure and restarts the stream from its last checkpoint.
+
+Configure spill limits and directories through `ConfigureSpillStore`:
+
+```csharp
+builder.Services.AddFlowtideStream("yourstream")
+    // ...
+    .AddStorage(s =>
+    {
+        s.AddAzureBlobStorage(opt =>
+        {
+            opt.ConnectionString = "...";
+            opt.ContainerName = "flowtide-state";
+            opt.DirectoryPath = "mystream";
+            // Optional: override the default "{DirectoryPath}-spill" blob prefix
+            opt.SpillDirectoryPath = "custom-spill";
+        });
+
+        s.ConfigureSpillStore(spill =>
+        {
+            spill.LocalDirectory = "/mnt/nvme/flowtide-spill";
+            spill.LocalOffloadTargetBytes = 16L * 1024 * 1024 * 1024;
+            spill.MaxLocalDiskBytes = 32L * 1024 * 1024 * 1024;
+            // Optional: force local-disk-only spilling even with Azure Blob Storage
+            // spill.DisableRemoteSpill = true;
+        });
+    });
+```
+
+### Spill Store Options
+
+| Property | Default | Description |
+| -------- | ------- | ----------- |
+| `LocalDirectory` | `<TemporaryStorageOptions.DirectoryPath>/spill` (`./data/tempFiles/spill` by default with DI) | Directory for local spill files and remote run journals. Keep on storage that survives restarts if you rely on automatic post-crash remote spill cleanup. |
+| `LocalOffloadTargetBytes` | `16 GiB` | Soft local disk target used when a remote spill store is configured; excess spill data is offloaded to remote storage. Automatically capped at 75% of `MaxLocalDiskBytes` when a local disk cap is set. |
+| `MaxLocalDiskBytes` | `-1` (unbounded) | Optional hard cap on local spill bytes. |
+| `MaxRemoteBytes` | `-1` (unbounded) | Optional hard cap on remote spill bytes. |
+| `DisableRemoteSpill` | `false` | Forces local-disk-only spill mode even when a default remote spill provider is registered. |
+| `RemoteStorageProvider` / `RemoteStorageProviderFactory` | `null` (`AddAzureBlobStorage` registers a default factory) | Custom `IReservoirStorageProvider` (or factory) for remote spill. Must use a dedicated container or prefix separate from `ReservoirPersistentStorage`. |
+| `BufferBytes` | `8 MiB` | Memory budget for in-flight spill write buffers. |
+| `ScratchBytes` | `32 MiB` | Memory budget for temporary spill read/write buffers. |
+| `CodecPoolBytes` | `64 MiB` | Memory budget for shared compression workspaces across trees (capped at 2% of `MaxProcessMemory` when smaller, subject to a floor of at least one retained workspace). |
+| `MaxRecordBytes` | `256 MiB` | Maximum serialized record and uncompressed page size. |
+| `UseSpillStore` | `null` (effective `true`) | Enables `SpillStore` when no custom `IFileCacheFactory` is set. When `null`, falls back to the `Flowtide.UseSpillStore` `AppContext` switch and defaults to `true`. |
 
 ---
 

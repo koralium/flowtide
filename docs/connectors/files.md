@@ -10,9 +10,9 @@ sidebar_position: 11
 
 The files connector allows a stream to read files from local disk or from a cloud solution into the stream. At this point it is only supported as data sources.
 
-To use this connector, you need to install:
+To use this connector, add a reference to:
 
-* FlowtideDotNet.Connector.Files
+* `FlowtideDotNet.Connector.Files` (not yet published on NuGet; build from source)
 
 ## CSV Files
 

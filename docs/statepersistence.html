@@ -97,7 +97,7 @@ It is responsible for persisting the data at checkpoint intervals to ensure the 
 <p>Reservoir storage packs pages into large immutable files (default 64 MB), uses CRC32/CRC64 checksums for data integrity, and maintains a local disk cache for near-SSD read latency while the authoritative state lives in cloud object storage.</p>
 <h3 id="azure-blob-storage">Azure Blob Storage</h3>
 <p>Store persistent state in Azure Blob Storage. This is the recommended configuration for production deployments.</p>
-<p>Install the <code>FlowtideDotNet.Storage.Azure</code> NuGet package and use one of the <code>AddAzureBlobStorage</code> extension methods.</p>
+<p>Install the <code>FlowtideDotNet.Storage.AzureBlobs</code> NuGet package and use one of the <code>AddAzureBlobStorage</code> extension methods.</p>
 <p><strong>Connection string:</strong></p>
 <pre><code class="lang-csharp">builder.Services.AddFlowtideStream(&quot;yourstream&quot;)
     // ...
@@ -179,6 +179,11 @@ It is responsible for persisting the data at checkpoint intervals to ensure the 
 <td>Sub-directory within the container.</td>
 </tr>
 <tr>
+<td><code>SpillDirectoryPath</code></td>
+<td><code>{DirectoryPath}-spill</code> or <code>flowtide-spill</code></td>
+<td>Optional isolated blob prefix for remote spill files.</td>
+</tr>
+<tr>
 <td><code>LocalCacheDirectory</code></td>
 <td>System temp folder</td>
 <td>Local directory for the disk cache.</td>
@@ -205,7 +210,7 @@ It is responsible for persisting the data at checkpoint intervals to ensure the 
 </tr>
 </tbody>
 </table>
-<p><code>AddAzureBlobStorage</code> returns an <code>IReservoirBuilder</code> for further tuning — see <a href="#reservoir-builder-options">Reservoir Builder Options</a> below.</p>
+<p><code>AddAzureBlobStorage</code> returns an <code>IReservoirBuilder</code> for further tuning — see <a href="#reservoir-builder-options">Reservoir Builder Options</a> below. It also automatically configures Azure Blob Storage as the default remote spill tier under <code>SpillDirectoryPath</code> (or <code>{DirectoryPath}-spill</code> / <code>flowtide-spill</code>) — see <a href="#spill-store">Spill Store</a>.</p>
 <h3 id="local-file-storage">Local File Storage</h3>
 <p>Store persistent state to a local directory. Useful for single-node deployments or when cloud storage is not needed.</p>
 <pre><code class="lang-csharp">builder.Services.AddFlowtideStream(&quot;yourstream&quot;)
@@ -312,6 +317,105 @@ builder.WithStateOptions(new StateManagerOptions()
     }
 });
 </code></pre>
+<h2 id="spill-store">Spill Store</h2>
+<p>When active stream state exceeds available RAM, Flowtide evicts pages to the per-stream <strong>Spill Store</strong> (<code>SpillStore</code>). It is enabled by default whenever no custom <code>IFileCacheFactory</code> is configured (overridable via <code>SpillStoreOptions.UseSpillStore</code> or the <code>Flowtide.UseSpillStore</code> <code>AppContext</code> switch).</p>
+<p>When using <code>AddAzureBlobStorage</code>, a remote spill tier is automatically wired using the same container under an isolated blob prefix (<code>SpillDirectoryPath</code>, defaulting to <code>{DirectoryPath}-spill</code> or <code>flowtide-spill</code>). Once local spill usage exceeds <code>LocalOffloadTargetBytes</code> (default 16 GiB), cold pages are packed and offloaded to remote storage and fetched back with range reads. Remote spill objects are scoped per stream and run, and deleted automatically on clean shutdown or stream reset.</p>
+<div class="NOTE">
+<h5>Note</h5>
+<p>Post-crash cleanup of abandoned remote spill blobs is <strong>best-effort</strong>: on startup, Flowtide scans run journals in <code>LocalDirectory</code> to delete remote blobs from previous dead runs. For automatic crash cleanup to work, keep <code>LocalDirectory</code> on storage that survives restarts with OS exclusive file locking enabled, and ensure the restarted stream uses the same stream name and remote storage configuration.</p>
+<p>If <code>LocalDirectory</code> must live on ephemeral local storage (such as container-local disk or Kubernetes <code>emptyDir</code>), any object-storage lifecycle expiration rule on the spill prefix <strong>must use an age longer than the maximum uptime of a running stream process</strong> and <strong>must include a trailing slash</strong> (for example <code>mystream-spill/</code>, so a <code>mystream</code> prefix does not match live Reservoir state). A live run can hold cold spill blobs (such as ephemeral-tree pages) for its entire uptime; deleting a blob still referenced by a live run causes a terminal storage failure and restarts the stream from its last checkpoint.</p>
+</div>
+<p>Configure spill limits and directories through <code>ConfigureSpillStore</code>:</p>
+<pre><code class="lang-csharp">builder.Services.AddFlowtideStream(&quot;yourstream&quot;)
+    // ...
+    .AddStorage(s =&gt;
+    {
+        s.AddAzureBlobStorage(opt =&gt;
+        {
+            opt.ConnectionString = &quot;...&quot;;
+            opt.ContainerName = &quot;flowtide-state&quot;;
+            opt.DirectoryPath = &quot;mystream&quot;;
+            // Optional: override the default &quot;{DirectoryPath}-spill&quot; blob prefix
+            opt.SpillDirectoryPath = &quot;custom-spill&quot;;
+        });
+
+        s.ConfigureSpillStore(spill =&gt;
+        {
+            spill.LocalDirectory = &quot;/mnt/nvme/flowtide-spill&quot;;
+            spill.LocalOffloadTargetBytes = 16L * 1024 * 1024 * 1024;
+            spill.MaxLocalDiskBytes = 32L * 1024 * 1024 * 1024;
+            // Optional: force local-disk-only spilling even with Azure Blob Storage
+            // spill.DisableRemoteSpill = true;
+        });
+    });
+</code></pre>
+<h3 id="spill-store-options">Spill Store Options</h3>
+<table>
+<thead>
+<tr>
+<th>Property</th>
+<th>Default</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>LocalDirectory</code></td>
+<td><code>&lt;TemporaryStorageOptions.DirectoryPath&gt;/spill</code> (<code>./data/tempFiles/spill</code> by default with DI)</td>
+<td>Directory for local spill files and remote run journals. Keep on storage that survives restarts if you rely on automatic post-crash remote spill cleanup.</td>
+</tr>
+<tr>
+<td><code>LocalOffloadTargetBytes</code></td>
+<td><code>16 GiB</code></td>
+<td>Soft local disk target used when a remote spill store is configured; excess spill data is offloaded to remote storage. Automatically capped at 75% of <code>MaxLocalDiskBytes</code> when a local disk cap is set.</td>
+</tr>
+<tr>
+<td><code>MaxLocalDiskBytes</code></td>
+<td><code>-1</code> (unbounded)</td>
+<td>Optional hard cap on local spill bytes.</td>
+</tr>
+<tr>
+<td><code>MaxRemoteBytes</code></td>
+<td><code>-1</code> (unbounded)</td>
+<td>Optional hard cap on remote spill bytes.</td>
+</tr>
+<tr>
+<td><code>DisableRemoteSpill</code></td>
+<td><code>false</code></td>
+<td>Forces local-disk-only spill mode even when a default remote spill provider is registered.</td>
+</tr>
+<tr>
+<td><code>RemoteStorageProvider</code> / <code>RemoteStorageProviderFactory</code></td>
+<td><code>null</code> (<code>AddAzureBlobStorage</code> registers a default factory)</td>
+<td>Custom <code>IReservoirStorageProvider</code> (or factory) for remote spill. Must use a dedicated container or prefix separate from <code>ReservoirPersistentStorage</code>.</td>
+</tr>
+<tr>
+<td><code>BufferBytes</code></td>
+<td><code>8 MiB</code></td>
+<td>Memory budget for in-flight spill write buffers.</td>
+</tr>
+<tr>
+<td><code>ScratchBytes</code></td>
+<td><code>32 MiB</code></td>
+<td>Memory budget for temporary spill read/write buffers.</td>
+</tr>
+<tr>
+<td><code>CodecPoolBytes</code></td>
+<td><code>64 MiB</code></td>
+<td>Memory budget for shared compression workspaces across trees (capped at 2% of <code>MaxProcessMemory</code> when smaller, subject to a floor of at least one retained workspace).</td>
+</tr>
+<tr>
+<td><code>MaxRecordBytes</code></td>
+<td><code>256 MiB</code></td>
+<td>Maximum serialized record and uncompressed page size.</td>
+</tr>
+<tr>
+<td><code>UseSpillStore</code></td>
+<td><code>null</code> (effective <code>true</code>)</td>
+<td>Enables <code>SpillStore</code> when no custom <code>IFileCacheFactory</code> is set. When <code>null</code>, falls back to the <code>Flowtide.UseSpillStore</code> <code>AppContext</code> switch and defaults to <code>true</code>.</td>
+</tr>
+</tbody>
+</table>
 <hr>
 <h2 id="fasterkv-storage-legacy">FasterKV storage (Legacy)</h2>
 <div class="WARNING">
