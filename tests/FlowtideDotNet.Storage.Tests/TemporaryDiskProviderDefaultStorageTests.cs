@@ -69,6 +69,7 @@ namespace FlowtideDotNet.Storage.Tests
             }
             finally
             {
+                provider.Dispose();
                 if (Directory.Exists(root))
                 {
                     Directory.Delete(root, true);
@@ -149,6 +150,7 @@ namespace FlowtideDotNet.Storage.Tests
             }
             finally
             {
+                provider.Dispose();
                 if (Directory.Exists(root))
                 {
                     Directory.Delete(root, true);

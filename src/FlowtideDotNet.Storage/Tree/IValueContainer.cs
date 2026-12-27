@@ -90,10 +90,10 @@ namespace FlowtideDotNet.Storage.Tree
 
         /// <summary>
         /// Returns the serialized byte size of the values between <paramref name="start"/> (inclusive) and
-        /// <paramref name="end"/> (exclusive), or -1 for containers that do not track byte sizes.
+        /// <paramref name="end"/> (inclusive), or -1 for containers that do not track byte sizes.
         /// </summary>
         /// <param name="start">The index of the first value in the range.</param>
-        /// <param name="end">The exclusive index of the end of the range.</param>
+        /// <param name="end">The inclusive index of the end of the range.</param>
         int GetByteSize(int start, int end);
 
         /// <summary>

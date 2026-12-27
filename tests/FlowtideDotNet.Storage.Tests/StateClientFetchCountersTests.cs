@@ -167,8 +167,10 @@ namespace FlowtideDotNet.Storage.Tests
 
             if (path == "spillBatch")
             {
-                await Assert.ThrowsAsync<InvalidOperationException>(async () => await client.FetchUncachedBatchAsync(new[] { failing, other }, new Payload?[2]));
-                // The sibling was read and published, the failing page was not
+                var results = new Payload?[2];
+                await Assert.ThrowsAsync<InvalidOperationException>(async () => await client.FetchUncachedBatchAsync(new[] { other, failing }, results));
+                // The sibling was read and published, the failing page was not, and production cleared caller results on throw.
+                Assert.All(results, Assert.Null);
                 Assert.Equal(new TreeFetchCounts(0, 1, 0), counters.Read(PageFetchCounters.Leaf));
             }
             else

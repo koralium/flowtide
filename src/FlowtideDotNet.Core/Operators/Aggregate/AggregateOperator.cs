@@ -111,7 +111,9 @@ namespace FlowtideDotNet.Core.Operators.Aggregate
             // If no group expressions, then we are just doing a global aggregation, so we fetch the new value and compare it with the old
             if (groupExpressions == null || groupExpressions.Count == 0)
             {
-                var (found, val) = await _tree.GetValue(new RowEvent(0, 0, new CompactRowData(EmptyVector, FlxValue.FromMemory(EmptyVector).AsVector)));
+                var (found, val) = await _tree.ReadValue(
+                    new RowEvent(0, 0, new CompactRowData(EmptyVector, FlxValue.FromMemory(EmptyVector).AsVector)),
+                    static (f, v) => (f, v));
 
                 if (found)
                 {
@@ -203,7 +205,7 @@ namespace FlowtideDotNet.Core.Operators.Aggregate
                 {
                     foreach (var kv in page)
                     {
-                        var (found, val) = await _tree.GetValue(kv.Key);
+                        var (found, val) = await _tree.ReadValue(kv.Key, static (f, v) => (f, v));
 
                         if (!found)
                         {
@@ -343,7 +345,7 @@ namespace FlowtideDotNet.Core.Operators.Aggregate
                     key = new RowEvent(e.Weight, 0, new CompactRowData(EmptyVector));
                 }
 
-                var (found, val) = await _tree.GetValue(key.Value);
+                var (found, val) = await _tree.ReadValue(key.Value, static (f, v) => (f, v));
 
                 if (_measures.Count > 0)
                 {

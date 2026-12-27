@@ -679,9 +679,28 @@ namespace FlowtideDotNet.Storage.Tests
                         SetTreeStateClient(tree, originalClient);
                     }
 
-                    // Verify held leaf rent returned to baseline (1 = cache rent only).
+                    // Verify held leaf rent returned to baseline (1 = cache rent only) and write lock was released.
                     Assert.True(stateManager.CacheTable.TryPeekEntry(targetLeaves[0].Id, out var entry));
                     Assert.Equal(1, ((BaseNode<long, PrimitiveListKeyContainer<long>>)entry!.Value).RentCount);
+                    int ownerThreadId = Environment.CurrentManagedThreadId;
+                    bool lockFree = false;
+                    int probeThreadId = -1;
+                    var probeThread = new Thread(() =>
+                    {
+                        probeThreadId = Environment.CurrentManagedThreadId;
+                        if (Monitor.TryEnter(entry.Value, 0))
+                        {
+                            lockFree = true;
+                            Monitor.Exit(entry.Value);
+                        }
+                    })
+                    {
+                        IsBackground = true
+                    };
+                    probeThread.Start();
+                    probeThread.Join();
+                    Assert.NotEqual(ownerThreadId, probeThreadId);
+                    Assert.True(lockFree);
                 }
 
                 Assert.Equal(0, streamMem.GetAllocatedMemory());

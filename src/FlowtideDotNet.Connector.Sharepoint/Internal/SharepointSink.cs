@@ -161,7 +161,7 @@ namespace FlowtideDotNet.Connector.Sharepoint.Internal
                 rowCounter++;
                 // Get the combined key identifer to lookup existing objects if the row already exists and needs to be upserted instead
                 var pkVal = GetKeyFromRow(row.Row);
-                var (found, id) = await _existingObjectsTree.GetValue(pkVal);
+                var (found, id) = await _existingObjectsTree.ReadValue(in pkVal, static (f, v) => (f, v));
 
                 if (!row.IsDeleted)
                 {

@@ -839,14 +839,17 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             return new EmptyAsyncEnumerable<EventBatchData>();
         }
 
-        protected ValueTask<(bool found, ColumnRowReference key)> GetExistingDataRow(ColumnRowReference e)
+        protected ValueTask<TResult> ReadExistingDataRow<TState, TResult>(
+            ColumnRowReference e,
+            TState state,
+            Func<TState, bool, ColumnRowReference, TResult> reader)
         {
             Debug.Assert(m_hasSentInitialData != null);
             if (m_existingData != null && !m_hasSentInitialData.Value && FetchExistingData)
             {
-                return m_existingData.GetKey(e);
+                return m_existingData.ReadKey(in e, state, reader);
             }
-            return ValueTask.FromResult((false, default(ColumnRowReference)));
+            return ValueTask.FromResult(reader(state, false, default));
         }
 
         private async Task SendData()

@@ -101,7 +101,7 @@ public class TemporaryReservoirWorkerFailureTests
         var builder = new ReservoirBuilder();
         builder.SetStorage(provider);
         builder.SetMaxDataFileSize(64);
-        using var storage = new ReservoirPersistentStorage(builder);
+        var storage = new ReservoirPersistentStorage(builder);
         try
         {
             await storage.InitializeAsync(new FlowtideDotNet.Storage.Persistence.StorageInitializationMetadata(
@@ -137,6 +137,7 @@ public class TemporaryReservoirWorkerFailureTests
         }
         finally
         {
+            storage.Dispose();
             if (Directory.Exists(parentDirectory))
             {
                 Directory.Delete(parentDirectory, true);

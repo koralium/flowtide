@@ -1009,22 +1009,35 @@ namespace FlowtideDotNet.Core.Operators.Read
             }
         }
 
-        protected ValueTask<(bool found, ColumnRowReference value)> LookupRowValue(ColumnRowReference rowKeyReference)
+        protected ValueTask<TResult> ReadRowValue<TState, TResult>(
+            ColumnRowReference rowKeyReference,
+            TState state,
+            Func<TState, bool, ColumnRowReference, TResult> reader)
         {
             if (_host != null)
             {
-                return LookupRowValueHosted(rowKeyReference);
+                return ReadRowValueHosted(rowKeyReference, state, reader);
             }
             Debug.Assert(_persistentTree != null);
-            return _persistentTree.GetValue(in rowKeyReference);
+            return _persistentTree.ReadValue(in rowKeyReference, state, reader);
+        }
+
+        protected ValueTask<TResult> ReadRowValue<TResult>(
+            ColumnRowReference rowKeyReference,
+            Func<bool, ColumnRowReference, TResult> reader)
+        {
+            return ReadRowValue(rowKeyReference, reader, static (r, found, value) => r(found, value));
         }
 
         /// <summary>
-        /// True when the caller disposes a looked up row's batch.
+        /// True when lookups run through the row store host rather than a direct B+ tree.
         /// </summary>
-        protected bool LookupRowIsOwned => _host != null;
+        protected bool LookupRowIsHosted => _host != null;
 
-        private async ValueTask<(bool found, ColumnRowReference value)> LookupRowValueHosted(ColumnRowReference rowKeyReference)
+        private async ValueTask<TResult> ReadRowValueHosted<TState, TResult>(
+            ColumnRowReference rowKeyReference,
+            TState state,
+            Func<TState, bool, ColumnRowReference, TResult> reader)
         {
             Debug.Assert(_host != null);
             Debug.Assert(_otherColumns != null);
@@ -1033,16 +1046,36 @@ namespace FlowtideDotNet.Core.Operators.Read
             var columns = await _host.LookupAsync(rowKeyReference);
             if (columns == null)
             {
-                return (false, default);
+                return reader(state, false, default);
             }
             // The value is the other columns, as the tree gives them
             var value = new IColumn[_otherColumns.Count];
             var used = new bool[columns.Length];
-            for (int i = 0; i < value.Length; i++)
+            int populated = 0;
+            try
             {
-                // A column sent twice is two columns for the caller
-                value[i] = used[_otherColumns[i]] ? columns[_otherColumns[i]].Copy(MemoryAllocator) : columns[_otherColumns[i]];
-                used[_otherColumns[i]] = true;
+                for (int i = 0; i < value.Length; i++)
+                {
+                    // A column sent twice is two columns for the caller
+                    value[i] = used[_otherColumns[i]] ? columns[_otherColumns[i]].Copy(MemoryAllocator) : columns[_otherColumns[i]];
+                    used[_otherColumns[i]] = true;
+                    populated++;
+                }
+            }
+            catch
+            {
+                for (int i = 0; i < populated; i++)
+                {
+                    value[i].Dispose();
+                }
+                for (int i = 0; i < columns.Length; i++)
+                {
+                    if (!used[i])
+                    {
+                        columns[i].Dispose();
+                    }
+                }
+                throw;
             }
             for (int i = 0; i < columns.Length; i++)
             {
@@ -1051,7 +1084,8 @@ namespace FlowtideDotNet.Core.Operators.Read
                     columns[i].Dispose();
                 }
             }
-            return (true, new ColumnRowReference() { referenceBatch = new EventBatchData(value), RowIndex = 0 });
+            using var batch = new EventBatchData(value);
+            return reader(state, true, new ColumnRowReference() { referenceBatch = batch, RowIndex = 0 });
         }
 
         private Watermark CreateWatermark(long watermarkValue, long batchId = 0)

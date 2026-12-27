@@ -3173,7 +3173,7 @@ namespace FlowtideDotNet.Core.Tests.Aggregate
                     batch = probeBatch,
                     index = 0
                 };
-                var (found, weight) = sharedTree!.Tree.GetValue(probeKey).AsTask().GetAwaiter().GetResult();
+                var (found, weight) = sharedTree!.Tree.ReadValue(probeKey, static (f, w) => (f, w)).AsTask().GetAwaiter().GetResult();
                 observedVal1Weights.Add((found, weight));
             };
 
@@ -3213,7 +3213,7 @@ namespace FlowtideDotNet.Core.Tests.Aggregate
             c1Final.Add(new Int64Value(1L));
             using (var finalProbe = new EventBatchData(new IColumn[] { c0Final, c1Final }))
             {
-                var (stillFound, finalW) = await sharedTree!.Tree.GetValue(new BulkGroupValueRowReference { batch = finalProbe, index = 0 });
+                var (stillFound, finalW) = await sharedTree!.Tree.ReadValue(new BulkGroupValueRowReference { batch = finalProbe, index = 0 }, static (f, w) => (f, w));
                 Assert.False(stillFound, $"Expected ({targetGroup}, 1) to cancel to weight 0 and be deleted after chunk 2, got Weight={finalW}");
             }
 

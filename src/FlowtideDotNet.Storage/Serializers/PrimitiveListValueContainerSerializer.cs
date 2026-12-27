@@ -14,6 +14,7 @@ using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Tree;
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 
 namespace FlowtideDotNet.Storage.Serializers
 {
@@ -47,16 +48,33 @@ namespace FlowtideDotNet.Storage.Serializers
             {
                 throw new InvalidOperationException("Failed to read length");
             }
+            if (count < 0 || length < 0 || (long)length != (long)count * Unsafe.SizeOf<T>())
+            {
+                throw new InvalidOperationException($"Invalid primitive list header (count={count}, length={length}, elementSize={Unsafe.SizeOf<T>()}).");
+            }
+            if (length == 0)
+            {
+                return new PrimitiveListValueContainer<T>(_memoryAllocator);
+            }
+            if (length > reader.Remaining)
+            {
+                throw new InvalidOperationException($"Primitive list payload length {length} exceeds remaining {reader.Remaining} bytes.");
+            }
             var nativeMemory = _memoryAllocator.AllocateMemory(length);
-
-            if (!reader.TryCopyTo(nativeMemory.Span.Slice(0, length)))
+            try
+            {
+                if (!reader.TryCopyTo(nativeMemory.Span.Slice(0, length)))
+                {
+                    throw new InvalidOperationException("Failed to read bytes");
+                }
+                reader.Advance(length);
+                return new PrimitiveListValueContainer<T>(nativeMemory, count, _memoryAllocator);
+            }
+            catch
             {
                 _memoryAllocator.Free(ref nativeMemory);
-                throw new InvalidOperationException("Failed to read bytes");
+                throw;
             }
-            reader.Advance(length);
-
-            return new PrimitiveListValueContainer<T>(nativeMemory, count, _memoryAllocator);
         }
 
         public Task InitializeAsync(IBPlusTreeSerializerInitializeContext context)

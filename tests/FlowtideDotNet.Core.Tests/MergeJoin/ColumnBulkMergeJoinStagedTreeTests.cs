@@ -3024,8 +3024,10 @@ namespace FlowtideDotNet.Core.Tests.MergeJoin
             public ValueTask Delete(in ColumnRowReference key) => _inner.Delete(in key);
             public ValueTask<GenericWriteOperation> RMWNoResult(in ColumnRowReference key, in JoinWeights value, in GenericWriteFunction<JoinWeights> function) => _inner.RMWNoResult(in key, in value, in function);
             public ValueTask<(GenericWriteOperation operation, JoinWeights result)> RMW(in ColumnRowReference key, in JoinWeights value, in GenericWriteFunction<JoinWeights> function) => _inner.RMW(in key, in value, in function);
-            public ValueTask<(bool found, JoinWeights value)> GetValue(in ColumnRowReference key) => _inner.GetValue(in key);
-            public ValueTask<(bool found, ColumnRowReference key)> GetKey(in ColumnRowReference key) => _inner.GetKey(in key);
+            public ValueTask<TResult> ReadValue<TState, TResult>(in ColumnRowReference key, TState state, Func<TState, bool, JoinWeights, TResult> reader) => _inner.ReadValue(in key, state, reader);
+            public ValueTask<TResult> ReadValue<TResult>(in ColumnRowReference key, Func<bool, JoinWeights, TResult> reader) => _inner.ReadValue(in key, reader);
+            public ValueTask<TResult> ReadKey<TState, TResult>(in ColumnRowReference key, TState state, Func<TState, bool, ColumnRowReference, TResult> reader) => _inner.ReadKey(in key, state, reader);
+            public ValueTask<TResult> ReadKey<TResult>(in ColumnRowReference key, Func<bool, ColumnRowReference, TResult> reader) => _inner.ReadKey(in key, reader);
             public ValueTask<ColumnKeyStorageContainer> GetLastKeyAsync() => _inner.GetLastKeyAsync();
             public IBPlusTreeIterator<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer> CreateIterator() => _inner.CreateIterator();
             public IBPlusTreeIterator<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer> CreateBackwardIterator() => _inner.CreateBackwardIterator();

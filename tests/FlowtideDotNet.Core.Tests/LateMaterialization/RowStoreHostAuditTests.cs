@@ -301,7 +301,7 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
                 yield break;
             }
 
-            public async Task<(bool Found, EventBatchData? Batch)> LookupBatchPublic(string key)
+            public async Task<(bool Found, bool DistinctDuplicateColumns)> LookupBatchPublic(string key)
             {
                 var columns = new IColumn[]
                 {
@@ -315,8 +315,9 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
                 columns[1].Add(NullValue.Instance);
                 columns[2].Add(NullValue.Instance);
                 columns[3].Add(NullValue.Instance);
-                var (found, row) = await LookupRowValue(new ColumnRowReference() { referenceBatch = keyBatch, RowIndex = 0 });
-                return (found, found ? row.referenceBatch : null);
+                return await ReadRowValue(
+                    new ColumnRowReference() { referenceBatch = keyBatch, RowIndex = 0 },
+                    static (found, row) => (found, found && !ReferenceEquals(row.referenceBatch.Columns[0], row.referenceBatch.Columns[1])));
             }
         }
 
@@ -404,7 +405,12 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
             }
         }
 
-        private static async Task InitializeDirect(ColumnBatchReadBaseOperator op, ImmediateReturnTarget target, StateManagerSync<StreamState> manager, Meter meter)
+        private static async Task InitializeDirect(
+            ColumnBatchReadBaseOperator op,
+            ImmediateReturnTarget target,
+            StateManagerSync<StreamState> manager,
+            Meter meter,
+            IOperatorMemoryManager? operatorMemoryManager = null)
         {
             op.LinkTo(target, new DataflowLinkOptions() { PropagateCompletion = true });
             op.Setup("stream", "source");
@@ -421,7 +427,7 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
                 metrics.GetOrCreateVertexMeter("source", () => ""),
                 manager.GetOrCreateClient("source"),
                 NullLoggerFactory.Instance,
-                new OperatorMemoryManager("stream", "source", meter, new StreamMemoryManager("stream")),
+                operatorMemoryManager ?? new OperatorMemoryManager("stream", "source", meter, new StreamMemoryManager("stream")),
                 (ex, version) => Task.CompletedTask);
 
             await op.Initialize("source", 0, 0, handler, null);
@@ -833,18 +839,139 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization
             source.DoLockingEvent(new Checkpoint(1, 2, 1));
             Assert.True(await target.Checkpoints.WaitAsync(Limit));
 
-            var (found, batch) = await source.LookupBatchPublic("key-1");
+            var (found, distinctDuplicateColumns) = await source.LookupBatchPublic("key-1");
             Assert.True(found);
-            Assert.NotNull(batch);
-            try
-            {
-                Assert.NotSame(batch!.Columns[0], batch.Columns[1]);
-            }
-            finally
-            {
-                batch!.Dispose();
-            }
+            Assert.True(distinctDuplicateColumns);
             await source.DisposeAsync();
+        }
+
+        private sealed class FaultingOperatorMemoryManager : IOperatorMemoryManager
+        {
+            private readonly IOperatorMemoryManager _inner;
+            private int _failAfter = -1;
+            private int _allocCount;
+
+            public FaultingOperatorMemoryManager(IOperatorMemoryManager inner)
+            {
+                _inner = inner;
+            }
+
+            public int AllocationCount => Volatile.Read(ref _allocCount);
+
+            public void ResetCount() => Interlocked.Exchange(ref _allocCount, 0);
+
+            public void ArmFaultAt(int allocationIndex)
+            {
+                _allocCount = 0;
+                _failAfter = allocationIndex;
+            }
+
+            public void Disarm()
+            {
+                _failAfter = -1;
+            }
+
+            public bool SupportsSlab => _inner.SupportsSlab;
+
+            public System.Buffers.IMemoryOwner<byte> Allocate(int size, int alignment)
+            {
+                CheckFault();
+                return _inner.Allocate(size, alignment);
+            }
+
+            public System.Buffers.IMemoryOwner<byte> Realloc(System.Buffers.IMemoryOwner<byte> memory, int size, int alignment)
+                => _inner.Realloc(memory, size, alignment);
+
+            public FlowtideMemory AllocateMemory(int size)
+            {
+                CheckFault();
+                return _inner.AllocateMemory(size);
+            }
+
+            public void RegisterAllocationToMetrics(int size) => _inner.RegisterAllocationToMetrics(size);
+
+            public void RegisterFreeToMetrics(int size) => _inner.RegisterFreeToMetrics(size);
+
+            private void CheckFault()
+            {
+                int current = Interlocked.Increment(ref _allocCount);
+                if (_failAfter >= 0 && current > _failAfter)
+                {
+                    throw new InvalidOperationException("injected copy allocation fault");
+                }
+            }
+        }
+
+        [Fact]
+        public async Task ReadRowValueHosted_WhenDuplicateColumnCopyThrows_DisposesAllColumnsWithoutLeak()
+        {
+            using var memory = new StreamMemoryManager("duplicate-emit-fault");
+            using var meter = new Meter("duplicate-emit-fault");
+            var operatorAllocator = new FaultingOperatorMemoryManager(memory.CreateOperatorMemoryManager("source"));
+
+            using (var storage = new ReservoirPersistentStorage(new ReservoirStorageOptions() { FileProvider = new MemoryFileProvider() }))
+            using (var manager = new StateManagerSync<StreamState>(
+                new StateManagerOptions() { PersistentStorage = storage },
+                NullLoggerFactory.Instance,
+                meter,
+                "duplicate-emit-fault",
+                memory))
+            {
+                await manager.InitializeAsync();
+
+                var relation = new ReadRelation()
+                {
+                    NamedTable = new NamedTable() { Names = new List<string>() { "t" } },
+                    BaseSchema = new NamedStruct()
+                    {
+                        Names = new List<string>() { "k", "kept", "text", "unused" },
+                        Struct = new Struct() { Types = new List<SubstraitBaseType>() { new AnyType(), new AnyType(), new AnyType(), new AnyType() } }
+                    },
+                    Emit = new List<int>() { 0, 1, 1, 2 }
+                };
+                relation.RowStore = new RowStoreDefinition() { Name = "rows", StoredColumns = [3] };
+
+                var rows = new List<(string Key, long Kept, string Text)>() { ("key-1", 10, "alpha") };
+                var source = new CountingSource(relation, rows, memory.CreateOperatorMemoryManager("k"), memory.CreateOperatorMemoryManager("r"), [0]);
+                var target = new ImmediateReturnTarget();
+
+                await InitializeDirect(source, target, manager, meter, operatorAllocator);
+                await source.InitializationCompleted();
+                Assert.True(await source.LoadEntered.WaitAsync(Limit));
+                source.DoLockingEvent(new Checkpoint(1, 2, 1));
+                Assert.True(await target.Checkpoints.WaitAsync(Limit));
+
+                // Measure allocations of a warm hosted lookup; the final allocation is Copy(MemoryAllocator) for the duplicate column.
+                var (warmFound, warmDistinct) = await source.LookupBatchPublic("key-1");
+                Assert.True(warmFound);
+                Assert.True(warmDistinct);
+
+                operatorAllocator.ResetCount();
+                var (measuredFound, _) = await source.LookupBatchPublic("key-1");
+                Assert.True(measuredFound);
+                int totalLookupAllocs = operatorAllocator.AllocationCount;
+                Assert.True(totalLookupAllocs > 0);
+
+                // Fail on the final allocation (inside Copy(MemoryAllocator)) so LookupAsync succeeds and ReadRowValueHosted's catch cleans up.
+                operatorAllocator.ArmFaultAt(totalLookupAllocs - 1);
+                try
+                {
+                    var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => source.LookupBatchPublic("key-1"));
+                    Assert.Equal("injected copy allocation fault", ex.Message);
+                }
+                finally
+                {
+                    operatorAllocator.Disarm();
+                }
+
+                // Host remains healthy after the ReadRowValueHosted copy failure and subsequent lookups succeed.
+                var (afterFound, afterDistinct) = await source.LookupBatchPublic("key-1");
+                Assert.True(afterFound);
+                Assert.True(afterDistinct);
+                await source.DisposeAsync();
+            }
+
+            Assert.Equal(0L, memory.GetAllocatedMemory());
         }
 
         [Fact]

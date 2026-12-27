@@ -10,6 +10,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using FlowtideDotNet.Storage.Tree;
+
 namespace FlowtideDotNet.Storage.Tests.TreeChecks
 {
     public class BPlusTreeStaleSeparatorTests : IDisposable
@@ -62,9 +64,9 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
             }
         }
 
-        // A scalar lookup keeps its leaf rented, a known leak
+        // A scalar lookup returns its leaf rent when the callback finishes.
         [Fact]
-        public async Task AScalarLookupLeavesItsLeafRented()
+        public async Task AScalarLookupReturnsItsLeafRent()
         {
             var tree = (FlowtideDotNet.Storage.Tree.Internal.BPlusTree<long, string, FlowtideDotNet.Storage.Tree.ListKeyContainer<long>, FlowtideDotNet.Storage.Tree.ListValueContainer<string>>)await _fixture.LongTree("check_stale_get_rent", true);
             var model = await StaleSeparatorTree.Fill(tree, 300, 10);
@@ -76,9 +78,9 @@ namespace FlowtideDotNet.Storage.Tests.TreeChecks
                 return count;
             }
             int before = await LeftmostRents();
-            await tree.GetValue(model.Min);
-            await tree.GetKey(model.Min);
-            Assert.Equal(before + 2, await LeftmostRents());
+            await tree.ReadValue(model.Min, static (found, value) => (found, value));
+            await tree.ReadKey(model.Min, static (found, key) => (found, key));
+            Assert.Equal(before, await LeftmostRents());
         }
 
         [Theory]

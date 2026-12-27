@@ -39,6 +39,8 @@ namespace FlowtideDotNet.Benchmarks
             new Column(GlobalMemoryManager.Instance)
         ]);
 
+        private const int BulkBatchSize = 1_000;
+        private EventBatchData[]? bulkBatches;
         private List<RowEvent> rowEvents = new List<RowEvent>();
 
         [GlobalSetup]
@@ -60,6 +62,17 @@ namespace FlowtideDotNet.Benchmarks
                 {
                     b.Add(i);
                 }));
+            }
+
+            int batchCount = (1_000_000 + BulkBatchSize - 1) / BulkBatchSize;
+            bulkBatches = new EventBatchData[batchCount];
+            for (int b = 0; b < batchCount; b++)
+            {
+                int offset = b * BulkBatchSize;
+                int count = Math.Min(BulkBatchSize, 1_000_000 - offset);
+                var batchColumn = new Column(GlobalMemoryManager.Instance);
+                batchColumn.InsertRangeFrom(0, data.Columns[0], offset, count);
+                bulkBatches[b] = new EventBatchData([batchColumn]);
             }
         }
 
@@ -127,21 +140,22 @@ namespace FlowtideDotNet.Benchmarks
         {
             Debug.Assert(tree != null);
             Debug.Assert(_bulkInserter != null);
-            int batchSize = 1_000;
-            ColumnRowReference[] keys = new ColumnRowReference[batchSize];
-            long[] values = new long[batchSize];
-            for (int i = 0; i < 1_000_000; i++)
+            Debug.Assert(bulkBatches != null);
+            ColumnRowReference[] keys = new ColumnRowReference[BulkBatchSize];
+            long[] values = new long[BulkBatchSize];
+            for (int b = 0; b < bulkBatches.Length; b++)
             {
-                var count = Math.Min(batchSize, 1_000_000 - i);
+                int offset = b * BulkBatchSize;
+                var batch = bulkBatches[b];
+                var count = batch.Count;
                 for (int k = 0; k < count; k++)
                 {
                     keys[k] = new ColumnRowReference()
                     {
-                        referenceBatch = data,
-                        RowIndex = i,
+                        referenceBatch = batch,
+                        RowIndex = k,
                     };
-                    values[k] = i;
-                    i++;
+                    values[k] = offset + k;
                 }
                 await _bulkInserter.ApplyBatch(keys, values, count, new UpsertMutator(), count * 8);
             }

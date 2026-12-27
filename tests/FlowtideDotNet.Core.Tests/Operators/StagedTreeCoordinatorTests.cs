@@ -2956,8 +2956,10 @@ namespace FlowtideDotNet.Core.Tests.Operators
             public ValueTask Delete(in K key) => _inner.Delete(in key);
             public ValueTask<GenericWriteOperation> RMWNoResult(in K key, in V? value, in GenericWriteFunction<V> function) => _inner.RMWNoResult(in key, in value, in function);
             public ValueTask<(GenericWriteOperation operation, V? result)> RMW(in K key, in V? value, in GenericWriteFunction<V> function) => _inner.RMW(in key, in value, in function);
-            public ValueTask<(bool found, V? value)> GetValue(in K key) => _inner.GetValue(in key);
-            public ValueTask<(bool found, K? key)> GetKey(in K key) => _inner.GetKey(in key);
+            public ValueTask<TResult> ReadValue<TState, TResult>(in K key, TState state, Func<TState, bool, V?, TResult> reader) => _inner.ReadValue(in key, state, reader);
+            public ValueTask<TResult> ReadValue<TResult>(in K key, Func<bool, V?, TResult> reader) => _inner.ReadValue(in key, reader);
+            public ValueTask<TResult> ReadKey<TState, TResult>(in K key, TState state, Func<TState, bool, K?, TResult> reader) => _inner.ReadKey(in key, state, reader);
+            public ValueTask<TResult> ReadKey<TResult>(in K key, Func<bool, K?, TResult> reader) => _inner.ReadKey(in key, reader);
             public ValueTask<TKeyContainer> GetLastKeyAsync() => _inner.GetLastKeyAsync();
             public IBPlusTreeIterator<K, V, TKeyContainer, TValueContainer> CreateIterator() =>
                 _owner.SeekFirstGate != null

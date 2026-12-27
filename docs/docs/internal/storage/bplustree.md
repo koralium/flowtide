@@ -68,14 +68,14 @@ await tree.RMW(1, "hello", (inputValue, currentValue, found) => {
 });
 ```
 
-## Get Value
+## Read Value
 
-Returns the value for a key.
+Reads the value for a key inside a callback while the leaf page is pinned.
 
 Example:
 
 ```csharp
-var (found, value) = await tree.GetValue(1);
+var (found, value) = await tree.ReadValue(1, static (exists, val) => (exists, val));
 ```
 
 ## Iterating over the values

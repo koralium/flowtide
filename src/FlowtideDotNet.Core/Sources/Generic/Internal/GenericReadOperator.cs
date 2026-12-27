@@ -143,38 +143,29 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
                 return ValueTask.FromResult(val);
             }
 
-            var lookupValueTask = LookupRowIsOwned ? LookupHostedKey(key) : LookupSharedKey(key);
-            if (lookupValueTask.IsCompletedSuccessfully)
-            {
-                var value = lookupValueTask.Result;
-                if (value.found)
-                {
-                    if (!LookupRowIsOwned)
-                    {
-                        return ValueTask.FromResult((T?)_lookupBatchConverter.ConvertToDotNetObject(value.value.referenceBatch.Columns, value.value.RowIndex));
-                    }
-                    return ValueTask.FromResult((T?)ConvertLookedUpRow(value.value));
-                }
-                return ValueTask.FromResult<T?>(default);
-            }
-            return LookupStoredObject_Slow(lookupValueTask);
+            return LookupRowIsHosted ? LookupHostedKey(key) : LookupSharedKey(key);
         }
 
-        private ValueTask<(bool found, ColumnRowReference value)> LookupSharedKey(string key)
+        private ValueTask<T?> LookupSharedKey(string key)
         {
             Debug.Assert(_keyLookupColumns != null);
             Debug.Assert(_keyLookupBatch != null);
 
             _keyLookupColumns[_keyIndex].UpdateAt(0, new StringValue(key));
-            return LookupRowValue(new ColumnRowReference()
-            {
-                referenceBatch = _keyLookupBatch,
-                RowIndex = 0
-            });
+            return ReadRowValue(
+                new ColumnRowReference()
+                {
+                    referenceBatch = _keyLookupBatch,
+                    RowIndex = 0
+                },
+                _lookupBatchConverter,
+                static (converter, found, value) => found
+                    ? (T?)converter.ConvertToDotNetObject(value.referenceBatch.Columns, value.RowIndex)
+                    : default);
         }
 
         // The row store copies the key before the call returns
-        private ValueTask<(bool found, ColumnRowReference value)> LookupHostedKey(string key)
+        private ValueTask<T?> LookupHostedKey(string key)
         {
             Debug.Assert(_keyLookupColumns != null);
 
@@ -198,43 +189,16 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
             using var keyColumn = Column.Create(MemoryAllocator);
             keyColumn.Add(new StringValue(key));
             columns[_keyIndex] = keyColumn;
-            return LookupRowValue(new ColumnRowReference()
-            {
-                referenceBatch = new EventBatchData(columns),
-                RowIndex = 0
-            });
-        }
-
-        /// <summary>
-        /// Slow method when looking up stored objects, something required async waiting
-        /// </summary>
-        /// <param name="task"></param>
-        /// <returns></returns>
-        private async ValueTask<T?> LookupStoredObject_Slow(ValueTask<(bool found, ColumnRowReference value)> task)
-        {
-            var value = await task;
-            if (!value.found)
-            {
-                return default;
-            }
-            if (!LookupRowIsOwned)
-            {
-                return (T)_lookupBatchConverter.ConvertToDotNetObject(value.value.referenceBatch.Columns, value.value.RowIndex);
-            }
-            return (T?)ConvertLookedUpRow(value.value);
-        }
-
-        // A row fetched from the row store belongs to us
-        private object ConvertLookedUpRow(ColumnRowReference row)
-        {
-            try
-            {
-                return _lookupBatchConverter.ConvertToDotNetObject(row.referenceBatch.Columns, row.RowIndex);
-            }
-            finally
-            {
-                row.referenceBatch.Dispose();
-            }
+            return ReadRowValue(
+                new ColumnRowReference()
+                {
+                    referenceBatch = new EventBatchData(columns),
+                    RowIndex = 0
+                },
+                _lookupBatchConverter,
+                static (converter, found, value) => found
+                    ? (T?)converter.ConvertToDotNetObject(value.referenceBatch.Columns, value.RowIndex)
+                    : default);
         }
 
         protected override async IAsyncEnumerable<DeltaReadEvent> DeltaLoad(Func<Task> EnterCheckpointLock, Action ExitCheckpointLock, CancellationToken cancellationToken, [EnumeratorCancellation] CancellationToken enumeratorCancellationToken = default)

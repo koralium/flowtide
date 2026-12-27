@@ -1323,121 +1323,67 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         /// </summary>
         /// <param name="leftNode"></param>
         /// <param name="rightNode"></param>
-        private void SplitBetweenNodesByteBased(ref readonly LeafNode<K, V, TKeyContainer, TValueContainer> leftNode, ref readonly LeafNode<K, V, TKeyContainer, TValueContainer> rightNode)
+        internal void SplitBetweenNodesByteBased(ref readonly LeafNode<K, V, TKeyContainer, TValueContainer> leftNode, ref readonly LeafNode<K, V, TKeyContainer, TValueContainer> rightNode)
         {
             leftNode.EnterWriteLock();
             rightNode.EnterWriteLock();
-
-            var leftSize = leftNode.GetByteSize();
-            var rightSize = rightNode.GetByteSize();
-            var totalSize = leftSize + rightSize;
-            var totalCount = leftNode.keys.Count + rightNode.keys.Count;
-
-            var halfCount = (totalCount + 1) / 2;
-            var halfSize = totalSize / 2;
-
-            // Left side is smaller and right node has enough keys to move values into left
-            if (leftSize < halfSize && rightNode.keys.Count >= minPageSizeBeforeSplit)
+            try
             {
-                var bytesToFind = rightSize - halfSize;
-                var rightSideIndex = BinarySearchFindLeftSize(in rightNode, in bytesToFind);
+                var leftSize = leftNode.GetByteSize();
+                var rightSize = rightNode.GetByteSize();
+                var totalSize = leftSize + rightSize;
+                var totalCount = leftNode.keys.Count + rightNode.keys.Count;
 
-                if ((rightNode.keys.Count - rightSideIndex) < minPageSizeAfterSplit)
+                var halfCount = (totalCount + 1) / 2;
+                var halfSize = totalSize / 2;
+
+                // Left side is smaller and right node has enough keys to move values into left
+                if (leftSize < halfSize && rightNode.keys.Count >= minPageSizeBeforeSplit)
                 {
-                    // The page would be smaller than the allowed min size, set it to the min size.
-                    rightSideIndex = rightNode.keys.Count - minPageSizeAfterSplit;
-                }
-                if ((leftNode.keys.Count + rightSideIndex) < minPageSizeAfterSplit)
-                {
-                    // Move more elements from right so left side has at least minPageSize
-                    rightSideIndex = minPageSizeAfterSplit - leftNode.keys.Count;
-                }
+                    var bytesToFind = rightSize - halfSize;
+                    var rightSideIndex = BinarySearchFindLeftSize(in rightNode, in bytesToFind);
 
-                var remainder = rightSideIndex;
-                if (m_cutComparer != null && remainder > 0)
-                {
-                    // Never more rows than by bytes: they may widen the left
-                    var leftCount = leftNode.keys.Count;
-                    remainder = AdjustLeafCut(leftNode, rightNode, leftCount + remainder, leftCount + 1, leftCount + remainder, m_stateClient.Metadata!.PageSizeBytes) - leftCount;
-                }
-                leftNode.keys.AddRangeFrom(rightNode.keys, 0, remainder);
-                leftNode.values.AddRangeFrom(rightNode.values, 0, remainder);
+                    if ((rightNode.keys.Count - rightSideIndex) < minPageSizeAfterSplit)
+                    {
+                        // The page would be smaller than the allowed min size, set it to the min size.
+                        rightSideIndex = rightNode.keys.Count - minPageSizeAfterSplit;
+                    }
+                    if ((leftNode.keys.Count + rightSideIndex) < minPageSizeAfterSplit)
+                    {
+                        // Move more elements from right so left side has at least minPageSize
+                        rightSideIndex = minPageSizeAfterSplit - leftNode.keys.Count;
+                    }
 
-                var rightNodeSize = rightNode.keys.Count - remainder;
-                var rightKeys = m_options.KeySerializer.CreateEmpty();
-                var rightValues = m_options.ValueSerializer.CreateEmpty();
-
-                rightKeys.AddRangeFrom(rightNode.keys, remainder, rightNodeSize);
-                rightValues.AddRangeFrom(rightNode.values, remainder, rightNodeSize);
-
-                // Dispose previous keys and values
-                rightNode.keys.Dispose();
-                rightNode.values.Dispose();
-
-                rightNode.keys = rightKeys;
-                rightNode.values = rightValues;
-            }
-            // Right side is smaller and left node has enough keys to move values into right
-            else if (rightSize < halfSize && leftNode.keys.Count >= minPageSizeBeforeSplit)
-            {
-                // The rows the left keeps: half of both
-                var leftSideIndex = BinarySearchFindLeftSize(in leftNode, in halfSize);
-
-                var numberOfElementsToCopy = leftNode.keys.Count - leftSideIndex;
-                if (rightNode.keys.Count + numberOfElementsToCopy < minPageSizeAfterSplit)
-                {
-                    // The page would be smaller than the allowed min size, set it to the min size.
-                    numberOfElementsToCopy = minPageSizeAfterSplit - rightNode.keys.Count;
-                }
-                if ((leftNode.keys.Count - numberOfElementsToCopy) < minPageSizeAfterSplit)
-                {
-                    // left side is already checked to be larger than minPageSizeBeforeSplit
-                    numberOfElementsToCopy = leftNode.keys.Count - minPageSizeAfterSplit;
-                }
-
-                var remainder = numberOfElementsToCopy;
-                if (m_cutComparer != null && remainder > 0)
-                {
-                    // Never more rows than by bytes: they may widen on the right
-                    var leftCount = leftNode.keys.Count;
-                    remainder = leftCount - AdjustLeafCut(leftNode, rightNode, leftCount - remainder, leftCount - remainder, leftCount - 1, m_stateClient.Metadata!.PageSizeBytes);
-                }
-
-                var rightKeys = m_options.KeySerializer.CreateEmpty();
-                var rightValues = m_options.ValueSerializer.CreateEmpty();
-
-                // Copy values from left to right at the beginning
-                rightKeys.AddRangeFrom(leftNode.keys, leftNode.keys.Count - remainder, remainder);
-                rightKeys.AddRangeFrom(rightNode.keys, 0, rightNode.keys.Count);
-                rightValues.AddRangeFrom(leftNode.values, leftNode.keys.Count - remainder, remainder);
-                rightValues.AddRangeFrom(rightNode.values, 0, rightNode.values.Count);
-
-                leftNode.keys.RemoveRange(leftNode.keys.Count - remainder, remainder);
-                leftNode.values.RemoveRange(leftNode.values.Count - remainder, remainder);
-
-                // Dispose previous keys and values
-                rightNode.keys.Dispose();
-                rightNode.values.Dispose();
-
-                rightNode.keys = rightKeys;
-                rightNode.values = rightValues;
-
-            }
-            // Fallback if it was not possible to move elements based on byte size
-            else
-            {
-                if (leftNode.keys.Count < halfCount)
-                {
-                    var remainder = halfCount - leftNode.keys.Count;
-                    leftNode.keys.AddRangeFrom(rightNode.keys, 0, remainder);
-                    leftNode.values.AddRangeFrom(rightNode.values, 0, remainder);
+                    var remainder = rightSideIndex;
+                    if (m_cutComparer != null && remainder > 0)
+                    {
+                        // Never more rows than by bytes: they may widen the left
+                        var leftCount = leftNode.keys.Count;
+                        remainder = AdjustLeafCut(leftNode, rightNode, leftCount + remainder, leftCount + 1, leftCount + remainder, m_stateClient.Metadata!.PageSizeBytes) - leftCount;
+                    }
 
                     var rightNodeSize = rightNode.keys.Count - remainder;
                     var rightKeys = m_options.KeySerializer.CreateEmpty();
-                    var rightValues = m_options.ValueSerializer.CreateEmpty();
-
-                    rightKeys.AddRangeFrom(rightNode.keys, remainder, rightNodeSize);
-                    rightValues.AddRangeFrom(rightNode.values, remainder, rightNodeSize);
+                    TValueContainer rightValues = default!;
+                    bool rightValuesCreated = false;
+                    try
+                    {
+                        rightValues = m_options.ValueSerializer.CreateEmpty();
+                        rightValuesCreated = true;
+                        rightKeys.AddRangeFrom(rightNode.keys, remainder, rightNodeSize);
+                        rightValues.AddRangeFrom(rightNode.values, remainder, rightNodeSize);
+                        leftNode.keys.AddRangeFrom(rightNode.keys, 0, remainder);
+                        leftNode.values.AddRangeFrom(rightNode.values, 0, remainder);
+                    }
+                    catch
+                    {
+                        rightKeys.Dispose();
+                        if (rightValuesCreated)
+                        {
+                            rightValues.Dispose();
+                        }
+                        throw;
+                    }
 
                     // Dispose previous keys and values
                     rightNode.keys.Dispose();
@@ -1446,20 +1392,54 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                     rightNode.keys = rightKeys;
                     rightNode.values = rightValues;
                 }
-                // Left has more values
-                else
+                // Right side is smaller and left node has enough keys to move values into right
+                else if (rightSize < halfSize && leftNode.keys.Count >= minPageSizeBeforeSplit)
                 {
-                    var remainder = halfCount - rightNode.keys.Count;
+                    // The rows the left keeps: half of both
+                    var leftSideIndex = BinarySearchFindLeftSize(in leftNode, in halfSize);
+
+                    var numberOfElementsToCopy = leftNode.keys.Count - leftSideIndex;
+                    if (rightNode.keys.Count + numberOfElementsToCopy < minPageSizeAfterSplit)
+                    {
+                        // The page would be smaller than the allowed min size, set it to the min size.
+                        numberOfElementsToCopy = minPageSizeAfterSplit - rightNode.keys.Count;
+                    }
+                    if ((leftNode.keys.Count - numberOfElementsToCopy) < minPageSizeAfterSplit)
+                    {
+                        // left side is already checked to be larger than minPageSizeBeforeSplit
+                        numberOfElementsToCopy = leftNode.keys.Count - minPageSizeAfterSplit;
+                    }
+
+                    var remainder = numberOfElementsToCopy;
+                    if (m_cutComparer != null && remainder > 0)
+                    {
+                        // Never more rows than by bytes: they may widen on the right
+                        var leftCount = leftNode.keys.Count;
+                        remainder = leftCount - AdjustLeafCut(leftNode, rightNode, leftCount - remainder, leftCount - remainder, leftCount - 1, m_stateClient.Metadata!.PageSizeBytes);
+                    }
 
                     var rightKeys = m_options.KeySerializer.CreateEmpty();
-                    var rightValues = m_options.ValueSerializer.CreateEmpty();
-
-                    // Copy values from left to right at the beginning
-                    rightKeys.AddRangeFrom(leftNode.keys, leftNode.keys.Count - remainder, remainder);
-
-                    rightKeys.AddRangeFrom(rightNode.keys, 0, rightNode.keys.Count);
-                    rightValues.AddRangeFrom(leftNode.values, leftNode.keys.Count - remainder, remainder);
-                    rightValues.AddRangeFrom(rightNode.values, 0, rightNode.values.Count);
+                    TValueContainer rightValues = default!;
+                    bool rightValuesCreated = false;
+                    try
+                    {
+                        rightValues = m_options.ValueSerializer.CreateEmpty();
+                        rightValuesCreated = true;
+                        // Copy values from left to right at the beginning
+                        rightKeys.AddRangeFrom(leftNode.keys, leftNode.keys.Count - remainder, remainder);
+                        rightKeys.AddRangeFrom(rightNode.keys, 0, rightNode.keys.Count);
+                        rightValues.AddRangeFrom(leftNode.values, leftNode.keys.Count - remainder, remainder);
+                        rightValues.AddRangeFrom(rightNode.values, 0, rightNode.values.Count);
+                    }
+                    catch
+                    {
+                        rightKeys.Dispose();
+                        if (rightValuesCreated)
+                        {
+                            rightValues.Dispose();
+                        }
+                        throw;
+                    }
 
                     leftNode.keys.RemoveRange(leftNode.keys.Count - remainder, remainder);
                     leftNode.values.RemoveRange(leftNode.values.Count - remainder, remainder);
@@ -1470,15 +1450,88 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
                     rightNode.keys = rightKeys;
                     rightNode.values = rightValues;
-                    //if (remainder > 0)
-                    //{
+                }
+                // Fallback if it was not possible to move elements based on byte size
+                else
+                {
+                    if (leftNode.keys.Count < halfCount)
+                    {
+                        var remainder = halfCount - leftNode.keys.Count;
+                        var rightNodeSize = rightNode.keys.Count - remainder;
+                        var rightKeys = m_options.KeySerializer.CreateEmpty();
+                        TValueContainer rightValues = default!;
+                        bool rightValuesCreated = false;
+                        try
+                        {
+                            rightValues = m_options.ValueSerializer.CreateEmpty();
+                            rightValuesCreated = true;
+                            rightKeys.AddRangeFrom(rightNode.keys, remainder, rightNodeSize);
+                            rightValues.AddRangeFrom(rightNode.values, remainder, rightNodeSize);
+                            leftNode.keys.AddRangeFrom(rightNode.keys, 0, remainder);
+                            leftNode.values.AddRangeFrom(rightNode.values, 0, remainder);
+                        }
+                        catch
+                        {
+                            rightKeys.Dispose();
+                            if (rightValuesCreated)
+                            {
+                                rightValues.Dispose();
+                            }
+                            throw;
+                        }
 
-                    //}
+                        // Dispose previous keys and values
+                        rightNode.keys.Dispose();
+                        rightNode.values.Dispose();
+
+                        rightNode.keys = rightKeys;
+                        rightNode.values = rightValues;
+                    }
+                    // Left has more values
+                    else
+                    {
+                        var remainder = halfCount - rightNode.keys.Count;
+
+                        var rightKeys = m_options.KeySerializer.CreateEmpty();
+                        TValueContainer rightValues = default!;
+                        bool rightValuesCreated = false;
+                        try
+                        {
+                            rightValues = m_options.ValueSerializer.CreateEmpty();
+                            rightValuesCreated = true;
+                            // Copy values from left to right at the beginning
+                            rightKeys.AddRangeFrom(leftNode.keys, leftNode.keys.Count - remainder, remainder);
+                            rightKeys.AddRangeFrom(rightNode.keys, 0, rightNode.keys.Count);
+                            rightValues.AddRangeFrom(leftNode.values, leftNode.keys.Count - remainder, remainder);
+                            rightValues.AddRangeFrom(rightNode.values, 0, rightNode.values.Count);
+                        }
+                        catch
+                        {
+                            rightKeys.Dispose();
+                            if (rightValuesCreated)
+                            {
+                                rightValues.Dispose();
+                            }
+                            throw;
+                        }
+
+                        leftNode.keys.RemoveRange(leftNode.keys.Count - remainder, remainder);
+                        leftNode.values.RemoveRange(leftNode.values.Count - remainder, remainder);
+
+                        // Dispose previous keys and values
+                        rightNode.keys.Dispose();
+                        rightNode.values.Dispose();
+
+                        rightNode.keys = rightKeys;
+                        rightNode.values = rightValues;
+                    }
                 }
             }
-
-            rightNode.ExitWriteLock();
-            leftNode.ExitWriteLock();
+            finally
+            {
+                rightNode.ExitWriteLock();
+                leftNode.ExitWriteLock();
+            }
 
             // TODO: Remove when comfortable
             Debug.Assert(leftNode.keys.Count >= minPageSize && rightNode.keys.Count >= minPageSize, "Split did not work as expected");
