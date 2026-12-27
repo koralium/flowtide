@@ -64,7 +64,7 @@ namespace FlowtideDotNet.Core.Compute.Columnar.Functions.WindowFunctions.Surroga
             Debug.Assert(_keyCounterState != null);
 
             _rowFound = false;
-            var result = await _tree.GetValue(in partitionValues);
+            var result = await _tree.ReadValue(in partitionValues, static (found, value) => (found, value));
             
             if (result.found)
             {

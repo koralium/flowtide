@@ -141,17 +141,11 @@ namespace FlowtideDotNet.Core.Tests.Operators.Read
                 columns[0].Add(new Int64Value(key));
                 columns[1].Add(NullValue.Instance);
                 columns[2].Add(NullValue.Instance);
-                var (found, value) = await LookupRowValue(new ColumnRowReference() { referenceBatch = batch, RowIndex = 0 });
-                if (!found)
-                {
-                    return null;
-                }
-                var text = $"{value.referenceBatch.Columns[0].GetValueAt(value.RowIndex, default).AsLong}|{value.referenceBatch.Columns[1].GetValueAt(value.RowIndex, default).AsString}";
-                if (LookupRowIsOwned)
-                {
-                    value.referenceBatch.Dispose();
-                }
-                return text;
+                return await ReadRowValue(
+                    new ColumnRowReference() { referenceBatch = batch, RowIndex = 0 },
+                    static (found, value) => !found
+                        ? null
+                        : $"{value.referenceBatch.Columns[0].GetValueAt(value.RowIndex, default).AsLong}|{value.referenceBatch.Columns[1].GetValueAt(value.RowIndex, default).AsString}");
             }
         }
 

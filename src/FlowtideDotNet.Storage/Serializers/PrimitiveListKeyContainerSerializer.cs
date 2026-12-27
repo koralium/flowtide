@@ -15,6 +15,7 @@ using FlowtideDotNet.Storage.Tree;
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -51,15 +52,33 @@ namespace FlowtideDotNet.Storage.Serializers
             {
                 throw new InvalidOperationException("Failed to read length");
             }
+            if (count < 0 || length < 0 || (long)length != (long)count * Unsafe.SizeOf<T>())
+            {
+                throw new InvalidOperationException($"Invalid primitive list header (count={count}, length={length}, elementSize={Unsafe.SizeOf<T>()}).");
+            }
+            if (length == 0)
+            {
+                return new PrimitiveListKeyContainer<T>(memoryAllocator);
+            }
+            if (length > reader.Remaining)
+            {
+                throw new InvalidOperationException($"Primitive list payload length {length} exceeds remaining {reader.Remaining} bytes.");
+            }
             var memory = memoryAllocator.AllocateMemory(length);
-
-            if (!reader.TryCopyTo(memory.Span.Slice(0, length)))
+            try
+            {
+                if (!reader.TryCopyTo(memory.Span.Slice(0, length)))
+                {
+                    throw new InvalidOperationException("Failed to read bytes");
+                }
+                reader.Advance(length);
+                return new PrimitiveListKeyContainer<T>(memory, count, memoryAllocator);
+            }
+            catch
             {
                 memoryAllocator.Free(ref memory);
-                throw new InvalidOperationException("Failed to read bytes");
+                throw;
             }
-            reader.Advance(length);
-            return new PrimitiveListKeyContainer<T>(memory, count, memoryAllocator);
         }
 
         public Task InitializeAsync(IBPlusTreeSerializerInitializeContext context)

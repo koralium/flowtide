@@ -244,7 +244,7 @@ namespace FlowtideDotNet.Core.Operators.Write
         {
             if (m_existingData != null && !_state!.Value!.SentInitialData && FetchExistingData)
             {
-                return m_existingData.GetKey(e);
+                return m_existingData.ReadKey(in e, static (found, key) => (found, key));
             }
             return ValueTask.FromResult((false, default(RowEvent)));
         }

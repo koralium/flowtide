@@ -121,13 +121,15 @@ namespace FlowtideDotNet.Connector.Kafka.Internal
             {
                 var rowReference = new ColumnRowReference() { referenceBatch = row.EventBatchData, RowIndex = row.Index };
 
-                if (FetchExistingData && !row.IsDeleted)
+                if (isInitialData && FetchExistingData && !row.IsDeleted)
                 {
-                    // Compare against existing
-                    var (exist, existingVal) = await GetExistingDataRow(rowReference);
+                    // Compare against existing while the leaf page is held pinned.
+                    bool matchesExisting = await ReadExistingDataRow(
+                        rowReference,
+                        (Sink: this, Row: rowReference),
+                        static (state, exist, existingVal) => exist && state.Sink.ExistingRowComparer.CompareTo(existingVal, state.Row) == 0);
                     // Check if the rows completely match, then do nothing since the data is already in the stream
-                    
-                    if (exist && ExistingRowComparer.CompareTo(existingVal, rowReference) == 0)
+                    if (matchesExisting)
                     {
                         continue;
                     }

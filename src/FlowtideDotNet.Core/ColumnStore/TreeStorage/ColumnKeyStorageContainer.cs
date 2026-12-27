@@ -115,6 +115,10 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
 
         ~ColumnKeyStorageContainer()
         {
+            if (_data == null)
+            {
+                return;
+            }
             if (_pool != null)
             {
                 if (Interlocked.Exchange(ref _disposed, 1) == 0)
@@ -128,6 +132,11 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
 
         public virtual void Dispose()
         {
+            if (_data == null)
+            {
+                GC.SuppressFinalize(this);
+                return;
+            }
             if (_pool != null)
             {
                 if (Interlocked.Exchange(ref _disposed, 1) != 0)

@@ -343,8 +343,10 @@ namespace FlowtideDotNet.Core.Tests.Operators
             public ValueTask Delete(in ColumnRowReference key) => _innerTree.Delete(in key);
             public ValueTask<GenericWriteOperation> RMWNoResult(in ColumnRowReference key, in MultiJoinWeight value, in GenericWriteFunction<MultiJoinWeight> function) => _innerTree.RMWNoResult(in key, in value, in function);
             public ValueTask<(GenericWriteOperation operation, MultiJoinWeight result)> RMW(in ColumnRowReference key, in MultiJoinWeight value, in GenericWriteFunction<MultiJoinWeight> function) => _innerTree.RMW(in key, in value, in function);
-            public ValueTask<(bool found, MultiJoinWeight value)> GetValue(in ColumnRowReference key) => _innerTree.GetValue(in key);
-            public ValueTask<(bool found, ColumnRowReference key)> GetKey(in ColumnRowReference key) => _innerTree.GetKey(in key);
+            public ValueTask<TResult> ReadValue<TState, TResult>(in ColumnRowReference key, TState state, Func<TState, bool, MultiJoinWeight, TResult> reader) => _innerTree.ReadValue(in key, state, reader);
+            public ValueTask<TResult> ReadValue<TResult>(in ColumnRowReference key, Func<bool, MultiJoinWeight, TResult> reader) => _innerTree.ReadValue(in key, reader);
+            public ValueTask<TResult> ReadKey<TState, TResult>(in ColumnRowReference key, TState state, Func<TState, bool, ColumnRowReference, TResult> reader) => _innerTree.ReadKey(in key, state, reader);
+            public ValueTask<TResult> ReadKey<TResult>(in ColumnRowReference key, Func<bool, ColumnRowReference, TResult> reader) => _innerTree.ReadKey(in key, reader);
             public ValueTask<ColumnKeyStorageContainer> GetLastKeyAsync() => _innerTree.GetLastKeyAsync();
             public IBPlusTreeIterator<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer> CreateIterator() => _innerTree.CreateIterator();
             public IBPlusTreeIterator<ColumnRowReference, MultiJoinWeight, ColumnKeyStorageContainer, MultiJoinWeightContainer> CreateBackwardIterator() => _innerTree.CreateBackwardIterator();

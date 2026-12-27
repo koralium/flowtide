@@ -36,9 +36,9 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         private IBPlusTreeKeySerializer<K, TKeyContainer> m_internalKeyFactory;
         // The state's page serializer; null without a state manager
         private readonly BPlusTreeSerializer<K, V, TKeyContainer, TValueContainer>? m_pageSerializer;
-        private int minSize;
+        internal int minSize;
         private bool m_isByteBased;
-        internal readonly int byteMinSize;
+        internal int byteMinSize;
         internal readonly bool m_usePreviousPointer;
         // The tree's own: options are the caller's and may be shared
         internal readonly bool m_inOrderSplits;
@@ -104,6 +104,18 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         public bool SupportsConcurrentRouting =>
             m_keyComparer is IBatchKeyBoundaryComparer<K, TKeyContainer> comparer && comparer.SupportsConcurrentRouting;
 
+        private void ApplySizeLimits(BPlusTreeMetadata metadata)
+        {
+            if (metadata.BucketLength > 0)
+            {
+                minSize = metadata.BucketLength / 3;
+            }
+            if (metadata.PageSizeBytes > 0)
+            {
+                byteMinSize = metadata.PageSizeBytes / 3;
+            }
+        }
+
         public Task InitializeAsync()
         {
             Debug.Assert(m_options.BucketSize.HasValue);
@@ -117,11 +129,14 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 var emptyKeyContainer = m_options.KeySerializer.CreateEmpty();
                 var emptyValueContainer = m_options.ValueSerializer.CreateEmpty();
                 var root = new LeafNode<K, V, TKeyContainer, TValueContainer>(rootId, emptyKeyContainer, emptyValueContainer);
-                m_stateClient.Metadata = BPlusTreeMetadata.Create(m_options.BucketSize.Value, rootId, rootId, m_options.PageSizeBytes.Value, new List<long>(), new List<long>(), 0, m_separatorFingerprint);
+                var newMetadata = BPlusTreeMetadata.Create(m_options.BucketSize.Value, rootId, rootId, m_options.PageSizeBytes.Value, new List<long>(), new List<long>(), 0, m_separatorFingerprint);
+                m_stateClient.Metadata = newMetadata;
+                ApplySizeLimits(newMetadata);
                 m_stateClient.AddOrUpdate(rootId, root);
             }
             else
             {
+                ApplySizeLimits(m_stateClient.Metadata);
                 ResolveSeparators(m_stateClient.Metadata.SeparatorFingerprint);
                 // Full keys stay valid under a mode asked later
                 RecordSeparatorLayout();
@@ -198,36 +213,104 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             await writeOperation;
         }
 
-        public ValueTask<(bool found, V? value)> GetValue(in K key)
+        public ValueTask<TResult> ReadValue<TState, TResult>(in K key, TState state, Func<TState, bool, V?, TResult> reader)
         {
-            return GetValue_Internal(key);
-        }
-
-        private async ValueTask<(bool found, V? value)> GetValue_Internal(K key)
-        {
-            var leaf = await SearchRoot(key, m_keyComparer);
-            var index = m_keyComparer.FindIndex(key, leaf.keys);
-            if (index < 0)
+            var leafTask = SearchRoot(key, m_keyComparer);
+            if (leafTask.IsCompletedSuccessfully)
             {
-                return (false, default);
+                var leaf = leafTask.Result;
+                try
+                {
+                    var index = m_keyComparer.FindIndex(in key, in leaf.keys);
+                    if (index < 0)
+                    {
+                        return ValueTask.FromResult(reader(state, false, default));
+                    }
+                    return ValueTask.FromResult(reader(state, true, leaf.values.Get(index)));
+                }
+                finally
+                {
+                    leaf.Return();
+                }
             }
-            return (true, leaf.values.Get(index));
+            return ReadValue_Slow(leafTask, key, state, reader);
         }
 
-        public ValueTask<(bool found, K? key)> GetKey(in K key)
+        private async ValueTask<TResult> ReadValue_Slow<TState, TResult>(
+            ValueTask<LeafNode<K, V, TKeyContainer, TValueContainer>> leafTask,
+            K key,
+            TState state,
+            Func<TState, bool, V?, TResult> reader)
         {
-            return GetKey_Internal(key);
-        }
-
-        private async ValueTask<(bool found, K? key)> GetKey_Internal(K key)
-        {
-            var leaf = await SearchRoot(key, m_keyComparer);
-            var index = m_keyComparer.FindIndex(key, leaf.keys);
-            if (index < 0)
+            var leaf = await leafTask;
+            try
             {
-                return (false, default);
+                var index = m_keyComparer.FindIndex(in key, in leaf.keys);
+                if (index < 0)
+                {
+                    return reader(state, false, default);
+                }
+                return reader(state, true, leaf.values.Get(index));
             }
-            return (true, leaf.keys.Get(index));
+            finally
+            {
+                leaf.Return();
+            }
+        }
+
+        public ValueTask<TResult> ReadValue<TResult>(in K key, Func<bool, V?, TResult> reader)
+        {
+            return ReadValue(in key, reader, static (r, found, value) => r(found, value));
+        }
+
+        public ValueTask<TResult> ReadKey<TState, TResult>(in K key, TState state, Func<TState, bool, K?, TResult> reader)
+        {
+            var leafTask = SearchRoot(key, m_keyComparer);
+            if (leafTask.IsCompletedSuccessfully)
+            {
+                var leaf = leafTask.Result;
+                try
+                {
+                    var index = m_keyComparer.FindIndex(in key, in leaf.keys);
+                    if (index < 0)
+                    {
+                        return ValueTask.FromResult(reader(state, false, default));
+                    }
+                    return ValueTask.FromResult(reader(state, true, leaf.keys.Get(index)));
+                }
+                finally
+                {
+                    leaf.Return();
+                }
+            }
+            return ReadKey_Slow(leafTask, key, state, reader);
+        }
+
+        private async ValueTask<TResult> ReadKey_Slow<TState, TResult>(
+            ValueTask<LeafNode<K, V, TKeyContainer, TValueContainer>> leafTask,
+            K key,
+            TState state,
+            Func<TState, bool, K?, TResult> reader)
+        {
+            var leaf = await leafTask;
+            try
+            {
+                var index = m_keyComparer.FindIndex(in key, in leaf.keys);
+                if (index < 0)
+                {
+                    return reader(state, false, default);
+                }
+                return reader(state, true, leaf.keys.Get(index));
+            }
+            finally
+            {
+                leaf.Return();
+            }
+        }
+
+        public ValueTask<TResult> ReadKey<TResult>(in K key, Func<bool, K?, TResult> reader)
+        {
+            return ReadKey(in key, reader, static (r, found, k) => r(found, k));
         }
 
         public IBPlusTreeIterator<K, V, TKeyContainer, TValueContainer> CreateIterator()
@@ -305,7 +388,9 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 // The serializers live on, and so do their pages
                 var keyMetadataPages = metadata?.KeyMetadataPages ?? new List<long>();
                 var valueMetadataPages = metadata?.ValueMetadataPages ?? new List<long>();
-                PublishMetadata(BPlusTreeMetadata.Create(m_options.BucketSize.Value, rootId, rootId, m_options.PageSizeBytes.Value, keyMetadataPages, valueMetadataPages, 0, m_separatorFingerprint));
+                var nextMetadata = BPlusTreeMetadata.Create(m_options.BucketSize.Value, rootId, rootId, m_options.PageSizeBytes.Value, keyMetadataPages, valueMetadataPages, 0, m_separatorFingerprint);
+                PublishMetadata(nextMetadata);
+                ApplySizeLimits(nextMetadata);
                 m_stateClient.AddOrUpdate(rootId, root);
             }
             finally

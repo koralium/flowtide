@@ -44,19 +44,47 @@ namespace FlowtideDotNet.Storage.DataStructures
 
         public unsafe PrimitiveListKeyContainer<K> Deserialize(ref SequenceReader<byte> reader)
         {
-            if (!reader.TryReadLittleEndian(out int count))
+            if (!reader.TryReadLittleEndian(out int byteLength))
             {
-                throw new InvalidOperationException("Failed to read count");
+                throw new InvalidOperationException("Failed to read length");
             }
-            var nativeMemory = _memoryAllocator.AllocateMemory(count);
-
-            if (!reader.TryCopyTo(nativeMemory.Span.Slice(0, count)))
+            if (byteLength < 0 || (byteLength % sizeof(K)) != 0)
+            {
+                throw new InvalidOperationException($"Invalid primitive list byte length {byteLength} for element size {sizeof(K)}.");
+            }
+            if (byteLength == 0)
+            {
+                return new PrimitiveListKeyContainer<K>(_memoryAllocator);
+            }
+            if (byteLength > reader.Remaining)
+            {
+                throw new InvalidOperationException($"Primitive list payload length {byteLength} exceeds remaining {reader.Remaining} bytes.");
+            }
+            var nativeMemory = _memoryAllocator.AllocateMemory(byteLength);
+            PrimitiveList<K> list;
+            try
+            {
+                if (!reader.TryCopyTo(nativeMemory.Span.Slice(0, byteLength)))
+                {
+                    throw new InvalidOperationException("Failed to read bytes");
+                }
+                reader.Advance(byteLength);
+                list = new PrimitiveList<K>(nativeMemory, byteLength / sizeof(K), _memoryAllocator);
+            }
+            catch
             {
                 _memoryAllocator.Free(ref nativeMemory);
-                throw new InvalidOperationException("Failed to read bytes");
+                throw;
             }
-            reader.Advance(count);
-            return new PrimitiveListKeyContainer<K>(new PrimitiveList<K>(nativeMemory, count / sizeof(K), _memoryAllocator));
+            try
+            {
+                return new PrimitiveListKeyContainer<K>(list);
+            }
+            catch
+            {
+                list.Dispose();
+                throw;
+            }
         }
 
         public Task InitializeAsync(IBPlusTreeSerializerInitializeContext context)

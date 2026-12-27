@@ -500,6 +500,10 @@ namespace FlowtideDotNet.Storage.DataStructures
         /// <returns>A new list with the same elements.</returns>
         public readonly NativeList<T> Copy(IMemoryAllocator memoryAllocator)
         {
+            if (_length == 0)
+            {
+                return default;
+            }
             var newMemory = memoryAllocator.AllocateMemory(_length * sizeof(T));
             SlicedSpan.CopyTo(newMemory.Span);
 

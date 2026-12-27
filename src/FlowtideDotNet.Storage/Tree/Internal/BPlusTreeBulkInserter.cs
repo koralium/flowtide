@@ -635,279 +635,284 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             int deleteCounter = 0;
             int insertOffset = 0;
             leaf.EnterWriteLock();
-            // Track the previous key's state for duplicate detection.
-            // Since keys are sorted, duplicates are always adjacent.
-            int prevSortedIndex = -1;
-            bool prevWasPendingInsert = false;
-            bool prevWasPendingDelete = false;
-            // Whether the key physically exists in the original leaf (before
-            // deferred modifications). Needed to correctly cancel pending inserts:
-            // if the key was never in the leaf, canceling is a no-op on the leaf.
-            bool prevKeyExistsInLeaf = false;
+            try
+            {
+                // Track the previous key's state for duplicate detection.
+                // Since keys are sorted, duplicates are always adjacent.
+                int prevSortedIndex = -1;
+                bool prevWasPendingInsert = false;
+                bool prevWasPendingDelete = false;
+                // Whether the key physically exists in the original leaf (before
+                // deferred modifications). Needed to correctly cancel pending inserts:
+                // if the key was never in the leaf, canceling is a no-op on the leaf.
+                bool prevKeyExistsInLeaf = false;
 
-            bool pureAppend = leafCount == 0;
-            if (!pureAppend && mapping.Length > 4)
-            {
-                // Skip bulk leaf search when all sorted keys are strictly after the last leaf key.
-                int lastLb = searchComparer.FindBoundries(in _keys[_sortedIndices[mapping.Offset]], in leaf.keys, leafCount - 1, leafCount - 1).lowerBounds;
-                if (lastLb < 0 && ~lastLb == leafCount)
+                bool pureAppend = leafCount == 0;
+                if (!pureAppend && mapping.Length > 4)
                 {
-                    pureAppend = true;
-                }
-            }
-
-            if (pureAppend)
-            {
-                previousIndex = leafCount;
-            }
-            else
-            {
-                var lowerBoundsSpan = _lowerBounds.AsSpan(0, mapping.Length);
-                var upperBoundsSpan = _upperBounds.AsSpan(0, mapping.Length);
-                var lookupBufferSpanSearch = _lookupBuffer.AsSpan(0, mapping.Length);
-                searchComparer.FindBoundriesBulk(
-                    _keys,
-                    _sortedIndices.AsSpan(mapping.Offset, mapping.Length),
-                    leaf.keys,
-                    lowerBoundsSpan,
-                    upperBoundsSpan,
-                    lookupBufferSpanSearch);
-            }
-            bool updated = false;
-            for (int i = 0; i < mapping.Length; i++)
-            {
-                var sortedIndex = mapping.Offset + i;
-                var keyIndex = _sortedIndices[sortedIndex];
-                var key = _keys[keyIndex];
-                
-                // Detect duplicate: current key equals previous key in sorted order.
-                if (prevSortedIndex >= 0
-                    && _duplicateTags[sortedIndex] == _duplicateTags[sortedIndex - 1])
-                {
-                    //throw new InvalidOperationException("Duplicate");
-                    if (prevWasPendingInsert)
+                    // Skip bulk leaf search when all sorted keys are strictly after the last leaf key.
+                    int lastLb = searchComparer.FindBoundries(in _keys[_sortedIndices[mapping.Offset]], in leaf.keys, leafCount - 1, leafCount - 1).lowerBounds;
+                    if (lastLb < 0 && ~lastLb == leafCount)
                     {
-                        // The previous duplicate queued a pending insert.
-                        // Process this as an update to that pending insert.
-                        Debug.Assert(insertCounter > 0);
-                        var prevInsertKeyIndex = _insertSortedIndices[insertCounter - 1];
-                        var pendingValue = _values[prevInsertKeyIndex];
-                        var operation = mutator.Process(key, true, in pendingValue, ref _values[keyIndex], sortedIndex);
+                        pureAppend = true;
+                    }
+                }
 
-                        if (operation == GenericWriteOperation.Upsert)
-                        {
-                            // Replace the pending insert's key index so InsertFrom uses the new value
-                            _insertSortedIndices[insertCounter - 1] = keyIndex;
-                        }
-                        else if (operation == GenericWriteOperation.Delete)
-                        {
-                            // Cancel the pending insert
-                            insertCounter--;
-                            prevWasPendingInsert = false;
+                if (pureAppend)
+                {
+                    previousIndex = leafCount;
+                }
+                else
+                {
+                    var lowerBoundsSpan = _lowerBounds.AsSpan(0, mapping.Length);
+                    var upperBoundsSpan = _upperBounds.AsSpan(0, mapping.Length);
+                    var lookupBufferSpanSearch = _lookupBuffer.AsSpan(0, mapping.Length);
+                    searchComparer.FindBoundriesBulk(
+                        _keys,
+                        _sortedIndices.AsSpan(mapping.Offset, mapping.Length),
+                        leaf.keys,
+                        lowerBoundsSpan,
+                        upperBoundsSpan,
+                        lookupBufferSpanSearch);
+                }
+                bool updated = false;
+                for (int i = 0; i < mapping.Length; i++)
+                {
+                    var sortedIndex = mapping.Offset + i;
+                    var keyIndex = _sortedIndices[sortedIndex];
+                    var key = _keys[keyIndex];
 
-                            if (prevKeyExistsInLeaf)
+                    // Detect duplicate: current key equals previous key in sorted order.
+                    if (prevSortedIndex >= 0
+                        && _duplicateTags[sortedIndex] == _duplicateTags[sortedIndex - 1])
+                    {
+                        //throw new InvalidOperationException("Duplicate");
+                        if (prevWasPendingInsert)
+                        {
+                            // The previous duplicate queued a pending insert.
+                            // Process this as an update to that pending insert.
+                            Debug.Assert(insertCounter > 0);
+                            var prevInsertKeyIndex = _insertSortedIndices[insertCounter - 1];
+                            var pendingValue = _values[prevInsertKeyIndex];
+                            var operation = mutator.Process(key, true, in pendingValue, ref _values[keyIndex], sortedIndex);
+
+                            if (operation == GenericWriteOperation.Upsert)
                             {
+                                // Replace the pending insert's key index so InsertFrom uses the new value
+                                _insertSortedIndices[insertCounter - 1] = keyIndex;
+                            }
+                            else if (operation == GenericWriteOperation.Delete)
+                            {
+                                // Cancel the pending insert
+                                insertCounter--;
+                                prevWasPendingInsert = false;
+
+                                if (prevKeyExistsInLeaf)
+                                {
+                                    insertOffset--;
+                                    prevWasPendingDelete = true;
+                                }
+                                else
+                                {
+                                    // Key was never in the leaf.
+                                    prevWasPendingDelete = false;
+                                }
+                            }
+                            // None: keep the previous pending insert unchanged
+                        }
+                        else if (prevWasPendingDelete)
+                        {
+                            Debug.Assert(deleteCounter > 0);
+                            var operation = mutator.Process(key, false, default!, ref _values[keyIndex], sortedIndex);
+
+                            if (operation == GenericWriteOperation.Upsert)
+                            {
+                                deleteCounter--;
+                                insertOffset++;
+
+                                leaf.UpdateValueAt(previousIndex, _values[keyIndex]);
+                                prevWasPendingInsert = false;
+                                prevWasPendingDelete = false;
+                                updated = true;
+                            }
+                        }
+                        else if (prevKeyExistsInLeaf)
+                        {
+                            // Key exists in the original leaf and was updated/no-oped.
+                            // Process as exists=true with the current leaf value.
+                            var existingValue = leaf.values.Get(previousIndex);
+                            var operation = mutator.Process(key, true, in existingValue, ref _values[keyIndex], sortedIndex);
+
+                            if (operation == GenericWriteOperation.Upsert)
+                            {
+                                leaf.UpdateValueAt(previousIndex, _values[keyIndex]);
+                                updated = true;
+                            }
+                            else if (operation == GenericWriteOperation.Delete)
+                            {
+                                _deletePositions[deleteCounter++] = previousIndex;
                                 insertOffset--;
                                 prevWasPendingDelete = true;
                             }
-                            else
+                        }
+                        else
+                        {
+                            var operation = mutator.Process(key, false, default!, ref _values[keyIndex], sortedIndex);
+
+                            if (operation == GenericWriteOperation.Upsert)
                             {
-                                // Key was never in the leaf.
-                                prevWasPendingDelete = false;
+                                _insertSortedIndices[insertCounter] = keyIndex;
+                                _insertTargetPositions[insertCounter] = previousIndex + insertOffset;
+                                insertCounter++;
+                                prevWasPendingInsert = true;
                             }
                         }
-                        // None: keep the previous pending insert unchanged
+
+                        prevSortedIndex = sortedIndex;
+                        continue;
                     }
-                    else if (prevWasPendingDelete)
+
+                    // check if we are at the end of the leaf
+                    // if so we can just append the remaining keys to the end of the leaf without searching
+                    if (previousIndex == leafCount)
                     {
-                        Debug.Assert(deleteCounter > 0);
+                        // This means all the remaining keys in the batch are greater than the keys in the leaf, so we can just append them to the end of the leaf without searching
                         var operation = mutator.Process(key, false, default!, ref _values[keyIndex], sortedIndex);
-
                         if (operation == GenericWriteOperation.Upsert)
                         {
-                            deleteCounter--;
-                            insertOffset++;
-
-                            leaf.UpdateValueAt(previousIndex, _values[keyIndex]);
+                            // Insert the key and value into the leaf at the correct position
+                            _insertSortedIndices[insertCounter] = keyIndex;
+                            _insertTargetPositions[insertCounter] = leafCount + insertOffset;
+                            insertCounter++;
+                            previousIndex = leafCount;
+                            prevWasPendingInsert = true;
+                        }
+                        else
+                        {
                             prevWasPendingInsert = false;
-                            prevWasPendingDelete = false;
-                            updated = true;
                         }
+                        prevWasPendingDelete = false;
+                        prevKeyExistsInLeaf = false;
+                        prevSortedIndex = sortedIndex;
+                        continue;
                     }
-                    else if (prevKeyExistsInLeaf)
-                    {
-                        // Key exists in the original leaf and was updated/no-oped.
-                        // Process as exists=true with the current leaf value.
-                        var existingValue = leaf.values.Get(previousIndex);
-                        var operation = mutator.Process(key, true, in existingValue, ref _values[keyIndex], sortedIndex);
 
-                        if (operation == GenericWriteOperation.Upsert)
-                        {
-                            leaf.UpdateValueAt(previousIndex, _values[keyIndex]);
-                            updated = true;
-                        }
-                        else if (operation == GenericWriteOperation.Delete)
-                        {
-                            _deletePositions[deleteCounter++] = previousIndex;
-                            insertOffset--;
-                            prevWasPendingDelete = true;
-                        }
-                    }
-                    else
+                    var leafIndex = _lowerBounds[i];
+
+                    if (leafIndex < 0)
                     {
+                        leafIndex = ~leafIndex;
+                        previousIndex = leafIndex;
                         var operation = mutator.Process(key, false, default!, ref _values[keyIndex], sortedIndex);
 
                         if (operation == GenericWriteOperation.Upsert)
                         {
                             _insertSortedIndices[insertCounter] = keyIndex;
-                            _insertTargetPositions[insertCounter] = previousIndex + insertOffset;
+                            _insertTargetPositions[insertCounter] = leafIndex + insertOffset;
                             insertCounter++;
                             prevWasPendingInsert = true;
                         }
-                    }
-
-                    prevSortedIndex = sortedIndex;
-                    continue;
-                }
-
-                // check if we are at the end of the leaf
-                // if so we can just append the remaining keys to the end of the leaf without searching
-                if (previousIndex == leafCount)
-                {
-                    // This means all the remaining keys in the batch are greater than the keys in the leaf, so we can just append them to the end of the leaf without searching
-                    var operation = mutator.Process(key, false, default!, ref _values[keyIndex], sortedIndex);
-                    if (operation == GenericWriteOperation.Upsert)
-                    {
-                        // Insert the key and value into the leaf at the correct position
-                        _insertSortedIndices[insertCounter] = keyIndex;
-                        _insertTargetPositions[insertCounter] = leafCount + insertOffset;
-                        insertCounter++;
-                        previousIndex = leafCount;
-                        prevWasPendingInsert = true;
-                    }
-                    else
-                    {
-                        prevWasPendingInsert = false;
-                    }
-                    prevWasPendingDelete = false;
-                    prevKeyExistsInLeaf = false;
-                    prevSortedIndex = sortedIndex;
-                    continue;
-                }
-
-                var leafIndex = _lowerBounds[i];
-
-                if (leafIndex < 0)
-                {
-                    leafIndex = ~leafIndex;
-                    previousIndex = leafIndex;
-                    var operation = mutator.Process(key, false, default!, ref _values[keyIndex], sortedIndex);
-
-                    if (operation == GenericWriteOperation.Upsert)
-                    {
-                        _insertSortedIndices[insertCounter] = keyIndex;
-                        _insertTargetPositions[insertCounter] = leafIndex + insertOffset;
-                        insertCounter++;
-                        prevWasPendingInsert = true;
-                    }
-                    else
-                    {
-                        prevWasPendingInsert = false;
-                    }
-                    prevWasPendingDelete = false;
-                    prevKeyExistsInLeaf = false;
-                }
-                else
-                {
-                    previousIndex = leafIndex;
-                    var existingValue = leaf.values.Get(leafIndex);
-                    var operation = mutator.Process(key, true, in existingValue, ref _values[keyIndex], sortedIndex);
-
-                    if (operation == GenericWriteOperation.Upsert)
-                    {
-                        // Update the value in the leaf
-                        leaf.UpdateValueAt(leafIndex, _values[keyIndex]);
-                        prevWasPendingInsert = false;
+                        else
+                        {
+                            prevWasPendingInsert = false;
+                        }
                         prevWasPendingDelete = false;
-                        updated = true;
-                    }
-                    else if (operation == GenericWriteOperation.Delete)
-                    {
-                        // Add the leaf index for deletion
-                        _deletePositions[deleteCounter++] = leafIndex;
-
-                        // Since we are deleting an element, the insert offset needs to be decreased by one, because the leaf will have one less element after the deletion
-                        insertOffset--;
-                        prevWasPendingInsert = false;
-                        prevWasPendingDelete = true;
+                        prevKeyExistsInLeaf = false;
                     }
                     else
                     {
-                        prevWasPendingInsert = false;
-                        prevWasPendingDelete = false;
+                        previousIndex = leafIndex;
+                        var existingValue = leaf.values.Get(leafIndex);
+                        var operation = mutator.Process(key, true, in existingValue, ref _values[keyIndex], sortedIndex);
+
+                        if (operation == GenericWriteOperation.Upsert)
+                        {
+                            // Update the value in the leaf
+                            leaf.UpdateValueAt(leafIndex, _values[keyIndex]);
+                            prevWasPendingInsert = false;
+                            prevWasPendingDelete = false;
+                            updated = true;
+                        }
+                        else if (operation == GenericWriteOperation.Delete)
+                        {
+                            // Add the leaf index for deletion
+                            _deletePositions[deleteCounter++] = leafIndex;
+
+                            // Since we are deleting an element, the insert offset needs to be decreased by one, because the leaf will have one less element after the deletion
+                            insertOffset--;
+                            prevWasPendingInsert = false;
+                            prevWasPendingDelete = true;
+                        }
+                        else
+                        {
+                            prevWasPendingInsert = false;
+                            prevWasPendingDelete = false;
+                        }
+                        prevKeyExistsInLeaf = true;
                     }
-                    prevKeyExistsInLeaf = true;
+                    prevSortedIndex = sortedIndex;
                 }
-                prevSortedIndex = sortedIndex;
-            }
 
-            if (deleteCounter > 0)
-            {
-                var deleteSpan = _deletePositions.AsSpan(0, deleteCounter);
-                leaf.keys.DeleteBatch(deleteSpan);
-                leaf.values.DeleteBatch(deleteSpan);
-                updated = true;
-            }
-            var byteSize = leaf.ByteSize;
-            if (insertCounter > 0)
-            {
-                   
-                var insertSortedIndicesSpan = _insertSortedIndices.AsSpan(0, insertCounter);
-
-                var newCount = leaf.keys.Count + insertCounter;
-                if (byteSize + _totalBatchByteSize > _tree.m_stateClient.Metadata!.PageSizeBytes &&
-                    newCount > BPlusTree<K, V, TKeyContainer, TValueContainer>.minPageSizeBeforeSplit)
+                if (deleteCounter > 0)
                 {
-                    CalculatePrefixSum(mutator, insertSortedIndicesSpan, insertCounter);
-                    var expectedSize = byteSize + _prefixSumBuffer[insertCounter - 1];
+                    var deleteSpan = _deletePositions.AsSpan(0, deleteCounter);
+                    leaf.keys.DeleteBatch(deleteSpan);
+                    leaf.values.DeleteBatch(deleteSpan);
+                    updated = true;
+                }
+                var byteSize = leaf.ByteSize;
+                if (insertCounter > 0)
+                {
 
-                    // There will be a split
-                    if (expectedSize > _tree.m_stateClient.Metadata!.PageSizeBytes)
+                    var insertSortedIndicesSpan = _insertSortedIndices.AsSpan(0, insertCounter);
+
+                    var newCount = leaf.keys.Count + insertCounter;
+                    if (byteSize + _totalBatchByteSize > _tree.m_stateClient.Metadata!.PageSizeBytes &&
+                        newCount > BPlusTree<K, V, TKeyContainer, TValueContainer>.minPageSizeBeforeSplit)
                     {
-                        leaf.ExitWriteLock();
-                        // Dont need to do add or update here since nway split will do it
-                        return insertCounter;
+                        CalculatePrefixSum(mutator, insertSortedIndicesSpan, insertCounter);
+                        var expectedSize = byteSize + _prefixSumBuffer[insertCounter - 1];
+
+                        // There will be a split
+                        if (expectedSize > _tree.m_stateClient.Metadata!.PageSizeBytes)
+                        {
+                            // Dont need to do add or update here since nway split will do it
+                            return insertCounter;
+                        }
                     }
+
+
+                    var insertTargetPositionsSpan = _insertTargetPositions.AsSpan(0, insertCounter);
+                    var lookupBufferSpan = _lookupBuffer.AsSpan(0, insertCounter);
+                    leaf.keys.InsertFrom(_keys, insertSortedIndicesSpan, insertTargetPositionsSpan, lookupBufferSpan);
+                    leaf.values.InsertFrom(_values, insertSortedIndicesSpan, insertTargetPositionsSpan);
+
+                    updated = true;
                 }
 
-
-                var insertTargetPositionsSpan = _insertTargetPositions.AsSpan(0, insertCounter);
-                var lookupBufferSpan = _lookupBuffer.AsSpan(0, insertCounter);
-                leaf.keys.InsertFrom(_keys, insertSortedIndicesSpan, insertTargetPositionsSpan, lookupBufferSpan);
-                leaf.values.InsertFrom(_values, insertSortedIndicesSpan, insertTargetPositionsSpan);
-
-                updated = true;
-            }
-
-            if (updated)
-            {
-                _tree.m_stateClient.AddOrUpdate(leaf.Id, leaf);
-            }
+                if (updated)
+                {
+                    _tree.m_stateClient.AddOrUpdate(leaf.Id, leaf);
+                }
             
-            if (byteSize > _tree.m_stateClient.Metadata!.PageSizeBytes &&
-                leaf.keys.Count > BPlusTree<K, V, TKeyContainer, TValueContainer>.minPageSizeBeforeSplit)
-            {
-                // Leaf is too big
-                _requireSplitMappings.Add(mapping);
+                if (byteSize > _tree.m_stateClient.Metadata!.PageSizeBytes &&
+                    leaf.keys.Count > BPlusTree<K, V, TKeyContainer, TValueContainer>.minPageSizeBeforeSplit)
+                {
+                    // Leaf is too big
+                    _requireSplitMappings.Add(mapping);
+                }
+                else if (
+                    leaf.Id != _tree.m_stateClient.Metadata!.Root &&
+                    _tree.IsLeafTooSmall(leaf, byteSize))
+                {
+                    _requireMergeMappings.Add(mapping);
+                }
+                return 0;
             }
-            else if (
-                leaf.Id != _tree.m_stateClient.Metadata!.Root &&
-                _tree.IsLeafTooSmall(leaf, byteSize))
+            finally
             {
-                _requireMergeMappings.Add(mapping);
+                leaf.ExitWriteLock();
             }
-            leaf.ExitWriteLock();
-            return 0;
         }
 
         private void CalculatePrefixSum<TRowMutator>(TRowMutator mutator, ReadOnlySpan<int> sortedLookup, int insertCount)
@@ -1410,7 +1415,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             bool parentIsNewRoot = false;
             bool parentRegistered = false;
             bool parentReturned = false;
-            int indexInParent = 0;
+            int indexInParent = -1;
             LeafNode<K, V, TKeyContainer, TValueContainer>? nextNode = null;
             bool nextNodeReturned = false;
             bool parentWriteLocked = false;
@@ -1460,6 +1465,10 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                             indexInParent = c;
                             break;
                         }
+                    }
+                    if (indexInParent < 0)
+                    {
+                        throw new InvalidOperationException($"Leaf page id {leaf.Id} was not found in parent page id {parent.Id}.");
                     }
                 }
 

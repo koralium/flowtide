@@ -89,20 +89,31 @@ namespace FlowtideDotNet.Storage.Tree
         /// <returns>The operation that was applied and the resulting value.</returns>
         ValueTask<(GenericWriteOperation operation, V? result)> RMW(in K key, in V? value, in GenericWriteFunction<V> function);
 
-        /// <summary>
-        /// Looks up the value stored for a key.
-        /// </summary>
+        /// <summary>Looks up a key's value and runs <paramref name="reader"/> while the leaf page is pinned.</summary>
         /// <param name="key">The key to look up.</param>
-        /// <returns>Whether the key was found and, if so, its value.</returns>
-        ValueTask<(bool found, V? value)> GetValue(in K key);
+        /// <param name="state">Caller state passed to <paramref name="reader"/> to avoid closure allocations.</param>
+        /// <param name="reader">Callback invoked with <paramref name="state"/>, whether the key was found, and the value if found.</param>
+        /// <returns>The value returned by <paramref name="reader"/>.</returns>
+        ValueTask<TResult> ReadValue<TState, TResult>(in K key, TState state, Func<TState, bool, V?, TResult> reader);
 
-        /// <summary>
-        /// Looks up the stored key that matches the given key. Useful when the stored key carries more data than the
-        /// part used for lookup.
-        /// </summary>
+        /// <summary>Looks up a key's value and runs <paramref name="reader"/> while the leaf page is pinned.</summary>
         /// <param name="key">The key to look up.</param>
-        /// <returns>Whether a matching key was found and, if so, the stored key.</returns>
-        ValueTask<(bool found, K? key)> GetKey(in K key);
+        /// <param name="reader">Callback invoked with whether the key was found and the value if found.</param>
+        /// <returns>The value returned by <paramref name="reader"/>.</returns>
+        ValueTask<TResult> ReadValue<TResult>(in K key, Func<bool, V?, TResult> reader);
+
+        /// <summary>Looks up a matching stored key and runs <paramref name="reader"/> while the leaf page is pinned.</summary>
+        /// <param name="key">The key to look up.</param>
+        /// <param name="state">Caller state passed to <paramref name="reader"/> to avoid closure allocations.</param>
+        /// <param name="reader">Callback invoked with <paramref name="state"/>, whether a matching key was found, and the stored key if found.</param>
+        /// <returns>The value returned by <paramref name="reader"/>.</returns>
+        ValueTask<TResult> ReadKey<TState, TResult>(in K key, TState state, Func<TState, bool, K?, TResult> reader);
+
+        /// <summary>Looks up a matching stored key and runs <paramref name="reader"/> while the leaf page is pinned.</summary>
+        /// <param name="key">The key to look up.</param>
+        /// <param name="reader">Callback invoked with whether a matching key was found and the stored key if found.</param>
+        /// <returns>The value returned by <paramref name="reader"/>.</returns>
+        ValueTask<TResult> ReadKey<TResult>(in K key, Func<bool, K?, TResult> reader);
 
         /// <summary>
         /// Copies the last key of the tree into a container of its own, empty when the tree has no rows.
@@ -150,7 +161,7 @@ namespace FlowtideDotNet.Storage.Tree
 
         /// <summary>
         /// Creates a searcher that looks up many keys in one pass across the leaves, using the given comparer.
-        /// More efficient than calling <see cref="GetValue"/> per key for a large, sorted batch.
+        /// More efficient than calling <see cref="ReadValue{TResult}"/> per key for a large, sorted batch.
         /// </summary>
         /// <typeparam name="TComparer">The comparer type used to locate the keys.</typeparam>
         /// <param name="comparer">The comparer used to locate the keys.</param>

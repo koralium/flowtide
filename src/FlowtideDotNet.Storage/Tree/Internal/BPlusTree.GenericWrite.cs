@@ -1008,66 +1008,93 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             return result;
         }
 
-        private K SplitBetweenNodes(LeafNode<K, V, TKeyContainer, TValueContainer> leftNode, LeafNode<K, V, TKeyContainer, TValueContainer> rightNode)
+        internal K SplitBetweenNodes(LeafNode<K, V, TKeyContainer, TValueContainer> leftNode, LeafNode<K, V, TKeyContainer, TValueContainer> rightNode)
         {
             leftNode.EnterWriteLock();
             rightNode.EnterWriteLock();
-            var totalCount = leftNode.keys.Count + rightNode.keys.Count;
-
-            var half = totalCount / 2;
-
-            // Move values from right to left since left has less than half of the values
-            if (leftNode.keys.Count < half)
+            try
             {
-                var remainder = half - leftNode.keys.Count;
-                leftNode.keys.AddRangeFrom(rightNode.keys, 0, remainder);
-                leftNode.values.AddRangeFrom(rightNode.values, 0, remainder);
+                var totalCount = leftNode.keys.Count + rightNode.keys.Count;
 
-                var rightNodeSize = rightNode.keys.Count - remainder;
-                var rightKeys = m_options.KeySerializer.CreateEmpty();
-                var rightValues = m_options.ValueSerializer.CreateEmpty();
+                var half = totalCount / 2;
 
-                rightKeys.AddRangeFrom(rightNode.keys, remainder, rightNodeSize);
-                rightValues.AddRangeFrom(rightNode.values, remainder, rightNodeSize);
+                // Move values from right to left since left has less than half of the values
+                if (leftNode.keys.Count < half)
+                {
+                    var remainder = half - leftNode.keys.Count;
+                    var rightNodeSize = rightNode.keys.Count - remainder;
+                    var rightKeys = m_options.KeySerializer.CreateEmpty();
+                    TValueContainer rightValues = default!;
+                    bool rightValuesCreated = false;
+                    try
+                    {
+                        rightValues = m_options.ValueSerializer.CreateEmpty();
+                        rightValuesCreated = true;
+                        rightKeys.AddRangeFrom(rightNode.keys, remainder, rightNodeSize);
+                        rightValues.AddRangeFrom(rightNode.values, remainder, rightNodeSize);
+                        leftNode.keys.AddRangeFrom(rightNode.keys, 0, remainder);
+                        leftNode.values.AddRangeFrom(rightNode.values, 0, remainder);
+                    }
+                    catch
+                    {
+                        rightKeys.Dispose();
+                        if (rightValuesCreated)
+                        {
+                            rightValues.Dispose();
+                        }
+                        throw;
+                    }
 
-                // Dispose previous keys and values
-                rightNode.keys.Dispose();
-                rightNode.values.Dispose();
+                    // Dispose previous keys and values
+                    rightNode.keys.Dispose();
+                    rightNode.values.Dispose();
 
-                rightNode.keys = rightKeys;
-                rightNode.values = rightValues;
+                    rightNode.keys = rightKeys;
+                    rightNode.values = rightValues;
+                }
+                // Left has more values
+                else
+                {
+                    var rightKeys = m_options.KeySerializer.CreateEmpty();
+                    TValueContainer rightValues = default!;
+                    bool rightValuesCreated = false;
+                    var remainder = half - rightNode.keys.Count;
+                    try
+                    {
+                        rightValues = m_options.ValueSerializer.CreateEmpty();
+                        rightValuesCreated = true;
+                        // Copy values from left to right at the beginning
+                        rightKeys.AddRangeFrom(leftNode.keys, leftNode.keys.Count - remainder, remainder);
+                        rightKeys.AddRangeFrom(rightNode.keys, 0, rightNode.keys.Count);
+                        rightValues.AddRangeFrom(leftNode.values, leftNode.keys.Count - remainder, remainder);
+                        rightValues.AddRangeFrom(rightNode.values, 0, rightNode.values.Count);
+                    }
+                    catch
+                    {
+                        rightKeys.Dispose();
+                        if (rightValuesCreated)
+                        {
+                            rightValues.Dispose();
+                        }
+                        throw;
+                    }
+
+                    leftNode.keys.RemoveRange(leftNode.keys.Count - remainder, remainder);
+                    leftNode.values.RemoveRange(leftNode.values.Count - remainder, remainder);
+
+                    // Dispose previous keys and values
+                    rightNode.keys.Dispose();
+                    rightNode.values.Dispose();
+
+                    rightNode.keys = rightKeys;
+                    rightNode.values = rightValues;
+                }
             }
-            // Left has more values
-            else
+            finally
             {
-                var rightKeys = m_options.KeySerializer.CreateEmpty();  //new List<K>(half);
-                var rightValues = m_options.ValueSerializer.CreateEmpty(); //new List<V>(half);
-
-                var remainder = half - rightNode.keys.Count;
-
-                // Copy values from left to right at the beginning
-                rightKeys.AddRangeFrom(leftNode.keys, leftNode.keys.Count - remainder, remainder);
-                rightKeys.AddRangeFrom(rightNode.keys, 0, rightNode.keys.Count);
-                rightValues.AddRangeFrom(leftNode.values, leftNode.keys.Count - remainder, remainder);
-                rightValues.AddRangeFrom(rightNode.values, 0, rightNode.values.Count);
-                //rightKeys.AddRange(leftNode.keys.GetRange(leftNode.keys.Count - remainder, remainder));
-                //rightKeys.AddRange(rightNode.keys);
-                //rightValues.AddRange(leftNode.values.GetRange(leftNode.keys.Count - remainder, remainder));
-                //rightValues.AddRange(rightNode.values);
-
-                leftNode.keys.RemoveRange(leftNode.keys.Count - remainder, remainder);
-                leftNode.values.RemoveRange(leftNode.values.Count - remainder, remainder);
-
-                // Dispose previous keys and values
-                rightNode.keys.Dispose();
-                rightNode.values.Dispose();
-
-                rightNode.keys = rightKeys;
-                rightNode.values = rightValues;
+                rightNode.ExitWriteLock();
+                leftNode.ExitWriteLock();
             }
-
-            rightNode.ExitWriteLock();
-            leftNode.ExitWriteLock();
             var splitKey = leftNode.keys.Get(leftNode.keys.Count - 1);
             return splitKey;
         }
@@ -1085,69 +1112,93 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         {
             leftNode.EnterWriteLock();
             rightNode.EnterWriteLock();
-            var totalCount = leftNode.keys.Count + rightNode.keys.Count;
-
-            var half = totalCount / 2;
-
-            K? splitKey = default;
-            IDisposable? splitKeyDisposable = default;
-            if (leftNode.keys.Count < half)
+            try
             {
-                var remainder = half - leftNode.keys.Count;
-                // Add a new key with the most right value on left side
-                leftNode.keys.Add(parentKey);
-                leftNode.keys.AddRangeFrom(rightNode.keys, 0, remainder - 1);
-                //leftNode.keys.AddRange(rightNode.keys.GetRange(0, remainder - 1));
+                var totalCount = leftNode.keys.Count + rightNode.keys.Count;
 
-                // Set the split key to the most right value
-                splitKey = rightNode.keys.Get(remainder - 1);
+                var half = totalCount / 2;
 
-                leftNode.children.AddRangeFrom(rightNode.children, 0, remainder);
-                var rightNodeSize = rightNode.keys.Count - remainder;
-                var rightKeys = NewInternalKeys(); //new List<K>(rightNodeSize);
-                var rightChildren = new PrimitiveList<long>(m_options.MemoryAllocator);
+                K? splitKey = default;
+                IDisposable? splitKeyDisposable = default;
+                if (leftNode.keys.Count < half)
+                {
+                    var remainder = half - leftNode.keys.Count;
+                    var rightNodeSize = rightNode.keys.Count - remainder;
+                    var rightKeys = NewInternalKeys();
+                    PrimitiveList<long>? rightChildren = null;
+                    try
+                    {
+                        rightChildren = new PrimitiveList<long>(m_options.MemoryAllocator);
+                        rightKeys.AddRangeFrom(rightNode.keys, remainder, rightNodeSize);
+                        rightChildren.AddRangeFrom(rightNode.children, remainder, rightNode.children.Count - remainder);
 
-                rightKeys.AddRangeFrom(rightNode.keys, remainder, rightNodeSize);
+                        // Add a new key with the most right value on left side
+                        leftNode.keys.Add(parentKey);
+                        leftNode.keys.AddRangeFrom(rightNode.keys, 0, remainder - 1);
 
-                rightChildren.AddRangeFrom(rightNode.children, remainder, rightNode.children.Count - remainder);
-                // Set the right node keys as disposable since it will no longer be used
-                splitKeyDisposable = rightNode.keys;
+                        // Set the split key to the most right value
+                        splitKey = rightNode.keys.Get(remainder - 1);
 
-                rightNode.keys = rightKeys;
-                rightNode.children = rightChildren;
+                        leftNode.children.AddRangeFrom(rightNode.children, 0, remainder);
+                    }
+                    catch
+                    {
+                        rightKeys.Dispose();
+                        rightChildren?.Dispose();
+                        throw;
+                    }
+
+                    // Set the right node keys as disposable since it will no longer be used
+                    splitKeyDisposable = rightNode.keys;
+
+                    rightNode.keys = rightKeys;
+                    rightNode.children.Dispose();
+                    rightNode.children = rightChildren;
+                }
+                // Left has more values
+                else
+                {
+                    var rightKeys = NewInternalKeys();
+                    PrimitiveList<long>? rightChildren = null;
+                    var remainder = half - rightNode.keys.Count;
+                    try
+                    {
+                        rightChildren = new PrimitiveList<long>(m_options.MemoryAllocator);
+                        leftNode.keys.Add(parentKey);
+                        // Copy values from left to right at the beginning
+                        rightKeys.AddRangeFrom(leftNode.keys, leftNode.keys.Count - remainder, remainder);
+                        rightKeys.AddRangeFrom(rightNode.keys, 0, rightNode.keys.Count);
+
+                        rightChildren.AddRangeFrom(leftNode.children, leftNode.children.Count - remainder, remainder);
+                        rightChildren.AddRangeFrom(rightNode.children, 0, rightNode.children.Count);
+                    }
+                    catch
+                    {
+                        rightKeys.Dispose();
+                        rightChildren?.Dispose();
+                        throw;
+                    }
+
+                    leftNode.keys.RemoveRange(leftNode.keys.Count - remainder, remainder);
+                    leftNode.children.RemoveRange(leftNode.children.Count - remainder, remainder);
+
+                    // Set the right node keys as disposable since it will no longer be used
+                    splitKeyDisposable = rightNode.keys;
+
+                    rightNode.keys = rightKeys;
+                    rightNode.children.Dispose();
+                    rightNode.children = rightChildren;
+                    splitKey = leftNode.keys.Get(leftNode.keys.Count - 1);
+                    leftNode.keys.RemoveAt(leftNode.keys.Count - 1);
+                }
+
+                return (splitKey, splitKeyDisposable);
             }
-            // Left has more values
-            else
+            finally
             {
-                var rightKeys = NewInternalKeys(); // new List<K>(half);
-                var rightChildren = new PrimitiveList<long>(m_options.MemoryAllocator);
-
-                var remainder = half - rightNode.keys.Count;
-
-
-                leftNode.keys.Add(parentKey);
-                // Copy values from left to right at the beginning
-                rightKeys.AddRangeFrom(leftNode.keys, leftNode.keys.Count - remainder, remainder);
-                rightKeys.AddRangeFrom(rightNode.keys, 0, rightNode.keys.Count);
-
-                rightChildren.AddRangeFrom(leftNode.children, leftNode.children.Count - remainder, remainder);
-                rightChildren.AddRangeFrom(rightNode.children, 0, rightNode.children.Count);
-
-                leftNode.keys.RemoveRange(leftNode.keys.Count - remainder, remainder);
-                leftNode.children.RemoveRange(leftNode.children.Count - remainder, remainder);
-
-                // // Set the right node keys as disposable since it will no longer be used
-                splitKeyDisposable = rightNode.keys;
-
-                rightNode.keys = rightKeys;
-                rightNode.children = rightChildren;
-                splitKey = leftNode.keys.Get(leftNode.keys.Count - 1);
-                leftNode.keys.RemoveAt(leftNode.keys.Count - 1);
+                rightNode.ExitWriteLock();
+                leftNode.ExitWriteLock();
             }
-            rightNode.ExitWriteLock();
-            leftNode.ExitWriteLock();
-
-            return (splitKey, splitKeyDisposable);
         }
 
         // The parent's separator comes down between the two pages' own
