@@ -12,76 +12,68 @@ jobs:
   publishNuget:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v4
     - name: Extract tag name
       id: tag
-      run: echo ::set-output name=VERSION::$(echo ${GITHUB_REF##*/v})
+      run: |
+        VERSION="${GITHUB_REF_NAME#v}"
+        if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then
+          echo "Expected a v* tag ref, got: $GITHUB_REF_NAME" >&2
+          exit 1
+        fi
+        echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
     - name: Setup dotnet
-      uses: actions/setup-dotnet@v3
+      uses: actions/setup-dotnet@v4
       with:
         dotnet-version: 10.0.x
-    - name: Update project version
-      uses: roryprimrose/set-vs-sdk-project-version@v1
+    - name: Setup Node
+      uses: actions/setup-node@v4
       with:
-        version: ${{ steps.tag.outputs.VERSION }}
-    - name: Npm install UI
+        node-version: '22'
+        cache: 'yarn'
+        cache-dependency-path: ./src/FlowtideDotNet.AspNetCore/ClientApp/yarn.lock
+    - name: Build AspNetCore UI
       run: |
-        npm install
-        npm run build
+        yarn install --frozen-lockfile
+        yarn build
       working-directory: ./src/FlowtideDotNet.AspNetCore/ClientApp
     - name: Install dependencies
       run: dotnet restore
       working-directory: .
     - name: Build
-      run: dotnet build --configuration Release --no-restore
+      run: dotnet build --configuration Release --no-restore -p:Version=${{ steps.tag.outputs.VERSION }}
       working-directory: .
-    - name: Package mimalloc
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.MiMalloc/FlowtideDotNet.MiMalloc.csproj
-    - name: Package storage
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.Storage/FlowtideDotNet.Storage.csproj
-    - name: Package base
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.Base/FlowtideDotNet.Base.csproj
-    - name: Package substrait
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.Substrait/FlowtideDotNet.Substrait.csproj
-    - name: Package core
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.Core/FlowtideDotNet.Core.csproj
-    - name: Packages sql server
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.Connector.SqlServer/FlowtideDotNet.Connector.SqlServer.csproj
-    - name: Packages aspnetcore
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.AspNetCore/FlowtideDotNet.AspNetCore.csproj
-    - name: Package cosmosdb
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.Connector.CosmosDB/FlowtideDotNet.Connector.CosmosDB.csproj
-    - name: Package elasticsearch
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.Connector.ElasticSearch/FlowtideDotNet.Connector.ElasticSearch.csproj
-    - name: Package mongodb
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.Connector.MongoDB/FlowtideDotNet.Connector.MongoDB.csproj
-    - name: Package kafka
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.Connector.Kafka/FlowtideDotNet.Connector.Kafka.csproj
-    - name: Package Sharepoint
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.Connector.Sharepoint/FlowtideDotNet.Connector.Sharepoint.csproj
-    - name: Package Zanzibar
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.Zanzibar/FlowtideDotNet.Zanzibar.csproj
-    - name: Package OpenFGA
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.Connector.OpenFGA/FlowtideDotNet.Connector.OpenFGA.csproj
-    - name: Package SpiceDB
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.Connector.SpiceDB/FlowtideDotNet.Connector.SpiceDB.csproj
-    - name: Package DependencyInjection
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.DependencyInjection/FlowtideDotNet.DependencyInjection.csproj
-    - name: Package Storage SqlServer
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.Storage.SqlServer/FlowtideDotNet.Storage.SqlServer.csproj
-    - name: Package Delta Lake
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.Connector.DeltaLake/FlowtideDotNet.Connector.DeltaLake.csproj
-    - name: Package Test Framework
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.TestFramework/FlowtideDotNet.TestFramework.csproj
-    - name: Package Qdrant
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.Connector.Qdrant/FlowtideDotNet.Connector.Qdrant.csproj
-    - name: Package Starrocks
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.Connector.Starrocks/FlowtideDotNet.Connector.StarRocks.csproj
-    - name: Package fasterkv
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.Storage.FasterKV/FlowtideDotNet.Storage.FasterKV.csproj
-    - name: Package Azure Blobs
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.Storage.Azure/FlowtideDotNet.Storage.AzureBlobs.csproj
-    - name: Package Lineage DataHub
-      run: dotnet pack -c Release -o . src/FlowtideDotNet.Lineage.DataHub/FlowtideDotNet.Lineage.DataHub.csproj
+    - name: Package NuGet artifacts
+      run: |
+        mkdir -p ./artifacts/nupkgs
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.MiMalloc/FlowtideDotNet.MiMalloc.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Storage/FlowtideDotNet.Storage.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Base/FlowtideDotNet.Base.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Substrait/FlowtideDotNet.Substrait.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Core/FlowtideDotNet.Core.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Connector.SqlServer/FlowtideDotNet.Connector.SqlServer.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.AspNetCore/FlowtideDotNet.AspNetCore.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Connector.CosmosDB/FlowtideDotNet.Connector.CosmosDB.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Connector.ElasticSearch/FlowtideDotNet.Connector.ElasticSearch.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Connector.MongoDB/FlowtideDotNet.Connector.MongoDB.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Connector.Kafka/FlowtideDotNet.Connector.Kafka.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Connector.Sharepoint/FlowtideDotNet.Connector.Sharepoint.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Zanzibar/FlowtideDotNet.Zanzibar.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Connector.OpenFGA/FlowtideDotNet.Connector.OpenFGA.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Connector.SpiceDB/FlowtideDotNet.Connector.SpiceDB.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.DependencyInjection/FlowtideDotNet.DependencyInjection.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Storage.SqlServer/FlowtideDotNet.Storage.SqlServer.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Connector.DeltaLake/FlowtideDotNet.Connector.DeltaLake.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.TestFramework/FlowtideDotNet.TestFramework.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Connector.Qdrant/FlowtideDotNet.Connector.Qdrant.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Connector.Starrocks/FlowtideDotNet.Connector.StarRocks.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Storage.FasterKV/FlowtideDotNet.Storage.FasterKV.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Storage.Azure/FlowtideDotNet.Storage.AzureBlobs.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Lineage.DataHub/FlowtideDotNet.Lineage.DataHub.csproj
+        dotnet pack -c Release --no-build -p:Version=${{ steps.tag.outputs.VERSION }} -o ./artifacts/nupkgs src/FlowtideDotNet.Cluster.Orleans/FlowtideDotNet.Cluster.Orleans.csproj
+    - name: Verify NuGet packages
+      run: python3 ./tools/verify-nupkgs.py ./artifacts/nupkgs "${{ steps.tag.outputs.VERSION }}"
     - name: Publish
-      run: dotnet nuget push *.nupkg -k ${{ secrets.NUGET_KEY }} -s https://api.nuget.org/v3/index.json
+      env:
+        NUGET_KEY: ${{ secrets.NUGET_KEY }}
+      run: dotnet nuget push "./artifacts/nupkgs/*.nupkg" --api-key "$NUGET_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate

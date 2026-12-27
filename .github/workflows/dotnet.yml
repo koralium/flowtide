@@ -39,6 +39,46 @@ jobs:
         --framework net10.0
         --verbosity normal
 
+  validate-packaging:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: 10.0.x
+    - name: Setup Node
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+        cache: 'yarn'
+        cache-dependency-path: ./src/FlowtideDotNet.AspNetCore/ClientApp/yarn.lock
+    - name: Build AspNetCore UI
+      run: |
+        yarn install --frozen-lockfile
+        yarn build
+      working-directory: ./src/FlowtideDotNet.AspNetCore/ClientApp
+    - name: Restore dependencies
+      run: dotnet restore
+    - name: Build Release
+      run: dotnet build --configuration Release --no-restore -p:Version=0.0.1
+    - name: Pack and verify release NuGet packages
+      run: |
+        set -euo pipefail
+        mkdir -p ./artifacts/nupkgs
+        PROJECT_LIST=$(python3 ./tools/verify-nupkgs.py --list-projects)
+        while IFS= read -r proj; do
+          [ -n "$proj" ] || continue
+          OUT=$(dotnet pack "$proj" --configuration Release --no-build -p:Version=0.0.1 -o ./artifacts/nupkgs --nologo 2>&1) || { echo "$OUT"; exit 1; }
+          echo "$OUT"
+          if echo "$OUT" | grep -E "warning NU[0-9]+"; then
+            echo "NuGet pack warning detected for $proj" >&2
+            exit 1
+          fi
+        done <<< "$PROJECT_LIST"
+        python3 ./tools/verify-nupkgs.py ./artifacts/nupkgs 0.0.1
+
   build:
 
     runs-on: ubuntu-latest
