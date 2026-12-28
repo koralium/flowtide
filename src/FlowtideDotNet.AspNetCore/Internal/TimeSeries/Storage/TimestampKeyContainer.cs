@@ -63,7 +63,7 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
                 int c = comparer.Compare(_list.Get(i), key);
                 if (c == 0)
                 {
-                    return lo;
+                    return i;
                 }
                 else if (c < 0)
                 {

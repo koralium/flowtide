@@ -92,7 +92,8 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
 
         public Task WaitForNotFullAsync()
         {
-            return baseClient.WaitForNotFullAsync();
+            // Rented right leaves can fill the cache, waiting frees nothing.
+            return Task.CompletedTask;
         }
 
         public long AllocateTempPageId() => baseClient.AllocateTempPageId();

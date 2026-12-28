@@ -1129,6 +1129,10 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             }
             finally
             {
+                // Undisposed meters keep reporting and root the stream.
+                _contextMeter.Dispose();
+                _streamMetrics.Dispose();
+
                 // Last, teardown transitions still reach the listeners.
                 await DisposeOwnedResources();
             }

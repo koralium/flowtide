@@ -57,17 +57,17 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
 
         public void Visit(StringLiteral expr)
         {
-            throw new NotImplementedException();
+            throw new PromQueryException("Strings are not supported.");
         }
 
         public void Visit(SubqueryExpr sq)
         {
-            throw new NotImplementedException();
+            throw new PromQueryException("Subqueries are not supported.");
         }
 
         public void Visit(Duration d)
         {
-            throw new NotImplementedException();
+            throw new PromQueryException("A duration is not supported here.");
         }
 
         public void Visit(NumberLiteral n)
@@ -77,17 +77,17 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
 
         public void Visit(MetricIdentifier mi)
         {
-            throw new NotImplementedException();
+            throw new PromQueryException("A metric name is not supported here.");
         }
 
         public void Visit(LabelMatcher expr)
         {
-            throw new NotImplementedException();
+            throw new PromQueryException("A label matcher is not supported here.");
         }
 
         public void Visit(UnaryExpr unary)
         {
-            throw new NotImplementedException();
+            throw new PromQueryException("Unary operators are not supported.");
         }
 
         public void Visit(MatrixSelector ms)
@@ -99,12 +99,12 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
 
         public void Visit(OffsetExpr offset)
         {
-            throw new NotImplementedException();
+            throw new PromQueryException("The offset modifier is not supported.");
         }
 
         public void Visit(ParenExpression paren)
         {
-            throw new NotImplementedException();
+            paren.Expr.Accept(this);
         }
 
         public void Visit(FunctionCall fnCall)
@@ -117,28 +117,41 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
 
                 if (!series.duration.HasValue)
                 {
-                    throw new InvalidOperationException("rate function requires a duration");
+                    throw new PromQueryException("The rate function requires a duration, such as [1m].");
                 }
                 _callStack.Push(new VisitResult(series.series.Select(x => new RateExecutor(x, series.duration.Value))));
             }
             else
             {
-                throw new NotImplementedException();
+                throw new PromQueryException($"The function '{fnCall.Function.Name}' is not supported.");
             }
 
         }
 
         public void Visit(VectorMatching vm)
         {
-            throw new NotImplementedException();
+            throw new PromQueryException("Vector matching is not supported.");
         }
 
         public void Visit(BinaryExpr expr)
         {
+            if (expr.Operator is Operators.Binary.And or Operators.Binary.Or or Operators.Binary.Unless)
+            {
+                throw new PromQueryException($"The operator '{expr.Operator}' is not supported.");
+            }
+            var matching = expr.VectorMatching;
+            if (matching != null && (matching.On || matching.MatchingLabels.Length > 0 || matching.MatchCardinality != Operators.VectorMatchCardinality.OneToOne))
+            {
+                throw new PromQueryException("Matching on specific labels is not supported.");
+            }
             expr.LeftHandSide.Accept(this);
             var left = _callStack.Pop();
             expr.RightHandSide.Accept(this);
             var right = _callStack.Pop();
+            if (expr.LeftHandSide.Type == PromQL.Parser.ValueType.Scalar && expr.RightHandSide.Type != PromQL.Parser.ValueType.Scalar)
+            {
+                throw new PromQueryException("A number is only supported on the right side.");
+            }
             // Group metric series by tags
             Dictionary<string, List<IMetricExecutor>> seriesGroupings = new Dictionary<string, List<IMetricExecutor>>();
             foreach (var serie in left.series)
@@ -175,7 +188,7 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
             {
                 if (serie.Value.Count == 2)
                 {
-                    result.Add(new BinaryExecutor(serie.Value[0], serie.Value[1], expr.Operator));
+                    result.Add(new BinaryExecutor(serie.Value[0], serie.Value[1], expr.Operator, matching?.ReturnBool ?? false));
                 }
             }
 
@@ -184,6 +197,10 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
 
         public void Visit(AggregateExpr expr)
         {
+            if (expr.Without)
+            {
+                throw new PromQueryException("The without modifier is not supported.");
+            }
             expr.Expr.Accept(this);
             var result = _callStack.Pop();
 
@@ -193,7 +210,7 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
                 groups = new Dictionary<string, GroupingContainer>();
                 foreach (var serie in result.series)
                 {
-                    var key = string.Join(",", expr.GroupingLabels.Select(x => serie.Tags[x]));
+                    var key = string.Join(",", expr.GroupingLabels.Select(x => serie.Tags.TryGetValue(x, out var tag) ? tag : string.Empty));
                     if (!groups.TryGetValue(key, out var group))
                     {
                         // Create a dictionary that contains the grouping labels and the values from the series
@@ -201,7 +218,10 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
 
                         foreach (var label in expr.GroupingLabels)
                         {
-                            groupTags.Add(label, serie.Tags[label]);
+                            if (serie.Tags.TryGetValue(label, out var tag))
+                            {
+                                groupTags.Add(label, tag);
+                            }
                         }
 
                         group = new GroupingContainer(groupTags, new List<IMetricExecutor>());
@@ -234,7 +254,7 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
             }
             else
             {
-                throw new NotImplementedException();
+                throw new PromQueryException($"The aggregation '{expr.Operator.Name}' is not supported.");
             }
         }
 
@@ -251,7 +271,7 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
                         series = series.Where(x => !x.Tags.ContainsKey(matcher.LabelName) || x.Tags[matcher.LabelName] != matcher.Value.Value);
                         break;
                     default:
-                        throw new NotImplementedException();
+                        throw new PromQueryException("Regular expressions in label matchers are not supported.");
                 }
             }
             return series;
@@ -279,7 +299,7 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
 
         public void Visit(LabelMatchers lms)
         {
-            throw new NotImplementedException();
+            throw new PromQueryException("Label matchers are not supported here.");
         }
     }
 }

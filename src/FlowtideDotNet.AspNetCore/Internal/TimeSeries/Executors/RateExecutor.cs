@@ -32,41 +32,48 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
 
         public async IAsyncEnumerable<MetricResult> GetValues(long startTimestamp, long endTimestamp, int stepWidth)
         {
-            long rate_length = length;
-
-            if (rate_length < stepWidth)
-            {
-                rate_length = stepWidth;
-            }
-
-            var indexDistance = (int)(rate_length / stepWidth);
+            long rateLength = Math.Max(length, stepWidth);
 
             // Multiply by 1.5 to make sure a value is available for the value.
-            var newStartTime = startTimestamp - (int)((double)rate_length * 1.5);
-            var valueIterator = serie.GetValues(newStartTime, endTimestamp, stepWidth);
+            var newStartTime = startTimestamp - (long)(rateLength * 1.5);
 
-            double[] oldValues = new double[indexDistance + 1];
-            int index = 0;
-            var divisorInSeconds = ((double)rate_length) / 1000;
-            bool initialYield = false;
-            await foreach (var val in valueIterator)
+            double total = 0;
+            double previous = 0;
+            bool first = true;
+            (double total, long time) oldest = default;
+            var later = new Queue<(double total, long time)>();
+
+            await foreach (var val in serie.GetValues(newStartTime, endTimestamp, stepWidth))
             {
-                oldValues[index % (indexDistance + 1)] = val.value;
+                // A lower value means the counter restarted from zero.
+                total += val.value < previous ? val.value : val.value - previous;
+                previous = val.value;
 
-                if (!initialYield)
+                if (first)
                 {
-                    // Only yield the first value if it is above the start timestamp, since there is no history then and history should be treated as 0 when calculating rate.
-                    if (val.timestamp >= startTimestamp)
+                    first = false;
+                    oldest = (total, val.sampleTimestamp);
+
+                    // Only a new serie counts from zero, others lack history.
+                    if (val.sampleTimestamp >= startTimestamp && serie is MetricSerie metricSerie && metricSerie.FirstTimestamp == val.sampleTimestamp)
                     {
-                        yield return new MetricResult((val.value - oldValues[(Math.Abs(index - indexDistance)) % (indexDistance + 1)]) / divisorInSeconds, val.timestamp);
+                        yield return new MetricResult(total / (rateLength / 1000.0), val.timestamp);
                     }
-                    initialYield = true;
+                    continue;
                 }
-                else if (index >= indexDistance)
+
+                // Use the sample closest to the window start.
+                var windowStart = val.sampleTimestamp - rateLength;
+                while (later.TryPeek(out var next) && Math.Abs(next.time - windowStart) <= Math.Abs(oldest.time - windowStart))
                 {
-                    yield return new MetricResult((val.value - oldValues[(index - indexDistance) % (indexDistance + 1)]) / divisorInSeconds, val.timestamp);
+                    oldest = later.Dequeue();
                 }
-                index++;
+
+                if (val.sampleTimestamp >= startTimestamp)
+                {
+                    yield return new MetricResult((total - oldest.total) / ((val.sampleTimestamp - oldest.time) / 1000.0), val.timestamp);
+                }
+                later.Enqueue((total, val.sampleTimestamp));
             }
         }
     }
