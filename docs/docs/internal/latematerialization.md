@@ -183,7 +183,7 @@ The estimate has no row counts. For a `UNION ALL` it takes the rows with null in
 
 ## What to watch
 
-When a stream in `Auto` or `Placebo` has a place for a row store, on any state storage, it writes one line to the log when it starts, under `FlowtideDotNet.Core.LateMaterialization`, with what it decided: how many row stores it placed, and per source table the number of columns, the estimated saving and, when a store was declined, the reason. Each row store of its own is in the line too, with its number of columns, its net saving and whether it was admitted. When the stream placed no store for another reason than the estimate, for example a plan it could not analyse, the line gives that reason.
+When a stream in `Auto` or `Placebo` has a place for a row store, on any state storage, it writes one line to the log at `Trace` level when it starts, under `FlowtideDotNet.Core.LateMaterialization`, with what it decided: how many row stores it placed, and per source table the number of columns, the estimated saving and, when a store was declined, the reason. Each row store of its own is in the line too, with its number of columns, its net saving and whether it was admitted. When the stream placed no store for another reason than the estimate, for example a plan it could not analyse, the line gives that reason.
 
 In the stream graph a row store of its own shows as `Store data columns` and a read in front of an operator as `Fetch required columns`. A source or a sink that holds a store looks as before.
 
