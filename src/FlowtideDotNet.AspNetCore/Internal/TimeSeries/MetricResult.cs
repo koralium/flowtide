@@ -17,10 +17,20 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
         public double value;
         public long timestamp;
 
-        public MetricResult(double value, long timestamp)
+        /// <summary>
+        /// Capture time, before rounding to the step width.
+        /// </summary>
+        public long sampleTimestamp;
+
+        public MetricResult(double value, long timestamp) : this(value, timestamp, timestamp)
+        {
+        }
+
+        public MetricResult(double value, long timestamp, long sampleTimestamp)
         {
             this.value = value;
             this.timestamp = timestamp;
+            this.sampleTimestamp = sampleTimestamp;
         }
     }
 }

@@ -10,7 +10,8 @@ export const useChartJsData = (queries: Array<PromRangeQueryResult>, labelFunc: 
    useEffect(() => {
 
     for (let i = 0; i < queries.length; i++) {
-        if (queries[i].loading) {
+        // A failed first request has no result yet.
+        if (queries[i].loading || queries[i].result === undefined) {
             return;
         }
     }

@@ -37,52 +37,63 @@ namespace FlowtideDotNet.AspNetCore.Internal.TimeSeries.Executors
         {
             var iterators = series.Select(v => v.GetValues(startTimestamp, endTimestamp, stepWidth).GetAsyncEnumerator()).ToList();
 
-            bool[] done = new bool[iterators.Count];
-            long[] lastTimestamps = new long[iterators.Count];
-            List<(IAsyncEnumerator<MetricResult>, int)> outputIterators = new List<(IAsyncEnumerator<MetricResult>, int)>();
-
-            for (int i = 0; i < iterators.Count; i++)
+            try
             {
-                outputIterators.Add((iterators[i], i));
-            }
+                bool[] done = new bool[iterators.Count];
+                long[] lastTimestamps = new long[iterators.Count];
+                List<(IAsyncEnumerator<MetricResult>, int)> outputIterators = new List<(IAsyncEnumerator<MetricResult>, int)>();
 
-            while (!done.All(x => x))
-            {
-                // Find iterators that have the same lowest timestamp, output those values
-                // Only move forward iterators that are behind
-                foreach (var iterator in outputIterators)
-                {
-                    if (!await iterator.Item1.MoveNextAsync())
-                    {
-                        done[iterator.Item2] = true;
-                    }
-                }
-                outputIterators.Clear();
-
-                long lowestTimestamp = long.MaxValue;
                 for (int i = 0; i < iterators.Count; i++)
                 {
-                    if (done[i])
+                    outputIterators.Add((iterators[i], i));
+                }
+
+                while (!done.All(x => x))
+                {
+                    // Find iterators that have the same lowest timestamp, output those values
+                    // Only move forward iterators that are behind
+                    foreach (var iterator in outputIterators)
                     {
-                        continue;
-                    }
-                    if (iterators[i].Current.timestamp < lowestTimestamp)
-                    {
-                        lowestTimestamp = iterators[i].Current.timestamp;
-                        if (outputIterators.Count > 0)
+                        if (!await iterator.Item1.MoveNextAsync())
                         {
-                            outputIterators.Clear();
+                            done[iterator.Item2] = true;
                         }
-                        outputIterators.Add((iterators[i], i));
                     }
-                    else if (iterators[i].Current.timestamp == lowestTimestamp)
+                    outputIterators.Clear();
+
+                    long lowestTimestamp = long.MaxValue;
+                    for (int i = 0; i < iterators.Count; i++)
                     {
-                        outputIterators.Add((iterators[i], i));
+                        if (done[i])
+                        {
+                            continue;
+                        }
+                        if (iterators[i].Current.timestamp < lowestTimestamp)
+                        {
+                            lowestTimestamp = iterators[i].Current.timestamp;
+                            if (outputIterators.Count > 0)
+                            {
+                                outputIterators.Clear();
+                            }
+                            outputIterators.Add((iterators[i], i));
+                        }
+                        else if (iterators[i].Current.timestamp == lowestTimestamp)
+                        {
+                            outputIterators.Add((iterators[i], i));
+                        }
+                    }
+                    if (outputIterators.Count > 0)
+                    {
+                        yield return new MetricResult(AggregateValues(outputIterators.Select(x => x.Item1.Current.value)), lowestTimestamp);
                     }
                 }
-                if (outputIterators.Count > 0)
+            }
+            finally
+            {
+                // Iterators rent pages until they are disposed.
+                foreach (var iterator in iterators)
                 {
-                    yield return new MetricResult(AggregateValues(outputIterators.Select(x => x.Item1.Current.value)), lowestTimestamp);
+                    await iterator.DisposeAsync();
                 }
             }
         }

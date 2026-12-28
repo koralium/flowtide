@@ -10,78 +10,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
-using System.Collections.Immutable;
+using FlowtideDotNet.AspNetCore.Internal.TimeSeries.Executors;
 
 namespace FlowtideDotNet.AspNetCore.TimeSeries
 {
-    internal class SumExecutor : IMetricExecutor
+    internal class SumExecutor : AggregateExecutor
     {
-        private readonly List<IMetricExecutor> series;
-
-        public IReadOnlyDictionary<string, string> Tags { get; }
-
-        public SerieType SerieType => SerieType.Matrix;
-
-        public string Name => "Sum";
-
-        public SumExecutor(List<IMetricExecutor> series, IReadOnlyDictionary<string, string>? tags = default)
+        public SumExecutor(List<IMetricExecutor> series, IReadOnlyDictionary<string, string>? tags = default) : base(series, tags)
         {
-            this.series = series;
-            Tags = tags ?? ImmutableDictionary<string, string>.Empty;
         }
 
-        public async IAsyncEnumerable<MetricResult> GetValues(long startTimestamp, long endTimestamp, int stepWidth)
+        public override string Name => "Sum";
+
+        protected override double AggregateValues(IEnumerable<double> values)
         {
-            var iterators = series.Select(v => v.GetValues(startTimestamp, endTimestamp, stepWidth).GetAsyncEnumerator()).ToList();
-
-            bool[] done = new bool[iterators.Count];
-            List<(IAsyncEnumerator<MetricResult>, int)> outputIterators = new List<(IAsyncEnumerator<MetricResult>, int)>();
-
-            for (int i = 0; i < iterators.Count; i++)
-            {
-                outputIterators.Add((iterators[i], i));
-            }
-
-            while (!done.All(x => x))
-            {
-                // Find iterators that have the same lowest timestamp, output those values
-                // Only move forward iterators that are behind
-                foreach (var iterator in outputIterators)
-                {
-                    if (!await iterator.Item1.MoveNextAsync())
-                    {
-                        done[iterator.Item2] = true;
-                    }
-                }
-                outputIterators.Clear();
-
-                long lowestTimestamp = long.MaxValue;
-                for (int i = 0; i < iterators.Count; i++)
-                {
-                    if (done[i])
-                    {
-                        continue;
-                    }
-                    if (iterators[i].Current.timestamp < lowestTimestamp)
-                    {
-                        lowestTimestamp = iterators[i].Current.timestamp;
-                        if (outputIterators.Count > 0)
-                        {
-                            outputIterators.Clear();
-                        }
-                        outputIterators.Add((iterators[i], i));
-                    }
-                    else if (iterators[i].Current.timestamp == lowestTimestamp)
-                    {
-                        outputIterators.Add((iterators[i], i));
-                    }
-                }
-                if (outputIterators.Count > 0)
-                {
-                    yield return new MetricResult(outputIterators.Sum(i => i.Item1.Current.value), lowestTimestamp);
-                }
-            }
+            return values.Sum();
         }
     }
 }

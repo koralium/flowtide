@@ -20,12 +20,14 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
         private readonly IMetricExecutor left;
         private readonly IMetricExecutor right;
         private readonly Operators.Binary op;
+        private readonly bool returnBool;
 
-        public BinaryExecutor(IMetricExecutor left, IMetricExecutor right, Operators.Binary op)
+        public BinaryExecutor(IMetricExecutor left, IMetricExecutor right, Operators.Binary op, bool returnBool = false)
         {
             this.left = left;
             this.right = right;
             this.op = op;
+            this.returnBool = returnBool;
         }
 
         public IReadOnlyDictionary<string, string> Tags => left.Tags;
@@ -97,23 +99,41 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
                     return (valueLeft / valueRight, true);
                 case Operators.Binary.Mod:
                     return (valueLeft % valueRight, true);
+                case Operators.Binary.Pow:
+                    return (Math.Pow(valueLeft, valueRight), true);
+                case Operators.Binary.Atan2:
+                    return (Math.Atan2(valueLeft, valueRight), true);
                 case Operators.Binary.Gtr:
-                    if (valueLeft > valueRight)
-                        return (valueLeft, true);
-                    return (double.NaN, false);
+                    return Compare(valueLeft > valueRight, valueLeft);
                 case Operators.Binary.Gte:
-                    if (valueLeft >= valueRight)
-                        return (valueLeft, true);
-                    return (double.NaN, false);
+                    return Compare(valueLeft >= valueRight, valueLeft);
+                case Operators.Binary.Lss:
+                    return Compare(valueLeft < valueRight, valueLeft);
+                case Operators.Binary.Lte:
+                    return Compare(valueLeft <= valueRight, valueLeft);
+                case Operators.Binary.Eql:
+                    return Compare(valueLeft == valueRight, valueLeft);
+                case Operators.Binary.Neq:
+                    return Compare(valueLeft != valueRight, valueLeft);
                 default:
-                    return (double.NaN, true);
+                    throw new PromQueryException($"The operator '{op}' is not supported.");
             }
+        }
+
+        private (double, bool) Compare(bool match, double valueLeft)
+        {
+            // The bool modifier returns 0 or 1 instead of filtering.
+            if (returnBool)
+            {
+                return (match ? 1 : 0, true);
+            }
+            return (valueLeft, match);
         }
 
         private async IAsyncEnumerable<MetricResult> GetValuesRightScalar(long startTimestamp, long endTimestamp, int stepWidth)
         {
-            var leftIterator = left.GetValues(startTimestamp, endTimestamp, stepWidth).GetAsyncEnumerator();
-            var rightIterator = right.GetValues(startTimestamp, endTimestamp, stepWidth).GetAsyncEnumerator();
+            await using var leftIterator = left.GetValues(startTimestamp, endTimestamp, stepWidth).GetAsyncEnumerator();
+            await using var rightIterator = right.GetValues(startTimestamp, endTimestamp, stepWidth).GetAsyncEnumerator();
 
             await rightIterator.MoveNextAsync();
             var rightValue = rightIterator.Current.value;
@@ -130,8 +150,8 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
 
         private async IAsyncEnumerable<MetricResult> GetValuesRightBothMatrix(long startTimestamp, long endTimestamp, int stepWidth)
         {
-            var leftIterator = left.GetValues(startTimestamp, endTimestamp, stepWidth).GetAsyncEnumerator();
-            var rightIterator = right.GetValues(startTimestamp, endTimestamp, stepWidth).GetAsyncEnumerator();
+            await using var leftIterator = left.GetValues(startTimestamp, endTimestamp, stepWidth).GetAsyncEnumerator();
+            await using var rightIterator = right.GetValues(startTimestamp, endTimestamp, stepWidth).GetAsyncEnumerator();
 
             // Loop left and right until both have the same timestamp and then return a value
             // If left is behind, loop left until they match, same for right, if one of them ends, end the loop completely

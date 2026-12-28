@@ -34,6 +34,7 @@ export const usePromInstantQuery = (query: string, time?: PrometheusQueryDate) :
         driver.instantQuery(query, time)
         .then((res) => {
             setResult(res.result as any)
+            setError(undefined)
         })
         .catch((err) => {
             setError(err)
@@ -66,6 +67,7 @@ export const usePromRangeQuery = (query: string, start: PrometheusQueryDate, end
         driver.rangeQuery(query, start, end, step)
         .then((res) => {
             setResult(res.result as any)
+            setError(undefined)
         })
         .catch((err) => {
             setError(err)

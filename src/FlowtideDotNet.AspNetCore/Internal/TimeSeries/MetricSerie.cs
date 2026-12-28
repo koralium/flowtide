@@ -34,6 +34,11 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
 
         public SerieType SerieType => SerieType.Matrix;
 
+        /// <summary>
+        /// Time of the first value ever stored, also after pruning.
+        /// </summary>
+        public long? FirstTimestamp { get; private set; }
+
         public async ValueTask SetValue(long timestamp, double value)
         {
             // The append tree requires strictly increasing keys. Multiple instruments can map to
@@ -47,6 +52,7 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
 
             await tree.Append(timestamp, value);
             _lastTimestamp = timestamp;
+            FirstTimestamp ??= timestamp;
         }
 
         public ValueTask Prune(long timestamp)
@@ -83,7 +89,7 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
                 // Remove the step width from the info to help match in aggregate operators.
                 var timestamp = (kv.Key / stepWidth) * stepWidth;
                 lastTimestamp = timestamp;
-                yield return new MetricResult(kv.Value, timestamp);
+                yield return new MetricResult(kv.Value, timestamp, kv.Key);
                 //}
             }
         }

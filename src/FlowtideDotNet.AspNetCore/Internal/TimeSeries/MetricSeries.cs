@@ -40,7 +40,20 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
 
         public TimeSpan Rate => metricOptions.CaptureRate;
 
-        public long LastIngestedTime { get; private set; }
+        private readonly List<long> _captureTimes = new List<long>();
+
+        /// <summary>
+        /// Latest capture at or before the time, null if none.
+        /// </summary>
+        public long? GetCaptureTime(long time)
+        {
+            var index = _captureTimes.BinarySearch(time);
+            if (index < 0)
+            {
+                index = ~index - 1;
+            }
+            return index >= 0 ? _captureTimes[index] : null;
+        }
 
         public Task Lock()
         {
@@ -82,11 +95,17 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
             {
                 await serie.Prune(timestamp);
             }
+
+            var index = _captureTimes.BinarySearch(timestamp);
+            _captureTimes.RemoveRange(0, index < 0 ? ~index : index);
         }
 
         public async ValueTask SetValueToSerie(string name, IReadOnlyDictionary<string, string> tags, long timestamp, double value)
         {
-            LastIngestedTime = timestamp;
+            if (_captureTimes.Count == 0 || timestamp > _captureTimes[^1])
+            {
+                _captureTimes.Add(timestamp);
+            }
             var key = string.Join(",", tags.Select(x => $"{x.Key}={x.Value}"));
 
             if (!_series.TryGetValue(name, out var series))

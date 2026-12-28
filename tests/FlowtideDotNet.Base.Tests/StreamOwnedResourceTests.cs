@@ -17,6 +17,7 @@ using FlowtideDotNet.Storage.Persistence.Reservoir.Internal;
 using FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk;
 using FlowtideDotNet.Storage.StateManager;
 using System.Collections.Concurrent;
+using System.Diagnostics.Metrics;
 using System.Threading.Tasks.Dataflow;
 
 namespace FlowtideDotNet.Base.Tests
@@ -127,6 +128,50 @@ namespace FlowtideDotNet.Base.Tests
 
             // The stop's NotStarted is queued before it.
             Assert.Equal(["Starting", "Running", "Stopping", "NotStarted", "Disposed"], log.Entries.SkipWhile(x => x == "NotStarted"));
+        }
+
+        /// <summary>
+        /// Undisposed meters keep reporting and root the stream.
+        /// </summary>
+        [Fact]
+        public async Task StreamDisposeReleasesAllMeters()
+        {
+            var name = "meters-" + Guid.NewGuid().ToString("N");
+            var live = new ConcurrentDictionary<Instrument, bool>();
+            using var listener = new MeterListener();
+            listener.InstrumentPublished = (instrument, self) =>
+            {
+                if (instrument.Meter.Name.Contains(name))
+                {
+                    live[instrument] = true;
+                    self.EnableMeasurementEvents(instrument);
+                }
+            };
+            listener.MeasurementsCompleted = (instrument, _) => live.TryRemove(instrument, out bool _);
+            listener.Start();
+
+            using var storage = CreateStorage();
+            var source = new Source();
+            var sink = new Sink();
+            sink.ReleaseDispose.TrySetResult();
+            source.LinkTo(sink, new DataflowLinkOptions { PropagateCompletion = true });
+            var stream = new DataflowStreamBuilder(name)
+                .AddIngressBlock("source", source)
+                .AddEgressBlock("sink", sink)
+                .WithStateOptions(new StateManagerOptions { PersistentStorage = storage })
+                .Build();
+            await stream.StartAsync();
+            using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
+            {
+                while (stream.State != StreamStateValue.Running) await Task.Delay(10, timeout.Token);
+            }
+            Assert.Contains(live.Keys, x => x.Name == "flowtide_health" && x.Meter.Name == $"flowtide.{name}");
+            Assert.Contains(live.Keys, x => x.Name == "flowtide_busy");
+
+            await stream.DisposeAsync();
+            storage.Dispose();
+
+            Assert.Empty(live.Keys.Select(x => $"{x.Meter.Name}: {x.Name}"));
         }
 
         private sealed class Source() : IngressVertex<string>(new DataflowBlockOptions())
