@@ -482,7 +482,11 @@ namespace FlowtideDotNet.Core.Engine
                 // Also for places of own stores, and for a reason alone
                 if (report != null && (report.Hosts.Count > 0 || report.MidPlan.Count > 0 || report.Skipped.Length > 0))
                 {
-                    dataflowStreamBuilder.LoggerFactory?.CreateLogger("FlowtideDotNet.Core.LateMaterialization").LogInformation("Late materialization ({Mode}) for stream {Stream}: {Report}", _planOptimizerSettings.LateMaterialization, _streamName, report.ToString());
+                    var logger = dataflowStreamBuilder.LoggerFactory?.CreateLogger("FlowtideDotNet.Core.LateMaterialization");
+                    if (logger != null && logger.IsEnabled(LogLevel.Trace))
+                    {
+                        logger.LogTrace("Late materialization ({Mode}) for stream {Stream}: {Report}", _planOptimizerSettings.LateMaterialization, _streamName, report.ToString());
+                    }
                 }
             }
             // A place for a store that got none is taken out

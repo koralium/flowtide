@@ -37,7 +37,7 @@ public partial class LateMaterializationCostTests
         };
         using var storage = new ReservoirPersistentStorage(new ReservoirStorageOptions() { FileProvider = new MemoryFileProvider() });
         using var logs = new ListLoggerProvider();
-        using var loggerFactory = LoggerFactory.Create(logging => logging.AddProvider(logs));
+        using var loggerFactory = LoggerFactory.Create(logging => logging.SetMinimumLevel(LogLevel.Trace).AddProvider(logs));
         var builder = WithSettings(plan, new PlanOptimizerSettings() { LateMaterialization = LateMaterializationMode.Auto }, storage)
             .WithLoggerFactory(loggerFactory);
 
@@ -47,6 +47,8 @@ public partial class LateMaterializationCostTests
         var reason = builder.LateMaterializationReport!.Skipped;
         Assert.Contains("cannot be serialized", reason);
         Assert.Contains(logs.Entries, entry =>
-            entry.Category == "FlowtideDotNet.Core.LateMaterialization" && entry.Message.Contains(reason));
+            entry.Category == "FlowtideDotNet.Core.LateMaterialization" &&
+            entry.Level == LogLevel.Trace &&
+            entry.Message.Contains(reason));
     }
 }
