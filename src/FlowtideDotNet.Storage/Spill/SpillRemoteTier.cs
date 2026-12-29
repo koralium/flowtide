@@ -175,6 +175,9 @@ namespace FlowtideDotNet.Storage.Spill
                 meter.CreateObservableCounter("flowtide_spill_remote_read_requests_total", () => Observe(static t => t.ReadRequestsTotal));
                 meter.CreateObservableCounter("flowtide_spill_remote_delete_blobs_total", () => Observe(static t => t.DeleteBlobsTotal));
                 meter.CreateObservableCounter("flowtide_spill_remote_failures_total", ObserveFailuresByOp);
+                meter.CreateObservableGauge("flowtide_spill_remote_read_cache_bytes", () => Observe(static t => t.ReadCacheBytes), "bytes");
+                meter.CreateObservableCounter("flowtide_spill_remote_read_cache_hits_total", () => Observe(static t => t.ReadCacheHitsTotal));
+                meter.CreateObservableCounter("flowtide_spill_remote_read_cache_misses_total", () => Observe(static t => t.ReadCacheMissesTotal));
             }
 
             public RemoteMetricsNode Register(SpillRemoteTier owner, string? streamName)
@@ -268,6 +271,7 @@ namespace FlowtideDotNet.Storage.Spill
         private readonly IReservoirStorageProvider _provider;
         private readonly Func<IReservoirStorageProvider>? _providerFactory;
         private readonly IReservoirRangeReadProvider? _rangeProvider;
+        private readonly SpillRemoteReadCache? _readCache;
         private readonly bool _ownsProvider;
         private readonly CallerProviderOwnerClaim? _ownerClaim;
         private readonly SpillRemoteBlobDirectory _directory;
@@ -352,6 +356,11 @@ namespace FlowtideDotNet.Storage.Spill
         private long _sweepFailuresTotal;
         private long _localJournalFailuresTotal;
 
+        private readonly Func<ulong, long, Memory<byte>, CancellationToken, ValueTask>? _readRangeDirectDelegate;
+        private readonly Func<ulong, int, CancellationToken, Task<PipeReader>> _openDataFilePipeDelegate;
+        private readonly Func<PipeReader, CancellationToken, ValueTask<ReadResult>> _readPipeNextDelegate;
+        private readonly Action _recordStreamReadFailureDelegate;
+
         internal Action? OnBeforeDrainWaitForTests { get; set; }
         internal Action? OnWorkerWaitingOnPinsForTests { get; set; }
         internal Action<int>? OnBeforeWorkerWaitForTests { get; set; }
@@ -384,7 +393,9 @@ namespace FlowtideDotNet.Storage.Spill
             ILogger? logger,
             Meter? meter,
             string? streamName,
-            Func<IReservoirStorageProvider, bool>? isDisallowedProvider = null)
+            Func<IReservoirStorageProvider, bool>? isDisallowedProvider = null,
+            long effectiveReadCacheBytes = 0,
+            SpillBufferPool? scratchPool = null)
         {
             if (options.RemoteStorageProvider != null && options.RemoteStorageProviderFactory != null)
             {
@@ -404,9 +415,7 @@ namespace FlowtideDotNet.Storage.Spill
                 ? options.RemoteHardCapProgressTimeoutForTests
                 : TimeSpan.FromMinutes(3);
 
-            string? spillDir = !string.IsNullOrWhiteSpace(spillFilePath)
-                ? Path.GetDirectoryName(spillFilePath)
-                : (!string.IsNullOrWhiteSpace(options.LocalDirectory) ? options.LocalDirectory : null);
+            string? spillDir = SpillStore.ResolveLocalSpillDirectory(options, spillFilePath);
             _localSpillDirectory = string.IsNullOrWhiteSpace(spillDir) ? null : Path.GetFullPath(spillDir);
 
             try
@@ -445,6 +454,10 @@ namespace FlowtideDotNet.Storage.Spill
                 }
 
                 _rangeProvider = _provider as IReservoirRangeReadProvider;
+                _readRangeDirectDelegate = _rangeProvider != null ? ReadRangeDirectWithMetricsAsync : null;
+                _openDataFilePipeDelegate = OpenDataFilePipeAsync;
+                _readPipeNextDelegate = ReadPipeNextAsync;
+                _recordStreamReadFailureDelegate = RecordStreamReadFailure;
                 _providerTypeName = _provider.GetType().FullName ?? _provider.GetType().Name;
                 _backendHint = ComputeBackendHint(_provider);
                 _spillStreamName = BuildSpillStreamName(streamName);
@@ -455,6 +468,19 @@ namespace FlowtideDotNet.Storage.Spill
                     options.MaxRemoteBytes,
                     options.RemoteBlobTargetBytesForTests,
                     options.RemoteMaxDeletionDebtBytesForTests);
+
+                if (effectiveReadCacheBytes > 0 && scratchPool != null && !string.IsNullOrEmpty(_localSpillDirectory))
+                {
+                    try
+                    {
+                        _readCache = new SpillRemoteReadCache(_localSpillDirectory, _spillStreamName, _runId, effectiveReadCacheBytes, scratchPool);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        _logger?.LogWarning(ex, "Unable to initialize optional remote spill read cache in '{LocalDir}'; continuing without local read cache.", _localSpillDirectory);
+                        _readCache = null;
+                    }
+                }
 
                 if (meter != null)
                 {
@@ -468,6 +494,7 @@ namespace FlowtideDotNet.Storage.Spill
                 {
                     _metricsRegistration.Unregister(_metricsNode);
                 }
+                _readCache?.Dispose();
                 _directory?.Dispose();
                 ReleaseProviderOwnership();
                 _epochCts.Dispose();
@@ -491,6 +518,10 @@ namespace FlowtideDotNet.Storage.Spill
         public long ReadRequestsTotal => Volatile.Read(ref _readRequestsTotal);
         public long DeleteBlobsTotal => Volatile.Read(ref _deleteBlobsTotal);
         public long FailuresTotal => Volatile.Read(ref _failuresTotal);
+        public long ReadCacheBytes => _readCache?.CurrentBytes ?? 0;
+        public long ReadCacheHitsTotal => _readCache?.HitsTotal ?? 0;
+        public long ReadCacheMissesTotal => _readCache?.MissesTotal ?? 0;
+        internal SpillRemoteReadCache? ReadCacheForTests => _readCache;
         internal IReservoirStorageProvider ProviderForTests => _provider;
 
         internal void StartWorker()
@@ -1777,6 +1808,7 @@ namespace FlowtideDotNet.Storage.Spill
 
                 if (_directory.CompleteDelete(item.SlotId, item.Generation))
                 {
+                    _readCache?.Invalidate(item.FileId);
                     OnRemoteBlobDeletedForJournal(item.FileId);
                     Interlocked.Increment(ref _deleteBlobsTotal);
                     Interlocked.Increment(ref _progressSequence);
@@ -1846,39 +1878,86 @@ namespace FlowtideDotNet.Storage.Spill
             int blobTotalBytes,
             long offset,
             Memory<byte> destination,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool bypassReadCache = false)
         {
             if (destination.IsEmpty)
             {
                 return;
             }
 
-            if (_rangeProvider != null)
+            if (_readCache != null)
             {
-                try
+                if (_readCache.TryReadHit(fileId, offset, destination))
                 {
-                    await _rangeProvider.ReadDataFileRangeAsync(fileId, offset, destination, cancellationToken).ConfigureAwait(false);
-                    Interlocked.Increment(ref _readRequestsTotal);
-                    Interlocked.Add(ref _readBytesTotal, destination.Length);
                     return;
                 }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                if (!bypassReadCache)
                 {
-                    throw;
-                }
-                catch (Exception) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw new OperationCanceledException(cancellationToken);
-                }
-                catch (Exception ex)
-                {
-                    Interlocked.Increment(ref _failuresTotal);
-                    Interlocked.Increment(ref _readFailuresTotal);
-                    throw NormalizeProviderException("read", ex);
+                    var (served, downloadedViaStream) = await _readCache.TryDownloadAndReadAsync(
+                        fileId,
+                        blobTotalBytes,
+                        offset,
+                        destination,
+                        _readRangeDirectDelegate,
+                        _openDataFilePipeDelegate,
+                        _readPipeNextDelegate,
+                        CompletePipeQuietlyAsync,
+                        cancellationToken,
+                        _recordStreamReadFailureDelegate).ConfigureAwait(false);
+                    if (downloadedViaStream)
+                    {
+                        Interlocked.Increment(ref _readRequestsTotal);
+                        Interlocked.Add(ref _readBytesTotal, blobTotalBytes);
+                    }
+                    if (served)
+                    {
+                        return;
+                    }
                 }
             }
 
+            if (_rangeProvider != null)
+            {
+                await ReadRangeDirectWithMetricsAsync(fileId, offset, destination, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             await ReadSingleRangeViaWholeBlobStreamAsync(fileId, blobTotalBytes, offset, destination, cancellationToken).ConfigureAwait(false);
+        }
+
+        private void RecordStreamReadFailure()
+        {
+            Interlocked.Increment(ref _failuresTotal);
+            Interlocked.Increment(ref _readFailuresTotal);
+        }
+
+        private async ValueTask ReadRangeDirectWithMetricsAsync(
+            ulong fileId,
+            long offset,
+            Memory<byte> destination,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                await _rangeProvider!.ReadDataFileRangeAsync(fileId, offset, destination, cancellationToken).ConfigureAwait(false);
+                Interlocked.Increment(ref _readRequestsTotal);
+                Interlocked.Add(ref _readBytesTotal, destination.Length);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception) when (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                Interlocked.Increment(ref _failuresTotal);
+                Interlocked.Increment(ref _readFailuresTotal);
+                throw NormalizeProviderException("read", ex);
+            }
         }
 
         private async Task ReadSingleRangeViaWholeBlobStreamAsync(
@@ -1950,6 +2029,11 @@ namespace FlowtideDotNet.Storage.Spill
             CancellationToken cancellationToken)
         {
             if (targetCount == 0)
+            {
+                return;
+            }
+
+            if (_readCache != null && _readCache.TryReadTargetsHit(fileId, sortedTargets, targetCount, destinationBuffer))
             {
                 return;
             }
@@ -2220,6 +2304,7 @@ namespace FlowtideDotNet.Storage.Spill
 
         public void EndRecoveryEpoch_UnderStoreLock()
         {
+            _readCache?.Clear();
             lock (_opGateLock)
             {
                 if (Volatile.Read(ref _disposed) == 0)
@@ -2305,6 +2390,8 @@ namespace FlowtideDotNet.Storage.Spill
 
             try
             {
+                // Dispose local read cache before deleting the own journal so crash-recovery orphan sweep stays consistent.
+                try { _readCache?.Dispose(); } catch { }
                 ReleaseAcquiredDeadJournalsWithoutDeleting();
                 CleanupRunOnDispose();
             }

@@ -24,6 +24,53 @@ namespace FlowtideDotNet.Storage.Spill
         private const int RemoteCoalesceMaxGapBytes = 64 * 1024;
         private const int RemoteCoalesceMaxSpanBytes = 1024 * 1024;
 
+        private long _commitPrefetchReservedBytes;
+
+        private long CommitPrefetchByteLimit => _scratchPool.BudgetBytes > 0
+            ? Math.Min(8L * 1024 * 1024, _scratchPool.BudgetBytes / 4L)
+            : 4L * 1024 * 1024;
+
+        private long GetAvailableCommitPrefetchBytes()
+        {
+            long byLimit = Math.Max(0L, CommitPrefetchByteLimit - Volatile.Read(ref _commitPrefetchReservedBytes));
+            if (_scratchPool.BudgetBytes > 0)
+            {
+                // Keep at least half of ScratchBytes free for declinable eviction writes.
+                long scratchHeadroom = Math.Max(0L, (_scratchPool.BudgetBytes / 2L) - _scratchPool.InUseBytes);
+                return Math.Min(byLimit, scratchHeadroom);
+            }
+            return byLimit;
+        }
+
+        private bool TryReserveCommitPrefetchBytes(long bytes)
+        {
+            if (bytes <= 0)
+            {
+                return true;
+            }
+            long limit = CommitPrefetchByteLimit;
+            while (true)
+            {
+                long cur = Volatile.Read(ref _commitPrefetchReservedBytes);
+                if (cur + bytes > limit)
+                {
+                    return false;
+                }
+                if (Interlocked.CompareExchange(ref _commitPrefetchReservedBytes, cur + bytes, cur) == cur)
+                {
+                    return true;
+                }
+            }
+        }
+
+        private void ReleaseCommitPrefetchBytes(long bytes)
+        {
+            if (bytes > 0)
+            {
+                Interlocked.Add(ref _commitPrefetchReservedBytes, -bytes);
+            }
+        }
+
         internal Action<int>? OnBeforeBatchDiskSubmitForTests { get; set; }
         internal Action? OnBeforeDetachedBatchDrainWaitForTests { get; set; }
 
@@ -1102,6 +1149,7 @@ namespace FlowtideDotNet.Storage.Spill
             private readonly long _readEpoch;
             private readonly int _keyCount;
             private readonly bool _removeAfterRead;
+            private readonly bool _bypassReadCache;
             private readonly CancellationToken _cancellationToken;
             private readonly SpillBatchReadOperation? _localOp;
             private PendingRemoteRead[]? _remoteReads;
@@ -1113,6 +1161,7 @@ namespace FlowtideDotNet.Storage.Spill
             private int _state;
             private TaskCompletionSource? _cleanupTcs;
             private Exception? _deferredTerminalFailure;
+            private Exception? _firstRemoteError;
 
             public SpillRemoteBatchReadOperation(
                 SpillStore store,
@@ -1126,7 +1175,8 @@ namespace FlowtideDotNet.Storage.Spill
                 RemoteReadGroup[] remoteGroups,
                 int remoteGroupCount,
                 bool removeAfterRead,
-                CancellationToken cancellationToken)
+                CancellationToken cancellationToken,
+                bool bypassReadCache = false)
             {
                 _store = store;
                 _handle = handle;
@@ -1141,6 +1191,7 @@ namespace FlowtideDotNet.Storage.Spill
                 _remoteGroupCount = remoteGroupCount;
                 _remoteCancelCts = new CancellationTokenSource();
                 _removeAfterRead = removeAfterRead;
+                _bypassReadCache = removeAfterRead || bypassReadCache;
                 _cancellationToken = cancellationToken;
             }
 
@@ -1267,7 +1318,8 @@ namespace FlowtideDotNet.Storage.Spill
                             group.BlobTotalBytes,
                             group.RangeStart,
                             group.Buffer.Memory.Slice(0, group.RangeLength),
-                            ct).ConfigureAwait(false);
+                            ct,
+                            bypassReadCache: _bypassReadCache).ConfigureAwait(false);
                     }
                     else
                     {
@@ -1279,6 +1331,19 @@ namespace FlowtideDotNet.Storage.Spill
                             group.Buffer.Memory.Slice(0, group.RangeLength),
                             ct).ConfigureAwait(false);
                     }
+                }
+                catch (Exception ex)
+                {
+                    RecordDeferredTerminalFailure(ex);
+                    bool secondaryCancel = ex is OperationCanceledException &&
+                        !_cancellationToken.IsCancellationRequested &&
+                        (_remoteCancelCts?.IsCancellationRequested ?? false);
+                    if (!secondaryCancel)
+                    {
+                        Interlocked.CompareExchange(ref _firstRemoteError, ex, null);
+                        CancelRemotePrefetchQuietly();
+                    }
+                    throw;
                 }
                 finally
                 {
@@ -1380,6 +1445,174 @@ namespace FlowtideDotNet.Storage.Spill
                 }
             }
 
+            private int MaterializeOwnedRemoteGroup(int groupIdx, OwnedSpillBytes[] results)
+            {
+                var reads = _remoteReads!;
+                ref var group = ref _remoteGroups![groupIdx];
+                int start = group.StartIndex;
+                int end = group.EndIndex;
+                int nonEmpty = 0;
+
+                try
+                {
+                    for (int i = start; i < end; i++)
+                    {
+                        ThrowIfStaleOrFaulted();
+                        _cancellationToken.ThrowIfCancellationRequested();
+                        var r = reads[i];
+                        int payloadLen = (int)r.Entry.Length;
+                        int frameOffset = group.IsWholeBlobFallback
+                            ? group.ItemBufferOffsets![i - start]
+                            : (int)((long)r.Entry.Offset - group.RangeStart);
+                        int frameBytes = SpillLayout.ComputeRecordFrameBytes(payloadLen);
+                        try
+                        {
+                            ValidateRemoteRecordHeader(group.Buffer.Span.Slice(frameOffset, frameBytes), _handleId, r.Key, in r.Entry, r.FileId);
+                        }
+                        catch (InvalidDataException ex)
+                        {
+                            RecordDeferredTerminalFailure(ex);
+                            throw;
+                        }
+                        if (payloadLen > 0)
+                        {
+                            nonEmpty++;
+                        }
+                    }
+
+                    SharedRemoteGroupOwner? sharedOwner = nonEmpty > 0
+                        ? new SharedRemoteGroupOwner(group.Buffer, nonEmpty)
+                        : null;
+                    if (sharedOwner != null)
+                    {
+                        group.HasBuffer = false;
+                    }
+
+                    for (int i = start; i < end; i++)
+                    {
+                        var r = reads[i];
+                        int payloadLen = (int)r.Entry.Length;
+                        if (payloadLen == 0)
+                        {
+                            results[r.Slot] = new OwnedSpillBytes(ReadOnlyMemory<byte>.Empty);
+                        }
+                        else
+                        {
+                            int frameOffset = group.IsWholeBlobFallback
+                                ? group.ItemBufferOffsets![i - start]
+                                : (int)((long)r.Entry.Offset - group.RangeStart);
+                            results[r.Slot] = new OwnedSpillBytes(
+                                group.Buffer.Memory.Slice(frameOffset + SpillLayout.RecordHeaderSize, payloadLen),
+                                sharedOwner);
+                        }
+                    }
+
+                    return end - start;
+                }
+                finally
+                {
+                    if (group.HasBuffer)
+                    {
+                        group.HasBuffer = false;
+                        var buf = group.Buffer;
+                        group.Buffer = default;
+                        buf.Dispose();
+                    }
+                }
+            }
+
+            public async ValueTask<int> CompleteOwnedAsync(OwnedSpillBytes[] results, Func<int>? readLocalSlots)
+            {
+                if (Interlocked.CompareExchange(ref _state, StateCompleting, StateOpen) != StateOpen)
+                {
+                    throw new ObjectDisposedException(nameof(SpillRemoteBatchReadOperation));
+                }
+
+                int populated = 0;
+                Exception? caught = null;
+                try
+                {
+                    ThrowIfStaleOrFaulted();
+                    _cancellationToken.ThrowIfCancellationRequested();
+
+                    if (readLocalSlots != null)
+                    {
+                        populated += readLocalSlots();
+                    }
+
+                    var remoteGroups = _remoteGroups!;
+                    for (int g = 0; g < _remoteGroupCount; g++)
+                    {
+                        ThrowIfStaleOrFaulted();
+                        _cancellationToken.ThrowIfCancellationRequested();
+                        var ioTask = remoteGroups[g].IoTask;
+                        if (ioTask != null)
+                        {
+                            remoteGroups[g].IoTask = null;
+                            try
+                            {
+                                await ioTask.ConfigureAwait(false);
+                            }
+                            catch (Exception ex) when (IsTerminalStorageException(ex))
+                            {
+                                RecordDeferredTerminalFailure(ex);
+                                throw;
+                            }
+                            ThrowIfStaleOrFaulted();
+                            _cancellationToken.ThrowIfCancellationRequested();
+                        }
+
+                        populated += MaterializeOwnedRemoteGroup(g, results);
+
+                        if (_nextRemoteGroupToSubmit < _remoteGroupCount)
+                        {
+                            int nextGroup = _nextRemoteGroupToSubmit++;
+                            SubmitRemoteGroup(nextGroup);
+                        }
+                    }
+
+                    ThrowIfStaleOrFaulted();
+                    return populated;
+                }
+                catch (Exception ex)
+                {
+                    caught = ex;
+                    for (int i = 0; i < _keyCount; i++)
+                    {
+                        results[i].Dispose();
+                        results[i] = default;
+                    }
+                    throw;
+                }
+                finally
+                {
+                    CancelRemotePrefetchQuietly();
+                    Volatile.Write(ref _state, StateCleaning);
+                    try
+                    {
+                        await DrainInFlightAndDisposeCoreAsync(localWasAbandoned: false).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        MarkDisposed();
+                    }
+                    FlushDeferredTerminalFailure();
+                    RethrowPrimaryRemoteErrorIfSecondaryCancel(caught);
+                }
+            }
+
+            private void RethrowPrimaryRemoteErrorIfSecondaryCancel(Exception? caught)
+            {
+                if (caught is OperationCanceledException && !_cancellationToken.IsCancellationRequested)
+                {
+                    var primary = Volatile.Read(ref _firstRemoteError);
+                    if (primary != null && !ReferenceEquals(primary, caught))
+                    {
+                        ExceptionDispatchInfo.Capture(primary).Throw();
+                    }
+                }
+            }
+
             public async ValueTask CompleteAsync<T>(IStateSerializer<T> serializer, T?[] results, bool allowMissing = false) where T : ICacheObject
             {
                 if (Interlocked.CompareExchange(ref _state, StateCompleting, StateOpen) != StateOpen)
@@ -1388,6 +1621,7 @@ namespace FlowtideDotNet.Storage.Spill
                 }
 
                 bool resultsCleared = false;
+                Exception? caught = null;
                 try
                 {
                     ArgumentNullException.ThrowIfNull(serializer);
@@ -1441,8 +1675,9 @@ namespace FlowtideDotNet.Storage.Spill
                         }
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
+                    caught = ex;
                     if (resultsCleared)
                     {
                         for (int i = 0; i < _keyCount; i++)
@@ -1470,6 +1705,7 @@ namespace FlowtideDotNet.Storage.Spill
                         MarkDisposed();
                     }
                     FlushDeferredTerminalFailure();
+                    RethrowPrimaryRemoteErrorIfSecondaryCancel(caught);
                 }
             }
 
@@ -1989,6 +2225,7 @@ namespace FlowtideDotNet.Storage.Spill
             }
 
             bool transferredDrainRegistration = false;
+            bool startFailed = false;
             Exception? deferredLocalStartFailure = null;
             RegisterDetachedBatchDrain();
             try
@@ -2003,6 +2240,7 @@ namespace FlowtideDotNet.Storage.Spill
             }
             catch (Exception ex)
             {
+                startFailed = true;
                 if (remoteOp != null)
                 {
                     transferredDrainRegistration = remoteOp.AbandonOnStartFailure(ex);
@@ -2022,7 +2260,7 @@ namespace FlowtideDotNet.Storage.Spill
                 if (!transferredDrainRegistration)
                 {
                     UnregisterDetachedBatchDrain();
-                    if (remoteOp != null)
+                    if (startFailed && remoteOp != null)
                     {
                         remoteOp.FlushDeferredTerminalFailure();
                     }
@@ -2043,7 +2281,8 @@ namespace FlowtideDotNet.Storage.Spill
             int remoteCount,
             bool supportsRangeReads,
             out RemoteReadGroup[] groups,
-            out int groupCount)
+            out int groupCount,
+            int maxSpanBytes = RemoteCoalesceMaxSpanBytes)
         {
             var rented = ArrayPool<RemoteReadGroup>.Shared.Rent(remoteCount);
             int count = 0;
@@ -2073,7 +2312,7 @@ namespace FlowtideDotNet.Storage.Spill
                             long gap = itemStart - rangeEnd;
                             long mergedEnd = Math.Max(rangeEnd, itemEnd);
                             long mergedSpan = mergedEnd - rangeStart;
-                            if (gap <= RemoteCoalesceMaxGapBytes && mergedSpan <= RemoteCoalesceMaxSpanBytes)
+                            if (gap <= RemoteCoalesceMaxGapBytes && mergedSpan <= maxSpanBytes)
                             {
                                 rangeEnd = mergedEnd;
                                 idx++;
@@ -2204,6 +2443,1182 @@ namespace FlowtideDotNet.Storage.Spill
 
             var op = StartBatchRead(handle, keys, cancellationToken, removeAfterRead);
             await op.CompleteAsync(serializer, results, allowMissing).ConfigureAwait(false);
+        }
+
+        private sealed class SharedRemoteGroupOwner : IDisposable
+        {
+            private SpillPooledBuffer _buffer;
+            private int _refCount;
+
+            public SharedRemoteGroupOwner(SpillPooledBuffer buffer, int initialRefs)
+            {
+                _buffer = buffer;
+                _refCount = initialRefs;
+            }
+
+            public void Dispose()
+            {
+                if (Interlocked.Decrement(ref _refCount) == 0)
+                {
+                    _buffer.Dispose();
+                }
+            }
+        }
+
+        private void PrepareOwnedBatchSnapshot(
+            SpillTreeHandle handle,
+            SpillRemoteTier remote,
+            ReadOnlyMemory<long> keys,
+            ReadOnlyMemory<long> expectedVersions,
+            out long readEpoch,
+            out int handleIncarnation,
+            out PendingRemoteRead[]? remoteReads,
+            out int remoteCount,
+            out int[]? localSlots,
+            out int localSlotCount)
+        {
+            int n = keys.Length;
+            remoteReads = null;
+            remoteCount = 0;
+            localSlots = null;
+            localSlotCount = 0;
+            bool succeeded = false;
+            try
+            {
+                lock (handle.Table.SyncRoot)
+                {
+                    ThrowIfDisposedOrFaulted();
+                    if (handle.IsDisposed)
+                    {
+                        throw new ObjectDisposedException(nameof(SpillTreeHandle));
+                    }
+                    if (handle.IsResetting || Volatile.Read(ref _recovering) != 0)
+                    {
+                        throw new InvalidOperationException("Spill store is recovering or tree is resetting.");
+                    }
+                    readEpoch = Volatile.Read(ref _recoveryEpoch);
+                    handleIncarnation = handle.CurrentIncarnation;
+
+                    var keySpan = keys.Span;
+                    var verSpan = expectedVersions.Span;
+                    for (int i = 0; i < n; i++)
+                    {
+                        long key = keySpan[i];
+                        if (!handle.Table.TryGet_Locked(key, out var entry) || entry.SpillVersion != verSpan[i])
+                        {
+                            continue;
+                        }
+                        if (entry.LocationKind == SpillLocationKind.RemoteBlob)
+                        {
+                            if (remote.TryPin(entry.Location, entry.ChunkGeneration, out ulong fileId, out int blobTotalBytes))
+                            {
+                                remoteReads ??= ArrayPool<PendingRemoteRead>.Shared.Rent(n);
+                                remoteReads[remoteCount++] = new PendingRemoteRead
+                                {
+                                    Slot = i,
+                                    Key = key,
+                                    Entry = entry,
+                                    FileId = fileId,
+                                    BlobTotalBytes = blobTotalBytes,
+                                    PinState = 1
+                                };
+                            }
+                        }
+                        else
+                        {
+                            localSlots ??= ArrayPool<int>.Shared.Rent(n);
+                            localSlots[localSlotCount++] = i;
+                        }
+                    }
+                }
+                succeeded = true;
+            }
+            finally
+            {
+                if (!succeeded)
+                {
+                    if (remoteReads != null)
+                    {
+                        for (int i = 0; i < remoteCount; i++)
+                        {
+                            if (Interlocked.Exchange(ref remoteReads[i].PinState, 0) == 1)
+                            {
+                                remote.Unpin(remoteReads[i].Entry.Location, remoteReads[i].Entry.ChunkGeneration);
+                            }
+                        }
+                        Array.Clear(remoteReads, 0, remoteCount);
+                        ArrayPool<PendingRemoteRead>.Shared.Return(remoteReads);
+                    }
+                    if (localSlots != null)
+                    {
+                        ArrayPool<int>.Shared.Return(localSlots);
+                    }
+                }
+            }
+        }
+
+        private int ReadLocalOwnedSlotsSync(
+            SpillTreeHandle handle,
+            ReadOnlyMemory<long> keys,
+            ReadOnlyMemory<long> expectedVersions,
+            int[]? localSlots,
+            int localSlotCount,
+            OwnedSpillBytes[] results,
+            long readEpoch,
+            int handleIncarnation,
+            bool checkEpoch,
+            CancellationToken cancellationToken)
+        {
+            var keySpan = keys.Span;
+            var verSpan = expectedVersions.Span;
+            int count = localSlots != null ? localSlotCount : keys.Length;
+            int populated = 0;
+            for (int idx = 0; idx < count; idx++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                ThrowIfDisposedOrFaulted();
+                if (handle.IsDisposed)
+                {
+                    throw new ObjectDisposedException(nameof(SpillTreeHandle));
+                }
+                if (checkEpoch &&
+                    (handle.IsResetting ||
+                     Volatile.Read(ref _recovering) != 0 ||
+                     Volatile.Read(ref _recoveryEpoch) != readEpoch ||
+                     handle.CurrentIncarnation != handleIncarnation))
+                {
+                    throw new InvalidOperationException("Spill store recovered or tree was reset during owned batch read.");
+                }
+                int slot = localSlots != null ? localSlots[idx] : idx;
+                var outcome = TryReadRecordOwnedSync(
+                    handle,
+                    keySpan[slot],
+                    verSpan[slot],
+                    checkVersion: true,
+                    removeAfterRead: false,
+                    out var owned,
+                    throwOnVersionMismatch: false);
+                if (outcome == ReadAttemptOutcome.Completed)
+                {
+                    results[slot] = owned;
+                    populated++;
+                }
+            }
+            return populated;
+        }
+
+        private SpillRemoteBatchReadOperation StartOwnedRemoteBatchOperation(
+            SpillTreeHandle handle,
+            int handleIncarnation,
+            long readEpoch,
+            int keyCount,
+            PendingRemoteRead[] remoteReads,
+            int remoteCount,
+            CancellationToken cancellationToken,
+            int maxRemoteSpanBytes = RemoteCoalesceMaxSpanBytes)
+        {
+            Array.Sort(remoteReads, 0, remoteCount, PendingRemoteReadComparer.Instance);
+            RemoteReadGroup[]? remoteGroups = null;
+            int remoteGroupCount = 0;
+            SpillRemoteBatchReadOperation? remoteOp = null;
+            bool handoffSucceeded = false;
+
+            try
+            {
+                BuildRemoteReadGroups(remoteReads, remoteCount, _remoteTier!.SupportsRangeReads, out remoteGroups, out remoteGroupCount, maxRemoteSpanBytes);
+                remoteOp = new SpillRemoteBatchReadOperation(
+                    this,
+                    handle,
+                    handleIncarnation,
+                    readEpoch,
+                    keyCount,
+                    localOp: null,
+                    remoteReads,
+                    remoteCount,
+                    remoteGroups,
+                    remoteGroupCount,
+                    removeAfterRead: false,
+                    cancellationToken,
+                    bypassReadCache: true);
+                handoffSucceeded = true;
+            }
+            finally
+            {
+                if (!handoffSucceeded)
+                {
+                    if (remoteGroups != null)
+                    {
+                        Array.Clear(remoteGroups, 0, remoteGroupCount);
+                        ArrayPool<RemoteReadGroup>.Shared.Return(remoteGroups);
+                    }
+                    for (int i = 0; i < remoteCount; i++)
+                    {
+                        if (Interlocked.Exchange(ref remoteReads[i].PinState, 0) == 1)
+                        {
+                            _remoteTier?.Unpin(remoteReads[i].Entry.Location, remoteReads[i].Entry.ChunkGeneration);
+                        }
+                    }
+                    Array.Clear(remoteReads, 0, remoteCount);
+                    ArrayPool<PendingRemoteRead>.Shared.Return(remoteReads);
+                }
+            }
+
+            bool transferredDrainRegistration = false;
+            bool startFailed = false;
+            RegisterDetachedBatchDrain();
+            try
+            {
+                remoteOp.SubmitInitialWindow();
+                return remoteOp;
+            }
+            catch (Exception ex)
+            {
+                startFailed = true;
+                transferredDrainRegistration = remoteOp.AbandonOnStartFailure(ex);
+                throw;
+            }
+            finally
+            {
+                if (!transferredDrainRegistration)
+                {
+                    UnregisterDetachedBatchDrain();
+                    if (startFailed)
+                    {
+                        remoteOp.FlushDeferredTerminalFailure();
+                    }
+                }
+            }
+        }
+
+        internal async ValueTask<int> ReadOwnedBatchAsync(
+            SpillTreeHandle handle,
+            ReadOnlyMemory<long> keys,
+            ReadOnlyMemory<long> expectedVersions,
+            OwnedSpillBytes[] results,
+            CancellationToken cancellationToken = default,
+            int maxRemoteSpanBytes = RemoteCoalesceMaxSpanBytes)
+        {
+            ArgumentNullException.ThrowIfNull(results);
+            ThrowIfDisposedOrFaulted();
+
+            int n = keys.Length;
+            if (n == 0)
+            {
+                return 0;
+            }
+            if (expectedVersions.Length < n || results.Length < n)
+            {
+                throw new ArgumentException("Expected versions and results arrays must be at least keys.Length.");
+            }
+            Array.Clear(results, 0, n);
+
+            var remote = _remoteTier;
+            if (remote == null)
+            {
+                try
+                {
+                    return ReadLocalOwnedSlotsSync(handle, keys, expectedVersions, localSlots: null, localSlotCount: n, results, readEpoch: 0, handleIncarnation: 0, checkEpoch: false, cancellationToken);
+                }
+                catch
+                {
+                    for (int i = 0; i < n; i++)
+                    {
+                        results[i].Dispose();
+                        results[i] = default;
+                    }
+                    throw;
+                }
+            }
+
+            PrepareOwnedBatchSnapshot(
+                handle,
+                remote,
+                keys,
+                expectedVersions,
+                out long readEpoch,
+                out int handleIncarnation,
+                out var remoteReads,
+                out int remoteCount,
+                out var localSlots,
+                out int localSlotCount);
+
+            try
+            {
+                if (remoteCount == 0)
+                {
+                    try
+                    {
+                        return ReadLocalOwnedSlotsSync(handle, keys, expectedVersions, localSlots, localSlotCount, results, readEpoch, handleIncarnation, checkEpoch: true, cancellationToken);
+                    }
+                    catch
+                    {
+                        for (int i = 0; i < n; i++)
+                        {
+                            results[i].Dispose();
+                            results[i] = default;
+                        }
+                        throw;
+                    }
+                }
+
+                var remoteOp = StartOwnedRemoteBatchOperation(handle, handleIncarnation, readEpoch, n, remoteReads!, remoteCount, cancellationToken, maxRemoteSpanBytes);
+                return await remoteOp.CompleteOwnedAsync(
+                    results,
+                    localSlotCount > 0
+                        ? () => ReadLocalOwnedSlotsSync(handle, keys, expectedVersions, localSlots, localSlotCount, results, readEpoch, handleIncarnation, checkEpoch: true, cancellationToken)
+                        : null).ConfigureAwait(false);
+            }
+            finally
+            {
+                if (localSlots != null)
+                {
+                    ArrayPool<int>.Shared.Return(localSlots);
+                }
+            }
+        }
+
+        private readonly struct RemoteCommitOrderKey : IComparable<RemoteCommitOrderKey>
+        {
+            public readonly long Key;
+            public readonly uint Location;
+            public readonly uint Generation;
+            public readonly uint Offset;
+
+            public RemoteCommitOrderKey(long key, uint location, uint generation, uint offset)
+            {
+                Key = key;
+                Location = location;
+                Generation = generation;
+                Offset = offset;
+            }
+
+            public int CompareTo(RemoteCommitOrderKey other)
+            {
+                int cmp = Location.CompareTo(other.Location);
+                if (cmp != 0) return cmp;
+                cmp = Generation.CompareTo(other.Generation);
+                if (cmp != 0) return cmp;
+                return Offset.CompareTo(other.Offset);
+            }
+        }
+
+        private sealed class DirectSpillCommitWalk : ISpillCommitWalk
+        {
+            private readonly SpillTreeHandle _handle;
+
+            public DirectSpillCommitWalk(SpillTreeHandle handle, ReadOnlyMemory<long> keys)
+            {
+                _handle = handle;
+                OrderedKeys = keys;
+            }
+
+            public ReadOnlyMemory<long> OrderedKeys { get; }
+
+            public ValueTask<OwnedSpillBytes> ReadOwnedAsync(long key, long expectedVersion)
+                => _handle.ReadOwnedAsync(key, expectedVersion);
+
+            public void Dispose()
+            {
+            }
+        }
+
+        private readonly struct PrefetchCandidate : IComparable<PrefetchCandidate>
+        {
+            public readonly long Key;
+            public readonly long ExpectedVersion;
+            public readonly uint Location;
+            public readonly uint ChunkGeneration;
+            public readonly uint Offset;
+            public readonly int FrameBytes;
+            public readonly int WalkIndex;
+
+            public PrefetchCandidate(
+                long key,
+                long expectedVersion,
+                uint location,
+                uint chunkGeneration,
+                uint offset,
+                int frameBytes,
+                int walkIndex)
+            {
+                Key = key;
+                ExpectedVersion = expectedVersion;
+                Location = location;
+                ChunkGeneration = chunkGeneration;
+                Offset = offset;
+                FrameBytes = frameBytes;
+                WalkIndex = walkIndex;
+            }
+
+            public int CompareTo(PrefetchCandidate other)
+            {
+                int cmp = Location.CompareTo(other.Location);
+                if (cmp != 0) return cmp;
+                cmp = ChunkGeneration.CompareTo(other.ChunkGeneration);
+                if (cmp != 0) return cmp;
+                return Offset.CompareTo(other.Offset);
+            }
+        }
+
+        private static long ComputeSortedRemoteGroupPoolBytes(
+            ReadOnlySpan<PrefetchCandidate> sorted,
+            bool supportsRangeReads,
+            int maxSpanBytes,
+            SpillBufferPool scratchPool)
+        {
+            long total = 0;
+            int idx = 0;
+            int count = sorted.Length;
+            while (idx < count)
+            {
+                uint slotId = sorted[idx].Location;
+                uint gen = sorted[idx].ChunkGeneration;
+                if (supportsRangeReads)
+                {
+                    long rangeStart = sorted[idx].Offset;
+                    long rangeEnd = rangeStart + sorted[idx].FrameBytes;
+                    idx++;
+                    while (idx < count && sorted[idx].Location == slotId && sorted[idx].ChunkGeneration == gen)
+                    {
+                        long itemStart = sorted[idx].Offset;
+                        long itemEnd = itemStart + sorted[idx].FrameBytes;
+                        long gap = itemStart - rangeEnd;
+                        long mergedEnd = Math.Max(rangeEnd, itemEnd);
+                        long mergedSpan = mergedEnd - rangeStart;
+                        if (gap <= RemoteCoalesceMaxGapBytes && mergedSpan <= maxSpanBytes)
+                        {
+                            rangeEnd = mergedEnd;
+                            idx++;
+                        }
+                        else
+                        {
+                            break;
+                        }
+                    }
+                    total += scratchPool.GetRentBytes(checked((int)(rangeEnd - rangeStart)));
+                }
+                else
+                {
+                    int bufCursor = sorted[idx].FrameBytes;
+                    uint prevOff = sorted[idx].Offset;
+                    int prevLen = sorted[idx].FrameBytes;
+                    idx++;
+                    while (idx < count && sorted[idx].Location == slotId && sorted[idx].ChunkGeneration == gen)
+                    {
+                        uint off = sorted[idx].Offset;
+                        int len = sorted[idx].FrameBytes;
+                        if (off != prevOff || len != prevLen)
+                        {
+                            bufCursor = checked(bufCursor + len);
+                            prevOff = off;
+                            prevLen = len;
+                        }
+                        idx++;
+                    }
+                    total += scratchPool.GetRentBytes(bufCursor);
+                }
+            }
+            return total;
+        }
+
+        private sealed class RemotePrefetchCommitWalk : ISpillCommitWalk
+        {
+            private const int PrefetchWindowKeys = 128;
+            private const long MaxPrefetchWindowBytes = 4L * 1024 * 1024;
+
+            private readonly SpillStore _store;
+            private readonly SpillTreeHandle _handle;
+            private readonly long[]? _pooledOrderedKeys;
+            private readonly ReadOnlyMemory<long> _orderedKeys;
+            private readonly int _keyCount;
+            private readonly int _remoteStartIndex;
+            private readonly Func<long, long>? _getExpectedSpillVersion;
+            private readonly Dictionary<long, (long Version, long ReservedBytes, OwnedSpillBytes Bytes)> _prefetched = new();
+            private long _heldReservedBytes;
+            private int _windowStartIndex;
+            private int _windowEndIndex;
+            private bool _hadUnfetchedLocalInWindow;
+            private bool _disposed;
+
+            public RemotePrefetchCommitWalk(
+                SpillStore store,
+                SpillTreeHandle handle,
+                long[]? pooledOrderedKeys,
+                ReadOnlyMemory<long> orderedKeys,
+                int remoteStartIndex,
+                Func<long, long>? getExpectedSpillVersion)
+            {
+                _store = store;
+                _handle = handle;
+                _pooledOrderedKeys = pooledOrderedKeys;
+                _orderedKeys = orderedKeys;
+                _keyCount = orderedKeys.Length;
+                _remoteStartIndex = remoteStartIndex;
+                _getExpectedSpillVersion = getExpectedSpillVersion;
+                _windowStartIndex = remoteStartIndex;
+                _windowEndIndex = remoteStartIndex;
+            }
+
+            public ReadOnlyMemory<long> OrderedKeys => _orderedKeys;
+            public bool NeedsPrepare => true;
+
+            public bool TryTakePrefetchedOwned(long key, long expectedVersion, out OwnedSpillBytes bytes)
+            {
+                if (_prefetched.Remove(key, out var item))
+                {
+                    ReleaseHeldBytes(item.ReservedBytes);
+                    if (_prefetched.Count == 0 && _heldReservedBytes > 0)
+                    {
+                        ReleaseHeldBytes(_heldReservedBytes);
+                    }
+                    if (item.Version == expectedVersion)
+                    {
+                        bytes = item.Bytes;
+                        return true;
+                    }
+                    item.Bytes.Dispose();
+                }
+                bytes = default;
+                return false;
+            }
+
+            public bool IsRemoteUncached(long key, long expectedVersion)
+            {
+                var remote = _store._remoteTier;
+                if (_disposed || remote == null || remote.Directory.ActiveBlobCount == 0)
+                {
+                    return false;
+                }
+                lock (_handle.Table.SyncRoot)
+                {
+                    if (_handle.IsDisposed || _handle.IsResetting)
+                    {
+                        return false;
+                    }
+                    if (!_handle.Table.TryGet_Locked(key, out var entry) ||
+                        entry.LocationKind != SpillLocationKind.RemoteBlob ||
+                        entry.SpillVersion != expectedVersion)
+                    {
+                        return false;
+                    }
+                }
+                _hadUnfetchedLocalInWindow = true;
+                return true;
+            }
+
+            public ValueTask PrepareAsync(int nextIndex, CancellationToken cancellationToken = default)
+            {
+                var remote = _store._remoteTier;
+                if (_disposed || remote == null || nextIndex < 0 || nextIndex >= _keyCount || remote.Directory.ActiveBlobCount == 0)
+                {
+                    return ValueTask.CompletedTask;
+                }
+
+                long key = _orderedKeys.Span[nextIndex];
+                if (_prefetched.ContainsKey(key))
+                {
+                    return ValueTask.CompletedTask;
+                }
+
+                if (nextIndex >= _windowStartIndex && nextIndex < _windowEndIndex)
+                {
+                    if (!_hadUnfetchedLocalInWindow || !IsKeyCurrentlyRemote(key))
+                    {
+                        return ValueTask.CompletedTask;
+                    }
+                    return PrefetchWindowAsync(nextIndex, preserveExistingWindow: true, cancellationToken);
+                }
+
+                if (nextIndex < _remoteStartIndex)
+                {
+                    if (!IsKeyCurrentlyRemote(key))
+                    {
+                        return ValueTask.CompletedTask;
+                    }
+                    return PrefetchWindowAsync(nextIndex, preserveExistingWindow: false, cancellationToken);
+                }
+
+                return PrefetchWindowAsync(nextIndex, preserveExistingWindow: false, cancellationToken);
+            }
+
+            private bool IsKeyCurrentlyRemote(long key)
+            {
+                long expectedVer = -1;
+                if (_getExpectedSpillVersion != null)
+                {
+                    expectedVer = _getExpectedSpillVersion(key);
+                    if (expectedVer <= 0)
+                    {
+                        return false;
+                    }
+                }
+                lock (_handle.Table.SyncRoot)
+                {
+                    if (_handle.IsDisposed || _handle.IsResetting)
+                    {
+                        return false;
+                    }
+                    return _handle.Table.TryGet_Locked(key, out var entry) &&
+                        entry.LocationKind == SpillLocationKind.RemoteBlob &&
+                        (expectedVer <= 0 || entry.SpillVersion == expectedVer);
+                }
+            }
+
+            private bool TryGetSingleRemoteKeyAtStartSync(int startIndex, out long key, out long version)
+            {
+                key = _orderedKeys.Span[startIndex];
+                version = 0;
+                if (_prefetched.ContainsKey(key))
+                {
+                    return false;
+                }
+                long expectedVer = -1;
+                if (_getExpectedSpillVersion != null)
+                {
+                    expectedVer = _getExpectedSpillVersion(key);
+                    if (expectedVer <= 0)
+                    {
+                        return false;
+                    }
+                }
+                lock (_handle.Table.SyncRoot)
+                {
+                    if (_handle.IsDisposed || _handle.IsResetting)
+                    {
+                        return false;
+                    }
+                    if (_handle.Table.TryGet_Locked(key, out var entry) &&
+                        entry.LocationKind == SpillLocationKind.RemoteBlob &&
+                        (expectedVer <= 0 || entry.SpillVersion == expectedVer))
+                    {
+                        version = expectedVer > 0 ? expectedVer : entry.SpillVersion;
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            private int CollectPrefetchWindowSync(
+                int startIndex,
+                int maxCount,
+                bool preserveExistingWindow,
+                long[] reqKeys,
+                long[] reqVers,
+                out int coveredEndIndex,
+                out bool hadUnfetchedLocal,
+                out long estimatedPoolBytes,
+                out int maxSpanBytes)
+            {
+                long perWalkRemaining = Math.Max(0L, MaxPrefetchWindowBytes - _heldReservedBytes);
+                long windowByteCap = Math.Min(perWalkRemaining, _store.GetAvailableCommitPrefetchBytes());
+                var keySpan = _orderedKeys.Span;
+                hadUnfetchedLocal = false;
+                estimatedPoolBytes = 0;
+                maxSpanBytes = (int)Math.Min(RemoteCoalesceMaxSpanBytes, Math.Max(4096L, windowByteCap));
+
+                if (windowByteCap <= 0)
+                {
+                    coveredEndIndex = startIndex;
+                    hadUnfetchedLocal = true;
+                    return 0;
+                }
+
+                // Query expected commit versions outside handle.Table.SyncRoot so caller locks never nest inside SpillTable.
+                int queryCount = 0;
+                int[]? queryWalkIndices = null;
+                PrefetchCandidate[]? candidates = null;
+                PrefetchCandidate[]? sortedScratch = null;
+                try
+                {
+                    if (_getExpectedSpillVersion != null)
+                    {
+                        queryWalkIndices = ArrayPool<int>.Shared.Rent(maxCount);
+                        for (int i = 0; i < maxCount; i++)
+                        {
+                            long k = keySpan[startIndex + i];
+                            if (preserveExistingWindow && _prefetched.ContainsKey(k))
+                            {
+                                continue;
+                            }
+                            long expectedVer = _getExpectedSpillVersion(k);
+                            if (expectedVer > 0)
+                            {
+                                reqKeys[queryCount] = k;
+                                reqVers[queryCount] = expectedVer;
+                                queryWalkIndices[queryCount] = startIndex + i;
+                                queryCount++;
+                            }
+                            else
+                            {
+                                // In-RAM or already-handled pending keys may still evict and offload before their turn.
+                                hadUnfetchedLocal = true;
+                            }
+                        }
+                        if (queryCount == 0)
+                        {
+                            coveredEndIndex = startIndex + maxCount;
+                            return 0;
+                        }
+                    }
+
+                    candidates = ArrayPool<PrefetchCandidate>.Shared.Rent(maxCount);
+                    int candCount = 0;
+                    bool isSorted = true;
+                    bool supportsRangeReads = _store._remoteTier?.SupportsRangeReads ?? true;
+
+                    lock (_handle.Table.SyncRoot)
+                    {
+                        if (_handle.IsDisposed || _handle.IsResetting)
+                        {
+                            coveredEndIndex = startIndex + maxCount;
+                            return 0;
+                        }
+                        if (_getExpectedSpillVersion != null)
+                        {
+                            for (int i = 0; i < queryCount; i++)
+                            {
+                                long k = reqKeys[i];
+                                long expectedVer = reqVers[i];
+                                if (_handle.Table.TryGet_Locked(k, out var entry) && entry.SpillVersion == expectedVer)
+                                {
+                                    if (entry.LocationKind == SpillLocationKind.RemoteBlob)
+                                    {
+                                        int frameBytes = SpillLayout.ComputeRecordFrameBytes((int)entry.Length);
+                                        var cand = new PrefetchCandidate(k, expectedVer, entry.Location, entry.ChunkGeneration, entry.Offset, frameBytes, queryWalkIndices![i]);
+                                        if (candCount > 0 && isSorted && candidates[candCount - 1].CompareTo(cand) > 0)
+                                        {
+                                            isSorted = false;
+                                        }
+                                        candidates[candCount++] = cand;
+                                    }
+                                    else
+                                    {
+                                        hadUnfetchedLocal = true;
+                                    }
+                                }
+                                else
+                                {
+                                    hadUnfetchedLocal = true;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            for (int i = 0; i < maxCount; i++)
+                            {
+                                long k = keySpan[startIndex + i];
+                                if (preserveExistingWindow && _prefetched.ContainsKey(k))
+                                {
+                                    continue;
+                                }
+                                if (_handle.Table.TryGet_Locked(k, out var entry))
+                                {
+                                    if (entry.LocationKind == SpillLocationKind.RemoteBlob)
+                                    {
+                                        int frameBytes = SpillLayout.ComputeRecordFrameBytes((int)entry.Length);
+                                        var cand = new PrefetchCandidate(k, entry.SpillVersion, entry.Location, entry.ChunkGeneration, entry.Offset, frameBytes, startIndex + i);
+                                        if (candCount > 0 && isSorted && candidates[candCount - 1].CompareTo(cand) > 0)
+                                        {
+                                            isSorted = false;
+                                        }
+                                        candidates[candCount++] = cand;
+                                    }
+                                    else
+                                    {
+                                        hadUnfetchedLocal = true;
+                                    }
+                                }
+                                else
+                                {
+                                    hadUnfetchedLocal = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if (candCount == 0)
+                    {
+                        coveredEndIndex = startIndex + maxCount;
+                        return 0;
+                    }
+
+                    int selectedCount = 0;
+                    long selectedBytes = 0;
+                    var scratchPool = _store._scratchPool;
+
+                    if (isSorted)
+                    {
+                        // Fast O(n) path when candidates are already in (Location, Generation, Offset) order.
+                        long fullBytes = ComputeSortedRemoteGroupPoolBytes(candidates.AsSpan(0, candCount), supportsRangeReads, maxSpanBytes, scratchPool);
+                        if (fullBytes <= windowByteCap)
+                        {
+                            selectedCount = candCount;
+                            selectedBytes = fullBytes;
+                        }
+                        else
+                        {
+                            for (int p = 1; p <= candCount; p++)
+                            {
+                                long bytes = ComputeSortedRemoteGroupPoolBytes(candidates.AsSpan(0, p), supportsRangeReads, maxSpanBytes, scratchPool);
+                                if (bytes > windowByteCap)
+                                {
+                                    break;
+                                }
+                                selectedCount = p;
+                                selectedBytes = bytes;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        // Unsorted local-prefix window: sort prefixes in the exact order BuildRemoteReadGroups will rent them.
+                        sortedScratch = ArrayPool<PrefetchCandidate>.Shared.Rent(candCount);
+                        Array.Copy(candidates, sortedScratch, candCount);
+                        Array.Sort(sortedScratch, 0, candCount);
+                        long fullBytes = ComputeSortedRemoteGroupPoolBytes(sortedScratch.AsSpan(0, candCount), supportsRangeReads, maxSpanBytes, scratchPool);
+                        if (fullBytes <= windowByteCap)
+                        {
+                            selectedCount = candCount;
+                            selectedBytes = fullBytes;
+                        }
+                        else
+                        {
+                            int sortedLen = 0;
+                            for (int p = 0; p < candCount; p++)
+                            {
+                                var next = candidates[p];
+                                int insertPos = sortedLen;
+                                while (insertPos > 0 && sortedScratch[insertPos - 1].CompareTo(next) > 0)
+                                {
+                                    sortedScratch[insertPos] = sortedScratch[insertPos - 1];
+                                    insertPos--;
+                                }
+                                sortedScratch[insertPos] = next;
+                                sortedLen++;
+
+                                long bytes = ComputeSortedRemoteGroupPoolBytes(sortedScratch.AsSpan(0, sortedLen), supportsRangeReads, maxSpanBytes, scratchPool);
+                                if (bytes > windowByteCap)
+                                {
+                                    break;
+                                }
+                                selectedCount = p + 1;
+                                selectedBytes = bytes;
+                            }
+                        }
+                    }
+
+                    if (selectedCount < candCount)
+                    {
+                        coveredEndIndex = candidates[selectedCount].WalkIndex;
+                        if (selectedCount == 0)
+                        {
+                            hadUnfetchedLocal = true;
+                        }
+                    }
+                    else
+                    {
+                        coveredEndIndex = startIndex + maxCount;
+                    }
+
+                    for (int i = 0; i < selectedCount; i++)
+                    {
+                        reqKeys[i] = candidates[i].Key;
+                        reqVers[i] = candidates[i].ExpectedVersion;
+                    }
+                    estimatedPoolBytes = selectedBytes;
+                    return selectedCount;
+                }
+                finally
+                {
+                    if (queryWalkIndices != null) ArrayPool<int>.Shared.Return(queryWalkIndices);
+                    if (candidates != null) ArrayPool<PrefetchCandidate>.Shared.Return(candidates);
+                    if (sortedScratch != null) ArrayPool<PrefetchCandidate>.Shared.Return(sortedScratch);
+                }
+            }
+
+            private async ValueTask PrefetchWindowAsync(int startIndex, bool preserveExistingWindow, CancellationToken cancellationToken)
+            {
+                if (!preserveExistingWindow)
+                {
+                    ClearPrefetched();
+                }
+
+                int maxCount = Math.Min(PrefetchWindowKeys, _keyCount - startIndex);
+                var reqKeys = ArrayPool<long>.Shared.Rent(maxCount);
+                var reqVers = ArrayPool<long>.Shared.Rent(maxCount);
+                var reqBytes = ArrayPool<OwnedSpillBytes>.Shared.Rent(maxCount);
+                Array.Clear(reqBytes, 0, maxCount);
+                long batchReservedBytes = 0;
+
+                try
+                {
+                    int reqCount = CollectPrefetchWindowSync(
+                        startIndex,
+                        maxCount,
+                        preserveExistingWindow,
+                        reqKeys,
+                        reqVers,
+                        out int coveredEndIndex,
+                        out bool hadUnfetchedLocal,
+                        out long estimatedPoolBytes,
+                        out int maxSpanBytes);
+
+                    bool reserved = reqCount > 0 && _store.TryReserveCommitPrefetchBytes(estimatedPoolBytes);
+                    if (reserved)
+                    {
+                        batchReservedBytes = estimatedPoolBytes;
+                    }
+                    else
+                    {
+                        // When prefetch quota or scratch headroom is exhausted, fetch only the current key outside m_commitEvictLock.
+                        if (TryGetSingleRemoteKeyAtStartSync(startIndex, out long singleKey, out long singleVer))
+                        {
+                            reqKeys[0] = singleKey;
+                            reqVers[0] = singleVer;
+                            await _store.ReadOwnedBatchAsync(
+                                _handle,
+                                reqKeys.AsMemory(0, 1),
+                                reqVers.AsMemory(0, 1),
+                                reqBytes,
+                                cancellationToken).ConfigureAwait(false);
+                            if (_disposed)
+                            {
+                                return;
+                            }
+                            if (reqBytes[0].IsValid)
+                            {
+                                if (_prefetched.TryGetValue(singleKey, out var old))
+                                {
+                                    ReleaseHeldBytes(old.ReservedBytes);
+                                    old.Bytes.Dispose();
+                                }
+                                _prefetched[singleKey] = (singleVer, 0L, reqBytes[0]);
+                                reqBytes[0] = default;
+                            }
+                            if (!preserveExistingWindow)
+                            {
+                                _windowStartIndex = startIndex;
+                                _windowEndIndex = startIndex + 1;
+                                _hadUnfetchedLocalInWindow = true;
+                            }
+                            else
+                            {
+                                _hadUnfetchedLocalInWindow = true;
+                            }
+                            return;
+                        }
+
+                        if (!preserveExistingWindow)
+                        {
+                            _windowStartIndex = startIndex;
+                            _windowEndIndex = coveredEndIndex;
+                            _hadUnfetchedLocalInWindow = hadUnfetchedLocal;
+                        }
+                        else
+                        {
+                            _hadUnfetchedLocalInWindow |= hadUnfetchedLocal;
+                        }
+                        return;
+                    }
+
+                    await _store.ReadOwnedBatchAsync(
+                        _handle,
+                        reqKeys.AsMemory(0, reqCount),
+                        reqVers.AsMemory(0, reqCount),
+                        reqBytes,
+                        cancellationToken,
+                        maxRemoteSpanBytes: maxSpanBytes).ConfigureAwait(false);
+
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    int installedCount = 0;
+                    for (int i = 0; i < reqCount; i++)
+                    {
+                        if (reqBytes[i].IsValid)
+                        {
+                            installedCount++;
+                        }
+                    }
+
+                    if (installedCount > 0)
+                    {
+                        long perEntry = batchReservedBytes / installedCount;
+                        long remainder = batchReservedBytes - (perEntry * installedCount);
+                        int seen = 0;
+                        for (int i = 0; i < reqCount; i++)
+                        {
+                            if (reqBytes[i].IsValid)
+                            {
+                                seen++;
+                                long entryShare = seen == installedCount ? perEntry + remainder : perEntry;
+                                long k = reqKeys[i];
+                                if (_prefetched.TryGetValue(k, out var old))
+                                {
+                                    ReleaseHeldBytes(old.ReservedBytes);
+                                    old.Bytes.Dispose();
+                                }
+                                _prefetched[k] = (reqVers[i], entryShare, reqBytes[i]);
+                                reqBytes[i] = default;
+                            }
+                        }
+                        _heldReservedBytes += batchReservedBytes;
+                        batchReservedBytes = 0;
+                    }
+
+                    if (!preserveExistingWindow)
+                    {
+                        _windowStartIndex = startIndex;
+                        _windowEndIndex = coveredEndIndex;
+                        _hadUnfetchedLocalInWindow = hadUnfetchedLocal;
+                    }
+                    else
+                    {
+                        int prevEnd = _windowEndIndex;
+                        _windowEndIndex = Math.Max(prevEnd, coveredEndIndex);
+                        _hadUnfetchedLocalInWindow = hadUnfetchedLocal || coveredEndIndex < prevEnd;
+                    }
+                }
+                finally
+                {
+                    if (batchReservedBytes > 0)
+                    {
+                        _store.ReleaseCommitPrefetchBytes(batchReservedBytes);
+                    }
+                    for (int i = 0; i < maxCount; i++)
+                    {
+                        reqBytes[i].Dispose();
+                        reqBytes[i] = default;
+                    }
+                    ArrayPool<long>.Shared.Return(reqKeys);
+                    ArrayPool<long>.Shared.Return(reqVers);
+                    ArrayPool<OwnedSpillBytes>.Shared.Return(reqBytes);
+                }
+            }
+
+            public ValueTask<OwnedSpillBytes> ReadOwnedAsync(long key, long expectedVersion)
+            {
+                if (TryTakePrefetchedOwned(key, expectedVersion, out var prefetched))
+                {
+                    return ValueTask.FromResult(prefetched);
+                }
+                return _handle.ReadOwnedAsync(key, expectedVersion);
+            }
+
+            private void ReleaseHeldBytes(long bytes)
+            {
+                if (bytes > 0)
+                {
+                    long toRelease = Math.Min(bytes, _heldReservedBytes);
+                    if (toRelease > 0)
+                    {
+                        _heldReservedBytes -= toRelease;
+                        _store.ReleaseCommitPrefetchBytes(toRelease);
+                    }
+                }
+            }
+
+            private void ClearPrefetched()
+            {
+                foreach (var kv in _prefetched)
+                {
+                    kv.Value.Bytes.Dispose();
+                }
+                _prefetched.Clear();
+                if (_heldReservedBytes > 0)
+                {
+                    _store.ReleaseCommitPrefetchBytes(_heldReservedBytes);
+                    _heldReservedBytes = 0;
+                }
+            }
+
+            public void Dispose()
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+                _disposed = true;
+                ClearPrefetched();
+                if (_pooledOrderedKeys != null)
+                {
+                    ArrayPool<long>.Shared.Return(_pooledOrderedKeys);
+                }
+            }
+        }
+
+        internal ISpillCommitWalk CreateCommitWalk(SpillTreeHandle handle, ReadOnlyMemory<long> keys, Func<long, long>? getExpectedSpillVersion = null)
+        {
+            var remote = _remoteTier;
+            if (remote == null)
+            {
+                return new DirectSpillCommitWalk(handle, keys);
+            }
+            if (keys.Length < 2 || remote.Directory.ActiveBlobCount == 0)
+            {
+                // Zero-copy walk that still coalesces outside the commit lock if pages offload to remote mid-walk.
+                return new RemotePrefetchCommitWalk(this, handle, pooledOrderedKeys: null, keys, remoteStartIndex: keys.Length, getExpectedSpillVersion);
+            }
+
+            int n = keys.Length;
+            long[] ordered = ArrayPool<long>.Shared.Rent(n);
+            RemoteCommitOrderKey[]? remoteOrder = null;
+            int localIdx = 0;
+            int remoteCount = 0;
+            bool handedOff = false;
+
+            try
+            {
+                var span = keys.Span;
+                const int TableLockChunkKeys = 256;
+                for (int chunkStart = 0; chunkStart < n; chunkStart += TableLockChunkKeys)
+                {
+                    int chunkEnd = Math.Min(n, chunkStart + TableLockChunkKeys);
+                    lock (handle.Table.SyncRoot)
+                    {
+                        for (int i = chunkStart; i < chunkEnd; i++)
+                        {
+                            long k = span[i];
+                            if (handle.Table.TryGet_Locked(k, out var entry) && entry.LocationKind == SpillLocationKind.RemoteBlob)
+                            {
+                                remoteOrder ??= ArrayPool<RemoteCommitOrderKey>.Shared.Rent(n);
+                                remoteOrder[remoteCount++] = new RemoteCommitOrderKey(k, entry.Location, entry.ChunkGeneration, entry.Offset);
+                            }
+                            else
+                            {
+                                ordered[localIdx++] = k;
+                            }
+                        }
+                    }
+                }
+
+                if (remoteCount == 0)
+                {
+                    return new RemotePrefetchCommitWalk(this, handle, pooledOrderedKeys: null, keys, remoteStartIndex: keys.Length, getExpectedSpillVersion);
+                }
+
+                Array.Sort(remoteOrder!, 0, remoteCount);
+                for (int i = 0; i < remoteCount; i++)
+                {
+                    ordered[localIdx + i] = remoteOrder![i].Key;
+                }
+
+                handedOff = true;
+                return new RemotePrefetchCommitWalk(this, handle, ordered, ordered.AsMemory(0, n), localIdx, getExpectedSpillVersion);
+            }
+            finally
+            {
+                if (remoteOrder != null)
+                {
+                    ArrayPool<RemoteCommitOrderKey>.Shared.Return(remoteOrder);
+                }
+                if (!handedOff)
+                {
+                    ArrayPool<long>.Shared.Return(ordered);
+                }
+            }
         }
     }
 }

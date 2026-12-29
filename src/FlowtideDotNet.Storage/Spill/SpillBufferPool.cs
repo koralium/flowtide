@@ -672,6 +672,16 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
+        internal int GetRentBytes(int minSize)
+        {
+            if (minSize <= 0)
+            {
+                return 0;
+            }
+            FindBucketIndex(minSize, out int allocSize);
+            return allocSize;
+        }
+
         private int FindBucketIndex(int minSize, out int allocSize)
         {
             if (minSize <= _minBucketSize)

@@ -24,11 +24,13 @@ namespace FlowtideDotNet.Storage.Spill
 
         public ReadOnlyMemory<byte> Memory { get; }
         public int Length => Memory.Length;
+        public bool IsValid { get; }
 
         public OwnedSpillBytes(ReadOnlyMemory<byte> memory, IDisposable? owner = null)
         {
             Memory = memory;
             _owner = owner;
+            IsValid = true;
         }
 
         public void Dispose()
@@ -43,6 +45,14 @@ namespace FlowtideDotNet.Storage.Spill
     internal interface ISpillCommitWalk : IDisposable
     {
         ReadOnlyMemory<long> OrderedKeys { get; }
+        bool NeedsPrepare => false;
+        ValueTask PrepareAsync(int nextIndex, CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
+        bool TryTakePrefetchedOwned(long key, long expectedVersion, out OwnedSpillBytes bytes)
+        {
+            bytes = default;
+            return false;
+        }
+        bool IsRemoteUncached(long key, long expectedVersion) => false;
         ValueTask<OwnedSpillBytes> ReadOwnedAsync(long key, long expectedVersion);
     }
 
@@ -78,6 +88,8 @@ namespace FlowtideDotNet.Storage.Spill
         ValueTask<T> ReadAsync<T>(long key, IStateSerializer<T> serializer) where T : ICacheObject;
         bool TryReadAsync<T>(long key, IStateSerializer<T> serializer, out ValueTask<T> readTask) where T : ICacheObject;
         bool SupportsBatchRead => false;
+        bool IsRemoteEnabled => false;
+        bool HasRemoteSpilledBlobs => false;
         ISpillBatchReadHandle? StartBatchRead(ReadOnlyMemory<long> keys, CancellationToken cancellationToken = default) => null;
         async ValueTask ReadBatchAsync<T>(ReadOnlyMemory<long> keys, IStateSerializer<T> serializer, T?[] results, CancellationToken cancellationToken = default, bool allowMissing = false) where T : ICacheObject
         {
@@ -121,10 +133,59 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
         ValueTask<OwnedSpillBytes> ReadOwnedAsync(long key, long expectedVersion);
+        async ValueTask<int> ReadOwnedBatchAsync(
+            ReadOnlyMemory<long> keys,
+            ReadOnlyMemory<long> expectedVersions,
+            OwnedSpillBytes[] results,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(results);
+            int count = keys.Length;
+            if (expectedVersions.Length < count || results.Length < count)
+            {
+                throw new ArgumentException("Expected versions and results arrays must be at least keys.Length.");
+            }
+            Array.Clear(results, 0, count);
+            int read = 0;
+            try
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    long key = keys.Span[i];
+                    long expectedVer = expectedVersions.Span[i];
+                    if (!TryGetVersion(key, out long actualVer) || actualVer != expectedVer)
+                    {
+                        continue;
+                    }
+                    OwnedSpillBytes owned;
+                    try
+                    {
+                        owned = await ReadOwnedAsync(key, expectedVer).ConfigureAwait(false);
+                    }
+                    catch (InvalidOperationException) when (!HasVersion(key, expectedVer))
+                    {
+                        continue;
+                    }
+                    results[i] = owned;
+                    read++;
+                }
+                return read;
+            }
+            catch
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    results[i].Dispose();
+                    results[i] = default;
+                }
+                throw;
+            }
+        }
         void ReleaseCurrent(long key);
         void Free(long key);
         void Free(long key, long writtenVersion);
-        ISpillCommitWalk BeginCommitWalk(ReadOnlyMemory<long> keys);
+        ISpillCommitWalk BeginCommitWalk(ReadOnlyMemory<long> keys, Func<long, long>? getExpectedSpillVersion = null);
 
         // Direct B-epsilon staging buffer page path (bypasses S3-FIFO / m_modified)
         void WriteDirect(long key, SerializableObject value);

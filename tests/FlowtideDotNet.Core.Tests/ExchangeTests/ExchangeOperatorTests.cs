@@ -123,6 +123,7 @@ namespace FlowtideDotNet.Core.Tests.ExchangeTests
             var timedSource = new CancellationTokenSource(TimeSpan.FromSeconds(1));
             await outputBlock.OutputAvailableAsync();
             await outputBlock.ReceiveAsync(TimeSpan.FromSeconds(1));
+            await SaveCheckpoint();
 
             // Clear cache to make sure the events are deserialized when reading them
             ClearCache();

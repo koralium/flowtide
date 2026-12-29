@@ -83,6 +83,9 @@ namespace FlowtideDotNet.Storage.Spill
         private const byte FlagScatterHead = 4;
         private const byte PinWordStateTruncated = 5;
         private const byte PinWordStateDisposed = 6;
+        private const int PinWordClockShift = 56;
+        private const long PinWordClockMask = 3L << PinWordClockShift;
+        private const long PinWordClockMax = 3L << PinWordClockShift;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static long PackPinWord(uint generation, ushort pinCount, byte state)
@@ -915,7 +918,7 @@ namespace FlowtideDotNet.Storage.Spill
                         throw new OverflowException($"Tile {tileIndex} exceeded maximum concurrent pin count.");
                     }
                     uint gen = UnpackGeneration(current);
-                    long updated = PackPinWord(gen, (ushort)(pins + 1), (byte)SpillTileState.Collecting);
+                    long updated = PackPinWord(gen, (ushort)(pins + 1), (byte)SpillTileState.Collecting) | (current & PinWordClockMask);
                     if (Interlocked.CompareExchange(ref words[slot], updated, current) == current)
                     {
                         meta.State = SpillTileState.Collecting;
@@ -990,7 +993,7 @@ namespace FlowtideDotNet.Storage.Spill
                     {
                         if (meta.LiveBytes > 0)
                         {
-                            long updated = PackPinWord(gen, nextPins, (byte)SpillTileState.Live);
+                            long updated = PackPinWord(gen, nextPins, (byte)SpillTileState.Live) | (current & PinWordClockMask);
                             if (Interlocked.CompareExchange(ref words[slot], updated, current) == current)
                             {
                                 meta.State = SpillTileState.Live;
@@ -1021,6 +1024,48 @@ namespace FlowtideDotNet.Storage.Spill
                     {
                         return false;
                     }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Refreshes the lock-free 2-bit CLOCK recency bits on a live tile without acquiring a pin.
+        /// </summary>
+        public void TouchTileClock(uint tileIndex)
+        {
+            var snapshot = Volatile.Read(ref _extentPinSnapshot);
+            int ext = (int)(tileIndex / SpillLayout.TilesPerExtent);
+            if ((uint)ext >= (uint)snapshot.Length)
+            {
+                return;
+            }
+            var words = snapshot[ext];
+            if (words == null)
+            {
+                return;
+            }
+            int slot = (int)(tileIndex % SpillLayout.TilesPerExtent);
+            if ((uint)slot >= (uint)words.Length)
+            {
+                return;
+            }
+
+            while (true)
+            {
+                long current = Volatile.Read(ref words[slot]);
+                if ((current & PinWordClockMask) == PinWordClockMax)
+                {
+                    return;
+                }
+                byte state = UnpackState(current);
+                if (state != (byte)SpillTileState.Live && state != (byte)SpillTileState.Collecting)
+                {
+                    return;
+                }
+                long updated = current | PinWordClockMax;
+                if (Interlocked.CompareExchange(ref words[slot], updated, current) == current)
+                {
+                    return;
                 }
             }
         }
@@ -1065,7 +1110,7 @@ namespace FlowtideDotNet.Storage.Spill
                 {
                     throw new OverflowException($"Tile {tileIndex} exceeded maximum concurrent pin count.");
                 }
-                long updated = PackPinWord(expectedGeneration, (ushort)(pins + 1), state);
+                long updated = PackPinWord(expectedGeneration, (ushort)(pins + 1), state) | PinWordClockMax;
                 if (Interlocked.CompareExchange(ref words[slot], updated, current) == current)
                 {
                     return true;
@@ -1114,7 +1159,7 @@ namespace FlowtideDotNet.Storage.Spill
                     throw new OverflowException($"Tile {tileIndex} exceeded maximum concurrent pin count.");
                 }
                 uint gen = UnpackGeneration(current);
-                long updated = PackPinWord(gen, (ushort)(pins + 1), state);
+                long updated = PackPinWord(gen, (ushort)(pins + 1), state) | PinWordClockMax;
                 if (Interlocked.CompareExchange(ref words[slot], updated, current) == current)
                 {
                     generation = gen;
@@ -1168,7 +1213,7 @@ namespace FlowtideDotNet.Storage.Spill
                 }
                 if (pins > 1 || state != (byte)SpillTileState.RetiredPendingUnpin)
                 {
-                    long updated = PackPinWord(gen, (ushort)(pins - 1), state);
+                    long updated = PackPinWord(gen, (ushort)(pins - 1), state) | (current & PinWordClockMask);
                     if (Interlocked.CompareExchange(ref words[slot], updated, current) == current)
                     {
                         return;
@@ -1219,7 +1264,7 @@ namespace FlowtideDotNet.Storage.Spill
                     }
                     else
                     {
-                        long updated = PackPinWord(gen, nextPins, state);
+                        long updated = PackPinWord(gen, nextPins, state) | (current & PinWordClockMask);
                         if (Interlocked.CompareExchange(ref lockedWords[slot], updated, current) == current)
                         {
                             return;
@@ -1781,7 +1826,7 @@ namespace FlowtideDotNet.Storage.Spill
                             break;
                         }
                         uint gen = UnpackGeneration(current);
-                        long updated = PackPinWord(gen, (ushort)(pins + 1), (byte)SpillTileState.Collecting);
+                        long updated = PackPinWord(gen, (ushort)(pins + 1), (byte)SpillTileState.Collecting) | (current & PinWordClockMask);
                         if (Interlocked.CompareExchange(ref words[slot], updated, current) == current)
                         {
                             meta.State = SpillTileState.Collecting;
@@ -1909,11 +1954,45 @@ namespace FlowtideDotNet.Storage.Spill
                             continue;
                         }
 
-                        if (!emergency && secondChancePass == 0 && (meta.Flags & FlagOffloadSecondChance) == 0)
+                        if (!emergency)
                         {
-                            meta.Flags |= FlagOffloadSecondChance;
-                            markedSecondChance = true;
-                            continue;
+                            if (secondChancePass == 0)
+                            {
+                                long pinWord = Volatile.Read(ref words[slot]);
+                                long clock = (pinWord & PinWordClockMask) >> PinWordClockShift;
+                                if (clock > 0)
+                                {
+                                    while (clock > 0 && UnpackState(pinWord) == (byte)SpillTileState.Live)
+                                    {
+                                        long decremented = (pinWord & ~PinWordClockMask) | ((clock - 1) << PinWordClockShift);
+                                        long prev = Interlocked.CompareExchange(ref words[slot], decremented, pinWord);
+                                        if (prev == pinWord)
+                                        {
+                                            break;
+                                        }
+                                        pinWord = prev;
+                                        clock = (pinWord & PinWordClockMask) >> PinWordClockShift;
+                                    }
+                                    meta.Flags &= unchecked((byte)~FlagOffloadSecondChance);
+                                    markedSecondChance = true;
+                                    continue;
+                                }
+                                if ((meta.Flags & FlagOffloadSecondChance) == 0)
+                                {
+                                    meta.Flags |= FlagOffloadSecondChance;
+                                    markedSecondChance = true;
+                                    continue;
+                                }
+                            }
+                            else if (secondChancePass == 1)
+                            {
+                                long pinWord = Volatile.Read(ref words[slot]);
+                                if ((pinWord & PinWordClockMask) != 0)
+                                {
+                                    markedSecondChance = true;
+                                    continue;
+                                }
+                            }
                         }
 
                         bool pinned = false;
@@ -1934,7 +2013,7 @@ namespace FlowtideDotNet.Storage.Spill
                                     break;
                                 }
                                 uint gen = UnpackGeneration(current);
-                                long updated = PackPinWord(gen, (ushort)(pins + 1), (byte)SpillTileState.Collecting);
+                                long updated = PackPinWord(gen, (ushort)(pins + 1), (byte)SpillTileState.Collecting) | (current & PinWordClockMask);
                                 if (Interlocked.CompareExchange(ref words[slot], updated, current) == current)
                                 {
                                     meta.State = SpillTileState.Collecting;
@@ -1960,7 +2039,7 @@ namespace FlowtideDotNet.Storage.Spill
                                     break;
                                 }
                                 uint gen = UnpackGeneration(current);
-                                long updated = PackPinWord(gen, (ushort)(pins + 1), (byte)SpillTileState.Live);
+                                long updated = PackPinWord(gen, (ushort)(pins + 1), (byte)SpillTileState.Live) | (current & PinWordClockMask);
                                 if (Interlocked.CompareExchange(ref words[slot], updated, current) == current)
                                 {
                                     pinnedGen = gen;

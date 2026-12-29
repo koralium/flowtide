@@ -72,6 +72,7 @@ namespace FlowtideDotNet.Storage.Spill
         private int _sweepActiveCount;
 
         internal Func<string, CancellationToken, ValueTask>? OnBeforeSweepDeadJournalForTests { get; set; }
+        internal Action? OnDeadJournalSweepCompletedForTests { get; set; }
         internal Action<string>? OnBeforeJournalStateWriteForTests { get; set; }
         internal TimeSpan DisposeCleanupTimeoutForTests { get; set; } = TimeSpan.FromSeconds(15);
         internal string? OwnJournalPathForTests { get { lock (_journalLock) return _ownJournalPath; } }
@@ -460,6 +461,42 @@ namespace FlowtideDotNet.Storage.Spill
                         "Remote spill stream '{StreamName}' acquired {DeadCount} dead local run journal(s) for cleanup before admitting remote uploads.",
                         _spillStreamName, _deadJournalsPending.Count);
                 }
+
+                SweepOrphanReadCacheDirectories_Locked(localDir);
+            }
+        }
+
+        private void SweepOrphanReadCacheDirectories_Locked(string localDir)
+        {
+            string prefix = SpillRemoteReadCache.GetCacheDirectoryPrefix(_spillStreamName);
+            IEnumerable<string> dirs;
+            try
+            {
+                dirs = System.IO.Directory.EnumerateDirectories(localDir, $"{prefix}*");
+            }
+            catch
+            {
+                return;
+            }
+
+            foreach (string dir in dirs)
+            {
+                string dirName = Path.GetFileName(dir);
+                if (!dirName.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                string candidateRunId = dirName.Substring(prefix.Length);
+                if (string.Equals(candidateRunId, _runId, StringComparison.Ordinal) || !s_runIdRegex.IsMatch(candidateRunId))
+                {
+                    continue;
+                }
+                // Only remove cache directories that have no journal file (active runs lock their journal and dead journals clean up during sweep).
+                string journalPath = Path.Combine(localDir, $"spill_remote_{_spillStreamName}_{candidateRunId}.journal");
+                if (!File.Exists(journalPath))
+                {
+                    SpillRemoteReadCache.TryDeleteCacheDirectoryQuietly(dir);
+                }
             }
         }
 
@@ -540,6 +577,7 @@ namespace FlowtideDotNet.Storage.Spill
                             _logger?.LogInformation(
                                 "Remote spill stream '{StreamName}' finished dead-journal cleanup; remote upload admission is now open.",
                                 _spillStreamName);
+                            OnDeadJournalSweepCompletedForTests?.Invoke();
                             return true;
                         }
                     }
@@ -820,6 +858,11 @@ namespace FlowtideDotNet.Storage.Spill
                 DeleteJournalCompanionFilesQuietly(dead.FilePath);
                 try { dead.LockStream.Dispose(); } catch { }
                 TryDeleteFileQuietly(dead.FilePath);
+                if (!string.IsNullOrEmpty(_localSpillDirectory))
+                {
+                    SpillRemoteReadCache.TryDeleteCacheDirectoryQuietly(
+                        SpillRemoteReadCache.GetCacheDirectoryPath(_localSpillDirectory, _spillStreamName, deadRunId));
+                }
             }
             Interlocked.Exchange(ref _consecutiveSweepFailures, 0);
             Volatile.Write(ref _nextSweepAttemptTickMs, 0);

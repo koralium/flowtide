@@ -673,6 +673,8 @@ namespace FlowtideDotNet.Storage.StateManager
 
         internal void ClearCache()
         {
+            // Wait for background commits before dropping cached pages that have not been spilled or persisted yet.
+            WaitForCommitsAsync().GetAwaiter().GetResult();
             TableForClients.Clear();
         }
 

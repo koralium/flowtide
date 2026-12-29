@@ -212,6 +212,8 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
 
         public long CacheMisses => cacheMisses;
 
+        private readonly Func<long, long> m_getPendingSpillVersionDelegate;
+
         public override long MetadataId => metadataId;
 
         public SyncStateClient(
@@ -239,6 +241,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             this.m_bplusTreePageSize = bplusTreePageSize;
             this.m_bplusTreePageSizeBytes = bplusTreePageSizeBytes;
             this.memoryAllocator = memoryAllocator;
+            m_getPendingSpillVersionDelegate = GetPendingSpillVersionForActiveGeneration;
             m_sessionLock = session.SupportsConcurrentReads ? null : new SemaphoreSlim(1, 1);
             m_modified = new Dictionary<long, Modified>();
             m_storedBelow = metadata.CommitedOnce ? stateManager.NextPageId : 0;
@@ -472,6 +475,10 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         internal ISpillTreeDiagnostics SpillDiagnosticsForTests => m_spillTree;
 
         internal ISpillTree SpillTreeForTests => m_spillTree;
+
+        internal SemaphoreSlim CommitEvictLockForTests => m_commitEvictLock;
+
+        internal Func<long, int, ValueTask>? OnAfterCommitWalkPrepareForTests { get; set; }
 
         internal IStateSerializer<V>? ValueSerializerForTests => options.ValueSerializer;
 
@@ -792,6 +799,30 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             }
         }
 
+        private enum WritePendingOutcome : byte
+        {
+            AlreadyWritten = 0,
+            Written = 1,
+            DeferForRemotePrefetch = 2
+        }
+
+        private long GetPendingSpillVersionForActiveGeneration(long key)
+        {
+            lock (m_lock)
+            {
+                var generation = m_generation;
+                if (generation == null ||
+                    Volatile.Read(ref m_stopRequested) ||
+                    !generation.Pending.TryGetValue(key, out var p) ||
+                    p.Sequence <= 0 ||
+                    stateManager.TryPeekCacheEntry(key, out _))
+                {
+                    return -1;
+                }
+                return p.Sequence;
+            }
+        }
+
         private async Task CommitGenerationAsync(CommitGeneration generation, bool lockHeld)
         {
             Debug.Assert(options.ValueSerializer != null);
@@ -800,8 +831,11 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 var hook = stateManager.PageWriteHookForTests;
                 if (generation.Count > 0)
                 {
-                    using var commitWalk = m_spillTree.BeginCommitWalk(generation.Keys.AsMemory(0, generation.Count));
+                    using var commitWalk = m_spillTree.BeginCommitWalk(
+                        generation.Keys.AsMemory(0, generation.Count),
+                        m_spillTree.IsRemoteEnabled ? m_getPendingSpillVersionDelegate : null);
                     var orderedKeys = commitWalk.OrderedKeys;
+                    bool needsPrepare = commitWalk.NeedsPrepare;
                     for (int i = 0; i < orderedKeys.Length; i++)
                     {
                         var key = orderedKeys.Span[i];
@@ -810,27 +844,51 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                         {
                             await hook(name, key);
                         }
-                        if (!lockHeld)
-                        {
-                            await m_commitEvictLock.WaitAsync();
-                        }
-                        try
-                        {
-                            // Waited for the lock past a dispose, the table it reads from is gone.
-                            ThrowIfStopRequested();
-                            ThrowIfFailed(generation);
-                            // Already written by a fetch or at Commit.
-                            if (!await WritePendingPage(key, generation, commitWalk))
-                            {
-                                continue;
-                            }
-                        }
-                        finally
+                        bool wrotePage = false;
+                        for (int attempt = 0; attempt < 2; attempt++)
                         {
                             if (!lockHeld)
                             {
-                                m_commitEvictLock.Release();
+                                if (needsPrepare)
+                                {
+                                    await commitWalk.PrepareAsync(i);
+                                }
+                                var afterPrepare = OnAfterCommitWalkPrepareForTests;
+                                if (afterPrepare != null)
+                                {
+                                    await afterPrepare(key, attempt);
+                                }
+                                await m_commitEvictLock.WaitAsync();
                             }
+                            else if (needsPrepare)
+                            {
+                                await commitWalk.PrepareAsync(i);
+                            }
+                            WritePendingOutcome outcome;
+                            try
+                            {
+                                // Waited for the lock past a dispose, the table it reads from is gone.
+                                ThrowIfStopRequested();
+                                ThrowIfFailed(generation);
+                                outcome = await WritePendingPageCore(key, generation, commitWalk, allowDeferRemote: !lockHeld && needsPrepare && attempt == 0);
+                            }
+                            finally
+                            {
+                                if (!lockHeld)
+                                {
+                                    m_commitEvictLock.Release();
+                                }
+                            }
+                            if (outcome == WritePendingOutcome.DeferForRemotePrefetch)
+                            {
+                                continue;
+                            }
+                            wrotePage = outcome == WritePendingOutcome.Written;
+                            break;
+                        }
+                        if (!wrotePage)
+                        {
+                            continue;
                         }
                         if (!lockHeld && (i & 255) == 255)
                         {
@@ -957,6 +1015,11 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         /// </summary>
         private async Task<bool> WritePendingPage(long key, CommitGeneration generation, ISpillCommitWalk? commitWalk = null)
         {
+            return await WritePendingPageCore(key, generation, commitWalk, allowDeferRemote: false) == WritePendingOutcome.Written;
+        }
+
+        private async ValueTask<WritePendingOutcome> WritePendingPageCore(long key, CommitGeneration generation, ISpillCommitWalk? commitWalk, bool allowDeferRemote)
+        {
             Debug.Assert(options.ValueSerializer != null);
             long version = 0;
             S3FifoCacheEntry? entry = null;
@@ -966,7 +1029,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 {
                     if (!generation.Pending.Remove(key, out var pending))
                     {
-                        return false;
+                        return WritePendingOutcome.AlreadyWritten;
                     }
                     version = pending.Sequence;
                     generation.WritingKey = key;
@@ -996,12 +1059,33 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 }
                 else
                 {
-                    using var ownedBytes = commitWalk != null
-                        ? await commitWalk.ReadOwnedAsync(key, version)
-                        : await m_spillTree.ReadOwnedAsync(key, version);
-                    Volatile.Read(ref m_fetchCounters)?.RecordCheckpointCopyRead();
-                    await SessionWrite(key, new SerializableObject(ownedBytes.Memory));
-                    m_spillTree.Free(key, version);
+                    OwnedSpillBytes ownedBytes;
+                    if (commitWalk != null && commitWalk.TryTakePrefetchedOwned(key, version, out ownedBytes))
+                    {
+                        // Already prefetched outside m_commitEvictLock.
+                    }
+                    else if (allowDeferRemote && commitWalk != null && commitWalk.IsRemoteUncached(key, version))
+                    {
+                        // Offload moved this page to remote after PrepareAsync; restore Pending and prefetch outside m_commitEvictLock.
+                        lock (m_lock)
+                        {
+                            generation.WritingKey = -1;
+                            generation.Pending[key] = new Modified(version);
+                        }
+                        return WritePendingOutcome.DeferForRemotePrefetch;
+                    }
+                    else
+                    {
+                        ownedBytes = commitWalk != null
+                            ? await commitWalk.ReadOwnedAsync(key, version)
+                            : await m_spillTree.ReadOwnedAsync(key, version);
+                    }
+                    using (ownedBytes)
+                    {
+                        Volatile.Read(ref m_fetchCounters)?.RecordCheckpointCopyRead();
+                        await SessionWrite(key, new SerializableObject(ownedBytes.Memory));
+                        m_spillTree.Free(key, version);
+                    }
                 }
             }
             catch (Exception e)
@@ -1032,7 +1116,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                     Volatile.Write(ref entry.OwesCheckpointWrite, false);
                 }
             }
-            return true;
+            return WritePendingOutcome.Written;
         }
 
         /// <summary>
@@ -1148,8 +1232,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 return FetchSingleSlowAsync(vt, results);
             }
 
-            // Allocation-free synchronous fast path when a background commit is active or no temp file spills exist.
-            if (Volatile.Read(ref m_generation) != null || !m_spillTree.HasSpilledPages)
+            if (!m_spillTree.HasSpilledPages)
             {
                 var span = keys.Span;
                 for (int i = 0; i < count; i++)
@@ -1167,7 +1250,537 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 return ValueTask.CompletedTask;
             }
 
+            if (Volatile.Read(ref m_generation) != null)
+            {
+                if (m_spillTree.SupportsBatchRead && m_spillTree.HasRemoteSpilledBlobs)
+                {
+                    return FetchUncachedBatchDuringCommitAsync(keys, results);
+                }
+                var span = keys.Span;
+                for (int i = 0; i < count; i++)
+                {
+                    var vt = GetValue(span[i]);
+                    if (vt.IsCompletedSuccessfully)
+                    {
+                        results[i] = vt.Result;
+                    }
+                    else
+                    {
+                        return FetchSequentialSlowAsync(keys, results, i, vt);
+                    }
+                }
+                return ValueTask.CompletedTask;
+            }
+
             return FetchUncachedBatchSpilledAsync(keys, results);
+        }
+
+        private CommitGeneration? ClassifyCommitBatchKeysSync(
+            ReadOnlyMemory<long> keys,
+            V?[] results,
+            out long epochBefore,
+            ref long[]? owedKeys,
+            ref long[]? owedVers,
+            ref int[]? owedFirstSlots,
+            out int owedCount,
+            ref (int FirstOwedIdx, int Slot)[]? dupOwedSlots,
+            out int dupOwedCount,
+            ref BatchSpillKeyMeta[]? nonOwedSpills,
+            out int nonOwedCount,
+            ref (int FirstNonOwedIdx, int Slot)[]? dupNonOwedSlots,
+            out int dupNonOwedCount,
+            ref int[]? remainingSlots,
+            out int remainingCount)
+        {
+            int count = keys.Length;
+            epochBefore = 0;
+            owedCount = 0;
+            dupOwedCount = 0;
+            nonOwedCount = 0;
+            dupNonOwedCount = 0;
+            remainingCount = 0;
+            Dictionary<long, int>? owedIndexMap = null;
+            Dictionary<long, int>? nonOwedIndexMap = null;
+
+            lock (m_lock)
+            {
+                var generation = m_generation;
+                if (generation == null)
+                {
+                    return null;
+                }
+                epochBefore = m_lifecycleEpoch;
+                var span = keys.Span;
+                for (int i = 0; i < count; i++)
+                {
+                    long key = span[i];
+                    if (IsDeleted_NoLock(key))
+                    {
+                        remainingSlots ??= System.Buffers.ArrayPool<int>.Shared.Rent(count);
+                        remainingSlots[remainingCount++] = i;
+                        continue;
+                    }
+                    bool owes = OwesCheckpointWrite_NoLock(key);
+                    if (!owes && stateManager.TryRentCachedValue(key, out var cacheVal))
+                    {
+                        Volatile.Write(ref _lookupTable[key % LookupTableSize], cacheVal);
+                        var shared = (V)cacheVal.Value;
+                        results[i] = shared;
+                        RecordFetch(Tree.Diagnostics.PageFetchCounters.SharedCacheHit, shared);
+                        continue;
+                    }
+                    if (owes &&
+                        !m_modified.ContainsKey(key) &&
+                        generation.Pending.TryGetValue(key, out var pending) &&
+                        pending.Sequence != -1 &&
+                        !stateManager.TryPeekCacheEntry(key, out _) &&
+                        m_spillTree.TryGetVersion(key, out long spillVer) &&
+                        spillVer == pending.Sequence)
+                    {
+                        owedKeys ??= System.Buffers.ArrayPool<long>.Shared.Rent(count);
+                        owedVers ??= System.Buffers.ArrayPool<long>.Shared.Rent(count);
+                        owedFirstSlots ??= System.Buffers.ArrayPool<int>.Shared.Rent(count);
+                        int existingIdx = FindIndexedKey(owedKeys, owedCount, ref owedIndexMap, key);
+                        if (existingIdx >= 0)
+                        {
+                            dupOwedSlots ??= System.Buffers.ArrayPool<(int, int)>.Shared.Rent(count);
+                            dupOwedSlots[dupOwedCount++] = (existingIdx, i);
+                        }
+                        else
+                        {
+                            if (owedIndexMap != null)
+                            {
+                                owedIndexMap[key] = owedCount;
+                            }
+                            owedKeys[owedCount] = key;
+                            owedVers[owedCount] = pending.Sequence;
+                            owedFirstSlots[owedCount] = i;
+                            owedCount++;
+                        }
+                    }
+                    else if (!owes && m_spillTree.TryGetVersion(key, out long nonOwedSpillVer))
+                    {
+                        nonOwedSpills ??= System.Buffers.ArrayPool<BatchSpillKeyMeta>.Shared.Rent(count);
+                        int existingIdx = FindIndexedMetaKey(nonOwedSpills, nonOwedCount, ref nonOwedIndexMap, key);
+                        if (existingIdx >= 0)
+                        {
+                            dupNonOwedSlots ??= System.Buffers.ArrayPool<(int, int)>.Shared.Rent(count);
+                            dupNonOwedSlots[dupNonOwedCount++] = (existingIdx, i);
+                        }
+                        else
+                        {
+                            if (nonOwedIndexMap != null)
+                            {
+                                nonOwedIndexMap[key] = nonOwedCount;
+                            }
+                            bool hadMod = m_modified.TryGetValue(key, out var mod);
+                            nonOwedSpills[nonOwedCount++] = new BatchSpillKeyMeta(key, i, hadMod, hadMod ? mod.Sequence : 0, nonOwedSpillVer);
+                        }
+                    }
+                    else
+                    {
+                        remainingSlots ??= System.Buffers.ArrayPool<int>.Shared.Rent(count);
+                        remainingSlots[remainingCount++] = i;
+                    }
+                }
+                return generation;
+            }
+        }
+
+        private static int FindIndexedKey(long[] keys, int count, ref Dictionary<long, int>? map, long key)
+        {
+            if (map != null)
+            {
+                return map.TryGetValue(key, out int idx) ? idx : -1;
+            }
+            if (count >= 16)
+            {
+                map = new Dictionary<long, int>(count * 2);
+                for (int j = 0; j < count; j++)
+                {
+                    map[keys[j]] = j;
+                }
+                return map.TryGetValue(key, out int idx) ? idx : -1;
+            }
+            for (int j = 0; j < count; j++)
+            {
+                if (keys[j] == key)
+                {
+                    return j;
+                }
+            }
+            return -1;
+        }
+
+        private static int FindIndexedMetaKey(BatchSpillKeyMeta[] items, int count, ref Dictionary<long, int>? map, long key)
+        {
+            if (map != null)
+            {
+                return map.TryGetValue(key, out int idx) ? idx : -1;
+            }
+            if (count >= 16)
+            {
+                map = new Dictionary<long, int>(count * 2);
+                for (int j = 0; j < count; j++)
+                {
+                    map[items[j].Key] = j;
+                }
+                return map.TryGetValue(key, out int idx) ? idx : -1;
+            }
+            for (int j = 0; j < count; j++)
+            {
+                if (items[j].Key == key)
+                {
+                    return j;
+                }
+            }
+            return -1;
+        }
+
+        private async ValueTask<bool> TryWriteClaimedOwnedPendingPageAsync(CommitGeneration generation, long epochBefore, long key, long ver, ReadOnlyMemory<byte> rawBytes)
+        {
+            await m_commitEvictLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (!ReferenceEquals(m_generation, generation) || Volatile.Read(ref m_stopRequested))
+                {
+                    return false;
+                }
+                ThrowIfFailed(generation);
+
+                bool claimed;
+                bool alreadyPersistedAndClean = false;
+                lock (m_lock)
+                {
+                    if (m_lifecycleEpoch != epochBefore)
+                    {
+                        return false;
+                    }
+                    if (generation.Pending.TryGetValue(key, out var p) && p.Sequence == ver)
+                    {
+                        generation.Pending.Remove(key);
+                        generation.WritingKey = key;
+                        claimed = true;
+                    }
+                    else
+                    {
+                        claimed = false;
+                        // If the background walk already persisted this exact snapshot and no new modification/delete occurred, reuse the bytes in hand.
+                        alreadyPersistedAndClean = !Volatile.Read(ref m_stopRequested) &&
+                            !generation.Pending.ContainsKey(key) &&
+                            generation.WritingKey != key &&
+                            !m_modified.ContainsKey(key) &&
+                            !IsDeleted_NoLock(key);
+                    }
+                }
+
+                if (!claimed)
+                {
+                    return alreadyPersistedAndClean;
+                }
+
+                try
+                {
+                    await SessionWrite(key, new SerializableObject(rawBytes)).ConfigureAwait(false);
+                    Volatile.Read(ref m_fetchCounters)?.RecordCheckpointCopyRead();
+                    m_spillTree.Free(key, ver);
+                }
+                catch (Exception e)
+                {
+                    lock (m_lock)
+                    {
+                        generation.WritingKey = -1;
+                        generation.Pending[key] = new Modified(ver);
+                    }
+                    generation.Failure ??= e;
+                    throw;
+                }
+
+                bool deletedAfter;
+                bool hadModAfter;
+                lock (m_lock)
+                {
+                    generation.WritingKey = -1;
+                    hadModAfter = m_modified.TryGetValue(key, out var current);
+                    deletedAfter = hadModAfter && current.Sequence == -1;
+                    if (deletedAfter)
+                    {
+                        Delete_NoLock(key);
+                    }
+                }
+
+                return !deletedAfter && !hadModAfter;
+            }
+            finally
+            {
+                m_commitEvictLock.Release();
+            }
+        }
+
+        private void ResolveDuplicateOwedSlots(
+            (int FirstIdx, int Slot)[]? dupSlots,
+            int dupCount,
+            int[] firstSlots,
+            V?[] results,
+            int totalCount,
+            ref int[]? remainingSlots,
+            ref int remainingCount)
+        {
+            if (dupSlots == null)
+            {
+                return;
+            }
+            for (int d = 0; d < dupCount; d++)
+            {
+                var (firstIdx, dupSlot) = dupSlots[d];
+                var val = results[firstSlots[firstIdx]];
+                if (val != null && val.TryRent())
+                {
+                    results[dupSlot] = val;
+                    Interlocked.Increment(ref cacheMisses);
+                    stateManager.RecordReadCacheMiss();
+                    RecordFetch(Tree.Diagnostics.PageFetchCounters.SharedCacheHit, val);
+                }
+                else
+                {
+                    remainingSlots ??= System.Buffers.ArrayPool<int>.Shared.Rent(totalCount);
+                    remainingSlots[remainingCount++] = dupSlot;
+                }
+            }
+        }
+
+        private void ResolveDuplicateNonOwedSlots(
+            (int FirstIdx, int Slot)[]? dupSlots,
+            int dupCount,
+            BatchSpillKeyMeta[] firstMetas,
+            V?[] results,
+            int totalCount,
+            ref int[]? remainingSlots,
+            ref int remainingCount)
+        {
+            if (dupSlots == null)
+            {
+                return;
+            }
+            for (int d = 0; d < dupCount; d++)
+            {
+                var (firstIdx, dupSlot) = dupSlots[d];
+                var val = results[firstMetas[firstIdx].Slot];
+                if (val != null && val.TryRent())
+                {
+                    results[dupSlot] = val;
+                    Interlocked.Increment(ref cacheMisses);
+                    stateManager.RecordReadCacheMiss();
+                    RecordFetch(Tree.Diagnostics.PageFetchCounters.SharedCacheHit, val);
+                }
+                else
+                {
+                    remainingSlots ??= System.Buffers.ArrayPool<int>.Shared.Rent(totalCount);
+                    remainingSlots[remainingCount++] = dupSlot;
+                }
+            }
+        }
+
+        private async ValueTask FetchUncachedBatchDuringCommitAsync(ReadOnlyMemory<long> keys, V?[] results)
+        {
+            Debug.Assert(options.ValueSerializer != null);
+            int count = keys.Length;
+            long[]? owedKeys = null;
+            long[]? owedVers = null;
+            int[]? owedFirstSlots = null;
+            (int FirstOwedIdx, int Slot)[]? dupOwedSlots = null;
+            BatchSpillKeyMeta[]? nonOwedSpills = null;
+            (int FirstNonOwedIdx, int Slot)[]? dupNonOwedSlots = null;
+            int[]? remainingSlots = null;
+            OwnedSpillBytes[]? ownedBufs = null;
+            int owedCount = 0;
+
+            try
+            {
+                var generation = ClassifyCommitBatchKeysSync(
+                    keys,
+                    results,
+                    out long epochBefore,
+                    ref owedKeys,
+                    ref owedVers,
+                    ref owedFirstSlots,
+                    out owedCount,
+                    ref dupOwedSlots,
+                    out int dupOwedCount,
+                    ref nonOwedSpills,
+                    out int nonOwedCount,
+                    ref dupNonOwedSlots,
+                    out int dupNonOwedCount,
+                    ref remainingSlots,
+                    out int remainingCount);
+
+                if (generation == null)
+                {
+                    await FetchUncachedBatchSpilledAsync(keys, results).ConfigureAwait(false);
+                    return;
+                }
+
+                if (owedCount > 0)
+                {
+                    ownedBufs = System.Buffers.ArrayPool<OwnedSpillBytes>.Shared.Rent(owedCount);
+                    Array.Clear(ownedBufs, 0, owedCount);
+
+                    var sw = ValueStopwatch.StartNew();
+                    await m_spillTree.ReadOwnedBatchAsync(
+                        owedKeys.AsMemory(0, owedCount),
+                        owedVers.AsMemory(0, owedCount),
+                        ownedBufs).ConfigureAwait(false);
+                    float perOpMs = m_temporaryReadMsHistogram != null
+                        ? (float)(sw.GetElapsedTime().TotalMilliseconds / owedCount)
+                        : 0f;
+
+                    // Acquire and release m_commitEvictLock per page so concurrent evictions are never starved across a wave.
+                    for (int i = 0; i < owedCount; i++)
+                    {
+                        if (!ownedBufs[i].IsValid)
+                        {
+                            remainingSlots ??= System.Buffers.ArrayPool<int>.Shared.Rent(count);
+                            remainingSlots[remainingCount++] = owedFirstSlots![i];
+                            continue;
+                        }
+
+                        long key = owedKeys![i];
+                        long ver = owedVers![i];
+                        var mem = ownedBufs[i].Memory;
+                        bool ready = await TryWriteClaimedOwnedPendingPageAsync(generation, epochBefore, key, ver, mem).ConfigureAwait(false);
+                        if (!ready)
+                        {
+                            ownedBufs[i].Dispose();
+                            ownedBufs[i] = default;
+                            remainingSlots ??= System.Buffers.ArrayPool<int>.Shared.Rent(count);
+                            remainingSlots[remainingCount++] = owedFirstSlots![i];
+                            continue;
+                        }
+
+                        var loaded = mem.Length == 0
+                            ? options.ValueSerializer.Deserialize(System.Buffers.ReadOnlySequence<byte>.Empty, 0)
+                            : options.ValueSerializer.Deserialize(new System.Buffers.ReadOnlySequence<byte>(mem), mem.Length);
+                        ownedBufs[i].Dispose();
+                        ownedBufs[i] = default;
+                        var admitted = AdmitLoadedValue(key, loaded, checkModification: true, hadModBefore: false, modSeqBefore: 0, fromSpill: false);
+                        results[owedFirstSlots![i]] = admitted;
+                        Interlocked.Increment(ref cacheMisses);
+                        stateManager.RecordReadCacheMiss();
+                        RecordFetch(Tree.Diagnostics.PageFetchCounters.SpillRead, admitted);
+                        if (m_temporaryReadMsHistogram != null)
+                        {
+                            m_temporaryReadMsHistogram.Record(perOpMs, tagList);
+                        }
+                    }
+
+                    ResolveDuplicateOwedSlots(dupOwedSlots, dupOwedCount, owedFirstSlots!, results, count, ref remainingSlots, ref remainingCount);
+                }
+
+                if (nonOwedCount > 0)
+                {
+                    if (nonOwedCount == 1)
+                    {
+                        results[nonOwedSpills![0].Slot] = await GetValue(nonOwedSpills[0].Key).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        var batchKeys = System.Buffers.ArrayPool<long>.Shared.Rent(nonOwedCount);
+                        var batchValues = System.Buffers.ArrayPool<V?>.Shared.Rent(nonOwedCount);
+                        Array.Clear(batchValues, 0, nonOwedCount);
+                        try
+                        {
+                            for (int k = 0; k < nonOwedCount; k++)
+                            {
+                                batchKeys[k] = nonOwedSpills![k].Key;
+                            }
+                            var sw = ValueStopwatch.StartNew();
+                            await m_spillTree.ReadBatchAsync<V>(batchKeys.AsMemory(0, nonOwedCount), options.ValueSerializer, batchValues, allowMissing: true).ConfigureAwait(false);
+                            float perOpMs = m_temporaryReadMsHistogram != null
+                                ? (float)(sw.GetElapsedTime().TotalMilliseconds / nonOwedCount)
+                                : 0f;
+
+                            for (int k = 0; k < nonOwedCount; k++)
+                            {
+                                var meta = nonOwedSpills![k];
+                                var value = batchValues[k];
+                                batchValues[k] = default;
+                                if (value != null && TryAdmitPrefetchedSpillValue(meta.Key, value, epochBefore, in meta, throwOnModification: true, allowActiveGeneration: true))
+                                {
+                                    results[meta.Slot] = value;
+                                    Interlocked.Increment(ref cacheMisses);
+                                    stateManager.RecordReadCacheMiss();
+                                    RecordFetch(Tree.Diagnostics.PageFetchCounters.SpillRead, value);
+                                    if (m_temporaryReadMsHistogram != null)
+                                    {
+                                        m_temporaryReadMsHistogram.Record(perOpMs, tagList);
+                                    }
+                                }
+                                else
+                                {
+                                    remainingSlots ??= System.Buffers.ArrayPool<int>.Shared.Rent(count);
+                                    remainingSlots[remainingCount++] = meta.Slot;
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            for (int k = 0; k < nonOwedCount; k++)
+                            {
+                                if (batchValues[k] != null)
+                                {
+                                    batchValues[k]!.Return();
+                                    batchValues[k] = default;
+                                }
+                            }
+                            System.Buffers.ArrayPool<V?>.Shared.Return(batchValues);
+                            System.Buffers.ArrayPool<long>.Shared.Return(batchKeys);
+                        }
+                    }
+
+                    ResolveDuplicateNonOwedSlots(dupNonOwedSlots, dupNonOwedCount, nonOwedSpills!, results, count, ref remainingSlots, ref remainingCount);
+                }
+
+                if (remainingCount > 0)
+                {
+                    for (int r = 0; r < remainingCount; r++)
+                    {
+                        int slot = remainingSlots![r];
+                        results[slot] = await GetValue(keys.Span[slot]).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    var val = results[i];
+                    if (val != null)
+                    {
+                        results[i] = default;
+                        val.Return();
+                    }
+                }
+                throw;
+            }
+            finally
+            {
+                if (ownedBufs != null)
+                {
+                    for (int i = 0; i < owedCount; i++)
+                    {
+                        ownedBufs[i].Dispose();
+                    }
+                    Array.Clear(ownedBufs, 0, owedCount);
+                    System.Buffers.ArrayPool<OwnedSpillBytes>.Shared.Return(ownedBufs);
+                }
+                if (owedKeys != null) System.Buffers.ArrayPool<long>.Shared.Return(owedKeys);
+                if (owedVers != null) System.Buffers.ArrayPool<long>.Shared.Return(owedVers);
+                if (owedFirstSlots != null) System.Buffers.ArrayPool<int>.Shared.Return(owedFirstSlots);
+                if (dupOwedSlots != null) System.Buffers.ArrayPool<(int, int)>.Shared.Return(dupOwedSlots);
+                if (nonOwedSpills != null) System.Buffers.ArrayPool<BatchSpillKeyMeta>.Shared.Return(nonOwedSpills);
+                if (dupNonOwedSlots != null) System.Buffers.ArrayPool<(int, int)>.Shared.Return(dupNonOwedSlots);
+                if (remainingSlots != null) System.Buffers.ArrayPool<int>.Shared.Return(remainingSlots);
+            }
         }
 
         private readonly struct BatchSpillKeyMeta
@@ -1188,7 +1801,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             }
         }
 
-        private bool TryAdmitPrefetchedSpillValue(long key, V value, long epochBefore, in BatchSpillKeyMeta meta, bool throwOnModification)
+        private bool TryAdmitPrefetchedSpillValue(long key, V value, long epochBefore, in BatchSpillKeyMeta meta, bool throwOnModification, bool allowActiveGeneration = false)
         {
             if (!value.TryRent())
             {
@@ -1201,7 +1814,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 lock (m_lock)
                 {
                     if (m_lifecycleEpoch == epochBefore &&
-                        m_generation == null &&
+                        (allowActiveGeneration ? !OwesCheckpointWrite_NoLock(key) : m_generation == null) &&
                         !IsDeleted_NoLock(key))
                     {
                         bool hadModNow = m_modified.TryGetValue(key, out var modNow);
