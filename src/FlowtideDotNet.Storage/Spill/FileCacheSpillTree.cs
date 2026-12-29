@@ -254,7 +254,7 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
-        public ISpillCommitWalk BeginCommitWalk(ReadOnlyMemory<long> keys)
+        public ISpillCommitWalk BeginCommitWalk(ReadOnlyMemory<long> keys, Func<long, long>? getExpectedSpillVersion = null)
         {
             return new FileCacheCommitWalk(this, keys);
         }

@@ -22,26 +22,6 @@ namespace FlowtideDotNet.Storage.Spill
     /// </summary>
     internal sealed class SpillTreeHandle : ISpillTree
     {
-        private sealed class SimpleSpillCommitWalk : ISpillCommitWalk
-        {
-            private readonly SpillTreeHandle _handle;
-
-            public SimpleSpillCommitWalk(SpillTreeHandle handle, ReadOnlyMemory<long> keys)
-            {
-                _handle = handle;
-                OrderedKeys = keys;
-            }
-
-            public ReadOnlyMemory<long> OrderedKeys { get; }
-
-            public ValueTask<OwnedSpillBytes> ReadOwnedAsync(long key, long expectedVersion)
-                => _handle.ReadOwnedAsync(key, expectedVersion);
-
-            public void Dispose()
-            {
-            }
-        }
-
         private readonly SpillStore _store;
         private readonly SpillPlacementClass _placementClass;
         private int _currentIncarnation;
@@ -146,6 +126,8 @@ namespace FlowtideDotNet.Storage.Spill
         }
 
         public bool SupportsBatchRead => true;
+        public bool IsRemoteEnabled => _store.RemoteTier != null;
+        public bool HasRemoteSpilledBlobs => _store.HasActiveRemoteBlobs;
 
         public ISpillBatchReadHandle? StartBatchRead(ReadOnlyMemory<long> keys, CancellationToken cancellationToken = default)
         {
@@ -163,6 +145,16 @@ namespace FlowtideDotNet.Storage.Spill
         {
             ThrowIfDisposed();
             return _store.ReadOwnedAsync(this, key, expectedVersion, checkVersion: true);
+        }
+
+        public ValueTask<int> ReadOwnedBatchAsync(
+            ReadOnlyMemory<long> keys,
+            ReadOnlyMemory<long> expectedVersions,
+            OwnedSpillBytes[] results,
+            CancellationToken cancellationToken = default)
+        {
+            ThrowIfDisposed();
+            return _store.ReadOwnedBatchAsync(this, keys, expectedVersions, results, cancellationToken);
         }
 
         public void ReleaseCurrent(long key)
@@ -193,10 +185,10 @@ namespace FlowtideDotNet.Storage.Spill
             _store.RemoveEntryIfVersionAtMost(this, key, writtenVersion);
         }
 
-        public ISpillCommitWalk BeginCommitWalk(ReadOnlyMemory<long> keys)
+        public ISpillCommitWalk BeginCommitWalk(ReadOnlyMemory<long> keys, Func<long, long>? getExpectedSpillVersion = null)
         {
             ThrowIfDisposed();
-            return new SimpleSpillCommitWalk(this, keys);
+            return _store.CreateCommitWalk(this, keys, getExpectedSpillVersion);
         }
 
         public void WriteDirect(long key, SerializableObject value)

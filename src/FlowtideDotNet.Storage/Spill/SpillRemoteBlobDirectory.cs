@@ -189,7 +189,7 @@ namespace FlowtideDotNet.Storage.Spill
         public long DeletingBytes { get { lock (_lock) return _deletingBytes; } }
         public long RetiredPendingUnpinBytes { get { lock (_lock) return _retiredPendingUnpinBytes; } }
         public long LiveBytes { get { lock (_lock) return _liveBytes; } }
-        public long ActiveBlobCount { get { lock (_lock) return _activeBlobCount; } }
+        public long ActiveBlobCount => Volatile.Read(ref _activeBlobCount);
         public long NativeMetadataBytes { get { lock (_lock) return _nativeMetadataBytes; } }
         public ulong NextFileId { get { lock (_lock) return _nextFileId; } }
 
@@ -371,7 +371,7 @@ namespace FlowtideDotNet.Storage.Spill
                     slot.State = RemoteBlobSlotState.Uploading;
                     slot.PlacementClass = placementClass;
                     _inFlightUploadBytes = checked(_inFlightUploadBytes + blobBytes);
-                    _activeBlobCount++;
+                    Volatile.Write(ref _activeBlobCount, _activeBlobCount + 1);
 
                     slotId = id;
                     generation = slot.Generation;
@@ -574,7 +574,7 @@ namespace FlowtideDotNet.Storage.Spill
                 }
 
                 _inFlightUploadBytes -= slot.TotalBytes;
-                _activeBlobCount--;
+                Volatile.Write(ref _activeBlobCount, _activeBlobCount - 1);
 
                 slot.FileId = 0;
                 slot.TotalBytes = 0;
@@ -735,7 +735,7 @@ namespace FlowtideDotNet.Storage.Spill
                 int bytes = slot.TotalBytes;
                 _allocatedBytes -= bytes;
                 _deletingBytes -= bytes;
-                _activeBlobCount--;
+                Volatile.Write(ref _activeBlobCount, _activeBlobCount - 1);
 
                 slot.FileId = 0;
                 slot.TotalBytes = 0;
@@ -1306,7 +1306,7 @@ namespace FlowtideDotNet.Storage.Spill
                 _deletingBytes = 0;
                 _retiredPendingUnpinBytes = 0;
                 _liveBytes = 0;
-                _activeBlobCount = 0;
+                Volatile.Write(ref _activeBlobCount, 0);
             }
         }
     }

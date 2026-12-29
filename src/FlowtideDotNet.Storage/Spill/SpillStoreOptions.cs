@@ -20,6 +20,7 @@ namespace FlowtideDotNet.Storage.Spill
     public sealed class SpillStoreOptions
     {
         public const long DefaultLocalOffloadTargetBytes = 16L * 1024 * 1024 * 1024;
+        public const long DefaultMaxAutoRemoteReadCacheBytes = 4L * 1024 * 1024 * 1024;
         public const long DefaultBufferBytes = 8L * 1024 * 1024;
         public const long DefaultScratchBytes = 32L * 1024 * 1024;
         public const long DefaultCodecPoolBytes = 64L * 1024 * 1024;
@@ -89,6 +90,11 @@ namespace FlowtideDotNet.Storage.Spill
         /// Forces local-disk-only spill mode even when remote storage is configured.
         /// </summary>
         public bool DisableRemoteSpill { get; set; }
+
+        /// <summary>
+        /// Optional local-disk LRU read-through cache budget for immutable remote spill blobs; null auto-sizes up to 25% of LocalOffloadTargetBytes (capped at 4 GiB, carved from MaxLocalDiskBytes when set), 0 disables caching.
+        /// </summary>
+        public long? RemoteReadCacheBytes { get; set; }
 
         /// <summary>
         /// Uses <see cref="SpillStore"/> by default (fail-fast dir/file open on <c>InitializeAsync</c>) when no custom <see cref="FileCache.IFileCacheFactory"/> is set; overridable via <c>Flowtide.UseSpillStore</c>.

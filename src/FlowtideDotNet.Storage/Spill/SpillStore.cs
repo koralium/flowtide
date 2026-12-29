@@ -258,6 +258,78 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
+        internal static string? ResolveLocalSpillDirectory(SpillStoreOptions options, string? spillFilePath)
+        {
+            if (!string.IsNullOrWhiteSpace(spillFilePath))
+            {
+                string? dir = Path.GetDirectoryName(Path.GetFullPath(spillFilePath));
+                if (!string.IsNullOrWhiteSpace(dir))
+                {
+                    return dir;
+                }
+            }
+            return string.IsNullOrWhiteSpace(options.LocalDirectory) ? null : options.LocalDirectory;
+        }
+
+        private static long ResolveEffectiveRemoteReadCacheBytes(
+            SpillStoreOptions options,
+            bool hasRemote,
+            bool hasLocalDir,
+            out long allocatorMaxDiskBytes)
+        {
+            allocatorMaxDiskBytes = options.MaxLocalDiskBytes;
+            if (!hasRemote || !hasLocalDir)
+            {
+                return 0;
+            }
+
+            long minTileBytes = (SpillLayout.DefaultEmergencyReserveTiles + 2L) * SpillLayout.TileSizeBytes;
+            long maxDisk = options.MaxLocalDiskBytes;
+
+            if (options.RemoteReadCacheBytes.HasValue)
+            {
+                long explicitCache = options.RemoteReadCacheBytes.Value;
+                if (explicitCache == 0)
+                {
+                    return 0;
+                }
+                if (maxDisk > 0)
+                {
+                    if (maxDisk - explicitCache < minTileBytes)
+                    {
+                        throw new ArgumentOutOfRangeException(
+                            nameof(options),
+                            explicitCache,
+                            $"RemoteReadCacheBytes ({explicitCache}) leaves less than minimum local spill tile space ({minTileBytes}) within MaxLocalDiskBytes ({maxDisk}).");
+                    }
+                    allocatorMaxDiskBytes = maxDisk - explicitCache;
+                }
+                return explicitCache;
+            }
+
+            long targetBase = options.LocalOffloadTargetBytes > 0
+                ? options.LocalOffloadTargetBytes
+                : SpillStoreOptions.DefaultLocalOffloadTargetBytes;
+            long autoCache = Math.Min(targetBase / 4L, SpillStoreOptions.DefaultMaxAutoRemoteReadCacheBytes);
+
+            if (maxDisk > 0)
+            {
+                long blobTarget = Math.Max(SpillLayout.TileSizeBytes, options.RemoteBlobTargetBytesForTests);
+                if (maxDisk < 4L * blobTarget || maxDisk < 4L * minTileBytes)
+                {
+                    return 0;
+                }
+                autoCache = Math.Min(autoCache, maxDisk / 4L);
+                if (maxDisk - autoCache < minTileBytes)
+                {
+                    return 0;
+                }
+                allocatorMaxDiskBytes = maxDisk - autoCache;
+            }
+
+            return autoCache;
+        }
+
         public SpillStore(
             IMemoryAllocator allocator,
             SpillStoreOptions options,
@@ -279,6 +351,10 @@ namespace FlowtideDotNet.Storage.Spill
             if (!options.DisableRemoteSpill && options.RemoteStorageProvider != null && options.RemoteStorageProviderFactory != null)
             {
                 throw new ArgumentException("RemoteStorageProvider and RemoteStorageProviderFactory cannot both be configured simultaneously.", nameof(options));
+            }
+            if (options.RemoteReadCacheBytes.HasValue && options.RemoteReadCacheBytes.Value < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(options), options.RemoteReadCacheBytes.Value, "RemoteReadCacheBytes must be non-negative.");
             }
 
             if (transportOverride != null)
@@ -326,11 +402,16 @@ namespace FlowtideDotNet.Storage.Spill
                 }
                 _scratchPool = new SpillBufferPool(_allocator, scratchBudget, _transport.Alignment, meter, streamName, poolName: "scratch");
                 _treeRegistry = new SpillTreeRegistry(_allocator, _metadataBudget);
-                _tileAllocator = new SpillTileAllocator(_allocator, _metadataBudget, options.MaxLocalDiskBytes, SpillLayout.DefaultEmergencyReserveTiles);
+
+                bool hasRemote = !options.DisableRemoteSpill && (options.RemoteStorageProvider != null || options.RemoteStorageProviderFactory != null);
+                bool hasLocalDir = !string.IsNullOrEmpty(ResolveLocalSpillDirectory(options, _spillFilePath));
+                long effectiveReadCacheBytes = ResolveEffectiveRemoteReadCacheBytes(options, hasRemote, hasLocalDir, out long allocatorMaxDiskBytes);
+
+                _tileAllocator = new SpillTileAllocator(_allocator, _metadataBudget, allocatorMaxDiskBytes, SpillLayout.DefaultEmergencyReserveTiles);
                 _scatterRegistry = new SpillScatterRegistry(_allocator, _metadataBudget);
-                if (!options.DisableRemoteSpill && (options.RemoteStorageProvider != null || options.RemoteStorageProviderFactory != null))
+                if (hasRemote)
                 {
-                    _remoteTier = new SpillRemoteTier(this, _allocator, _metadataBudget, options, _spillFilePath, _logger, meter, streamName, isDisallowedRemoteProvider);
+                    _remoteTier = new SpillRemoteTier(this, _allocator, _metadataBudget, options, _spillFilePath, _logger, meter, streamName, isDisallowedRemoteProvider, effectiveReadCacheBytes, _scratchPool);
                 }
                 _knownFileLength = _transport.Length;
 
@@ -381,6 +462,7 @@ namespace FlowtideDotNet.Storage.Spill
         internal SpillTreeRegistry TreeRegistry => _treeRegistry;
         internal SpillScatterRegistry ScatterRegistry => _scatterRegistry;
         internal SpillRemoteTier? RemoteTier => _remoteTier;
+        internal bool HasActiveRemoteBlobs => _remoteTier != null && _remoteTier.Directory.ActiveBlobCount > 0;
         internal SpillMetadataBudget MetadataBudget => _metadataBudget;
 
         internal Task InitializeRemoteAsync(CancellationToken cancellationToken = default, bool throwOnProviderFailure = true)
@@ -1853,6 +1935,10 @@ namespace FlowtideDotNet.Storage.Spill
                         {
                             continue;
                         }
+                        if (_remoteTier != null && scatterPin.TileCount > 0)
+                        {
+                            _tileAllocator.TouchTileClock(scatterPin.Tiles[0]);
+                        }
                     }
                     else if (_remoteTier != null && entry.LocationKind == SpillLocationKind.RemoteBlob)
                     {
@@ -2294,7 +2380,7 @@ namespace FlowtideDotNet.Storage.Spill
                 bool exitedOp = false;
                 try
                 {
-                    readBuf = await ReadPinnedRemoteFrameAsync(remote, handle, key, pin, yieldFirst: false, removeAfterRead, new NoReadEpochGuard(), cancellationToken).ConfigureAwait(false);
+                    readBuf = await ReadPinnedRemoteFrameAsync(remote, handle, key, pin, yieldFirst: false, removeAfterRead, bypassReadCache: true, new NoReadEpochGuard(), cancellationToken).ConfigureAwait(false);
                     ownsBuf = true;
                     readSucceeded = true;
                     int payloadLen = (int)pin.Entry.Length;
@@ -2349,7 +2435,7 @@ namespace FlowtideDotNet.Storage.Spill
             bool exitedOp = false;
             try
             {
-                readBuf = await ReadPinnedRemoteFrameAsync(remote, handle, key, pin, yieldFirst, removeAfterRead, epochGuard, cancellationToken).ConfigureAwait(false);
+                readBuf = await ReadPinnedRemoteFrameAsync(remote, handle, key, pin, yieldFirst, removeAfterRead, bypassReadCache: removeAfterRead, epochGuard, cancellationToken).ConfigureAwait(false);
                 hasBuf = true;
                 readSucceeded = true;
                 int payloadLen = (int)pin.Entry.Length;
@@ -2385,6 +2471,7 @@ namespace FlowtideDotNet.Storage.Spill
             RemoteReadPin pin,
             bool yieldFirst,
             bool removeAfterRead,
+            bool bypassReadCache,
             TEpochGuard epochGuard,
             CancellationToken cancellationToken)
             where TEpochGuard : struct, ISpillReadEpochGuard
@@ -2414,7 +2501,7 @@ namespace FlowtideDotNet.Storage.Spill
                 var ct = linked?.Token ?? pin.OpToken;
                 ct.ThrowIfCancellationRequested();
 
-                await remote.ReadRangeAsync(pin.FileId, pin.BlobTotalBytes, (long)pin.Entry.Offset, readBuf.Memory.Slice(0, frameBytes), ct).ConfigureAwait(false);
+                await remote.ReadRangeAsync(pin.FileId, pin.BlobTotalBytes, (long)pin.Entry.Offset, readBuf.Memory.Slice(0, frameBytes), ct, bypassReadCache: bypassReadCache).ConfigureAwait(false);
                 ValidateRemoteRecordHeader(readBuf.Span, handle.HandleId, key, in pin.Entry, pin.FileId);
 
                 // Unpin remote blob once frame bytes are verified in scratch memory.
@@ -2550,7 +2637,8 @@ namespace FlowtideDotNet.Storage.Spill
             long expectedVersion,
             bool checkVersion,
             bool removeAfterRead,
-            out OwnedSpillBytes result)
+            out OwnedSpillBytes result,
+            bool throwOnVersionMismatch = true)
         {
             for (int retry = 0; retry < MaxReadRetryLoops; retry++)
             {
@@ -2578,6 +2666,11 @@ namespace FlowtideDotNet.Storage.Spill
                     }
                     if (checkVersion && entry.SpillVersion != expectedVersion)
                     {
+                        if (!throwOnVersionMismatch)
+                        {
+                            result = default;
+                            return ReadAttemptOutcome.Missing;
+                        }
                         throw new InvalidOperationException(
                             $"Spill version mismatch for key '{key}': expected {expectedVersion}, stored {entry.SpillVersion}.");
                     }
@@ -2634,6 +2727,10 @@ namespace FlowtideDotNet.Storage.Spill
                         if (!_scatterRegistry.TryPin(entry.Location, entry.Offset, out scatterPin))
                         {
                             continue;
+                        }
+                        if (_remoteTier != null && scatterPin.TileCount > 0)
+                        {
+                            _tileAllocator.TouchTileClock(scatterPin.Tiles[0]);
                         }
                     }
                     else if (_remoteTier != null && entry.LocationKind == SpillLocationKind.RemoteBlob)

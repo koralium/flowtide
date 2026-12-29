@@ -100,4 +100,9 @@ if (args.FirstOrDefault() == "--sink-bepsilon")
     Environment.ExitCode = await FlowtideDotNet.Benchmarks.Write.SinkBEpsilonBench.Run(args);
     return;
 }
+if (args.FirstOrDefault() == "--remote-spill")
+{
+    Environment.ExitCode = await FlowtideDotNet.Benchmarks.RemoteSpillLatencyBench.Run(args);
+    return;
+}
 var summaries = BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run(args);

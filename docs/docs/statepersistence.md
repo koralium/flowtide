@@ -240,7 +240,8 @@ builder.Services.AddFlowtideStream("yourstream")
 | Property | Default | Description |
 | -------- | ------- | ----------- |
 | `LocalDirectory` | `<TemporaryStorageOptions.DirectoryPath>/spill` (`./data/tempFiles/spill` by default with DI) | Directory for local spill files and remote run journals. Keep on storage that survives restarts if you rely on automatic post-crash remote spill cleanup. |
-| `LocalOffloadTargetBytes` | `16 GiB` | Soft local disk target used when a remote spill store is configured; excess spill data is offloaded to remote storage. Automatically capped at 75% of `MaxLocalDiskBytes` when a local disk cap is set. |
+| `LocalOffloadTargetBytes` | `16 GiB` | Soft local disk target used when a remote spill store is configured; excess spill data is offloaded to remote storage. Automatically capped at 75% of the effective local spill budget (`MaxLocalDiskBytes` minus `RemoteReadCacheBytes`) when `MaxLocalDiskBytes` is set. |
+| `RemoteReadCacheBytes` | `auto` (up to `4 GiB`) | Local-disk LRU read-through cache budget for immutable remote spill blobs. Auto-sizes to 25% of `LocalOffloadTargetBytes` (capped at `4 GiB`, carved out of `MaxLocalDiskBytes` when set, and auto-disabled on tight caps); set `0` to disable. |
 | `MaxLocalDiskBytes` | `-1` (unbounded) | Optional hard cap on local spill bytes. |
 | `MaxRemoteBytes` | `-1` (unbounded) | Optional hard cap on remote spill bytes. |
 | `DisableRemoteSpill` | `false` | Forces local-disk-only spill mode even when a default remote spill provider is registered. |

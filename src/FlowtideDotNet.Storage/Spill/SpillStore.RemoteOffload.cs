@@ -185,7 +185,7 @@ namespace FlowtideDotNet.Storage.Spill
 
                 const int extentsPerSlice = 16;
                 var classes = emergency ? s_emergencyOffloadClasses : s_softOffloadClasses;
-                int passCount = emergency ? 1 : 2;
+                int passCount = emergency ? 1 : 3;
 
                 int packedBytes = 0;
                 byte primaryPlacementClass = 0;
@@ -197,10 +197,11 @@ namespace FlowtideDotNet.Storage.Spill
 
                 for (int pass = 0; pass < passCount && !foundBatch; pass++)
                 {
-                    if (pass == 1 && !anyMarkedSecondChance)
+                    if (pass > 0 && !anyMarkedSecondChance)
                     {
                         break;
                     }
+                    anyMarkedSecondChance = false;
 
                     for (int ci = 0; ci < classes.Length && !foundBatch; ci++)
                     {
