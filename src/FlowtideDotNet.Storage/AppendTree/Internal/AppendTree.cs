@@ -89,6 +89,13 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
             }
         }
 
+        internal void ReleaseHeldNodes()
+        {
+            var rightNode = m_rightNode;
+            m_rightNode = null;
+            rightNode?.Return();
+        }
+
         private async ValueTask CreateInternalNodesList(long pageId)
         {
             var currentId = pageId;

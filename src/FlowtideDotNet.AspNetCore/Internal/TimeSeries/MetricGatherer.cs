@@ -17,7 +17,7 @@ using System.Diagnostics.Metrics;
 
 namespace FlowtideDotNet.AspNetCore.TimeSeries
 {
-    internal class MetricGatherer
+    internal class MetricGatherer : IDisposable
     {
         private readonly MeterListener _meterListener;
 
@@ -26,8 +26,11 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
         private readonly MetricOptions options;
         private readonly MetricSeries series;
         private readonly ILogger? _logger;
-        private Task _gatheringTask;
+        private readonly Task _gatheringTask;
         private readonly CancellationTokenSource _cancellationTokenSource;
+        private int _disposed;
+
+        internal Task GatheringTaskForTests => _gatheringTask;
 
         public MetricGatherer(MetricOptions options, MetricSeries series, ILogger? logger = null)
         {
@@ -97,61 +100,78 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
                 }
             });
 
-            _meterListener.Start();
+            try
+            {
+                _meterListener.Start();
 
-
-            _gatheringTask = Task.Factory.StartNew(GatheringLoop, TaskCreationOptions.LongRunning)
-                .Unwrap();
+                _gatheringTask = Task.Factory.StartNew(GatheringLoop, TaskCreationOptions.LongRunning)
+                    .Unwrap();
+            }
+            catch
+            {
+                _meterListener.Dispose();
+                _cancellationTokenSource.Dispose();
+                throw;
+            }
         }
 
         private async Task GatheringLoop()
         {
             int iterationsSinceLastPrune = 0;
-            while (true)
+            var ct = _cancellationTokenSource.Token;
+            try
             {
-                _cancellationTokenSource.Token.ThrowIfCancellationRequested();
-
-                try
+                while (!ct.IsCancellationRequested)
                 {
-                    RecordObservableInstruments();
-                }
-                catch (Exception e)
-                {
-                    // A throwing observable callback must not stop the values that were
-                    // recorded from being stored.
-                    _logger?.LogWarning(e, "Exception while recording observable instruments.");
-                }
-
-                // Unlock must only run when the lock was taken, an unbalanced release
-                // silently breaks the mutual exclusion with the query endpoints.
-                await series.Lock();
-                try
-                {
-                    await StoreMeasurements(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), series);
-
-                    if (options.MaxLifetime != null)
+                    try
                     {
-                        if (iterationsSinceLastPrune > 60)
+                        RecordObservableInstruments();
+                    }
+                    catch (Exception e)
+                    {
+                        // A throwing observable callback must not stop the values that were
+                        // recorded from being stored.
+                        _logger?.LogWarning(e, "Exception while recording observable instruments.");
+                    }
+
+                    // Unlock must only run when the lock was taken, an unbalanced release
+                    // silently breaks the mutual exclusion with the query endpoints.
+                    if (!await series.TryLockAsync(ct))
+                    {
+                        break;
+                    }
+                    try
+                    {
+                        await StoreMeasurements(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), series);
+
+                        if (options.MaxLifetime != null)
                         {
-                            await series.Prune(DateTimeOffset.UtcNow.Subtract(options.MaxLifetime.Value).ToUnixTimeMilliseconds());
-                            iterationsSinceLastPrune = 0;
-                        }
-                        else
-                        {
-                            iterationsSinceLastPrune++;
+                            if (iterationsSinceLastPrune > 60)
+                            {
+                                await series.Prune(DateTimeOffset.UtcNow.Subtract(options.MaxLifetime.Value).ToUnixTimeMilliseconds());
+                                iterationsSinceLastPrune = 0;
+                            }
+                            else
+                            {
+                                iterationsSinceLastPrune++;
+                            }
                         }
                     }
-                }
-                catch (Exception e)
-                {
-                    _logger?.LogWarning(e, "Exception while storing metric measurements.");
-                }
-                finally
-                {
-                    series.Unlock();
-                }
+                    catch (Exception e)
+                    {
+                        _logger?.LogWarning(e, "Exception while storing metric measurements.");
+                    }
+                    finally
+                    {
+                        series.Unlock();
+                    }
 
-                await Task.Delay(series.Rate, _cancellationTokenSource.Token);
+                    await Task.Delay(series.Rate, ct);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected during shutdown.
             }
         }
 
@@ -264,6 +284,35 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
         {
             var counter = new CounterInstrument(instrument.Name.Replace(".", "_"), isObservable);
             Register(instrument, counter, meterListener);
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                _cancellationTokenSource.Cancel();
+                try
+                {
+                    _gatheringTask.GetAwaiter().GetResult();
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception e)
+                {
+                    _logger?.LogWarning(e, "Exception while stopping metric gatherer.");
+                }
+            }
+            finally
+            {
+                _meterListener.Dispose();
+                _cancellationTokenSource.Dispose();
+            }
         }
     }
 }

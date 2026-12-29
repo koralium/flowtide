@@ -64,7 +64,8 @@ namespace FlowtideDotNet.AspNetCore.Tests
 
         private static async Task<(int status, JsonElement body)> Send(MetricSeries series, string path, string query)
         {
-            var middleware = new MetricMiddleware(_ => Task.CompletedTask, new MetricGatherer(Options, series), series, "/ui");
+            using var gatherer = new MetricGatherer(Options, series);
+            var middleware = new MetricMiddleware(_ => Task.CompletedTask, gatherer, series, "/ui");
             using var response = new MemoryStream();
             var context = new DefaultHttpContext();
             context.Request.Path = "/ui" + path;
@@ -78,7 +79,7 @@ namespace FlowtideDotNet.AspNetCore.Tests
         [Fact]
         public async Task RateHandlesCounterRestart()
         {
-            var series = await CreateSeries((0, 500), (5, 1000), (10, 500), (15, 1000));
+            using var series = await CreateSeries((0, 500), (5, 1000), (10, 500), (15, 1000));
 
             Assert.Equal(new double[] { 100, 100, 100, 100 }, await Range(series, "rate(flowtide_metric[1s])", 0, 20));
         }
@@ -86,7 +87,7 @@ namespace FlowtideDotNet.AspNetCore.Tests
         [Fact]
         public async Task RateUsesElapsedTimeOverCaptureGap()
         {
-            var series = await CreateSeries((0, 500), (5, 1000), (305, 31000), (310, 31500));
+            using var series = await CreateSeries((0, 500), (5, 1000), (305, 31000), (310, 31500));
 
             Assert.Equal(new double[] { 100, 100, 100, 100 }, await Range(series, "rate(flowtide_metric[1s])", 0, 320));
             // History exists but is outside the window.
@@ -96,7 +97,7 @@ namespace FlowtideDotNet.AspNetCore.Tests
         [Fact]
         public async Task RateWindowIsTimeBasedForSmallSteps()
         {
-            var series = await CreateSeries(Enumerable.Range(0, 40).Select(x => (x * 5L, x < 20 ? 0d : (x - 19) * 500d)).ToArray());
+            using var series = await CreateSeries(Enumerable.Range(0, 40).Select(x => (x * 5L, x < 20 ? 0d : (x - 19) * 500d)).ToArray());
 
             // Ten seconds back is two captures, not ten.
             var rates = await Range(series, "rate(flowtide_metric[10s])", 90, 120, 1);
@@ -107,7 +108,7 @@ namespace FlowtideDotNet.AspNetCore.Tests
         [Fact]
         public async Task InstantQueryUsesRequestedTime()
         {
-            var series = await CreateSeries((0, 1), (5, 2), (10, 3));
+            using var series = await CreateSeries((0, 1), (5, 2), (10, 3));
 
             Assert.Equal(new double[] { 3 }, await Instant(series, "flowtide_metric"));
             Assert.Equal(new double[] { 3 }, await Instant(series, "flowtide_metric", 100));
@@ -121,7 +122,7 @@ namespace FlowtideDotNet.AspNetCore.Tests
         [Fact]
         public async Task InstantQueryUsesRequestedTimeAfterPrune()
         {
-            var series = await CreateSeries((0, 1), (5, 2), (10, 3));
+            using var series = await CreateSeries((0, 1), (5, 2), (10, 3));
 
             await series.Prune(Start + 5000);
 
@@ -132,7 +133,7 @@ namespace FlowtideDotNet.AspNetCore.Tests
         [Fact]
         public async Task RangeStartingOnSampleSkipsOlderValues()
         {
-            var series = await CreateSeries((0, 1), (5, 2), (10, 3), (15, 4), (20, 5));
+            using var series = await CreateSeries((0, 1), (5, 2), (10, 3), (15, 4), (20, 5));
 
             Assert.Equal(new double[] { 3, 4, 5 }, await Range(series, "flowtide_metric", 10, 20));
             Assert.Equal(new double[] { 5 }, await Range(series, "flowtide_metric", 20, 20));
@@ -150,7 +151,7 @@ namespace FlowtideDotNet.AspNetCore.Tests
         [InlineData("sum(flowtide_metric) by (missing)", new double[] { 1, 2, 3 })]
         public async Task OperatorsReturnValues(string query, double[] expected)
         {
-            var series = await CreateSeries((0, 1), (5, 2), (10, 3));
+            using var series = await CreateSeries((0, 1), (5, 2), (10, 3));
 
             Assert.Equal(expected, await Range(series, query, 0, 20));
         }
@@ -163,7 +164,7 @@ namespace FlowtideDotNet.AspNetCore.Tests
         [InlineData("2027-01-15T08:00:00Z", "2027-01-15T08:00:10Z", "5s")]
         public async Task RangeQueryAcceptsTimeFormats(string start, string end, string step)
         {
-            var series = await CreateSeries((0, 1), (5, 2), (10, 3));
+            using var series = await CreateSeries((0, 1), (5, 2), (10, 3));
 
             var (status, body) = await Send(series, "/v1/api/query_range", $"?query=flowtide_metric&start={start}&end={end}&step={step}");
 
@@ -174,7 +175,7 @@ namespace FlowtideDotNet.AspNetCore.Tests
         [Fact]
         public async Task InstantQueryAcceptsUnixTime()
         {
-            var series = await CreateSeries((0, 1), (5, 2), (10, 3));
+            using var series = await CreateSeries((0, 1), (5, 2), (10, 3));
 
             var (status, body) = await Send(series, "/v1/api/query", "?query=flowtide_metric&time=1800000005.250");
 
@@ -196,7 +197,7 @@ namespace FlowtideDotNet.AspNetCore.Tests
         [InlineData("/v1/api/query_range", "?query=flowtide_metric&start=1800000000&end=1800000010&step=abc", "Invalid step")]
         public async Task InvalidRequestsExplainTheProblem(string path, string query, string expected)
         {
-            var series = await CreateSeries((0, 1));
+            using var series = await CreateSeries((0, 1));
 
             var (status, body) = await Send(series, path, query);
 

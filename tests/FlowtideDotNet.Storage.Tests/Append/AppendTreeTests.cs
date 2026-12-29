@@ -16,7 +16,9 @@ using FlowtideDotNet.Storage.Persistence.Reservoir.Internal;
 using FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk;
 using FlowtideDotNet.Storage.Serializers;
 using FlowtideDotNet.Storage.StateManager;
+using FlowtideDotNet.Storage.StateManager.Internal.Sync;
 using FlowtideDotNet.Storage.Tree;
+using FlowtideDotNet.Storage.Tree.Internal;
 using FlowtideDotNet.Storage.AppendTree.Internal;
 using Microsoft.Extensions.Logging.Abstractions;
 using System.Diagnostics.Metrics;
@@ -535,6 +537,191 @@ namespace FlowtideDotNet.Storage.Tests.Append
             var hasValue = await enumerator.MoveNextAsync();
             Assert.True(hasValue);
             Assert.Equal(4, enumerator.Current.Key);
+        }
+
+        [Fact]
+        public async Task PruneWithCutoffBeforeFirstKeyDoesNotDirtyNodes()
+        {
+            var tree = await CreateTree(bucketSize: 2);
+            for (long i = 10; i <= 30; i++)
+            {
+                await tree.Append(i, i * 10);
+            }
+            await tree.Commit();
+            await stateManager!.CheckpointAsync();
+
+            var concrete = (AppendTree<long, long, ListKeyContainer<long>, ListValueContainer<long>>)tree;
+            var syncClient = (SyncStateClient<IBPlusTreeNode, AppendTreeMetadata>)concrete.m_stateClient;
+            Assert.Equal(0, syncClient.ModifiedCountForTests);
+
+            // Cutoff strictly before all keys must not mark any internal or leaf nodes modified.
+            await tree.Prune(5);
+            Assert.Equal(0, syncClient.ModifiedCountForTests);
+
+            // Pruning a real prefix deletes pruned leaves, dirties only mutated parents, and survives checkpoint/recovery.
+            long rootBefore = concrete.m_stateClient.Metadata!.Root;
+            await tree.Prune(15);
+            Assert.DoesNotContain(rootBefore, syncClient.ModifiedKeysForTests);
+
+            await tree.Commit();
+            await stateManager.CheckpointAsync();
+            stateManager.Dispose();
+            stateManager = null;
+
+            var recovered = await CreateTree(bucketSize: 2);
+            var remaining = new List<(long Key, long Value)>();
+            using var iter = recovered.CreateIterator();
+            await iter.Seek(long.MinValue);
+            await foreach (var kv in iter)
+            {
+                remaining.Add((kv.Key, kv.Value));
+            }
+            Assert.Equal(Enumerable.Range(16, 15).Select(static x => ((long)x, x * 10L)), remaining);
+        }
+
+        [Theory]
+        [InlineData(15L, 16)]
+        [InlineData(27L, 28)]
+        [InlineData(49L, 50)]
+        public async Task MultiLevelPrunePersistsAcrossRecovery(long cutoff, int firstRemaining)
+        {
+            var tree = await CreateTree(bucketSize: 2);
+            for (long i = 10; i <= 50; i++)
+            {
+                await tree.Append(i, i * 10);
+            }
+            await tree.Commit();
+            await stateManager!.CheckpointAsync();
+
+            await tree.Prune(cutoff);
+            await tree.Commit();
+            await stateManager.CheckpointAsync();
+            stateManager.Dispose();
+            stateManager = null;
+
+            var recovered = await CreateTree(bucketSize: 2);
+            var remaining = new List<(long Key, long Value)>();
+            using (var iter = recovered.CreateIterator())
+            {
+                await iter.Seek(long.MinValue);
+                await foreach (var kv in iter)
+                {
+                    remaining.Add((kv.Key, kv.Value));
+                }
+            }
+            Assert.Equal(
+                Enumerable.Range(firstRemaining, 50 - firstRemaining + 1).Select(static x => ((long)x, x * 10L)),
+                remaining);
+
+            // Confirm the recovered tree stays writable after pruning and root collapse.
+            await recovered.Append(51, 510);
+            await recovered.Commit();
+            await stateManager!.CheckpointAsync();
+            stateManager.Dispose();
+            stateManager = null;
+
+            var recoveredAfterAppend = await CreateTree(bucketSize: 2);
+            var afterAppend = new List<(long Key, long Value)>();
+            using (var iter = recoveredAfterAppend.CreateIterator())
+            {
+                await iter.Seek(long.MinValue);
+                await foreach (var kv in iter)
+                {
+                    afterAppend.Add((kv.Key, kv.Value));
+                }
+            }
+            Assert.Equal(
+                Enumerable.Range(firstRemaining, 51 - firstRemaining + 1).Select(static x => ((long)x, x * 10L)),
+                afterAppend);
+        }
+
+        [Fact]
+        public async Task SingleLeafPruneOnlyMarksRootModifiedWhenEntriesRemoved()
+        {
+            var tree = await CreateTree(bucketSize: 16);
+            await tree.Commit();
+            await stateManager!.CheckpointAsync();
+
+            var concrete = (AppendTree<long, long, ListKeyContainer<long>, ListValueContainer<long>>)tree;
+            var syncClient = (SyncStateClient<IBPlusTreeNode, AppendTreeMetadata>)concrete.m_stateClient;
+            Assert.Equal(0, syncClient.ModifiedCountForTests);
+
+            // Pruning an already-empty root leaf must not dirty it.
+            await tree.Prune(5);
+            Assert.Equal(0, syncClient.ModifiedCountForTests);
+
+            for (long i = 10; i <= 20; i++)
+            {
+                await tree.Append(i, i * 10);
+            }
+            await tree.Commit();
+            await stateManager.CheckpointAsync();
+            Assert.Equal(0, syncClient.ModifiedCountForTests);
+
+            // Cutoff before or equal to the first key removes zero entries and must not dirty the leaf.
+            await tree.Prune(5);
+            Assert.Equal(0, syncClient.ModifiedCountForTests);
+            await tree.Prune(10);
+            Assert.Equal(0, syncClient.ModifiedCountForTests);
+
+            // Partial single-leaf prune marks the root modified and persists across recovery.
+            await tree.Prune(15);
+            Assert.Equal(1, syncClient.ModifiedCountForTests);
+
+            await tree.Commit();
+            await stateManager.CheckpointAsync();
+            stateManager.Dispose();
+            stateManager = null;
+
+            var recovered = await CreateTree(bucketSize: 16);
+            var remaining = new List<(long Key, long Value)>();
+            using (var iter = recovered.CreateIterator())
+            {
+                await iter.Seek(long.MinValue);
+                await foreach (var kv in iter)
+                {
+                    remaining.Add((kv.Key, kv.Value));
+                }
+            }
+            Assert.Equal(Enumerable.Range(15, 6).Select(static x => ((long)x, x * 10L)), remaining);
+
+            // Full single-leaf prune removes all entries, persists across recovery, and allows subsequent appends.
+            var recoveredConcrete = (AppendTree<long, long, ListKeyContainer<long>, ListValueContainer<long>>)recovered;
+            var recoveredSync = (SyncStateClient<IBPlusTreeNode, AppendTreeMetadata>)recoveredConcrete.m_stateClient;
+            await recovered.Prune(25);
+            Assert.Equal(1, recoveredSync.ModifiedCountForTests);
+            await recovered.Commit();
+            await stateManager!.CheckpointAsync();
+            stateManager.Dispose();
+            stateManager = null;
+
+            var emptyRecovered = await CreateTree(bucketSize: 16);
+            using (var iter = emptyRecovered.CreateIterator())
+            {
+                await iter.Seek(long.MinValue);
+                await foreach (var _ in iter)
+                {
+                    Assert.Fail("Expected empty tree after pruning all single-leaf entries.");
+                }
+            }
+
+            await emptyRecovered.Append(30, 300);
+            await emptyRecovered.Commit();
+            await stateManager!.CheckpointAsync();
+            stateManager.Dispose();
+            stateManager = null;
+
+            var afterAppend = await CreateTree(bucketSize: 16);
+            var appended = new List<(long Key, long Value)>();
+            using (var iter = afterAppend.CreateIterator())
+            {
+                await iter.Seek(long.MinValue);
+                await foreach (var kv in iter)
+                {
+                    appended.Add((kv.Key, kv.Value));
+                }
+            }
+            Assert.Equal(new[] { (30L, 300L) }, appended);
         }
     }
 }

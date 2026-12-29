@@ -60,6 +60,11 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
             return tree.Prune(timestamp);
         }
 
+        internal void ReleaseResources()
+        {
+            tree.ReleaseHeldNodes();
+        }
+
         public async IAsyncEnumerable<MetricResult> GetValues(long startTimestamp, long endTimestamp, int stepWidth)
         {
             using var iterator = tree.CreateIterator();

@@ -17,6 +17,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Primitives;
 using System.Text;
@@ -42,13 +43,49 @@ namespace FlowtideDotNet.AspNetCore.Extensions
                     "flowtide"
                 }
             };
-            var metricSeries = new MetricSeries(options);
-            metricSeries.Initialize().Wait();
+            StartFlowtideMetricsCore(app, path, options);
+        }
 
-            var logger = app.ApplicationServices.GetService<Microsoft.Extensions.Logging.ILoggerFactory>()
-                ?.CreateLogger("FlowtideDotNet.AspNetCore.Metrics");
-            var metricGatherer = new MetricGatherer(options, metricSeries, logger);
-            app.UseMiddleware<MetricMiddleware>(metricGatherer, metricSeries, path);
+        internal static (MetricGatherer Gatherer, MetricSeries Series) StartFlowtideMetricsCore(
+            IApplicationBuilder app,
+            string path,
+            MetricOptions options)
+        {
+            var metricSeries = new MetricSeries(options);
+            metricSeries.Initialize().GetAwaiter().GetResult();
+
+            MetricGatherer? metricGatherer = null;
+            try
+            {
+                var logger = app.ApplicationServices.GetService<Microsoft.Extensions.Logging.ILoggerFactory>()
+                    ?.CreateLogger("FlowtideDotNet.AspNetCore.Metrics");
+                metricGatherer = new MetricGatherer(options, metricSeries, logger);
+                app.UseMiddleware<MetricMiddleware>(metricGatherer, metricSeries, path);
+
+                var lifetime = app.ApplicationServices.GetService<IHostApplicationLifetime>();
+                if (lifetime != null)
+                {
+                    lifetime.ApplicationStopping.Register(() => metricGatherer.Dispose());
+                    lifetime.ApplicationStopped.Register(() =>
+                    {
+                        try
+                        {
+                            metricGatherer.Dispose();
+                        }
+                        finally
+                        {
+                            metricSeries.Dispose();
+                        }
+                    });
+                }
+                return (metricGatherer, metricSeries);
+            }
+            catch
+            {
+                try { metricGatherer?.Dispose(); } catch { }
+                try { metricSeries.Dispose(); } catch { }
+                throw;
+            }
         }
 
         public static IApplicationBuilder UseFlowtideUI(this IApplicationBuilder app, string path = "/ui/stream")

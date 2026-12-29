@@ -48,9 +48,9 @@ namespace FlowtideDotNet.AspNetCore.Tests
         {
             const int streamCount = 8;
             var options = CreateOptions();
-            var series = new MetricSeries(options);
+            using var series = new MetricSeries(options);
             await series.Initialize();
-            var gatherer = new MetricGatherer(options, series);
+            using var gatherer = new MetricGatherer(options, series);
 
             var meters = new List<Meter>();
             try
@@ -122,7 +122,7 @@ namespace FlowtideDotNet.AspNetCore.Tests
         [Fact]
         public async Task DuplicateTimestampsAreSkipped()
         {
-            var series = new MetricSeries(CreateOptions());
+            using var series = new MetricSeries(CreateOptions());
             await series.Initialize();
 
             var tags = new Dictionary<string, string>() { { "stream", "a" } };
@@ -151,7 +151,7 @@ namespace FlowtideDotNet.AspNetCore.Tests
             // Above the 1000 page cache, each serie rents one leaf.
             const int serieCount = 1100;
             const int leafSize = 1024;
-            var series = new MetricSeries(CreateOptions());
+            using var series = new MetricSeries(CreateOptions());
             await series.Initialize();
 
             var tags = Enumerable.Range(0, serieCount)
@@ -195,10 +195,11 @@ namespace FlowtideDotNet.AspNetCore.Tests
         public async Task StalledClientDoesNotBlockOtherQueries(string path, string query)
         {
             var options = CreateOptions();
-            var series = new MetricSeries(options);
+            using var series = new MetricSeries(options);
             await series.Initialize();
             await series.SetValueToSerie("flowtide_metric", new Dictionary<string, string>() { { "stream", "a" } }, 1000, 1);
-            var middleware = new MetricMiddleware(_ => Task.CompletedTask, new MetricGatherer(options, series), series, "/ui");
+            using var gatherer = new MetricGatherer(options, series);
+            var middleware = new MetricMiddleware(_ => Task.CompletedTask, gatherer, series, "/ui");
 
             Task Send(Stream body)
             {
@@ -231,9 +232,9 @@ namespace FlowtideDotNet.AspNetCore.Tests
         public async Task DisposedMetersStopReporting()
         {
             var options = CreateOptions();
-            var series = new MetricSeries(options);
+            using var series = new MetricSeries(options);
             await series.Initialize();
-            var gatherer = new MetricGatherer(options, series);
+            using var gatherer = new MetricGatherer(options, series);
 
             var first = new Meter("flowtide.disposed");
             first.CreateObservableGauge("flowtide_disposed_gauge", () => 7);
@@ -271,6 +272,109 @@ namespace FlowtideDotNet.AspNetCore.Tests
             Assert.Equal(1, await StoreAndCount());
             second.Dispose();
             Assert.Equal(0, await StoreAndCount());
+        }
+
+        [Fact]
+        public async Task MetricSeriesUsesEphemeralClientCompressesAndEmitsNoSpillMetrics()
+        {
+            var emptyMeterSpillInstruments = new List<string>();
+            using var listener = new MeterListener();
+            listener.InstrumentPublished = (instrument, ml) =>
+            {
+                if (string.IsNullOrEmpty(instrument.Meter.Name) &&
+                    instrument.Name.StartsWith("flowtide_spill_", StringComparison.Ordinal))
+                {
+                    lock (emptyMeterSpillInstruments)
+                    {
+                        emptyMeterSpillInstruments.Add(instrument.Name);
+                    }
+                    ml.EnableMeasurementEvents(instrument);
+                }
+            };
+            listener.Start();
+
+            using var series = new MetricSeries(CreateOptions(), cachePageCount: 2);
+            await series.Initialize();
+            // Stop the 10ms background cleanup timer so ForceCacheCleanupForTestsAsync runs deterministically without racing it.
+            await series.StopCacheCleanupTaskForTestsAsync();
+            listener.RecordObservableInstruments();
+
+            Assert.True(series.IsEphemeralClientForTests);
+            Assert.True(series.UsesCompressedSerializerForTests);
+            Assert.Equal(2L * 1024 * 1024, series.SpillBufferBudgetBytesForTests);
+            Assert.Equal(4L * 1024 * 1024, series.SpillScratchBudgetBytesForTests);
+            Assert.Equal(4L * 1024 * 1024, series.CodecPoolBudgetBytesForTests);
+            Assert.Empty(emptyMeterSpillInstruments);
+
+            var tags = new Dictionary<string, string>() { { "stream", "s1" } };
+            const int leafSize = 1024;
+            const int totalPoints = leafSize * 8 + 100;
+            for (int i = 1; i <= totalPoints; i++)
+            {
+                await series.SetValueToSerie("flowtide_compressed_test", tags, i * 5000L, i * 1.5);
+            }
+
+            // Exceed the 2-page cache so completed leaves evict and spill through the Zstd serializer.
+            await series.ForceCacheCleanupForTestsAsync();
+            await series.FlushSpillStoreForTestsAsync();
+            Assert.Equal(10, series.ModifiedPageCountForTests);
+            int spilledBeforePrune = series.SpilledPageCountForTests;
+            Assert.True(spilledBeforePrune > 0, $"Expected completed leaves to spill, got {spilledBeforePrune}.");
+            Assert.True(series.CacheCountForTests < 10, $"Expected pages to leave cache, got {series.CacheCountForTests}.");
+            // Uncompressed 1024-entry metric leaves are >16 KiB each; Zstd level 3 compresses them well below half.
+            long compressedLiveBytes = series.SpillStoreLivePackedBytesForTests;
+            Assert.True(compressedLiveBytes > 0 && compressedLiveBytes < spilledBeforePrune * 8192L,
+                $"Expected compressed spill bytes well below half of raw leaf size, got {compressedLiveBytes} bytes across {spilledBeforePrune} pages.");
+
+            // Prune the first 6 full leaves and confirm exact remaining live pages with no tombstones.
+            const int prunedPoints = leafSize * 6;
+            await series.Prune(prunedPoints * 5000L);
+            Assert.Equal(4, series.ModifiedPageCountForTests);
+            Assert.True(series.SpilledPageCountForTests < spilledBeforePrune,
+                $"Expected pruned spill entries to be freed ({spilledBeforePrune} -> {series.SpilledPageCountForTests}).");
+
+            // Repeat append+prune cycles at constant live window and confirm page counts remain bounded.
+            int nextIndex = totalPoints + 1;
+            int firstLiveIndex = prunedPoints + 1;
+            for (int cycle = 0; cycle < 3; cycle++)
+            {
+                for (int j = 0; j < leafSize * 3; j++)
+                {
+                    await series.SetValueToSerie("flowtide_compressed_test", tags, nextIndex * 5000L, nextIndex * 1.5);
+                    nextIndex++;
+                }
+                await series.ForceCacheCleanupForTestsAsync();
+                firstLiveIndex += leafSize * 3;
+                await series.Prune((firstLiveIndex - 1) * 5000L);
+                Assert.True(series.ModifiedPageCountForTests <= 5, $"Expected bounded modified pages across cycles, got {series.ModifiedPageCountForTests}.");
+                Assert.True(series.SpilledPageCountForTests <= 5, $"Expected bounded spilled pages across cycles, got {series.SpilledPageCountForTests}.");
+            }
+
+            // Force eviction of remaining completed leaves and verify reload decompresses from SpillStore.
+            await series.ForceCacheCleanupForTestsAsync();
+            Assert.True(series.SpilledPageCountForTests > 0);
+            long missesBeforeRead = series.CacheMissesForTests;
+
+            var serie = Assert.Single(series.GetSeries("flowtide_compressed_test"));
+            int lastIndex = nextIndex - 1;
+            var readBack = new List<(long Ts, double Val)>();
+            await foreach (var item in serie.GetValues(firstLiveIndex * 5000L, lastIndex * 5000L, 5000))
+            {
+                readBack.Add((item.timestamp, item.value));
+            }
+
+            Assert.True(series.CacheMissesForTests > missesBeforeRead, "Expected readback to miss RAM cache and reload compressed spill pages.");
+            int expectedCount = lastIndex - firstLiveIndex + 1;
+            Assert.Equal(expectedCount, readBack.Count);
+            for (int i = 0; i < expectedCount; i++)
+            {
+                int idx = firstLiveIndex + i;
+                Assert.Equal(idx * 5000L, readBack[i].Ts);
+                Assert.Equal(idx * 1.5, readBack[i].Val);
+            }
+
+            listener.RecordObservableInstruments();
+            Assert.Empty(emptyMeterSpillInstruments);
         }
     }
 }

@@ -47,9 +47,16 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
                 {
                     index = ~index;
                 }
-                leafNode.keys.RemoveRange(0, index);
-                leafNode.values.RemoveRange(0, index);
+                if (index > 0)
+                {
+                    leafNode.keys.RemoveRange(0, index);
+                    leafNode.values.RemoveRange(0, index);
+                }
                 leafNode.ExitWriteLock();
+                if (index > 0)
+                {
+                    m_stateClient.AddOrUpdate(leafNode.Id, leafNode);
+                }
             }
             else if (rootNode is InternalNode<K, V, TKeyContainer> internalNode)
             {
@@ -99,7 +106,7 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
                         }
                     }
                 }
-                else
+                else if (i > 0)
                 {
                     m_stateClient.AddOrUpdate(internalNode.Id, internalNode);
                 }
@@ -189,8 +196,11 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
                 {
                     index = ~index;
                 }
-                leafNode.keys.RemoveRange(0, index);
-                leafNode.values.RemoveRange(0, index);
+                if (index > 0)
+                {
+                    leafNode.keys.RemoveRange(0, index);
+                    leafNode.values.RemoveRange(0, index);
+                }
                 leafNode.ExitWriteLock();
 
                 if (leafNode.keys.Count == 0)
@@ -198,7 +208,7 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
                     m_stateClient.Delete(leafNode.Id);
                     return true;
                 }
-                else
+                else if (index > 0)
                 {
                     m_stateClient.AddOrUpdate(leafNode.Id, leafNode);
                 }
@@ -219,7 +229,7 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
                     m_stateClient.Delete(internalNode.Id);
                     return true;
                 }
-                else
+                else if (i > 0)
                 {
                     m_stateClient.AddOrUpdate(internalNode.Id, internalNode);
                 }

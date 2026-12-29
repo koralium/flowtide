@@ -502,6 +502,7 @@ namespace FlowtideDotNet.Storage.StateManager
                 });
             }
 
+            var metricsMeter = string.IsNullOrEmpty(streamName) ? null : meter;
             if (m_codecWorkspacePool == null)
             {
                 var spillOptions = SpillStoreOptions;
@@ -512,7 +513,7 @@ namespace FlowtideDotNet.Storage.StateManager
                     effectiveCodecBudget,
                     spillOptions.MaxRecordBytes,
                     spillOptions.MaxOneOffWorkspaces,
-                    meter,
+                    metricsMeter,
                     streamName);
             }
 
@@ -564,7 +565,7 @@ namespace FlowtideDotNet.Storage.StateManager
                     spillPath,
                     onTerminalFailure: FailStorage,
                     logger: logger,
-                    meter: meter,
+                    meter: metricsMeter,
                     streamName: streamName,
                     maxProcessMemory: options.MaxProcessMemory,
                     isDisallowedRemoteProvider: reservoir != null ? reservoir.UsesStorageProvider : null);

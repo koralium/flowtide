@@ -12,7 +12,9 @@
 
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Spill;
+using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Storage.StateManager.Internal;
+using Microsoft.Extensions.Logging.Abstractions;
 using System.Diagnostics.Metrics;
 using System.Runtime.CompilerServices;
 
@@ -1694,6 +1696,129 @@ namespace FlowtideDotNet.Storage.Tests.Spill
             }
 
             Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task EmptyStreamNameStateManagerDoesNotPublishSpillMetrics()
+        {
+            var tempDir = Path.Combine(Path.GetTempPath(), $"flowtide_empty_stream_metrics_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            var observedSpillInstruments = new List<string>();
+            using var meter = new Meter($"test_empty_stream_{Guid.NewGuid():N}");
+            using var listener = new MeterListener();
+            listener.InstrumentPublished = (inst, ml) =>
+            {
+                if (ReferenceEquals(inst.Meter, meter) && inst.Name.StartsWith("flowtide_spill_", StringComparison.Ordinal))
+                {
+                    lock (observedSpillInstruments)
+                    {
+                        observedSpillInstruments.Add(inst.Name);
+                    }
+                    ml.EnableMeasurementEvents(inst);
+                }
+            };
+            listener.Start();
+
+            try
+            {
+                using var manager = new StateManagerSync<object>(new StateManagerOptions()
+                {
+                    CachePageCount = 100,
+                    MinCachePageCount = 0,
+                    TemporaryStorageOptions = new FileCacheOptions() { DirectoryPath = tempDir },
+                    SpillStoreOptions = new SpillStoreOptions()
+                    {
+                        BufferBytes = 2 * 1024 * 1024,
+                        ScratchBytes = 4 * 1024 * 1024,
+                        CodecPoolBytes = 4 * 1024 * 1024,
+                        DisableRemoteSpill = true
+                    }
+                }, NullLoggerFactory.Instance, meter, string.Empty, GlobalMemoryManager.Instance);
+
+                await manager.InitializeAsync();
+                listener.RecordObservableInstruments();
+
+                Assert.NotNull(manager.SpillStoreForTests);
+                Assert.NotNull(manager.CodecWorkspacePool);
+                Assert.Empty(observedSpillInstruments);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    try { Directory.Delete(tempDir, recursive: true); } catch { }
+                }
+            }
+        }
+
+        [Fact]
+        public async Task NamedStreamStateManagerPublishesTaggedSpillMetrics()
+        {
+            var tempDir = Path.Combine(Path.GetTempPath(), $"flowtide_named_stream_metrics_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            var observedMeasurements = new List<(string Instrument, string? Stream)>();
+            using var meter = new Meter($"test_named_stream_{Guid.NewGuid():N}");
+            using var listener = new MeterListener();
+            listener.InstrumentPublished = (inst, ml) =>
+            {
+                if (ReferenceEquals(inst.Meter, meter) && inst.Name.StartsWith("flowtide_spill_", StringComparison.Ordinal))
+                {
+                    ml.EnableMeasurementEvents(inst);
+                }
+            };
+            listener.SetMeasurementEventCallback<long>((inst, _, tags, _) =>
+            {
+                if (!ReferenceEquals(inst.Meter, meter))
+                {
+                    return;
+                }
+                string? stream = null;
+                for (int i = 0; i < tags.Length; i++)
+                {
+                    if (tags[i].Key == "stream")
+                    {
+                        stream = tags[i].Value as string;
+                        break;
+                    }
+                }
+                lock (observedMeasurements)
+                {
+                    observedMeasurements.Add((inst.Name, stream));
+                }
+            });
+            listener.Start();
+
+            try
+            {
+                using var manager = new StateManagerSync<object>(new StateManagerOptions()
+                {
+                    CachePageCount = 100,
+                    MinCachePageCount = 0,
+                    TemporaryStorageOptions = new FileCacheOptions() { DirectoryPath = tempDir },
+                    SpillStoreOptions = new SpillStoreOptions()
+                    {
+                        BufferBytes = 2 * 1024 * 1024,
+                        ScratchBytes = 4 * 1024 * 1024,
+                        CodecPoolBytes = 4 * 1024 * 1024
+                    }
+                }, NullLoggerFactory.Instance, meter, "named_stream", GlobalMemoryManager.Instance);
+
+                await manager.InitializeAsync();
+                listener.RecordObservableInstruments();
+
+                Assert.NotNull(manager.SpillStoreForTests);
+                Assert.NotNull(manager.CodecWorkspacePool);
+                Assert.Contains(observedMeasurements, m => m.Instrument == "flowtide_spill_local_bytes" && m.Stream == "named_stream");
+                Assert.Contains(observedMeasurements, m => m.Instrument == "flowtide_spill_codec_pool_bytes" && m.Stream == "named_stream");
+                Assert.All(observedMeasurements, m => Assert.Equal("named_stream", m.Stream));
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    try { Directory.Delete(tempDir, recursive: true); } catch { }
+                }
+            }
         }
     }
 }
