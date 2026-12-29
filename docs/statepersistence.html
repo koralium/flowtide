@@ -367,7 +367,12 @@ builder.WithStateOptions(new StateManagerOptions()
 <tr>
 <td><code>LocalOffloadTargetBytes</code></td>
 <td><code>16 GiB</code></td>
-<td>Soft local disk target used when a remote spill store is configured; excess spill data is offloaded to remote storage. Automatically capped at 75% of <code>MaxLocalDiskBytes</code> when a local disk cap is set.</td>
+<td>Soft local disk target used when a remote spill store is configured; excess spill data is offloaded to remote storage. Automatically capped at 75% of the effective local spill budget (<code>MaxLocalDiskBytes</code> minus <code>RemoteReadCacheBytes</code>) when <code>MaxLocalDiskBytes</code> is set.</td>
+</tr>
+<tr>
+<td><code>RemoteReadCacheBytes</code></td>
+<td><code>auto</code> (up to <code>4 GiB</code>)</td>
+<td>Local-disk LRU read-through cache budget for immutable remote spill blobs. Auto-sizes to 25% of <code>LocalOffloadTargetBytes</code> (capped at <code>4 GiB</code>, carved out of <code>MaxLocalDiskBytes</code> when set, and auto-disabled on tight caps); set <code>0</code> to disable.</td>
 </tr>
 <tr>
 <td><code>MaxLocalDiskBytes</code></td>

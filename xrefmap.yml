@@ -49724,6 +49724,12 @@ references:
   commentId: F:FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultLocalOffloadTargetBytes
   fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultLocalOffloadTargetBytes
   nameWithType: SpillStoreOptions.DefaultLocalOffloadTargetBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultMaxAutoRemoteReadCacheBytes
+  name: DefaultMaxAutoRemoteReadCacheBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_DefaultMaxAutoRemoteReadCacheBytes
+  commentId: F:FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultMaxAutoRemoteReadCacheBytes
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultMaxAutoRemoteReadCacheBytes
+  nameWithType: SpillStoreOptions.DefaultMaxAutoRemoteReadCacheBytes
 - uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.DefaultMaxRecordBytes
   name: DefaultMaxRecordBytes
   href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_DefaultMaxRecordBytes
@@ -49840,6 +49846,19 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.MetadataBytes
   nameWithType: SpillStoreOptions.MetadataBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.RemoteReadCacheBytes
+  name: RemoteReadCacheBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_RemoteReadCacheBytes
+  commentId: P:FlowtideDotNet.Storage.Spill.SpillStoreOptions.RemoteReadCacheBytes
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.RemoteReadCacheBytes
+  nameWithType: SpillStoreOptions.RemoteReadCacheBytes
+- uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.RemoteReadCacheBytes*
+  name: RemoteReadCacheBytes
+  href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_RemoteReadCacheBytes_
+  commentId: Overload:FlowtideDotNet.Storage.Spill.SpillStoreOptions.RemoteReadCacheBytes
+  isSpec: "True"
+  fullName: FlowtideDotNet.Storage.Spill.SpillStoreOptions.RemoteReadCacheBytes
+  nameWithType: SpillStoreOptions.RemoteReadCacheBytes
 - uid: FlowtideDotNet.Storage.Spill.SpillStoreOptions.RemoteStorageProvider
   name: RemoteStorageProvider
   href: api/FlowtideDotNet.Storage.Spill.SpillStoreOptions.html#FlowtideDotNet_Storage_Spill_SpillStoreOptions_RemoteStorageProvider
