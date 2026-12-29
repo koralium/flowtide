@@ -2345,10 +2345,7 @@ namespace FlowtideDotNet.Storage.Tests.Spill
                     Assert.True(store.RemoteTier.ReadBytesTotal < 16 * 1024);
 
                     // A declinable spill write must still succeed in the remaining scratch headroom.
-                    using (CodecWorkspacePool.EnterDeclinableScope())
-                    {
-                        tree.Write(99, 1, new SerializableObject(new SpillTestPayload(SpillStoreTestHelpers.MakeKeyStampedPayload(99, 1, 8 * 1024)), serializer));
-                    }
+                    WriteInDeclinableScope(tree, 99, 1, 8 * 1024, serializer);
                     SpillStoreTestHelpers.AssertKeyStampedPayload(99, (await tree.ReadAsync(99, serializer)).Data);
                 }
                 finally
@@ -2871,10 +2868,7 @@ namespace FlowtideDotNet.Storage.Tests.Spill
                         Assert.True(store.ScratchPool.InUseBytes - heldBytes <= store.ScratchPool.BudgetBytes / 4L);
 
                         // While the prefetched commit-walk window is held open, a declinable spill write must succeed.
-                        using (CodecWorkspacePool.EnterDeclinableScope())
-                        {
-                            tree.Write(999, 1, new SerializableObject(new SpillTestPayload(SpillStoreTestHelpers.MakeKeyStampedPayload(999, 1, 16 * 1024)), serializer));
-                        }
+                        WriteInDeclinableScope(tree, 999, 1, 16 * 1024, serializer);
                         SpillStoreTestHelpers.AssertKeyStampedPayload(999, (await tree.ReadAsync(999, serializer)).Data);
                     }
                 }
@@ -3356,10 +3350,7 @@ namespace FlowtideDotNet.Storage.Tests.Spill
                     Assert.True(store.ScratchPool.InUseBytes <= store.ScratchPool.BudgetBytes / 2L,
                         $"Prefetch held {store.ScratchPool.InUseBytes} in-budget bytes and {store.ScratchPool.OutOfBudgetInUseBytes} out-of-budget bytes against {store.ScratchPool.BudgetBytes} budget.");
                     Assert.Equal(0L, store.ScratchPool.OutOfBudgetInUseBytes);
-                    using (CodecWorkspacePool.EnterDeclinableScope())
-                    {
-                        tree.Write(999, 1, new SerializableObject(new SpillTestPayload(SpillStoreTestHelpers.MakeKeyStampedPayload(999, 1, 16 * 1024)), serializer));
-                    }
+                    WriteInDeclinableScope(tree, 999, 1, 16 * 1024, serializer);
                 }
             }
             Assert.Equal(0L, memory.GetAllocatedMemory());
@@ -3409,6 +3400,19 @@ namespace FlowtideDotNet.Storage.Tests.Spill
 
             Assert.Equal(0L, memory.GetAllocatedMemory());
             Assert.True(rentedWriteScratch, $"The {blobBytes}-byte download consumed {scratchDuringDownload} of {scratchBytes} scratch bytes and prevented a declinable write.");
+        }
+
+        private static void WriteInDeclinableScope(
+            SpillTreeHandle tree,
+            long key,
+            long version,
+            int payloadBytes,
+            SpillTestPayloadSerializer serializer)
+        {
+            using (CodecWorkspacePool.EnterDeclinableScope())
+            {
+                tree.Write(key, version, new SerializableObject(new SpillTestPayload(SpillStoreTestHelpers.MakeKeyStampedPayload(key, version, payloadBytes)), serializer));
+            }
         }
     }
 }
