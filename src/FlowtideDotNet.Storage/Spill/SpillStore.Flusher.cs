@@ -1236,12 +1236,13 @@ namespace FlowtideDotNet.Storage.Spill
             uint scatterId,
             uint scatterGen,
             int publishedCount,
-            bool moved)
+            bool moved,
+            bool releaseTilesViaScatterRegistry = true)
         {
             int tileCount = ids.Length;
             if (scatterCreated && !moved)
             {
-                if (publishedCount == tileCount)
+                if (releaseTilesViaScatterRegistry && publishedCount == tileCount)
                 {
                     _scatterRegistry.Release(scatterId, scatterGen, tid => _tileAllocator.ReleaseExclusiveTile(tid));
                 }
