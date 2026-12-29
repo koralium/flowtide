@@ -14,12 +14,15 @@ using FlowtideDotNet.Storage.Comparers;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Queue;
 using FlowtideDotNet.Storage.Serializers;
+using FlowtideDotNet.Storage.Spill;
 using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Storage.StateManager.Internal;
 using FlowtideDotNet.Storage.StateManager.Internal.Sync;
 using FlowtideDotNet.Storage.Tree;
 using FlowtideDotNet.Storage.Tree.Internal;
+using Microsoft.Extensions.Logging.Abstractions;
 using System.Buffers;
+using System.Diagnostics.Metrics;
 
 namespace FlowtideDotNet.Storage.Tests
 {
@@ -422,6 +425,133 @@ namespace FlowtideDotNet.Storage.Tests
             var page = await typed;
             Assert.Equal(7, page.Value);
         }
+
+        [Fact]
+        public async Task TemporaryClientWrappingEphemeralDeletesWithoutLeavingTombstones()
+        {
+            using var harness = await EphemeralHarness.Create("tmp_ephemeral_delete", cachePageCount: 0);
+            var baseClient = await CreateClient(harness, "ephemeral_base", ephemeral: true);
+            var sync = Sync(baseClient);
+            var spy = Spy(baseClient);
+            var tempClient = new TemporarySyncStateClient<TestPage, TestMetadata>(new StateClientMetadata<TestMetadata>(), baseClient);
+
+            var keys = new List<long>();
+            for (int i = 0; i < 32; i++)
+            {
+                var k = tempClient.GetNewPageId();
+                tempClient.AddOrUpdate(k, new TestPage(i));
+                keys.Add(k);
+            }
+            await harness.Manager.CacheTable.ForceCleanup();
+            Assert.Equal(keys.Count, sync.SpillVersionKeysForTests.Count);
+
+            // Delete half and verify remaining pages reload accurately without tombstones for deleted keys.
+            for (int i = 0; i < 16; i++)
+            {
+                tempClient.Delete(keys[i]);
+            }
+            Assert.Equal(16, sync.ModifiedCountForTests);
+            Assert.Equal(16, sync.SpillVersionKeysForTests.Count);
+            for (int i = 0; i < 16; i++)
+            {
+                Assert.DoesNotContain(keys[i], sync.ModifiedKeysForTests);
+            }
+            for (int i = 16; i < 32; i++)
+            {
+                var reloaded = await tempClient.GetValue(keys[i]);
+                Assert.NotNull(reloaded);
+                Assert.Equal(i, reloaded!.Value);
+                reloaded.Return();
+            }
+
+            // Delete remaining keys and verify zero tombstones and zero spill allocations.
+            for (int i = 16; i < 32; i++)
+            {
+                tempClient.Delete(keys[i]);
+            }
+            Assert.Equal(0, sync.ModifiedCountForTests);
+            Assert.Empty(sync.ModifiedKeysForTests);
+            Assert.Empty(sync.SpillVersionKeysForTests);
+            Assert.Empty(spy.Inner.GetLayoutForTests().Allocations);
+        }
+
+        [Fact]
+        public async Task TemporaryClientWrappingEphemeralOnSpillStoreDeletesWithoutLeavingTombstones()
+        {
+            var tempDir = Path.Combine(Path.GetTempPath(), $"flowtide_tmp_ephemeral_spill_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                using var meter = new Meter($"test_tmp_ephemeral_spill_{Guid.NewGuid():N}");
+                using var manager = new StateManagerSync<object>(new StateManagerOptions()
+                {
+                    CachePageCount = 0,
+                    MinCachePageCount = 0,
+                    TemporaryStorageOptions = new FileCacheOptions() { DirectoryPath = tempDir },
+                    SpillStoreOptions = new SpillStoreOptions()
+                    {
+                        BufferBytes = 2 * 1024 * 1024,
+                        ScratchBytes = 4 * 1024 * 1024,
+                        CodecPoolBytes = 4 * 1024 * 1024
+                    }
+                }, NullLoggerFactory.Instance, meter, "tmp_spill_stream", GlobalMemoryManager.Instance);
+                await manager.InitializeAsync();
+                await manager.CacheTable.StopCleanupTask();
+
+                var baseClient = await manager.CreateClientAsync<TestPage, TestMetadata>("ephemeral_spill", new StateClientOptions<TestPage>()
+                {
+                    ValueSerializer = new TestPageSerializer()
+                }, GlobalMemoryManager.Instance, ephemeral: true);
+                var sync = Sync(baseClient);
+                var tempClient = new TemporarySyncStateClient<TestPage, TestMetadata>(new StateClientMetadata<TestMetadata>(), baseClient);
+
+                var keys = new List<long>();
+                for (int i = 0; i < 24; i++)
+                {
+                    var k = tempClient.GetNewPageId();
+                    tempClient.AddOrUpdate(k, new TestPage(i + 100));
+                    keys.Add(k);
+                }
+                await manager.CacheTable.ForceCleanup();
+                Assert.Equal(keys.Count, sync.SpillVersionKeysForTests.Count);
+
+                foreach (var k in keys)
+                {
+                    tempClient.Delete(k);
+                }
+                Assert.Equal(0, sync.ModifiedCountForTests);
+                Assert.Empty(sync.ModifiedKeysForTests);
+                Assert.Empty(sync.SpillVersionKeysForTests);
+                Assert.False(sync.HasSpilledPages);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    try { Directory.Delete(tempDir, recursive: true); } catch { }
+                }
+            }
+        }
+
+        [Fact]
+        public async Task TemporaryClientWrappingPersistentDeletesViaSyncStateClient()
+        {
+            using var harness = await EphemeralHarness.Create("tmp_persistent_delete", cachePageCount: 16);
+            var baseClient = await CreateClient(harness, "persistent_base", ephemeral: false);
+            var sync = Sync(baseClient);
+            var tempClient = new TemporarySyncStateClient<TestPage, TestMetadata>(new StateClientMetadata<TestMetadata>(), baseClient);
+
+            var k = tempClient.GetNewPageId();
+            tempClient.AddOrUpdate(k, new TestPage(42));
+            await baseClient.Commit();
+            await harness.Manager.CheckpointAsync();
+            Assert.Equal(0, sync.ModifiedCountForTests);
+
+            // Non-ephemeral base client must still record a deletion tombstone when deleted through TemporarySyncStateClient.
+            tempClient.Delete(k);
+            Assert.Equal(1, sync.ModifiedCountForTests);
+            Assert.Contains(k, sync.ModifiedKeysForTests);
+        }
     }
 
     [Collection("EphemeralSerial")]
@@ -472,6 +602,54 @@ namespace FlowtideDotNet.Storage.Tests
                 }
 
                 Assert.False(spy.Inner.Exists(key), $"rep {rep}: the spill written during the delete was orphaned");
+                Assert.False(sync.HasSpillVersionForTests(key), $"rep {rep}: a spill version remains");
+                Assert.DoesNotContain(key, sync.ModifiedKeysForTests);
+            }
+        }
+
+        [Fact]
+        public async Task TemporaryClientWrappingEphemeralDeleteFreesASpillWrittenDuringTheDelete()
+        {
+            using var harness = await EphemeralHarness.Create("c4_tmp");
+            for (int rep = 0; rep < 20; rep++)
+            {
+                var baseClient = await EphemeralStateClientTests.CreateClient(harness, $"tmpclient{rep}", ephemeral: true);
+                var tempClient = new TemporarySyncStateClient<TestPage, TestMetadata>(new StateClientMetadata<TestMetadata>(), baseClient);
+                var sync = EphemeralStateClientTests.Sync(baseClient);
+                var spy = EphemeralStateClientTests.Spy(baseClient);
+                var key = tempClient.GetNewPageId();
+                tempClient.AddOrUpdate(key, new TestPage(rep));
+                Assert.True(harness.Manager.TryPeekCacheEntry(key, out var entry));
+
+                using var gate = new ManualResetEventSlim(false);
+                var hookReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                ((EphemeralSyncStateClient<TestPage, TestMetadata>)sync).BeforeCacheDeleteHookForTests = _ => hookReached.TrySetResult();
+                var writeEntered = spy.ArmWriteGate(key, gate);
+                Task? evict = null;
+                Task? delete = null;
+                try
+                {
+                    evict = Task.Run(() => sync.Evict(new List<(S3FifoCacheEntry, long)>() { (entry, entry.Version) }, false));
+                    await writeEntered.WaitAsync(Timeout);
+
+                    delete = Task.Run(() => tempClient.Delete(key));
+                    await hookReached.Task.WaitAsync(Timeout);
+                    Assert.False(delete.IsCompleted);
+                }
+                finally
+                {
+                    gate.Set();
+                    if (evict != null)
+                    {
+                        await evict.WaitAsync(Timeout);
+                    }
+                    if (delete != null)
+                    {
+                        await delete.WaitAsync(Timeout);
+                    }
+                }
+
+                Assert.False(spy.Inner.Exists(key), $"rep {rep}: the spill written during temporary delete was orphaned");
                 Assert.False(sync.HasSpillVersionForTests(key), $"rep {rep}: a spill version remains");
                 Assert.DoesNotContain(key, sync.ModifiedKeysForTests);
             }

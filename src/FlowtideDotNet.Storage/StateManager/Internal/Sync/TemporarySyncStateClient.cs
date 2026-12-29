@@ -60,7 +60,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
 
         public void Delete(in long key)
         {
-            baseClient.Delete(key);
+            ((IStateClient<V, TMetadata>)baseClient).Delete(key);
         }
 
         public override void Dispose()
