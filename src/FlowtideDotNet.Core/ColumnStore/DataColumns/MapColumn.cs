@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -14,16 +14,22 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using FlowtideDotNet.Core.ColumnStore.Comparers;
 using FlowtideDotNet.Core.ColumnStore.DataValues;
+using FlowtideDotNet.Core.ColumnStore.Hash;
 using FlowtideDotNet.Core.ColumnStore.Serialization;
 using FlowtideDotNet.Core.ColumnStore.Serialization.Serializer;
+using FlowtideDotNet.Core.ColumnStore.Sort;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
 using FlowtideDotNet.Core.ColumnStore.Utils;
+using FlowtideDotNet.Storage.DataStructures;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Substrait.Expressions;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections;
-using System.Text.Json;
 using System.IO.Hashing;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text.Json;
 
 namespace FlowtideDotNet.Core.ColumnStore
 {
@@ -40,11 +46,19 @@ namespace FlowtideDotNet.Core.ColumnStore
         private Column _valueColumn;
 
         private IntList _offsets;
-        private bool disposedValue;
 
         public int Count => _offsets.Count - 1;
 
         public ArrowTypeId Type => ArrowTypeId.Map;
+
+        internal Column KeyColumn => _keyColumn;
+
+        internal Column ValueColumn => _valueColumn;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal int GetElementCount(int row) => _offsets.Get(row + 1) - _offsets.Get(row);
+
+        bool IDataColumn.HoldsRowReferences => _keyColumn.HoldsRowReferences || _valueColumn.HoldsRowReferences;
 
         public StructHeader StructHeader => throw new NotImplementedException();
 
@@ -52,22 +66,36 @@ namespace FlowtideDotNet.Core.ColumnStore
         {
             _keyColumn = Column.Create(memoryAllocator);
             _valueColumn = Column.Create(memoryAllocator);
-            _offsets = new IntList(memoryAllocator);
-            _offsets.Add(0);
+            _offsets.Add(0, memoryAllocator);
         }
 
-        internal MapColumn(Column keyColumn, Column valueColumn, IMemoryOwner<byte> offsetMemory, int offsetLength, IMemoryAllocator memoryAllocator)
+        public MapColumn(IMemoryAllocator memoryAllocator, ColumnSizeInfo columnSizeInfo)
+        {
+            if (columnSizeInfo.Children == null || columnSizeInfo.Children.Count != 2)
+            {
+                throw new ArgumentException("Column size info did not contain child information");
+            }
+            _keyColumn = new Column(memoryAllocator, columnSizeInfo.Children[0]);
+            _valueColumn = new Column(memoryAllocator, columnSizeInfo.Children[1]);
+            _offsets = new IntList(columnSizeInfo.TotalRows + 1, memoryAllocator);
+            _offsets.Add(0, memoryAllocator);
+        }
+
+        internal MapColumn(Column keyColumn, Column valueColumn, FlowtideMemory offsetMemory, int offsetLength, IMemoryAllocator memoryAllocator)
         {
             _keyColumn = keyColumn;
             _valueColumn = valueColumn;
-            _offsets = new IntList(offsetMemory, offsetLength, memoryAllocator);
+            _offsets = new IntList(offsetMemory, offsetLength);
         }
 
         internal MapColumn(Column keyColumn, Column valueColumn, IntList offset)
         {
             _keyColumn = keyColumn;
             _valueColumn = valueColumn;
+            // The argument is a fresh copy that is never used again.
+#pragma warning disable RS0042
             _offsets = offset;
+#pragma warning restore RS0042
         }
 
         private (int, int) GetOffsets(in int index)
@@ -100,16 +128,18 @@ namespace FlowtideDotNet.Core.ColumnStore
                     return length - (otherEnd - otherStart);
                 }
 
+                // All keys first, then the values, same as DataValueComparer
                 for (int i = 0; i < length; i++)
                 {
-                    var otherKeyVal = mapColumn._keyColumn.GetValueAt(otherStart + i, default);
-                    var keyCompareVal = _keyColumn.CompareTo(startOffset + i, otherKeyVal, default);
+                    var keyCompareVal = _keyColumn.CompareTo(mapColumn._keyColumn, startOffset + i, otherStart + i);
                     if (keyCompareVal != 0)
                     {
                         return keyCompareVal;
                     }
-                    var otherValueVal = mapColumn._valueColumn.GetValueAt(otherStart + i, default);
-                    var valueCompareVal = _valueColumn.CompareTo(startOffset + i, otherValueVal, default);
+                }
+                for (int i = 0; i < length; i++)
+                {
+                    var valueCompareVal = _valueColumn.CompareTo(mapColumn._valueColumn, startOffset + i, otherStart + i);
                     if (valueCompareVal != 0)
                     {
                         return valueCompareVal;
@@ -194,9 +224,9 @@ namespace FlowtideDotNet.Core.ColumnStore
             return new ReferenceMapValue(this, index);
         }
 
-        public int CompareTo<T>(in int index, in T value, in ReferenceSegment? child, in BitmapList? validityList) where T : IDataValue
+        public int CompareTo<T>(in int index, in T value, in ReferenceSegment? child, in BitmapList validityList) where T : IDataValue
         {
-            if (validityList != null &&
+            if (!validityList.IsNull &&
                 !validityList.Get(index))
             {
                 if (value.Type == ArrowTypeId.Null)
@@ -204,10 +234,6 @@ namespace FlowtideDotNet.Core.ColumnStore
                     return 0;
                 }
                 return -1;
-            }
-            else if (value.Type == ArrowTypeId.Null)
-            {
-                return 1;
             }
             if (child != null)
             {
@@ -231,6 +257,10 @@ namespace FlowtideDotNet.Core.ColumnStore
             }
             else
             {
+                if (value.Type == ArrowTypeId.Null)
+                {
+                    return 1;
+                }
                 // Compare on the map level
                 var map = value.AsMap;
                 var (startOffset, endOffset) = GetOffsets(in index);
@@ -253,6 +283,9 @@ namespace FlowtideDotNet.Core.ColumnStore
                         {
                             return keyCompareVal;
                         }
+                    }
+                    for (int i = 0; i < length; i++)
+                    {
                         var otherValueVal = refmap.mapColumn._valueColumn.GetValueAt(otherStart + i, default);
                         var valueCompareVal = _valueColumn.CompareTo(startOffset + i, otherValueVal, default);
                         if (valueCompareVal != 0)
@@ -281,7 +314,9 @@ namespace FlowtideDotNet.Core.ColumnStore
                         {
                             return keyCompareVal;
                         }
-                        //var valueVal = _valueColumn.GetValueAt(startOffset + i, default);
+                    }
+                    for (int i = 0; i < length; i++)
+                    {
                         mapValue.GetValueAt(i, dataValueContainer);
                         var valueCompareVal = _valueColumn.CompareTo(startOffset + i, dataValueContainer, default);
                         if (valueCompareVal != 0)
@@ -298,12 +333,12 @@ namespace FlowtideDotNet.Core.ColumnStore
             }
         }
 
-        public int Add<T>(in T value) where T : IDataValue
+        public int Add<T>(in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             var startOffset = _offsets.Count - 1;
             if (value.Type == ArrowTypeId.Null)
             {
-                _offsets.Add(_valueColumn.Count);
+                _offsets.Add(_valueColumn.Count, memoryAllocator);
                 return startOffset;
             }
             var map = value.AsMap;
@@ -319,7 +354,7 @@ namespace FlowtideDotNet.Core.ColumnStore
                 _valueColumn.Add(dataValueContainer);
             }
 
-            _offsets.Add(_valueColumn.Count);
+            _offsets.Add(_valueColumn.Count, memoryAllocator);
 
             return startOffset;
         }
@@ -346,16 +381,21 @@ namespace FlowtideDotNet.Core.ColumnStore
             dataValueContainer._mapValue = new ReferenceMapValue(this, index);
         }
 
-        public int Update<T>(in int index, in T value) where T : IDataValue
+        public int Update<T>(in int index, in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             var (startOffset, endOffset) = GetOffsets(in index);
+
+            var toRemove = endOffset - startOffset;
 
             // Check if the value is null, if so, remove the whole map
             // Null will be added as an empty map
             if (value.Type == ArrowTypeId.Null)
             {
-                _keyColumn.RemoveRange(startOffset, endOffset - startOffset);
-                _valueColumn.RemoveRange(startOffset, endOffset - startOffset);
+                if (toRemove > 0)
+                {
+                    _keyColumn.RemoveRange(startOffset, toRemove);
+                    _valueColumn.RemoveRange(startOffset, toRemove);
+                }
                 _offsets.Update(index + 1, startOffset, startOffset - endOffset);
                 return index;
             }
@@ -364,9 +404,11 @@ namespace FlowtideDotNet.Core.ColumnStore
             var ordered = map.OrderBy(x => x.Key, new DataValueComparer()).ToList();
 
             // Remove the old values
-            _keyColumn.RemoveRange(startOffset, endOffset - startOffset);
-            _valueColumn.RemoveRange(startOffset, endOffset - startOffset);
-
+            if (toRemove > 0)
+            {
+                _keyColumn.RemoveRange(startOffset, toRemove);
+                _valueColumn.RemoveRange(startOffset, toRemove);
+            }
 
             // Insert the new values
             for (int i = 0; i < ordered.Count; i++)
@@ -391,22 +433,26 @@ namespace FlowtideDotNet.Core.ColumnStore
             return BoundarySearch.SearchBoundriesForDataColumn(this, dataValue, start, end, child, default);
         }
 
-        public void RemoveAt(in int index)
+        public void RemoveAt(in int index, IMemoryAllocator memoryAllocator)
         {
             var (startOffset, endOffset) = GetOffsets(index);
 
-            _keyColumn.RemoveRange(startOffset, endOffset - startOffset);
-            _valueColumn.RemoveRange(startOffset, endOffset - startOffset);
+            var toRemove = endOffset - startOffset;
+            if (toRemove > 0)
+            {
+                _keyColumn.RemoveRange(startOffset, toRemove);
+                _valueColumn.RemoveRange(startOffset, toRemove);
+            }
             // Remove the offset and shift all the offsets after it
-            _offsets.RemoveAt(index, startOffset - endOffset);
+            _offsets.RemoveAt(index, startOffset - endOffset, memoryAllocator);
         }
 
-        public void InsertAt<T>(in int index, in T value) where T : IDataValue
+        public void InsertAt<T>(in int index, in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             var currentOffset = _offsets.Get(index);
             if (value.Type == ArrowTypeId.Null)
             {
-                _offsets.InsertAt(index, currentOffset);
+                _offsets.InsertAt(index, currentOffset, memoryAllocator);
                 return;
             }
             var map = value.AsMap;
@@ -414,9 +460,12 @@ namespace FlowtideDotNet.Core.ColumnStore
 
             if (map is ReferenceMapValue referenceMapValue)
             {
-                var (copyStart, _) = referenceMapValue.mapColumn.GetOffsets(referenceMapValue.index);
-                _keyColumn.InsertRangeFrom(currentOffset, referenceMapValue.mapColumn._keyColumn, copyStart, mapLength);
-                _valueColumn.InsertRangeFrom(currentOffset, referenceMapValue.mapColumn._valueColumn, copyStart, mapLength);
+                if (mapLength > 0)
+                {
+                    var (copyStart, _) = referenceMapValue.mapColumn.GetOffsets(referenceMapValue.index);
+                    _keyColumn.InsertRangeFrom(currentOffset, referenceMapValue.mapColumn._keyColumn, copyStart, mapLength);
+                    _valueColumn.InsertRangeFrom(currentOffset, referenceMapValue.mapColumn._valueColumn, copyStart, mapLength);
+                }
             }
             else
             {
@@ -431,7 +480,7 @@ namespace FlowtideDotNet.Core.ColumnStore
                 }
             }
 
-            _offsets.InsertAt(index, currentOffset, mapLength);
+            _offsets.InsertAt(index, currentOffset, mapLength, memoryAllocator);
         }
 
         public (IArrowArray, IArrowType) ToArrowArray(Apache.Arrow.ArrowBuffer nullBuffer, int nullCount)
@@ -457,26 +506,11 @@ namespace FlowtideDotNet.Core.ColumnStore
             return (mapArr, mapType);
         }
 
-        protected virtual void Dispose(bool disposing)
+        public void Dispose(IMemoryAllocator memoryAllocator)
         {
-            if (!disposedValue)
-            {
-                if (disposing)
-                {
-                    _keyColumn.Dispose();
-                    _valueColumn.Dispose();
-                    _offsets.Dispose();
-                }
-
-                disposedValue = true;
-            }
-        }
-
-        public void Dispose()
-        {
-            // Do not change this code. Put cleanup code in 'Dispose(bool disposing)' method
-            Dispose(disposing: true);
-            GC.SuppressFinalize(this);
+            _offsets.Dispose(memoryAllocator);
+            _keyColumn.Dispose();
+            _valueColumn.Dispose();
         }
 
         public ArrowTypeId GetTypeAt(in int index, in ReferenceSegment? child)
@@ -484,20 +518,20 @@ namespace FlowtideDotNet.Core.ColumnStore
             return ArrowTypeId.Map;
         }
 
-        public void Clear()
+        public void Clear(IMemoryAllocator memoryAllocator)
         {
             _offsets.Clear();
-            _offsets.Add(0);
+            _offsets.Add(0, memoryAllocator);
             _keyColumn.Clear();
             _valueColumn.Clear();
         }
 
-        public void AddToNewList<T>(in T value) where T : IDataValue
+        public void AddToNewList<T>(in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             throw new NotImplementedException();
         }
 
-        public int EndNewList()
+        public int EndNewList(IMemoryAllocator memoryAllocator)
         {
             throw new NotImplementedException();
         }
@@ -529,13 +563,13 @@ namespace FlowtideDotNet.Core.ColumnStore
             return GetEnumerable().GetEnumerator();
         }
 
-        public void RemoveRange(int start, int count)
+        public void RemoveRange(int start, int count, IMemoryAllocator memoryAllocator)
         {
             var startOffset = _offsets.Get(start);
             var endOffset = _offsets.Get(start + count);
 
             // Remove offsets
-            _offsets.RemoveRange(start, count, startOffset - endOffset);
+            _offsets.RemoveRange(start, count, startOffset - endOffset, memoryAllocator);
 
             if (endOffset > startOffset)
             {
@@ -552,7 +586,8 @@ namespace FlowtideDotNet.Core.ColumnStore
 
             if (startOffset == endOffset)
             {
-                return sizeof(int);
+                // Every row has an offset, also an empty map
+                return (end - start + 1) * sizeof(int);
             }
 
             return _keyColumn.GetByteSize(startOffset, endOffset - 1) + _valueColumn.GetByteSize(startOffset, endOffset - 1) + ((end - start + 1) * sizeof(int));
@@ -563,7 +598,33 @@ namespace FlowtideDotNet.Core.ColumnStore
             return _keyColumn.GetByteSize() + _valueColumn.GetByteSize() + (_offsets.Count * sizeof(int));
         }
 
-        public void InsertRangeFrom(int index, IDataColumn other, int start, int count, BitmapList? validityList)
+        public void GetPrefixSumByteSizes(ReadOnlySpan<int> indices, Span<int> sizes)
+        {
+            int length = indices.Length;
+            ref int indicesHead = ref MemoryMarshal.GetReference(indices);
+            ref int sizesHead = ref MemoryMarshal.GetReference(sizes);
+
+            int sum = 0;
+            for (int i = 0; i < length; i++)
+            {
+                int idx = Unsafe.Add(ref indicesHead, i);
+
+                int startOffset = _offsets.Get(idx);
+                int endOffset = _offsets.Get(idx + 1);
+
+                sum += sizeof(int);
+
+                if (startOffset != endOffset)
+                {
+                    sum += _keyColumn.GetByteSize(startOffset, endOffset - 1);
+                    sum += _valueColumn.GetByteSize(startOffset, endOffset - 1);
+                }
+
+                Unsafe.Add(ref sizesHead, i) += sum;
+            }
+        }
+
+        public void InsertRangeFrom(int index, IDataColumn other, int start, int count, in BitmapList validityList, IMemoryAllocator memoryAllocator)
         {
             if (other is MapColumn mapColumn)
             {
@@ -580,7 +641,7 @@ namespace FlowtideDotNet.Core.ColumnStore
                 }
 
                 // Insert the offsets
-                _offsets.InsertRangeFrom(index, mapColumn._offsets, start, count, otherEndOffset - otherStartOffset, startOffset - otherStartOffset);
+                _offsets.InsertRangeFrom(index, mapColumn._offsets, start, count, otherEndOffset - otherStartOffset, startOffset - otherStartOffset, memoryAllocator);
             }
             else
             {
@@ -588,10 +649,10 @@ namespace FlowtideDotNet.Core.ColumnStore
             }
         }
 
-        public void InsertNullRange(int index, int count)
+        public void InsertNullRange(int index, int count, IMemoryAllocator memoryAllocator)
         {
             var offset = _offsets.Get(index);
-            _offsets.InsertRangeStaticValue(index, count, offset);
+            _offsets.InsertRangeStaticValue(index, count, offset, memoryAllocator);
         }
 
         public void WriteToJson(ref readonly Utf8JsonWriter writer, in int index)
@@ -635,12 +696,109 @@ namespace FlowtideDotNet.Core.ColumnStore
                 throw new NotImplementedException();
             }
 
+            var count = endOffset - startOffset;
+            Span<byte> buffer = stackalloc byte[8];
+            BinaryPrimitives.WriteInt64LittleEndian(buffer, count);
+            hashAlgorithm.Append(buffer);
+
             for (int i = startOffset; i < endOffset; i++)
             {
                 _keyColumn.AddToHash(i, default, hashAlgorithm);
                 _valueColumn.AddToHash(i, default, hashAlgorithm);
             }
         }
+
+        // The children hash themselves, no value is made
+        private ulong IdentityHashOf(int index, ulong hash)
+        {
+            var (start, end) = GetOffsets(in index);
+            hash = RowIdentityHash.AddMapStart(hash, end - start);
+            for (int i = start; i < end; i++)
+            {
+                hash = _keyColumn.AddToIdentityHash(i, hash);
+            }
+            for (int i = start; i < end; i++)
+            {
+                hash = _valueColumn.AddToIdentityHash(i, hash);
+            }
+            return hash;
+        }
+
+        ulong IDataColumn.AddToIdentityHash(int index, ulong hash)
+        {
+            return IdentityHashOf(index, hash);
+        }
+
+        bool IDataColumn.AddToIdentityHash(int start, Span<ulong> hashes)
+        {
+            for (int i = 0; i < hashes.Length; i++)
+            {
+                hashes[i] = IdentityHashOf(start + i, hashes[i]);
+            }
+            return true;
+        }
+
+        public void AppendToXxHash32(ReadOnlySpan<int> indices, ReferenceSegment? child, Span<Xxh32RowState> states)
+        {
+            for (int i = 0; i < indices.Length; i++)
+            {
+                var index = indices[i];
+                if (index == -1)
+                {
+                    continue;
+                }
+                ref var state = ref states[i];
+                AppendXxHash32Single(index, child, ref state);
+            }
+        }
+
+        public void AppendXxHash32Single(int index, ReferenceSegment? child, ref Xxh32RowState state)
+        {
+            var (startOffset, endOffset) = GetOffsets(in index);
+            if (child != null)
+            {
+                if (child is MapKeyReferenceSegment mapKeyReferenceSegment)
+                {
+
+                    var (keyLocationStart, _) = _keyColumn.SearchBoundries(new StringValue(mapKeyReferenceSegment.Key), startOffset, endOffset - 1, default);
+                    if (keyLocationStart < 0)
+                    {
+                        XxHash32Implementation.AppendByte(0, ref state);
+                        return;
+                    }
+                    _valueColumn.AppendXxHash32Single(keyLocationStart, mapKeyReferenceSegment.Child, ref state);
+                    return;
+                }
+                throw new NotImplementedException();
+            }
+
+            var count = endOffset - startOffset;
+            XxHash32Implementation.AppendLong(count, ref state);
+
+            for (int i = startOffset; i < endOffset; i++)
+            {
+                _keyColumn.AppendXxHash32Single(i, default, ref state);
+                _valueColumn.AppendXxHash32Single(i, default, ref state);
+            }
+        }
+
+        public void ToXxHash32(ReadOnlySpan<int> indices, ReferenceSegment? child, Span<uint> destination)
+        {
+            Xxh32RowState state = new Xxh32RowState();
+            for (int i = 0; i < indices.Length; i++)
+            {
+                var index = indices[i];
+                if (index == -1)
+                {
+                    continue;
+                }
+
+                state.Init();
+                AppendXxHash32Single(index, child, ref state);
+                destination[i] = XxHash32Implementation.GetCurrentHashAsUInt32(ref state);
+            }
+        }
+
 
         int IDataColumn.CreateSchemaField(ref ArrowSerializer arrowSerializer, int emptyStringPointer, Span<int> pointerStack)
         {
@@ -683,7 +841,7 @@ namespace FlowtideDotNet.Core.ColumnStore
         /// <param name="arrowSerializer"></param>
         void IDataColumn.AddBuffers(ref ArrowSerializer arrowSerializer)
         {
-            arrowSerializer.AddBufferForward(_offsets.Memory.Length);
+            arrowSerializer.AddBufferForward(_offsets.SlicedSpan.Length);
             arrowSerializer.AddBufferForward(0); // Struct validity, it is not used so we set it to 0
             _keyColumn.AddBuffers(ref arrowSerializer);
             _valueColumn.AddBuffers(ref arrowSerializer);
@@ -691,10 +849,61 @@ namespace FlowtideDotNet.Core.ColumnStore
 
         void IDataColumn.WriteDataToBuffer(ref ArrowDataWriter dataWriter)
         {
-            dataWriter.WriteArrowBuffer(_offsets.Memory.Span);
+            dataWriter.WriteArrowBuffer(_offsets.SlicedSpan);
             dataWriter.WriteArrowBuffer(Span<byte>.Empty); // Empty validity buffer
             _keyColumn.WriteDataToBuffer(ref dataWriter);
             _valueColumn.WriteDataToBuffer(ref dataWriter);
         }
+
+        public void InsertFrom(in IDataColumn other, ref readonly ReadOnlySpan<int> sortedLookup, ref readonly ReadOnlySpan<int> insertPositions, in int lookupNullIndex, IMemoryAllocator memoryAllocator)
+        {
+            if (other is MapColumn otherMap)
+            {
+                for (int i = sortedLookup.Length - 1; i >= 0; i--)
+                {
+                    int oIdx = sortedLookup[i];
+                    if (oIdx == lookupNullIndex)
+                    {
+                        InsertAt(insertPositions[i], NullValue.Instance, memoryAllocator);
+                    }
+                    else
+                    {
+                        var value = otherMap.GetValueAt(oIdx, default);
+                        InsertAt(insertPositions[i], value, memoryAllocator);
+                    }
+                }
+                return;
+            }
+            throw new NotImplementedException();
+        }
+
+        public void DeleteBatch(ReadOnlySpan<int> targets, IMemoryAllocator memoryAllocator)
+        {
+            for (int i = targets.Length - 1; i >= 0; i--)
+            {
+                RemoveAt(targets[i], memoryAllocator);
+            }
+        }
+
+        public ColumnSizeInfo GetColumnSizeInfo()
+        {
+            return new ColumnSizeInfo()
+            {
+                DataType = ArrowTypeId.Map,
+                TotalRows = Count,
+                Children = new List<ColumnSizeInfo>()
+                {
+                    _keyColumn.GetColumnSizeInfo(),
+                    _valueColumn.GetColumnSizeInfo()
+                }
+            };
+        }
+
+        public CompareColumnState GetColumnState()
+        {
+            return CompareColumnStateBuilder.Create(ArrowTypeId.Map);
+        }
     }
 }
+
+

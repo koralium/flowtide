@@ -10,8 +10,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-using FlowtideDotNet.Base.Vertices.Egress;
+using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.Compute;
+using FlowtideDotNet.Core.Lineage;
 using FlowtideDotNet.Substrait.Relations;
 using System.Threading.Tasks.Dataflow;
 
@@ -19,6 +20,12 @@ namespace FlowtideDotNet.Core.Connectors
 {
     public interface IConnectorSinkFactory
     {
+        /// <summary>
+        /// If the sink uses <see cref="WriteRelation.PrimaryKeyNames"/> declared by the plan.
+        /// Building a stream fails when false and keys are declared.
+        /// </summary>
+        bool SupportsPrimaryKeyDeclaration => false;
+
         bool CanHandle(WriteRelation writeRelation);
 
         /// <summary>
@@ -36,5 +43,15 @@ namespace FlowtideDotNet.Core.Connectors
         /// <param name="functionsRegister"></param>
         /// <returns></returns>
         IStreamEgressVertex CreateSink(WriteRelation writeRelation, IFunctionsRegister functionsRegister, ExecutionDataflowBlockOptions dataflowBlockOptions);
+
+        TableLineageMetadata GetLineageMetadata(WriteRelation writeRelation, bool includeSchema);
+
+        /// <summary>
+        /// The sink's key columns as positions in the write's input.
+        /// Declared by a sink that reads row store columns itself.
+        /// Only a sink built on <see cref="Operators.Write.Column.ColumnGroupedWriteOperator"/> can.
+        /// Null, the default, gets every stored column as a value.
+        /// </summary>
+        IReadOnlyList<int>? GetRowStoreFetchKeyColumns(WriteRelation writeRelation) => null;
     }
 }

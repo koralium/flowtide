@@ -13,7 +13,7 @@
 using FlowtideDotNet.Base;
 using FlowtideDotNet.Base.Metrics;
 using FlowtideDotNet.Base.Utils;
-using FlowtideDotNet.Base.Vertices.PartitionVertices;
+using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.Compute;
 using FlowtideDotNet.Core.Compute.Internal;
 using FlowtideDotNet.Storage.StateManager;
@@ -38,7 +38,7 @@ namespace FlowtideDotNet.Core.Operators.Partition
 
         public override string DisplayName => "Partition";
 
-        protected override Task InitializeOrRestore(IStateManagerClient stateManagerClient)
+        protected override Task InitializeOrRestore(long restoreVersion, IStateManagerClient stateManagerClient)
         {
             if (_eventsProcessed == null)
             {

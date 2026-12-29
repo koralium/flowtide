@@ -13,7 +13,7 @@
 using FlexBuffers;
 using FlowtideDotNet.Base;
 using FlowtideDotNet.Base.Metrics;
-using FlowtideDotNet.Base.Vertices.Unary;
+using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.Compute;
 using FlowtideDotNet.Core.Compute.Internal;
 using FlowtideDotNet.Core.Operators.Set;
@@ -44,6 +44,7 @@ namespace FlowtideDotNet.Core.Operators.Aggregate
         // TODO: Tmp remove
         private StreamWriter? allInput;
         private StreamWriter? outputWriter;
+        private bool _debugFileOpened;
 #endif
 
         public AggregateOperator(AggregateRelation aggregateRelation, FunctionsRegister functionsRegister, ExecutionDataflowBlockOptions executionDataflowBlockOptions) : base(executionDataflowBlockOptions)
@@ -110,7 +111,9 @@ namespace FlowtideDotNet.Core.Operators.Aggregate
             // If no group expressions, then we are just doing a global aggregation, so we fetch the new value and compare it with the old
             if (groupExpressions == null || groupExpressions.Count == 0)
             {
-                var (found, val) = await _tree.GetValue(new RowEvent(0, 0, new CompactRowData(EmptyVector, FlxValue.FromMemory(EmptyVector).AsVector)));
+                var (found, val) = await _tree.ReadValue(
+                    new RowEvent(0, 0, new CompactRowData(EmptyVector, FlxValue.FromMemory(EmptyVector).AsVector)),
+                    static (f, v) => (f, v));
 
                 if (found)
                 {
@@ -195,14 +198,14 @@ namespace FlowtideDotNet.Core.Operators.Aggregate
             }
             else
             {
-                var iterator = _temporaryTree.CreateIterator();
+                using var iterator = _temporaryTree.CreateIterator();
                 await iterator.SeekFirst();
 
                 await foreach (var page in iterator)
                 {
                     foreach (var kv in page)
                     {
-                        var (found, val) = await _tree.GetValue(kv.Key);
+                        var (found, val) = await _tree.ReadValue(kv.Key, static (f, v) => (f, v));
 
                         if (!found)
                         {
@@ -342,7 +345,7 @@ namespace FlowtideDotNet.Core.Operators.Aggregate
                     key = new RowEvent(e.Weight, 0, new CompactRowData(EmptyVector));
                 }
 
-                var (found, val) = await _tree.GetValue(key.Value);
+                var (found, val) = await _tree.ReadValue(key.Value, static (f, v) => (f, v));
 
                 if (_measures.Count > 0)
                 {
@@ -389,6 +392,17 @@ namespace FlowtideDotNet.Core.Operators.Aggregate
             yield break;
         }
 
+#if DEBUG_WRITE
+        public override async ValueTask DisposeAsync()
+        {
+            await base.DisposeAsync();
+            allInput?.Dispose();
+            allInput = null;
+            outputWriter?.Dispose();
+            outputWriter = null;
+        }
+#endif
+
         protected override async Task InitializeOrRestore(IStateManagerClient stateManagerClient)
         {
 #if DEBUG_WRITE
@@ -398,8 +412,15 @@ namespace FlowtideDotNet.Core.Operators.Aggregate
             }
             if (allInput == null)
             {
-                allInput = File.CreateText($"debugwrite/{StreamName}_{Name}.all.txt");
-                outputWriter = File.CreateText($"debugwrite/{StreamName}_{Name}.output.txt");
+                // Closed on dispose, a recovering stream appends
+                allInput = new StreamWriter($"debugwrite/{StreamName}_{Name}.all.txt", append: _debugFileOpened);
+                outputWriter = new StreamWriter($"debugwrite/{StreamName}_{Name}.output.txt", append: _debugFileOpened);
+                if (_debugFileOpened)
+                {
+                    allInput.WriteLine("Restart");
+                    allInput.Flush();
+                }
+                _debugFileOpened = true;
             }
             else
             {

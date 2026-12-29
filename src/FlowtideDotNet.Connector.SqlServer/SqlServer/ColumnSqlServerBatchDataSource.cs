@@ -18,6 +18,7 @@ using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Substrait.Relations;
 using FlowtideDotNet.Substrait.Tests.SqlServer;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
 using Polly;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
@@ -40,6 +41,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
             Debug.Assert(PrimaryKeys != null);
             Debug.Assert(PrimaryKeyOrdinals != null);
             Debug.Assert(PrimaryKeyToOrdinal != null);
+            Debug.Assert(PrimaryKeyParameterTypes != null);
             Debug.Assert(ConvertFunctions != null);
 
             Logger.SelectingAllData(FullTableName, StreamName, Name);
@@ -80,7 +82,11 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                     batchSize,
                     Filter,
                     primaryKeyValues,
-                    PrimaryKeyToOrdinal);
+                    PrimaryKeyToOrdinal,
+                    PrimaryKeyParameterTypes,
+                    Logger,
+                    StreamName,
+                    Name);
 
                 var pipelineResult = await Options.ResiliencePipeline.ExecuteOutcomeAsync(static async (ctx, state) =>
                 {
@@ -100,15 +106,20 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                             {
                                 throw new InvalidOperationException($"Primary key '{pk.Key}' not found in the primary key ordinals.");
                             }
-                            command.Parameters.AddWithValue($"@pk{ordinal}", pk.Value);
+                            command.Parameters.Add(state.PrimaryKeyParameterTypes[ordinal].Create($"@pk{ordinal}", pk.Value));
                         }
 
                         var reader = await command.ExecuteReaderAsync(ctx.CancellationToken);
 
                         return Outcome.FromResult(new ResilienceResult(reader, connection, command));
                     }
+                    catch (Exception ex) when (ex is OperationCanceledException && ctx.CancellationToken.IsCancellationRequested)
+                    {
+                        return Outcome.FromException<ResilienceResult>(ex);
+                    }
                     catch (Exception ex)
                     {
+                        state.Logger.ExceptionFetchingInitialData(ex, state.StreamName, state.OperatorId);
                         return Outcome.FromException<ResilienceResult>(ex);
                     }
 
@@ -139,7 +150,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                         ConvertFunctions[i](reader, columns[i]);
                     }
 
-                    if (weights.Count >= 100)
+                    if (weights.Count >= 1000)
                     {
                         var eventBatchData = new EventBatchData(columns);
                         var weightedBatch = new EventBatchWeighted(weights, iterations, eventBatchData);
@@ -184,7 +195,11 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
             int BatchSize,
             string? Filter,
             Dictionary<string, object> PrimaryKeyValues,
-            Dictionary<string, int> PrimaryKeyToOrdinal)
+            Dictionary<string, int> PrimaryKeyToOrdinal,
+            List<ColumnParameterType> PrimaryKeyParameterTypes,
+            ILogger Logger,
+            string StreamName,
+            string OperatorId)
         {
 
         }

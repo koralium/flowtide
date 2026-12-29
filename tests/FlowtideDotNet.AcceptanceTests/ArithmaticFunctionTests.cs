@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -63,7 +63,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT Money + 3 FROM orders");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Orders.Select(x => new { Money = x.Money + 3 }));
         }
 
@@ -73,7 +72,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT Money + CAST(3 as float) FROM orders");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Orders.Select(x => new { Money = x.Money + 3 }));
         }
 
@@ -83,7 +81,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT Money + CAST(3 as decimal) FROM orders");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Orders.Select(x => new { Money = x.Money + 3 }));
         }
 
@@ -93,7 +90,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT DoubleValue + 3 FROM users");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Users.Select(x => new { v = x.DoubleValue + 3 }));
         }
 
@@ -103,7 +99,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT DoubleValue + CAST(3 as float) FROM users");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Users.Select(x => new { v = x.DoubleValue + 3 }));
         }
 
@@ -113,7 +108,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT DoubleValue + CAST(3 as decimal) FROM users");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Users.Select(x => new { v = (decimal)x.DoubleValue + (decimal)3 }));
         }
 
@@ -177,7 +171,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT Money - 3 FROM orders");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Orders.Select(x => new { Money = x.Money - 3 }));
         }
 
@@ -187,7 +180,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT Money - CAST(3 as float) FROM orders");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Orders.Select(x => new { Money = x.Money - 3 }));
         }
 
@@ -197,7 +189,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT Money - CAST(3 as decimal) FROM orders");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Orders.Select(x => new { Money = x.Money - 3 }));
         }
 
@@ -226,6 +217,31 @@ namespace FlowtideDotNet.AcceptanceTests
             await StartStream("INSERT INTO output SELECT userkey * CAST(3 as float) as UserKey FROM users");
             await WaitForUpdate();
             AssertCurrentDataEqual(Users.Select(x => new { UserKey = x.UserKey * (float)3 }));
+        }
+
+        /// <summary>
+        /// Generated keys must not depend on Bogus' process-wide static unique index. When
+        /// they did, full suite runs inflated the counter past 2^24/3 and this float
+        /// multiplication flaked: the expected value rounds in float while the engine
+        /// computes in double, so large keys produce off-by-one products.
+        /// </summary>
+        [Fact]
+        public async Task SelectWithMultiplyIntFloatUnaffectedByGlobalBogusState()
+        {
+            var previousUniqueIndex = Bogus.Faker.GlobalUniqueIndex;
+            try
+            {
+                Bogus.Faker.GlobalUniqueIndex = 6_000_000;
+                GenerateData();
+                Assert.True(Users.Max(x => x.UserKey) < 100_000, "Generated keys must not come from the process-wide Bogus counter");
+                await StartStream("INSERT INTO output SELECT userkey * CAST(3 as float) as UserKey FROM users");
+                await WaitForUpdate();
+                AssertCurrentDataEqual(Users.Select(x => new { UserKey = x.UserKey * (float)3 }));
+            }
+            finally
+            {
+                Bogus.Faker.GlobalUniqueIndex = previousUniqueIndex;
+            }
         }
 
         [Fact]
@@ -270,7 +286,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT Money * 3 FROM orders");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Orders.Select(x => new { Money = x.Money * 3 }));
         }
 
@@ -280,7 +295,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT Money * CAST(3 as float) FROM orders");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Orders.Select(x => new { Money = x.Money * 3 }));
         }
 
@@ -290,7 +304,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT Money * CAST(3 as decimal) FROM orders");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Orders.Select(x => new { Money = x.Money * 3 }));
         }
 
@@ -363,7 +376,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT Money / 3 FROM orders");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Orders.Select(x => new { Money = x.Money / 3 }));
         }
 
@@ -373,7 +385,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT Money / CAST(3 as float) FROM orders");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Orders.Select(x => new { Money = x.Money / 3 }));
         }
 
@@ -383,7 +394,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT Money / CAST(3 as decimal) FROM orders");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Orders.Select(x => new { Money = x.Money / 3 }));
         }
 
@@ -492,7 +502,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT Money % 3 FROM orders");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Orders.Select(x => new { Money = x.Money % 3 }));
         }
 
@@ -502,7 +511,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT Money % CAST(3 as float) FROM orders");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Orders.Select(x => new { Money = x.Money % 3 }));
         }
 
@@ -512,7 +520,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT Money % CAST(3 as decimal) FROM orders");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Orders.Select(x => new { Money = x.Money % 3 }));
         }
 
@@ -531,7 +538,7 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT userkey % 0 as UserKey FROM users");
             await WaitForUpdate();
-            AssertCurrentDataEqual(Users.Select(x => new { UserKey = x.UserKey % (double)0 }));
+            AssertCurrentDataEqual(Users.Select(x => new { UserKey = default(long?) }));
         }
 
         [Fact]
@@ -594,7 +601,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT power(Money, 2) FROM orders");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Orders.Select(x => new { Money = x.Money == null ? null : (decimal?)Math.Pow((double)x.Money, 2) }));
         }
 
@@ -604,7 +610,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT power(Money, CAST(2 as float)) FROM orders");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Orders.Select(x => new { Money = x.Money == null ? null : (decimal?)Math.Pow((double)x.Money, 2) }));
         }
 
@@ -614,7 +619,6 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT power(Money, CAST(2 as decimal)) FROM orders");
             await WaitForUpdate();
-            var act = GetActualRows();
             AssertCurrentDataEqual(Orders.Select(x => new { Money = x.Money == null ? null : (decimal?)Math.Pow((double)x.Money, 2) }));
         }
 
@@ -1369,7 +1373,7 @@ namespace FlowtideDotNet.AcceptanceTests
         public async Task SelectWithSignNaN()
         {
             GenerateData();
-            await StartStream("INSERT INTO output SELECT sign(userkey % 0) as UserKey FROM users");
+            await StartStream("INSERT INTO output SELECT sign(userkey % CAST(0 AS DOUBLE)) as UserKey FROM users");
             await WaitForUpdate();
             AssertCurrentDataEqual(Users.Select(x => new { a = x.UserKey % (double)0 }));
         }
@@ -1380,7 +1384,8 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT sum(userkey) FROM users");
             await WaitForUpdate();
-            AssertCurrentDataEqual(new[] { new { Sum = (long)Users.Sum(x => x.UserKey) } });
+            // Summed as long to match the engine's int64 sum result.
+            AssertCurrentDataEqual(new[] { new { Sum = Users.Sum(x => (long)x.UserKey) } });
         }
 
         [Fact]
@@ -1393,12 +1398,32 @@ namespace FlowtideDotNet.AcceptanceTests
         }
 
         [Fact]
+        public async Task SelectSumAddRemove()
+        {
+            var userInitial = new Entities.User { UserKey = 0, CompanyId = "1", FirstName = "A", LastName = "B" };
+            AddOrUpdateUser(userInitial);
+            await StartStream("INSERT INTO output SELECT sum(userkey) FROM users WHERE UserKey = 5");
+            await WaitForUpdate();
+            AssertCurrentDataEqual(new[] { new { Sum = default(double?) } });
+
+            var user = new Entities.User { UserKey = 5, CompanyId = "1", FirstName = "A", LastName = "B" };
+            AddOrUpdateUser(user);
+            await WaitForUpdate();
+            AssertCurrentDataEqual(new[] { new { Sum = 5L } });
+
+            DeleteUser(user);
+            await WaitForUpdate();
+            AssertCurrentDataEqual(new[] { new { Sum = default(double?) } });
+        }
+
+        [Fact]
         public async Task SelectSum0()
         {
             GenerateData();
             await StartStream("INSERT INTO output SELECT sum0(userkey) FROM users");
             await WaitForUpdate();
-            AssertCurrentDataEqual(new[] { new { Sum = (long)Users.Sum(x => x.UserKey) } });
+            // Summed as long to match the engine's int64 sum result.
+            AssertCurrentDataEqual(new[] { new { Sum = Users.Sum(x => (long)x.UserKey) } });
         }
 
         [Fact]
@@ -1407,7 +1432,7 @@ namespace FlowtideDotNet.AcceptanceTests
             GenerateData();
             await StartStream("INSERT INTO output SELECT sum0(userkey) FROM users WHERE userkey = -1");
             await WaitForUpdate();
-            AssertCurrentDataEqual(new[] { new { Sum = default(double) } });
+            AssertCurrentDataEqual(new[] { new { Sum = 0L } });
         }
 
         [Fact]

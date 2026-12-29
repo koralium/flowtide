@@ -39,6 +39,9 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
         protected List<string>? PrimaryKeys { get; private set; }
         protected Dictionary<string, int>? PrimaryKeyToOrdinal { get; private set; }
         protected List<int>? PrimaryKeyOrdinals { get; private set; }
+
+        // Indexed like PrimaryKeys, for typed pk parameters
+        protected List<ColumnParameterType>? PrimaryKeyParameterTypes { get; private set; }
         protected List<Action<SqlDataReader, IColumn>>? ConvertFunctions { get; private set; }
 
         protected string FullTableName { get; }
@@ -98,6 +101,14 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
             else
             {
                 PrimaryKeys = await SqlServerUtils.GetPrimaryKeys(connection, FullTableName);
+
+                // Special case for tables without primary keys, use all columns as primary keys
+                // Change tracking tables require primary keys, so this is only for tables without change tracking
+                if (PrimaryKeys.Count == 0 && !Options.IsChangeTrackingEnabled)
+                {
+                    Logger.NoPrimaryKeysOnTable(FullTableName, StreamName, Name);
+                    PrimaryKeys = ReadRelation.BaseSchema.Names;
+                }
             }
 
             PrimaryKeyToOrdinal = new Dictionary<string, int>();
@@ -131,6 +142,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
             using var reader = await command.ExecuteReaderAsync();
             var schema = await reader.GetColumnSchemaAsync();
             ConvertFunctions = SqlServerUtils.GetColumnEventCreator(schema);
+            PrimaryKeyParameterTypes = PrimaryKeyOrdinals.Select(ordinal => SqlServerUtils.GetColumnParameterType(schema[ordinal])).ToList();
 
             State = await stateManagerClient.GetOrCreateObjectStateAsync<SqlServerState>("sqlserver_state");
 
@@ -260,13 +272,6 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
 
             ExitCheckpointLock();
             linkedCancellation.Dispose();
-        }
-
-        protected override async Task OnCheckpoint(long checkpointTime)
-        {
-            Debug.Assert(State != null);
-            await State.Commit();
-            await base.OnCheckpoint(checkpointTime);
         }
 
         protected void InitializeBatchCollections(out PrimitiveList<int> weights, out PrimitiveList<uint> iterations, out Column[] columns)

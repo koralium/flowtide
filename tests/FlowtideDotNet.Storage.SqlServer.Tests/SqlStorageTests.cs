@@ -10,8 +10,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Persistence;
 using FlowtideDotNet.Storage.SqlServer.Exceptions;
+using Microsoft.Extensions.Logging.Abstractions;
 using System.Text;
 
 namespace FlowtideDotNet.Storage.SqlServer.Tests
@@ -33,7 +35,7 @@ namespace FlowtideDotNet.Storage.SqlServer.Tests
         {
             var storage = new SqlServerPersistentStorage(GetSettings(schema));
 
-            await storage.InitializeAsync(new StorageInitializationMetadata($"test_{nameof(SessionPagesArePersistedOnCommit)}"));
+            await storage.InitializeAsync(new StorageInitializationMetadata($"test_{nameof(SessionPagesArePersistedOnCommit)}", NullLoggerFactory.Instance, GlobalMemoryManager.Instance));
             var pageId = 1;
 
             var session = storage.CreateSession();
@@ -54,7 +56,7 @@ namespace FlowtideDotNet.Storage.SqlServer.Tests
         {
             var storage = new SqlServerPersistentStorage(GetSettings(schema));
 
-            await storage.InitializeAsync(new StorageInitializationMetadata($"test_{nameof(SessionPagesArePersistedOnCommit)}"));
+            await storage.InitializeAsync(new StorageInitializationMetadata($"test_{nameof(SessionPagesArePersistedOnCommit)}", NullLoggerFactory.Instance, GlobalMemoryManager.Instance));
             var session = storage.CreateSession();
             await Assert.ThrowsAsync<PageNotFoundException>(async () =>
             {
@@ -70,7 +72,7 @@ namespace FlowtideDotNet.Storage.SqlServer.Tests
             var storage = new SqlServerPersistentStorage(GetSettings(schema));
 
             var name = $"test_{nameof(SessionCommitWaitsForAllWrites)}";
-            await storage.InitializeAsync(new StorageInitializationMetadata(name));
+            await storage.InitializeAsync(new StorageInitializationMetadata(name, NullLoggerFactory.Instance, GlobalMemoryManager.Instance));
             var session = storage.CreateSession();
             var streamKey = await GetStreamKey(name, schema);
 
@@ -100,6 +102,66 @@ namespace FlowtideDotNet.Storage.SqlServer.Tests
         }
 
         [Theory]
+        [InlineData(999)]
+        [InlineData(1000)]
+        [InlineData(1001)]
+        [InlineData(2500)]
+        public async Task ACheckpointDeletesAnyNumberOfPages(int numberOfPages)
+        {
+            var name = $"test_{nameof(ACheckpointDeletesAnyNumberOfPages)}_{numberOfPages}";
+            var storage = new SqlServerPersistentStorage(GetSettings("dbo"));
+            await storage.InitializeAsync(new StorageInitializationMetadata(name, NullLoggerFactory.Instance, GlobalMemoryManager.Instance));
+            var session = storage.CreateSession();
+            for (int i = 2; i < numberOfPages + 2; i++)
+            {
+                await session.Write(i, new SerializableObject(Encoding.UTF8.GetBytes(i.ToString())));
+            }
+            await session.Commit();
+            await storage.CheckpointAsync([], false);
+
+            for (int i = 2; i < numberOfPages + 2; i++)
+            {
+                await session.Delete(i);
+            }
+            await session.Commit();
+            await storage.CheckpointAsync([], false);
+
+            var streamKey = await GetStreamKey(name, "dbo");
+            var pages = await _fixture.ExecuteReader($"SELECT COUNT(*) FROM dbo.[StreamPages] WHERE streamKey = {streamKey} AND PageId <> 1", reader =>
+            {
+                reader.Read();
+                return reader.GetInt32(0);
+            });
+            Assert.Equal(0, pages);
+        }
+
+        [Theory]
+        [InlineData("dbo")]
+        [InlineData("test")]
+        public async Task ACompactWithoutACheckpointKeepsTheLastCheckpoint(string schema)
+        {
+            var metadata = new StorageInitializationMetadata($"test_{nameof(ACompactWithoutACheckpointKeepsTheLastCheckpoint)}", NullLoggerFactory.Instance, GlobalMemoryManager.Instance);
+            var storage = new SqlServerPersistentStorage(GetSettings(schema));
+            await storage.InitializeAsync(metadata);
+            var session = storage.CreateSession();
+            await session.Write(2, new SerializableObject(Encoding.UTF8.GetBytes("deleted")));
+            await session.Write(3, new SerializableObject(Encoding.UTF8.GetBytes("changed")));
+            await session.Commit();
+            await storage.CheckpointAsync([], false);
+
+            await session.Delete(2);
+            await session.Write(3, new SerializableObject(Encoding.UTF8.GetBytes("changed again")));
+            await session.Commit();
+            await storage.CompactAsync(0, 0);
+
+            var restarted = new SqlServerPersistentStorage(GetSettings(schema));
+            await restarted.InitializeAsync(metadata);
+            var restored = restarted.CreateSession();
+            Assert.Equal("deleted", Encoding.UTF8.GetString((await restored.Read(2)).Span));
+            Assert.Equal("changed", Encoding.UTF8.GetString((await restored.Read(3)).Span));
+        }
+
+        [Theory]
         [InlineData("dbo")]
         [InlineData("test")]
         public async Task CheckpointWritesStoragePages(string schema)
@@ -108,7 +170,7 @@ namespace FlowtideDotNet.Storage.SqlServer.Tests
 
             var pageId = 2;
 
-            await storage.InitializeAsync(new StorageInitializationMetadata($"test_{nameof(CheckpointWritesStoragePages)}"));
+            await storage.InitializeAsync(new StorageInitializationMetadata($"test_{nameof(CheckpointWritesStoragePages)}", NullLoggerFactory.Instance, GlobalMemoryManager.Instance));
             await storage.Write(pageId, Encoding.UTF8.GetBytes(pageId.ToString()));
             await storage.CheckpointAsync([], false);
 
@@ -125,7 +187,7 @@ namespace FlowtideDotNet.Storage.SqlServer.Tests
         {
             var storage = new SqlServerPersistentStorage(GetSettings(schema));
 
-            await storage.InitializeAsync(new StorageInitializationMetadata($"test_{nameof(StorageTryGetValueReturnsFalseForNonExistingPage)}"));
+            await storage.InitializeAsync(new StorageInitializationMetadata($"test_{nameof(StorageTryGetValueReturnsFalseForNonExistingPage)}", NullLoggerFactory.Instance, GlobalMemoryManager.Instance));
 
             var hasPage = storage.TryGetValue(1, out var page);
             Assert.False(hasPage);
@@ -140,7 +202,7 @@ namespace FlowtideDotNet.Storage.SqlServer.Tests
             var storage = new SqlServerPersistentStorage(GetSettings(schema));
 
             var pageId = 2;
-            await storage.InitializeAsync(new StorageInitializationMetadata($"test_{nameof(StorageTryGetValueReturnsFalseForNonExistingPage)}"));
+            await storage.InitializeAsync(new StorageInitializationMetadata($"test_{nameof(StorageTryGetValueReturnsFalseForNonExistingPage)}", NullLoggerFactory.Instance, GlobalMemoryManager.Instance));
             var initialVersion = storage.CurrentVersion;
 
             await storage.Write(1, Encoding.UTF8.GetBytes(pageId.ToString()));
@@ -163,7 +225,7 @@ namespace FlowtideDotNet.Storage.SqlServer.Tests
         public async Task StorageInitializeSetsCurrentVersion(string schema)
         {
             var settings = GetSettings(schema, 1);
-            var metadata = new StorageInitializationMetadata($"test_{nameof(StorageInitializeSetsCurrentVersion)}");
+            var metadata = new StorageInitializationMetadata($"test_{nameof(StorageInitializeSetsCurrentVersion)}", NullLoggerFactory.Instance, GlobalMemoryManager.Instance);
             var storage = new SqlServerPersistentStorage(settings);
 
             await storage.InitializeAsync(metadata);
@@ -194,11 +256,11 @@ namespace FlowtideDotNet.Storage.SqlServer.Tests
             StorageInitializationMetadata metadata;
             if (!string.IsNullOrWhiteSpace(version))
             {
-                metadata = new StorageInitializationMetadata($"{name}", new("", version));
+                metadata = new StorageInitializationMetadata($"{name}", NullLoggerFactory.Instance, GlobalMemoryManager.Instance, new("", version));
             }
             else
             {
-                metadata = new StorageInitializationMetadata(name);
+                metadata = new StorageInitializationMetadata(name, NullLoggerFactory.Instance, GlobalMemoryManager.Instance);
             }
 
             var storage = new SqlServerPersistentStorage(settings);
@@ -229,7 +291,7 @@ namespace FlowtideDotNet.Storage.SqlServer.Tests
             var settings = GetSettings(schema);
 
             var name = $"test_{nameof(StorageInitializeRemovesUnsuccessfulPageVersions)}";
-            var metadata = new StorageInitializationMetadata(name);
+            var metadata = new StorageInitializationMetadata(name, NullLoggerFactory.Instance, GlobalMemoryManager.Instance);
             var storage = new SqlServerPersistentStorage(settings);
 
             await storage.InitializeAsync(metadata);
@@ -272,12 +334,12 @@ namespace FlowtideDotNet.Storage.SqlServer.Tests
         [Theory]
         [InlineData("dbo")]
         [InlineData("test")]
-        public async Task StorageCompactRemovesOldVersions(string schema)
+        public async Task ACheckpointRemovesOldVersions(string schema)
         {
             var storage = new SqlServerPersistentStorage(GetSettings(schema));
 
-            var name = $"test_{nameof(StorageCompactRemovesOldVersions)}";
-            await storage.InitializeAsync(new StorageInitializationMetadata(name));
+            var name = $"test_{nameof(ACheckpointRemovesOldVersions)}";
+            await storage.InitializeAsync(new StorageInitializationMetadata(name, NullLoggerFactory.Instance, GlobalMemoryManager.Instance));
             var streamKey = await GetStreamKey(name, schema);
 
             var pageId = 2;
@@ -285,8 +347,6 @@ namespace FlowtideDotNet.Storage.SqlServer.Tests
             await storage.CheckpointAsync([], false);
             await storage.Write(pageId, Encoding.UTF8.GetBytes(pageId.ToString()));
             await storage.CheckpointAsync([], false);
-
-            await storage.CompactAsync(0, 0);
 
             var hasPage = storage.TryGetValue(pageId, out var page);
 
@@ -310,7 +370,7 @@ namespace FlowtideDotNet.Storage.SqlServer.Tests
             var storage = new SqlServerPersistentStorage(GetSettings(schema));
 
             var name = $"test_{nameof(SessionReadReturnsWrittenData)}";
-            await storage.InitializeAsync(new StorageInitializationMetadata(name));
+            await storage.InitializeAsync(new StorageInitializationMetadata(name, NullLoggerFactory.Instance, GlobalMemoryManager.Instance));
             var session = storage.CreateSession();
 
             var pageId = 2;
@@ -332,7 +392,7 @@ namespace FlowtideDotNet.Storage.SqlServer.Tests
             var storage = new SqlServerPersistentStorage(GetSettings(schema));
 
             var name = $"test_{nameof(StorageReadReturnsWrittenData)}";
-            await storage.InitializeAsync(new StorageInitializationMetadata(name));
+            await storage.InitializeAsync(new StorageInitializationMetadata(name, NullLoggerFactory.Instance, GlobalMemoryManager.Instance));
 
             var pageId = 2;
             var data = Guid.NewGuid().ToByteArray();
@@ -355,7 +415,7 @@ namespace FlowtideDotNet.Storage.SqlServer.Tests
             var storage = new SqlServerPersistentStorage(GetSettings(schema));
 
             var name = $"test_{nameof(InitializeWaitsForSessionBackgroundTasksAndResetsCache)}";
-            var initMetadata = new StorageInitializationMetadata(name);
+            var initMetadata = new StorageInitializationMetadata(name, NullLoggerFactory.Instance, GlobalMemoryManager.Instance);
 
             await storage.InitializeAsync(initMetadata);
             var streamKey = await GetStreamKey(name, schema);
@@ -398,7 +458,7 @@ namespace FlowtideDotNet.Storage.SqlServer.Tests
             var storage = new SqlServerPersistentStorage(GetSettings(schema));
 
             var name = $"test_{nameof(ReadingDeletedPageThrows)}";
-            await storage.InitializeAsync(new StorageInitializationMetadata(name));
+            await storage.InitializeAsync(new StorageInitializationMetadata(name, NullLoggerFactory.Instance, GlobalMemoryManager.Instance));
 
             var session = storage.CreateSession();
 
@@ -421,7 +481,7 @@ namespace FlowtideDotNet.Storage.SqlServer.Tests
             var storage = new SqlServerPersistentStorage(GetSettings(schema));
 
             var name = $"test_{nameof(DeletedAndRestoredPageIsReadable)}";
-            await storage.InitializeAsync(new StorageInitializationMetadata(name));
+            await storage.InitializeAsync(new StorageInitializationMetadata(name, NullLoggerFactory.Instance, GlobalMemoryManager.Instance));
 
             var session = storage.CreateSession();
 

@@ -12,7 +12,7 @@
 
 using FlowtideDotNet.Base;
 using FlowtideDotNet.Base.Metrics;
-using FlowtideDotNet.Base.Vertices.Ingress;
+using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Connector.SqlServer.SqlServer;
 using FlowtideDotNet.Core;
 using FlowtideDotNet.Core.Operators.Read;
@@ -33,6 +33,7 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
     {
 #if DEBUG_WRITE
         private StreamWriter? allInput;
+        private bool _debugFileOpened;
 #endif
         private readonly Func<string> connectionStringFunc;
         private readonly string _tableName;
@@ -186,7 +187,20 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
             {
                 Directory.CreateDirectory("debugwrite");
             }
-            allInput = File.CreateText($"debugwrite/{StreamName}_{Name}.all.txt");
+            if (allInput == null)
+            {
+                // Closed on dispose, a recovering stream appends
+                allInput = new StreamWriter($"debugwrite/{StreamName}_{Name}.all.txt", append: _debugFileOpened);
+                if (_debugFileOpened)
+                {
+                    allInput.WriteLine("Restart");
+                }
+                _debugFileOpened = true;
+            }
+            else
+            {
+                allInput.WriteLine("Restart");
+            }
 #endif
             if (_eventsCounter == null)
             {
@@ -242,6 +256,10 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
 
         public override ValueTask DisposeAsync()
         {
+#if DEBUG_WRITE
+            allInput?.Dispose();
+            allInput = null;
+#endif
             if (sqlConnection != null)
             {
                 return sqlConnection.DisposeAsync();
@@ -283,7 +301,7 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
                 Dictionary<string, object> primaryKeyValues = new Dictionary<string, object>();
 
                 int batchSize = 10000;
-                List<RowEvent> cache = new List<RowEvent>();
+                List<RowEvent> cache;
                 int retryCount = 0;
                 while (true)
                 {

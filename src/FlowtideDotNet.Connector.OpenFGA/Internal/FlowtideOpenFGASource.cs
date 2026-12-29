@@ -11,7 +11,7 @@
 // limitations under the License.
 
 using FlowtideDotNet.Base;
-using FlowtideDotNet.Base.Vertices.Ingress;
+using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core;
 using FlowtideDotNet.Core.Operators.Read;
 using FlowtideDotNet.Storage.StateManager;
@@ -51,6 +51,9 @@ namespace FlowtideDotNet.Connector.OpenFGA.Internal
             {
                 var filterVisitor = new OpenFgaFilterVisitor(readRelation);
                 m_objectTypeFilter = filterVisitor.Visit(readRelation.Filter, default);
+            }
+            if (m_objectTypeFilter != null)
+            {
                 m_displayName = $"OpenFGA(type={m_objectTypeFilter})";
                 m_watermarkName = $"openfga_{m_objectTypeFilter}";
             }

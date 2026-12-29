@@ -10,7 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-using FlowtideDotNet.Base.Vertices.Egress;
+using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.Compute.Group;
 using FlowtideDotNet.Storage.Serializers;
 using FlowtideDotNet.Storage.StateManager;
@@ -66,7 +66,7 @@ namespace FlowtideDotNet.Core.Operators.Write
 
         protected async ValueTask<(IReadOnlyList<RowEvent> rows, bool isDeleted)> GetGroup(RowEvent streamEvent)
         {
-            var iterator = _tree!.CreateIterator();
+            using var iterator = _tree!.CreateIterator();
             var seekEvent = new GroupedStreamEvent(1, streamEvent.RowData);
             await iterator.Seek(seekEvent);
 

@@ -44,18 +44,47 @@ namespace FlowtideDotNet.Storage.DataStructures
 
         public unsafe PrimitiveListKeyContainer<K> Deserialize(ref SequenceReader<byte> reader)
         {
-            if (!reader.TryReadLittleEndian(out int count))
+            if (!reader.TryReadLittleEndian(out int byteLength))
             {
-                throw new InvalidOperationException("Failed to read count");
+                throw new InvalidOperationException("Failed to read length");
             }
-            var nativeMemory = _memoryAllocator.Allocate(count, 64);
-
-            if (!reader.TryCopyTo(nativeMemory.Memory.Span.Slice(0, count)))
+            if (byteLength < 0 || (byteLength % sizeof(K)) != 0)
             {
-                throw new InvalidOperationException("Failed to read bytes");
+                throw new InvalidOperationException($"Invalid primitive list byte length {byteLength} for element size {sizeof(K)}.");
             }
-            reader.Advance(count);
-            return new PrimitiveListKeyContainer<K>(new PrimitiveList<K>(nativeMemory, count / sizeof(K), _memoryAllocator));
+            if (byteLength == 0)
+            {
+                return new PrimitiveListKeyContainer<K>(_memoryAllocator);
+            }
+            if (byteLength > reader.Remaining)
+            {
+                throw new InvalidOperationException($"Primitive list payload length {byteLength} exceeds remaining {reader.Remaining} bytes.");
+            }
+            var nativeMemory = _memoryAllocator.AllocateMemory(byteLength);
+            PrimitiveList<K> list;
+            try
+            {
+                if (!reader.TryCopyTo(nativeMemory.Span.Slice(0, byteLength)))
+                {
+                    throw new InvalidOperationException("Failed to read bytes");
+                }
+                reader.Advance(byteLength);
+                list = new PrimitiveList<K>(nativeMemory, byteLength / sizeof(K), _memoryAllocator);
+            }
+            catch
+            {
+                _memoryAllocator.Free(ref nativeMemory);
+                throw;
+            }
+            try
+            {
+                return new PrimitiveListKeyContainer<K>(list);
+            }
+            catch
+            {
+                list.Dispose();
+                throw;
+            }
         }
 
         public Task InitializeAsync(IBPlusTreeSerializerInitializeContext context)
@@ -65,11 +94,11 @@ namespace FlowtideDotNet.Storage.DataStructures
 
         public void Serialize(in IBufferWriter<byte> writer, in PrimitiveListKeyContainer<K> values)
         {
-            var mem = values._list.SlicedMemory;
+            var dataSpan = values._list.SlicedSpan;
             var headerSpan = writer.GetSpan(4);
-            BinaryPrimitives.WriteInt32LittleEndian(headerSpan, mem.Length);
+            BinaryPrimitives.WriteInt32LittleEndian(headerSpan, dataSpan.Length);
             writer.Advance(4);
-            writer.Write(mem.Span);
+            writer.Write(dataSpan);
         }
     }
 }

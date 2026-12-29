@@ -35,19 +35,20 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 new Int64Value(1),
                 new Int64Value(2),
                 new Int64Value(3)
-            }));
+            }), GlobalMemoryManager.Instance);
 
             listColumn.Update(0, new ListValue(new List<IDataValue>()
             {
                 new Int64Value(1),
                 new Int64Value(2)
-            }));
+            }), GlobalMemoryManager.Instance);
 
             var currentValue = listColumn.GetValueAt(0, default);
             var list = currentValue.AsList;
             Assert.Equal(2, list.Count);
             Assert.Equal(1, list.GetAt(0).AsLong);
             Assert.Equal(2, list.GetAt(1).AsLong);
+            listColumn.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -58,14 +59,14 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             {
                 new Int64Value(1),
                 new Int64Value(2)
-            }));
+            }), GlobalMemoryManager.Instance);
 
             listColumn.Update(0, new ListValue(new List<IDataValue>()
             {
                 new Int64Value(1),
                 new Int64Value(2),
                 new Int64Value(3)
-            }));
+            }), GlobalMemoryManager.Instance);
 
             var currentValue = listColumn.GetValueAt(0, default);
             var list = currentValue.AsList;
@@ -73,6 +74,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             Assert.Equal(1, list.GetAt(0).AsLong);
             Assert.Equal(2, list.GetAt(1).AsLong);
             Assert.Equal(3, list.GetAt(2).AsLong);
+            listColumn.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -83,13 +85,14 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             {
                 new Int64Value(1),
                 new Int64Value(2)
-            }));
+            }), GlobalMemoryManager.Instance);
 
-            listColumn.Update(0, new ListValue(new List<IDataValue>()));
+            listColumn.Update(0, new ListValue(new List<IDataValue>()), GlobalMemoryManager.Instance);
 
             var currentValue = listColumn.GetValueAt(0, default);
             var list = currentValue.AsList;
             Assert.Equal(0, list.Count);
+            listColumn.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -100,14 +103,14 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             {
                 new Int64Value(1),
                 new Int64Value(2)
-            }));
+            }), GlobalMemoryManager.Instance);
             listColumn.Add(new ListValue(new List<IDataValue>()
             {
                 new Int64Value(3),
                 new Int64Value(4)
-            }));
+            }), GlobalMemoryManager.Instance);
 
-            listColumn.Update(0, NullValue.Instance);
+            listColumn.Update(0, NullValue.Instance, GlobalMemoryManager.Instance);
 
             var currentValue = listColumn.GetValueAt(0, default);
             var list = currentValue.AsList;
@@ -118,6 +121,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             Assert.Equal(2, list.Count);
             Assert.Equal(3, list.GetAt(0).AsLong);
             Assert.Equal(4, list.GetAt(1).AsLong);
+            listColumn.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -129,20 +133,21 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 new Int64Value(1),
                 new Int64Value(2),
                 new Int64Value(3)
-            }));
+            }), GlobalMemoryManager.Instance);
             listColumn.Add(new ListValue(new List<IDataValue>()
             {
                 new Int64Value(4),
                 new Int64Value(5)
-            }));
+            }), GlobalMemoryManager.Instance);
 
-            listColumn.RemoveAt(0);
+            listColumn.RemoveAt(0, GlobalMemoryManager.Instance);
 
             var currentValue = listColumn.GetValueAt(0, default);
             var list = currentValue.AsList;
             Assert.Equal(2, list.Count);
             Assert.Equal(4, list.GetAt(0).AsLong);
             Assert.Equal(5, list.GetAt(1).AsLong);
+            listColumn.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -154,11 +159,12 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 new Int64Value(1),
                 new Int64Value(2),
                 new Int64Value(3)
-            }));
+            }), GlobalMemoryManager.Instance);
 
-            listColumn.RemoveAt(0);
+            listColumn.RemoveAt(0, GlobalMemoryManager.Instance);
 
             Assert.Equal(0, listColumn.Count);
+            listColumn.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -170,14 +176,14 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 new Int64Value(1),
                 new Int64Value(2),
                 new Int64Value(3)
-            }));
+            }), GlobalMemoryManager.Instance);
             listColumn.Add(new ListValue(new List<IDataValue>()
             {
                 new Int64Value(4),
                 new Int64Value(5)
-            }));
+            }), GlobalMemoryManager.Instance);
 
-            listColumn.RemoveAt(1);
+            listColumn.RemoveAt(1, GlobalMemoryManager.Instance);
 
             var currentValue = listColumn.GetValueAt(0, default);
             var list = currentValue.AsList;
@@ -185,6 +191,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             Assert.Equal(1, list.GetAt(0).AsLong);
             Assert.Equal(2, list.GetAt(1).AsLong);
             Assert.Equal(3, list.GetAt(2).AsLong);
+            listColumn.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -196,19 +203,19 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 new Int64Value(1),
                 new Int64Value(2),
                 new Int64Value(3)
-            }));
+            }), GlobalMemoryManager.Instance);
             listColumn.Add(new ListValue(new List<IDataValue>()
             {
                 new Int64Value(4),
                 new Int64Value(5)
-            }));
+            }), GlobalMemoryManager.Instance);
             listColumn.Add(new ListValue(new List<IDataValue>()
             {
                 new Int64Value(6),
                 new Int64Value(7)
-            }));
+            }), GlobalMemoryManager.Instance);
 
-            listColumn.RemoveAt(1);
+            listColumn.RemoveAt(1, GlobalMemoryManager.Instance);
 
             Assert.Equal(2, listColumn.Count);
 
@@ -224,6 +231,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             Assert.Equal(2, list.Count);
             Assert.Equal(6, list.GetAt(0).AsLong);
             Assert.Equal(7, list.GetAt(1).AsLong);
+            listColumn.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -235,7 +243,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 new Int64Value(1),
                 new Int64Value(2),
                 new Int64Value(3)
-            }));
+            }), GlobalMemoryManager.Instance);
 
             var currentValue = listColumn.GetValueAt(0, default);
             var list = currentValue.AsList;
@@ -243,6 +251,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             Assert.Equal(1, list.GetAt(0).AsLong);
             Assert.Equal(2, list.GetAt(1).AsLong);
             Assert.Equal(3, list.GetAt(2).AsLong);
+            listColumn.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -254,18 +263,18 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 new Int64Value(1),
                 new Int64Value(2),
                 new Int64Value(3)
-            }));
+            }), GlobalMemoryManager.Instance);
             listColumn.Add(new ListValue(new List<IDataValue>()
             {
                 new Int64Value(4),
                 new Int64Value(5)
-            }));
+            }), GlobalMemoryManager.Instance);
 
             listColumn.InsertAt(1, new ListValue(new List<IDataValue>()
             {
                 new Int64Value(6),
                 new Int64Value(7)
-            }));
+            }), GlobalMemoryManager.Instance);
 
             Assert.Equal(3, listColumn.Count);
 
@@ -287,6 +296,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             Assert.Equal(2, list.Count);
             Assert.Equal(4, list.GetAt(0).AsLong);
             Assert.Equal(5, list.GetAt(1).AsLong);
+            listColumn.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -298,14 +308,14 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 new Int64Value(1),
                 new Int64Value(2),
                 new Int64Value(3)
-            }));
+            }), GlobalMemoryManager.Instance);
             listColumn.Add(new ListValue(new List<IDataValue>()
             {
                 new Int64Value(4),
                 new Int64Value(5)
-            }));
+            }), GlobalMemoryManager.Instance);
 
-            listColumn.InsertAt(1, NullValue.Instance);
+            listColumn.InsertAt(1, NullValue.Instance, GlobalMemoryManager.Instance);
 
             Assert.Equal(3, listColumn.Count);
 
@@ -325,6 +335,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             Assert.Equal(2, list.Count);
             Assert.Equal(4, list.GetAt(0).AsLong);
             Assert.Equal(5, list.GetAt(1).AsLong);
+            listColumn.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -336,13 +347,13 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 new Int64Value(1),
                 new Int64Value(2),
                 new Int64Value(3)
-            }));
+            }), GlobalMemoryManager.Instance);
 
             listColumn.InsertAt(1, new ListValue(new List<IDataValue>()
             {
                 new Int64Value(4),
                 new Int64Value(5)
-            }));
+            }), GlobalMemoryManager.Instance);
 
             Assert.Equal(2, listColumn.Count);
 
@@ -358,6 +369,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             Assert.Equal(2, list.Count);
             Assert.Equal(4, list.GetAt(0).AsLong);
             Assert.Equal(5, list.GetAt(1).AsLong);
+            listColumn.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -369,13 +381,13 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 new Int64Value(1),
                 new Int64Value(2),
                 new Int64Value(3)
-            }));
+            }), GlobalMemoryManager.Instance);
 
             listColumn.InsertAt(0, new ListValue(new List<IDataValue>()
             {
                 new Int64Value(4),
                 new Int64Value(5)
-            }));
+            }), GlobalMemoryManager.Instance);
 
             Assert.Equal(2, listColumn.Count);
 
@@ -391,6 +403,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             Assert.Equal(1, list.GetAt(0).AsLong);
             Assert.Equal(2, list.GetAt(1).AsLong);
             Assert.Equal(3, list.GetAt(2).AsLong);
+            listColumn.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -402,20 +415,20 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 new Int64Value(1),
                 new Int64Value(2),
                 new Int64Value(3)
-            }));
+            }), GlobalMemoryManager.Instance);
             listColumn.Add(new ListValue(new List<IDataValue>()
             {
                 new Int64Value(4),
                 new Int64Value(5),
                 new Int64Value(6)
-            }));
+            }), GlobalMemoryManager.Instance);
 
             listColumn.Add(new ListValue(new List<IDataValue>()
             {
                 new Int64Value(7),
                 new Int64Value(8),
                 new Int64Value(9)
-            }));
+            }), GlobalMemoryManager.Instance);
 
             var (start, end) = listColumn.SearchBoundries(new ListValue(new List<IDataValue>()
             {
@@ -426,12 +439,13 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
 
             Assert.Equal(1, start);
             Assert.Equal(1, end);
+            listColumn.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
         public void RemoveRangeNonNull()
         {
-            Column column = new Column(GlobalMemoryManager.Instance);
+            using Column column = new Column(GlobalMemoryManager.Instance);
 
             List<byte[]?> expected = new List<byte[]?>();
             Random r = new Random(123);
@@ -472,7 +486,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void RemoveRangeWithNull()
         {
-            Column column = new Column(GlobalMemoryManager.Instance);
+            using Column column = new Column(GlobalMemoryManager.Instance);
 
             List<byte[]?> expected = new List<byte[]?>();
             Random r = new Random(123);
@@ -524,8 +538,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void InsertRangeNoNullIntoEmptyColumn()
         {
-            Column column = new Column(GlobalMemoryManager.Instance);
-            Column other = new Column(GlobalMemoryManager.Instance);
+            using Column column = new Column(GlobalMemoryManager.Instance);
+            using Column other = new Column(GlobalMemoryManager.Instance);
 
             List<byte[]> expected = new List<byte[]>();
             Random r = new Random(123);
@@ -557,8 +571,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void InsertRangeNoNullIntoNonEmptyColumn()
         {
-            Column column = new Column(GlobalMemoryManager.Instance);
-            Column other = new Column(GlobalMemoryManager.Instance);
+            using Column column = new Column(GlobalMemoryManager.Instance);
+            using Column other = new Column(GlobalMemoryManager.Instance);
 
             List<byte[]> existing = new List<byte[]>();
             List<byte[]> expected = new List<byte[]>();
@@ -625,8 +639,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void InsertRangeWithNullIntoEmptyColumn()
         {
-            Column column = new Column(GlobalMemoryManager.Instance);
-            Column other = new Column(GlobalMemoryManager.Instance);
+            using Column column = new Column(GlobalMemoryManager.Instance);
+            using Column other = new Column(GlobalMemoryManager.Instance);
 
             List<byte[]?> expected = new List<byte[]?>();
             Random r = new Random(123);
@@ -675,8 +689,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void InsertRangeWithNullIntoNullColumnWithNull()
         {
-            Column column = new Column(GlobalMemoryManager.Instance);
-            Column other = new Column(GlobalMemoryManager.Instance);
+            using Column column = new Column(GlobalMemoryManager.Instance);
+            using Column other = new Column(GlobalMemoryManager.Instance);
 
             List<byte[]?> expected = new List<byte[]?>();
             Random r = new Random(123);
@@ -746,8 +760,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void InsertRangeWithNullIntoNonEmptyColumn()
         {
-            Column column = new Column(GlobalMemoryManager.Instance);
-            Column other = new Column(GlobalMemoryManager.Instance);
+            using Column column = new Column(GlobalMemoryManager.Instance);
+            using Column other = new Column(GlobalMemoryManager.Instance);
 
             List<byte[]?> existing = new List<byte[]?>();
             List<byte[]?> expected = new List<byte[]?>();
@@ -855,8 +869,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void InsertRangeWitNonNullIntoNonEmptyColumnWithNull()
         {
-            Column column = new Column(GlobalMemoryManager.Instance);
-            Column other = new Column(GlobalMemoryManager.Instance);
+            using Column column = new Column(GlobalMemoryManager.Instance);
+            using Column other = new Column(GlobalMemoryManager.Instance);
 
             List<byte[]?> existing = new List<byte[]?>();
             List<byte[]?> expected = new List<byte[]?>();
@@ -884,8 +898,6 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
 
             for (int i = 0; i < 1000; i++)
             {
-                var isNull = r.Next(2) == 0;
-
                 var byteSize = r.Next(20);
                 byte[] data = new byte[byteSize];
                 r.NextBytes(data);
@@ -956,8 +968,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void InsertRangeWithNullIntoNonEmptyColumnWithNoNull()
         {
-            Column column = new Column(GlobalMemoryManager.Instance);
-            Column other = new Column(GlobalMemoryManager.Instance);
+            using Column column = new Column(GlobalMemoryManager.Instance);
+            using Column other = new Column(GlobalMemoryManager.Instance);
 
             List<byte[]?> existing = new List<byte[]?>();
             List<byte[]?> expected = new List<byte[]?>();
@@ -1057,7 +1069,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void TestRemoveRangeNullLastBitmapSegment()
         {
-            Column column = new Column(GlobalMemoryManager.Instance);
+            using Column column = new Column(GlobalMemoryManager.Instance);
 
             for (int i = 0; i < 63; i++)
             {
@@ -1074,7 +1086,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void TestJsonEncoding()
         {
-            Column column = new Column(GlobalMemoryManager.Instance)
+            using Column column = new Column(GlobalMemoryManager.Instance)
             {
                 new ListValue(new Int64Value(1), new Int64Value(3))
             };
@@ -1093,12 +1105,12 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void TestCopy()
         {
-            Column column = new Column(GlobalMemoryManager.Instance)
+            using Column column = new Column(GlobalMemoryManager.Instance)
             {
                 new ListValue(new Int64Value(1), new Int64Value(3))
             };
 
-            Column copy = column.Copy(GlobalMemoryManager.Instance);
+            using Column copy = column.Copy(GlobalMemoryManager.Instance);
 
             Assert.Single(copy);
             Assert.Equal(2, copy.GetValueAt(0, default).AsList.Count);
@@ -1111,8 +1123,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         {
             ListColumn column = new ListColumn(GlobalMemoryManager.Instance)
             {
-                new ListValue(new Int64Value(1), new Int64Value(2)),
-                new ListValue(new Int64Value(4), new Int64Value(5))
+                { new ListValue(new Int64Value(1), new Int64Value(2)), GlobalMemoryManager.Instance },
+                { new ListValue(new Int64Value(4), new Int64Value(5)), GlobalMemoryManager.Instance }
             };
 
             column.AppendToList(0, new Int64Value(3));
@@ -1124,6 +1136,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             Assert.Equal(4, column.GetValueAt(1, default).AsList.GetAt(0).AsLong);
             Assert.Equal(5, column.GetValueAt(1, default).AsList.GetAt(1).AsLong);
             Assert.Equal("a", column.GetValueAt(1, default).AsList.GetAt(2).AsString.ToString());
+            column.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -1131,8 +1144,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         {
             ListColumn column = new ListColumn(GlobalMemoryManager.Instance)
             {
-                NullValue.Instance,
-                NullValue.Instance
+                { NullValue.Instance, GlobalMemoryManager.Instance },
+                { NullValue.Instance, GlobalMemoryManager.Instance }
             };
 
             column.AppendToList(0, new Int64Value(3));
@@ -1140,6 +1153,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
 
             Assert.Equal(3, column.GetValueAt(0, default).AsList.GetAt(0).AsLong);
             Assert.Equal("a", column.GetValueAt(1, default).AsList.GetAt(0).AsString.ToString());
+            column.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -1147,8 +1161,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         {
             ListColumn column = new ListColumn(GlobalMemoryManager.Instance)
             {
-                new ListValue(new Int64Value(1), new Int64Value(2)),
-                new ListValue(new Int64Value(4), new Int64Value(5))
+                { new ListValue(new Int64Value(1), new Int64Value(2)), GlobalMemoryManager.Instance },
+                { new ListValue(new Int64Value(4), new Int64Value(5)), GlobalMemoryManager.Instance }
             };
 
             column.UpdateListElement(0, 0, new Int64Value(3));
@@ -1158,6 +1172,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             Assert.Equal(2, column.GetValueAt(0, default).AsList.GetAt(1).AsLong);
             Assert.Equal(4, column.GetValueAt(1, default).AsList.GetAt(0).AsLong);
             Assert.Equal("a", column.GetValueAt(1, default).AsList.GetAt(1).AsString.ToString());
+            column.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -1165,8 +1180,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         {
             ListColumn column = new ListColumn(GlobalMemoryManager.Instance)
             {
-                new ListValue(new Int64Value(1), new Int64Value(2)),
-                new ListValue(new Int64Value(4), new Int64Value(5))
+                { new ListValue(new Int64Value(1), new Int64Value(2)), GlobalMemoryManager.Instance },
+                { new ListValue(new Int64Value(4), new Int64Value(5)), GlobalMemoryManager.Instance }
             };
 
             column.UpdateListElement(0, 0, NullValue.Instance);
@@ -1176,6 +1191,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             Assert.Equal(2, column.GetValueAt(0, default).AsList.GetAt(1).AsLong);
             Assert.Equal(4, column.GetValueAt(1, default).AsList.GetAt(0).AsLong);
             Assert.True(column.GetValueAt(1, default).AsList.GetAt(1).IsNull);
+            column.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -1183,14 +1199,15 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         {
             ListColumn column = new ListColumn(GlobalMemoryManager.Instance)
             {
-                new ListValue(new Int64Value(1), new Int64Value(2)),
-                new ListValue(new Int64Value(4)),
-                NullValue.Instance
+                { new ListValue(new Int64Value(1), new Int64Value(2)), GlobalMemoryManager.Instance },
+                { new ListValue(new Int64Value(4)), GlobalMemoryManager.Instance },
+                { NullValue.Instance, GlobalMemoryManager.Instance }
             };
 
             Assert.Equal(2, column.GetListLength(0));
             Assert.Equal(1, column.GetListLength(1));
             Assert.Equal(0, column.GetListLength(2));
+            column.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -1198,8 +1215,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         {
             ListColumn column = new ListColumn(GlobalMemoryManager.Instance)
             {
-                new ListValue(new Int64Value(1), new Int64Value(2)),
-                new ListValue(new Int64Value(4), new Int64Value(5))
+                { new ListValue(new Int64Value(1), new Int64Value(2)), GlobalMemoryManager.Instance },
+                { new ListValue(new Int64Value(4), new Int64Value(5)), GlobalMemoryManager.Instance }
             };
 
             column.RemoveListElement(0, 0);
@@ -1215,6 +1232,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
 
             Assert.Equal(0, column.GetListLength(0));
             Assert.Equal(0, column.GetListLength(1));
+            column.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -1222,14 +1240,15 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         {
             ListColumn column = new ListColumn(GlobalMemoryManager.Instance)
             {
-                new ListValue(new Int64Value(1), new Int64Value(2)),
-                new ListValue(new Int64Value(4), new Int64Value(5))
+                { new ListValue(new Int64Value(1), new Int64Value(2)), GlobalMemoryManager.Instance },
+                { new ListValue(new Int64Value(4), new Int64Value(5)), GlobalMemoryManager.Instance }
             };
 
             Assert.Equal(1, column.GetListElementValue(0, 0).AsLong);
             Assert.Equal(2, column.GetListElementValue(0, 1).AsLong);
             Assert.Equal(4, column.GetListElementValue(1, 0).AsLong);
             Assert.Equal(5, column.GetListElementValue(1, 1).AsLong);
+            column.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -1237,8 +1256,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         {
             ListColumn column = new ListColumn(GlobalMemoryManager.Instance)
             {
-                new ListValue(new Int64Value(1), new Int64Value(2)),
-                new ListValue(new Int64Value(4), new Int64Value(5))
+                { new ListValue(new Int64Value(1), new Int64Value(2)), GlobalMemoryManager.Instance },
+                { new ListValue(new Int64Value(4), new Int64Value(5)), GlobalMemoryManager.Instance }
             };
 
             DataValueContainer dataValueContainer = new DataValueContainer();
@@ -1251,12 +1270,13 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             Assert.Equal(4, dataValueContainer.AsLong);
             column.GetListElementValue(1, 1, dataValueContainer);
             Assert.Equal(5, dataValueContainer.AsLong);
+            column.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
         public void TestAddToHash()
         {
-            Column column = new Column(GlobalMemoryManager.Instance)
+            using Column column = new Column(GlobalMemoryManager.Instance)
             {
                 new ListValue(new Int64Value(1), new Int64Value(3))
             };
@@ -1269,6 +1289,45 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             var valueHash = hash.GetHashAndReset();
 
             Assert.Equal(columnHash, valueHash);
+        }
+
+        [Fact]
+        public void ARangeOfEmptyListsCountsAnOffsetForEveryRow()
+        {
+            ListColumn column = new ListColumn(GlobalMemoryManager.Instance);
+            for (int i = 0; i < 100; i++)
+            {
+                column.Add(new ListValue(Array.Empty<IDataValue>()), GlobalMemoryManager.Instance);
+            }
+
+            Assert.Equal(sizeof(int), column.GetByteSize(0, 0));
+            Assert.Equal(100 * sizeof(int), column.GetByteSize(0, 99));
+            Assert.Equal(10 * sizeof(int), column.GetByteSize(40, 49));
+            column.Dispose(GlobalMemoryManager.Instance);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void AListOfEmptyListsOrMapsCountsEveryOffsetInside(bool maps)
+        {
+            IDataValue empty = maps ? new MapValue(Array.Empty<KeyValuePair<IDataValue, IDataValue>>()) : new ListValue(Array.Empty<IDataValue>());
+            var children = new IDataValue[1000];
+            Array.Fill(children, empty);
+            ListColumn column = new ListColumn(GlobalMemoryManager.Instance);
+            for (int i = 0; i < 3; i++)
+            {
+                column.Add(new ListValue(children), GlobalMemoryManager.Instance);
+            }
+            var sizes = new int[3];
+
+            column.GetPrefixSumByteSizes(new int[] { 0, 1, 2 }, sizes);
+
+            Assert.True(column.GetByteSize(1, 1) >= 1001 * sizeof(int), $"One row is counted as {column.GetByteSize(1, 1)} bytes.");
+            Assert.True(column.GetByteSize(0, 2) >= 3003 * sizeof(int), $"Three rows are counted as {column.GetByteSize(0, 2)} bytes.");
+            Assert.True(sizes[0] >= 1001 * sizeof(int), $"The first row is counted as {sizes[0]} bytes.");
+            Assert.True(sizes[2] - sizes[1] >= 1001 * sizeof(int), $"The last row is counted as {sizes[2] - sizes[1]} bytes.");
+            column.Dispose(GlobalMemoryManager.Instance);
         }
     }
 }

@@ -31,6 +31,9 @@ namespace FlowtideDotNet.Core.ColumnStore
         }
         public ArrowTypeId Type => ArrowTypeId.Binary;
 
+        // The bytes without a copy, to take a part of them
+        internal ReadOnlyMemory<byte> Memory => _bytes;
+
         public long AsLong => throw new NotImplementedException();
 
         public StringValue AsString => throw new NotImplementedException();

@@ -99,10 +99,10 @@ namespace FlowtideDotNet.Core.Compute.Columnar
             }
             if (value.Type == ArrowTypeId.String)
             {
-                if (DateTimeOffset.TryParse(value.AsString.ToString(), out var parsedTime))
+                if (DateTimeOffset.TryParse(value.AsString.ToString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsedTime))
                 {
                     result._type = ArrowTypeId.Timestamp;
-                    result._timestampValue = new TimestampTzValue(parsedTime.Ticks, (short)parsedTime.Offset.TotalMinutes);
+                    result._timestampValue = new TimestampTzValue(parsedTime);
                     return result;
                 }
             }
@@ -112,6 +112,10 @@ namespace FlowtideDotNet.Core.Compute.Columnar
                 // Time is in ticks from unix time
                 result._timestampValue = TimestampTzValue.FromUnixMicroseconds(value.AsLong / 10);
                 return result;
+            }
+            if (value.Type == ArrowTypeId.RowRef)
+            {
+                throw RowRefGuard.NotAValue("cast");
             }
 
             result._type = ArrowTypeId.Null;
@@ -166,17 +170,21 @@ namespace FlowtideDotNet.Core.Compute.Columnar
             if (value.Type == ArrowTypeId.Timestamp)
             {
                 result._type = ArrowTypeId.String;
-                var dto = value.AsTimestamp.ToDateTimeOffset();
-                if (dto.TryFormat(container.utf8bytes, out var bytesWritten, "yyyy-MM-ddTHH:mm:ss.fffZ"))
+                var dto = new DateTimeOffset(value.AsTimestamp.ticks, TimeSpan.Zero);
+                if (dto.TryFormat(container.utf8bytes, out var bytesWritten, "yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture))
                 {
                     result._stringValue = new StringValue(container.utf8bytes.AsMemory().Slice(0, bytesWritten));
                 }
                 else
                 {
-                    result._stringValue = new StringValue(value.AsTimestamp.ToDateTimeOffset().ToString("yyyy-MM-ddTHH:mm:ss.fffZ"));
+                    result._stringValue = new StringValue(dto.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture));
                 }
 
                 return result;
+            }
+            if (value.Type == ArrowTypeId.RowRef)
+            {
+                throw RowRefGuard.NotAValue("cast");
             }
 
             result._type = ArrowTypeId.Null;
@@ -235,6 +243,11 @@ namespace FlowtideDotNet.Core.Compute.Columnar
                     result._int64Value = new Int64Value(value.AsTimestamp.UnixTimestampMicroseconds);
                     return result;
                 default:
+                    // Not a case, so the switch stays as it was
+                    if (value.Type == ArrowTypeId.RowRef)
+                    {
+                        throw RowRefGuard.NotAValue("cast");
+                    }
                     result._type = ArrowTypeId.Null;
                     return result;
             }
@@ -288,6 +301,11 @@ namespace FlowtideDotNet.Core.Compute.Columnar
                     result._decimalValue = new DecimalValue((decimal)value.AsLong);
                     return result;
                 default:
+                    // Not a case, so the switch stays as it was
+                    if (value.Type == ArrowTypeId.RowRef)
+                    {
+                        throw RowRefGuard.NotAValue("cast");
+                    }
                     result._type = ArrowTypeId.Null;
                     return result;
             }
@@ -332,6 +350,11 @@ namespace FlowtideDotNet.Core.Compute.Columnar
                     result._boolValue = new BoolValue(value.AsLong != 0);
                     return result;
                 default:
+                    // Not a case, so the switch stays as it was
+                    if (value.Type == ArrowTypeId.RowRef)
+                    {
+                        throw RowRefGuard.NotAValue("cast");
+                    }
                     result._type = ArrowTypeId.Null;
                     return result;
             }
@@ -385,6 +408,11 @@ namespace FlowtideDotNet.Core.Compute.Columnar
                     result._doubleValue = new DoubleValue((double)value.AsLong);
                     return result;
                 default:
+                    // Not a case, so the switch stays as it was
+                    if (value.Type == ArrowTypeId.RowRef)
+                    {
+                        throw RowRefGuard.NotAValue("cast");
+                    }
                     result._type = ArrowTypeId.Null;
                     return result;
             }

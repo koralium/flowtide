@@ -10,8 +10,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-using FlowtideDotNet.Base.Vertices.Egress;
+using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.Compute;
+using FlowtideDotNet.Core.Lineage;
 using FlowtideDotNet.Substrait.Relations;
 using System.Threading.Tasks.Dataflow;
 
@@ -28,6 +29,8 @@ namespace FlowtideDotNet.Core.Connectors
             _inner = inner;
         }
 
+        public bool SupportsPrimaryKeyDeclaration => _inner.SupportsPrimaryKeyDeclaration;
+
         public bool CanHandle(WriteRelation writeRelation)
         {
             var copy = writeRelation.ShallowCopy();
@@ -40,6 +43,20 @@ namespace FlowtideDotNet.Core.Connectors
             var copy = writeRelation.ShallowCopy();
             copy.NamedObject.Names = writeRelation.NamedObject.Names.Skip(1).ToList();
             return _inner.CreateSink(copy, functionsRegister, dataflowBlockOptions);
+        }
+
+        public TableLineageMetadata GetLineageMetadata(WriteRelation writeRelation, bool includeSchema)
+        {
+            var copy = writeRelation.ShallowCopy();
+            copy.NamedObject.Names = writeRelation.NamedObject.Names.Skip(1).ToList();
+            return _inner.GetLineageMetadata(copy, includeSchema);
+        }
+
+        public IReadOnlyList<int>? GetRowStoreFetchKeyColumns(WriteRelation writeRelation)
+        {
+            var copy = writeRelation.ShallowCopy();
+            copy.NamedObject.Names = writeRelation.NamedObject.Names.Skip(1).ToList();
+            return _inner.GetRowStoreFetchKeyColumns(copy);
         }
 
         public Relation ModifyPlan(WriteRelation writeRelation)

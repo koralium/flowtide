@@ -11,7 +11,7 @@
 // limitations under the License.
 
 using FlowtideDotNet.Base;
-using FlowtideDotNet.Base.Vertices.Ingress;
+using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.ColumnStore;
 using FlowtideDotNet.Core.ColumnStore.ObjectConverter;
 using FlowtideDotNet.Core.Operators.Read;
@@ -70,13 +70,18 @@ namespace FlowtideDotNet.Core.Sources.Configuration.Internal
             Debug.Assert(_state?.Value != null);
             while (true)
             {
-                output.CancellationToken.ThrowIfCancellationRequested();
-
-                await _updateSemaphore.WaitAsync();
+                // Token on the wait, else stop hangs until a change
+                await _updateSemaphore.WaitAsync(output.CancellationToken);
 
                 await output.EnterCheckpointLock();
-                await SendDataOptions(output);
-                output.ExitCheckpointLock();
+                try
+                {
+                    await SendDataOptions(output);
+                }
+                finally
+                {
+                    output.ExitCheckpointLock();
+                }
             }
         }
 

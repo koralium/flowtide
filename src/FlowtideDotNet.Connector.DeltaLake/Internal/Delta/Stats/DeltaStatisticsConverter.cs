@@ -12,6 +12,7 @@
 
 using FlowtideDotNet.Connector.DeltaLake.Internal.Delta.Schema.Types;
 using FlowtideDotNet.Connector.DeltaLake.Internal.Delta.Stats.Comparers;
+using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -21,6 +22,7 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.Stats
     {
         private readonly StructType schema;
         private Dictionary<string, IStatisticsParser> parsers;
+        private readonly Dictionary<string, IStatisticsParser> physicalParsers = new Dictionary<string, IStatisticsParser>(StringComparer.OrdinalIgnoreCase);
 
         public DeltaStatisticsConverter(StructType schema)
         {
@@ -36,12 +38,28 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.Stats
                     continue;
                 }
                 parsers.Add(field.Name, parser);
+                if (field.PhysicalName != null)
+                {
+                    physicalParsers.Add(field.PhysicalName, parser);
+                }
             }
+        }
+
+        // Physical names win, a renamed field keeps its old name physically
+        private bool TryGetParser(string propertyName, [NotNullWhen(true)] out IStatisticsParser? parser)
+        {
+            return physicalParsers.TryGetValue(propertyName, out parser) || parsers.TryGetValue(propertyName, out parser);
         }
 
         public override DeltaStatistics? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
         {
-            int numRecords = 0;
+            // Stats of the previous file must not leak into this one
+            foreach (var parser in parsers.Values)
+            {
+                parser.Reset();
+            }
+
+            long numRecords = 0;
             bool tightBounds = false;
 
             while (true)
@@ -65,7 +83,7 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.Stats
                 switch (propertyName)
                 {
                     case "numRecords":
-                        numRecords = reader.GetInt32();
+                        numRecords = reader.GetInt64();
                         break;
                     case "tightBounds":
                         tightBounds = reader.GetBoolean();
@@ -124,7 +142,7 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.Stats
 
                 reader.Read();
 
-                if (!parsers.TryGetValue(propertyName, out var parser))
+                if (!TryGetParser(propertyName, out var parser))
                 {
                     reader.Skip();
                     continue;
@@ -159,7 +177,7 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.Stats
 
                 reader.Read();
 
-                if (!parsers.TryGetValue(propertyName, out var parser))
+                if (!TryGetParser(propertyName, out var parser))
                 {
                     reader.Skip();
                     continue;
@@ -194,7 +212,7 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.Stats
 
                 reader.Read();
 
-                if (!parsers.TryGetValue(propertyName, out var parser))
+                if (!TryGetParser(propertyName, out var parser))
                 {
                     reader.Skip();
                     continue;

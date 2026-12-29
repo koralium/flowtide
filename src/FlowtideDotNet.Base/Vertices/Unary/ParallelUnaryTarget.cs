@@ -16,9 +16,9 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Threading.Tasks.Dataflow;
 
-namespace FlowtideDotNet.Base.Vertices.Unary
+namespace FlowtideDotNet.Base.Vertices
 {
-    public class ParallelUnaryTarget<T> : ITargetBlock<T>, IReceivableSourceBlock<T>, IDebuggerDisplay
+    internal class ParallelUnaryTarget<T> : ITargetBlock<T>, IReceivableSourceBlock<T>, IDebuggerDisplay
     {
         /// <summary>The core logic for the buffer block.</summary>
         private readonly SourceCore<T> _source;
@@ -104,7 +104,10 @@ namespace FlowtideDotNet.Base.Vertices.Unary
             lock (IncomingLock)
             {
                 _inCheckpoint = false;
-                ConsumeAsyncIfNecessary();
+                if (_boundingState != null)
+                {
+                    ConsumeAsyncIfNecessary();
+                }
             }
         }
 
@@ -276,6 +279,7 @@ namespace FlowtideDotNet.Base.Vertices.Unary
             Debug.Assert(_boundingState != null, "Must be in bounded mode.");
 
             if (!_targetDecliningPermanently &&
+                !_inCheckpoint &&
                 _boundingState.TaskForInputProcessing == null &&
                 _boundingState.PostponedMessages.Count > 0 &&
                 _boundingState.CountIsLessThanBound)

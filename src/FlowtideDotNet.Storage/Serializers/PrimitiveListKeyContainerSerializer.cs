@@ -15,6 +15,7 @@ using FlowtideDotNet.Storage.Tree;
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -51,14 +52,33 @@ namespace FlowtideDotNet.Storage.Serializers
             {
                 throw new InvalidOperationException("Failed to read length");
             }
-            var memory = memoryAllocator.Allocate(length, 64);
-
-            if (!reader.TryCopyTo(memory.Memory.Span.Slice(0, length)))
+            if (count < 0 || length < 0 || (long)length != (long)count * Unsafe.SizeOf<T>())
             {
-                throw new InvalidOperationException("Failed to read bytes");
+                throw new InvalidOperationException($"Invalid primitive list header (count={count}, length={length}, elementSize={Unsafe.SizeOf<T>()}).");
             }
-            reader.Advance(length);
-            return new PrimitiveListKeyContainer<T>(memory, count, memoryAllocator);
+            if (length == 0)
+            {
+                return new PrimitiveListKeyContainer<T>(memoryAllocator);
+            }
+            if (length > reader.Remaining)
+            {
+                throw new InvalidOperationException($"Primitive list payload length {length} exceeds remaining {reader.Remaining} bytes.");
+            }
+            var memory = memoryAllocator.AllocateMemory(length);
+            try
+            {
+                if (!reader.TryCopyTo(memory.Span.Slice(0, length)))
+                {
+                    throw new InvalidOperationException("Failed to read bytes");
+                }
+                reader.Advance(length);
+                return new PrimitiveListKeyContainer<T>(memory, count, memoryAllocator);
+            }
+            catch
+            {
+                memoryAllocator.Free(ref memory);
+                throw;
+            }
         }
 
         public Task InitializeAsync(IBPlusTreeSerializerInitializeContext context)
@@ -68,11 +88,12 @@ namespace FlowtideDotNet.Storage.Serializers
 
         public void Serialize(in IBufferWriter<byte> writer, in PrimitiveListKeyContainer<T> values)
         {
-            var span = writer.GetSpan(values.Memory.Length + 8);
+            var dataSpan = values._values.SlicedSpan;
+            var span = writer.GetSpan(dataSpan.Length + 8);
             BinaryPrimitives.WriteInt32LittleEndian(span, values.Count);
-            BinaryPrimitives.WriteInt32LittleEndian(span.Slice(4), values.Memory.Length);
-            values.Memory.Span.CopyTo(span.Slice(8));
-            writer.Advance(values.Memory.Length + 8);
+            BinaryPrimitives.WriteInt32LittleEndian(span.Slice(4), dataSpan.Length);
+            dataSpan.CopyTo(span.Slice(8));
+            writer.Advance(dataSpan.Length + 8);
         }
     }
 }

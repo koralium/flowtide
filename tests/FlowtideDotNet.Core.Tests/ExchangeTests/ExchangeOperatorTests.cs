@@ -39,7 +39,6 @@ namespace FlowtideDotNet.Core.Tests.ExchangeTests
         [Fact]
         public async Task TestPullBucketOutput()
         {
-            var listeners = Trace.Listeners;
             var relation = new ExchangeRelation()
             {
                 ExchangeKind = new ScatterExchangeKind()
@@ -74,7 +73,7 @@ namespace FlowtideDotNet.Core.Tests.ExchangeTests
                 },
                 PartitionCount = 1
             };
-            var op = new ExchangeOperator(relation, FunctionsRegister, new System.Threading.Tasks.Dataflow.ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
+            var op = new ExchangeOperator(relation, new SubstreamCommunicationPointFactory(), FunctionsRegister, new System.Threading.Tasks.Dataflow.ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
 
             var outputBlock = new BufferBlock<IStreamEvent>();
             op.Sources[0].LinkTo(outputBlock);
@@ -97,8 +96,8 @@ namespace FlowtideDotNet.Core.Tests.ExchangeTests
             await op.SendAsync(new StreamMessage<StreamEventBatch>(new StreamEventBatch(events, 1), 0));
 
             await outputBlock.OutputAvailableAsync();
-            var initWatermarkMessage = await outputBlock.ReceiveAsync();
-            var rowsMessage = await outputBlock.ReceiveAsync();
+            await outputBlock.ReceiveAsync(); // initWatermarkMessage
+            await outputBlock.ReceiveAsync(); // rowsMessage
 
             var fetchData = new ExchangeFetchDataMessage()
             {
@@ -118,12 +117,13 @@ namespace FlowtideDotNet.Core.Tests.ExchangeTests
             await op.SendAsync(new Watermark("test", new LongWatermarkValue(123)));
 
             // Do a checkpoint to save the data to disk
-            await op.SendAsync(new Checkpoint(1, 2));
+            await op.SendAsync(new Checkpoint(1, 2, 1));
 
             // wait for checkpoint to complete
             var timedSource = new CancellationTokenSource(TimeSpan.FromSeconds(1));
             await outputBlock.OutputAvailableAsync();
-            var checkpointMessage = await outputBlock.ReceiveAsync(TimeSpan.FromSeconds(1));
+            await outputBlock.ReceiveAsync(TimeSpan.FromSeconds(1));
+            await SaveCheckpoint();
 
             // Clear cache to make sure the events are deserialized when reading them
             ClearCache();
@@ -164,7 +164,6 @@ namespace FlowtideDotNet.Core.Tests.ExchangeTests
         [Fact]
         public async Task TestStandardOutputAsSecondTarget()
         {
-            var listeners = Trace.Listeners;
             var relation = new ExchangeRelation()
             {
                 ExchangeKind = new ScatterExchangeKind()
@@ -199,7 +198,7 @@ namespace FlowtideDotNet.Core.Tests.ExchangeTests
                 },
                 PartitionCount = 1
             };
-            var op = new ExchangeOperator(relation, FunctionsRegister, new System.Threading.Tasks.Dataflow.ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
+            var op = new ExchangeOperator(relation, new SubstreamCommunicationPointFactory(), FunctionsRegister, new System.Threading.Tasks.Dataflow.ExecutionDataflowBlockOptions() { BoundedCapacity = 100, MaxDegreeOfParallelism = 1 });
 
             var outputBlock = new BufferBlock<IStreamEvent>();
             op.Sources[0].LinkTo(outputBlock);
@@ -222,8 +221,8 @@ namespace FlowtideDotNet.Core.Tests.ExchangeTests
             await op.SendAsync(new StreamMessage<StreamEventBatch>(new StreamEventBatch(events, 1), 0));
 
             await outputBlock.OutputAvailableAsync();
-            var initWatermarkMessage = await outputBlock.ReceiveAsync();
-            var rowsMessage = await outputBlock.ReceiveAsync();
+            await outputBlock.ReceiveAsync();
+            await outputBlock.ReceiveAsync();
 
             var fetchData = new ExchangeFetchDataMessage()
             {

@@ -1,9 +1,9 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
 //     http://www.apache.org/licenses/LICENSE-2.0
-//  
+//
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -11,8 +11,8 @@
 // limitations under the License.
 
 using FlowtideDotNet.Storage.Memory;
-using System.Buffers;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 
@@ -21,88 +21,109 @@ namespace FlowtideDotNet.Core.ColumnStore.Utils
     /// <summary>
     /// Special list data structure that stores integers only
     /// This data structure is useful when storing offsets for instance since it can change offset locations during removal.
+    /// Mutable struct, keep it in one field and never copy it.
     /// </summary>
-    internal unsafe class IntList : IDisposable
+    [NonCopyable]
+    internal unsafe struct IntList
     {
-        private int* _data;
-        IMemoryOwner<byte>? _memoryOwner;
-        private int _dataLength;
+        private FlowtideMemory _memory;
         private int _length;
-        private bool disposedValue;
-        private readonly IMemoryAllocator memoryAllocator;
 
-        private Span<int> AccessSpan => new Span<int>(_data, _dataLength);
+        // Capacity in elements, derived from the block.
+        private readonly int DataLength => _memory.Length / sizeof(int);
 
-        public Memory<byte> Memory => _memoryOwner?.Memory.Slice(0, _length * sizeof(int)) ?? new Memory<byte>();
+        internal readonly Span<int> AccessSpan => new Span<int>(_memory.Pointer, DataLength);
 
-        public IntList(IMemoryAllocator memoryAllocator)
+        public readonly Memory<byte> Memory => GetViewMemory().Slice(0, _length * sizeof(int));
+
+        public readonly Span<byte> SlicedSpan => new Span<byte>(_memory.Pointer, _length * sizeof(int));
+
+        // We create a new view per call, only cold paths need it.
+        private readonly Memory<byte> GetViewMemory()
         {
-            _data = null;
-            this.memoryAllocator = memoryAllocator;
-        }
-
-        public IntList(IMemoryOwner<byte> memory, int length, IMemoryAllocator memoryAllocator)
-        {
-            _memoryOwner = memory;
-            _data = (int*)memory.Memory.Pin().Pointer;
-            _dataLength = memory.Memory.Length / 4;
-            _length = length;
-            this.memoryAllocator = memoryAllocator;
-        }
-
-        public ReadOnlySpan<int> Span => new ReadOnlySpan<int>(_data, _length);
-
-        public int Count => _length;
-
-        private void EnsureCapacity(int length)
-        {
-            if (_dataLength < length)
+            if (_memory.IsNull)
             {
-                var newLength = length * 2;
+                return new Memory<byte>();
+            }
+            return new NativeMemoryView(_memory.Pointer, _memory.Length).Memory;
+        }
+
+        public IntList(int initialCapacity, IMemoryAllocator memoryAllocator)
+        {
+            _memory = memoryAllocator.AllocateMemory(initialCapacity * sizeof(int));
+        }
+
+        public IntList(FlowtideMemory memory, int length)
+        {
+            _memory = memory;
+            _length = length;
+        }
+
+        public readonly ReadOnlySpan<int> Span => new ReadOnlySpan<int>(_memory.Pointer, _length);
+
+        public readonly int Count => _length;
+
+        public readonly int* GetPointer_Unsafe()
+        {
+            return (int*)_memory.Pointer;
+        }
+
+        internal void EnsureCapacity(int length, IMemoryAllocator memoryAllocator)
+        {
+            if ((uint)DataLength < (uint)length)
+            {
+                const int maxElements = int.MaxValue / sizeof(int);
+                if (length < 0 || length > maxElements)
+                {
+                    throw new OverflowException("IntList capacity exceeded maximum allocatable byte size.");
+                }
+                long doubled = (long)length * 2;
+                int newLength = doubled > maxElements ? maxElements : (int)doubled;
                 if (newLength < 64)
                 {
                     newLength = 64;
                 }
 
-                var allocLength = newLength * sizeof(int);
-                if (_memoryOwner == null)
-                {
-                    _memoryOwner = memoryAllocator.Allocate(allocLength, 64);
-                    var newMemoryHandle = _memoryOwner.Memory.Pin();
-                    _data = (int*)newMemoryHandle.Pointer;
-                }
-                else
-                {
-                    _memoryOwner = memoryAllocator.Realloc(_memoryOwner, allocLength, 64);
-                    _data = (int*)_memoryOwner.Memory.Pin().Pointer;
-                }
-                _dataLength = newLength;
+                memoryAllocator.Realloc(ref _memory, newLength * sizeof(int));
             }
         }
 
-        private void CheckSizeReduction()
+        internal void EnsureExactCapacity(int length, IMemoryAllocator memoryAllocator)
+        {
+            if ((uint)DataLength < (uint)length)
+            {
+                const int maxElements = int.MaxValue / sizeof(int);
+                if (length < 0 || length > maxElements)
+                {
+                    throw new OverflowException("IntList capacity exceeded maximum allocatable byte size.");
+                }
+                int newLength = length < 64 ? 64 : length;
+                memoryAllocator.Realloc(ref _memory, newLength * sizeof(int));
+            }
+        }
+
+        private void CheckSizeReduction(IMemoryAllocator memoryAllocator)
         {
             var multipleid = (_length << 1) + (_length >> 1);
-            if (multipleid < _dataLength && _dataLength > 256)
+            var dataLength = DataLength;
+            if (multipleid < dataLength && dataLength > 256)
             {
-                Debug.Assert(_memoryOwner != null);
-                _memoryOwner = memoryAllocator.Realloc(_memoryOwner, _length * sizeof(int), 64);
-                _data = (int*)_memoryOwner.Memory.Pin().Pointer;
-                _dataLength = _length;
+                Debug.Assert(!_memory.IsNull);
+                memoryAllocator.Realloc(ref _memory, _length * sizeof(int));
             }
         }
 
-        public void Add(int item)
+        public void Add(int item, IMemoryAllocator memoryAllocator)
         {
-            EnsureCapacity(_length + 1);
-            _data[_length++] = item;
+            EnsureCapacity(_length + 1, memoryAllocator);
+            ((int*)_memory.Pointer)[_length++] = item;
         }
 
-        public void RemoveAt(int index)
+        public void RemoveAt(int index, IMemoryAllocator memoryAllocator)
         {
             AccessSpan.Slice(index + 1, _length - index - 1).CopyTo(AccessSpan.Slice(index));
             _length--;
-            CheckSizeReduction();
+            CheckSizeReduction(memoryAllocator);
         }
 
         /// <summary>
@@ -111,65 +132,73 @@ namespace FlowtideDotNet.Core.ColumnStore.Utils
         /// </summary>
         /// <param name="index"></param>
         /// <param name="additionOnMoved"></param>
-        public void RemoveAt(int index, int additionOnMoved)
+        /// <param name="memoryAllocator"></param>
+        public void RemoveAt(int index, int additionOnMoved, IMemoryAllocator memoryAllocator)
         {
             AvxUtils.InPlaceMemCopyWithAddition(AccessSpan, index + 1, index, _length - index - 1, additionOnMoved);
             _length--;
-            CheckSizeReduction();
+            CheckSizeReduction(memoryAllocator);
         }
 
-        public void RemoveRange(int index, int count, int additionOnMoved)
+        public void RemoveRange(int index, int count, int additionOnMoved, IMemoryAllocator memoryAllocator)
         {
             AvxUtils.InPlaceMemCopyWithAddition(AccessSpan, index + count, index, _length - index - count, additionOnMoved);
             _length -= count;
-            CheckSizeReduction();
+            CheckSizeReduction(memoryAllocator);
         }
 
-        public void RemoveRange(int index, int count)
+        public void RemoveRange(int index, int count, IMemoryAllocator memoryAllocator)
         {
             AccessSpan.Slice(index + count, _length - index - count).CopyTo(AccessSpan.Slice(index));
             _length -= count;
-            CheckSizeReduction();
+            CheckSizeReduction(memoryAllocator);
         }
 
-        public void RemoveAtConditionalAddition(int index, Span<sbyte> conditionalValues, sbyte conditionalValue, int additionOnMoved)
+        public void RemoveAtConditionalAddition(int index, Span<sbyte> conditionalValues, sbyte conditionalValue, int additionOnMoved, IMemoryAllocator memoryAllocator)
         {
             AvxUtils.InPlaceMemCopyConditionalAddition(AccessSpan, conditionalValues, index + 1, index, _length - index - 1, additionOnMoved, conditionalValue);
             _length--;
-            CheckSizeReduction();
+            CheckSizeReduction(memoryAllocator);
         }
 
-        public void RemoveRangeTypeBasedAddition(int index, int count, Span<sbyte> typeIds, Span<int> toAdd, int typeCount)
+        public void RemoveRangeTypeBasedAddition(int index, int count, Span<sbyte> typeIds, Span<int> toAdd, int typeCount, IMemoryAllocator memoryAllocator)
         {
             AvxUtils.InPlaceMemCopyAdditionByType(AccessSpan, typeIds, index + count, index, _length - index - count, toAdd, typeCount);
             _length -= count;
-            CheckSizeReduction();
+            CheckSizeReduction(memoryAllocator);
         }
 
-        public void InsertAt(int index, int item)
+        public void InsertAt(int index, int item, IMemoryAllocator memoryAllocator)
         {
-            EnsureCapacity(_length + 1);
+            EnsureCapacity(_length + 1, memoryAllocator);
             var span = AccessSpan;
             span.Slice(index, _length - index).CopyTo(span.Slice(index + 1));
             span[index] = item;
             _length++;
         }
 
-        public void InsertAt(int index, int item, int additionOnMoved)
+        public void InsertAt(int index, int item, int additionOnMoved, IMemoryAllocator memoryAllocator)
         {
-            EnsureCapacity(_length + 1);
+            EnsureCapacity(_length + 1, memoryAllocator);
             var span = AccessSpan;
-            var source = span.Slice(index, _length - index);
-            var dest = span.Slice(index + 1);
             AvxUtils.InPlaceMemCopyWithAddition(span, index, index + 1, _length - index, additionOnMoved);
-            //AvxUtils.MemCpyWithAdd(source, dest, additionOnMoved);
             span[index] = item;
             _length++;
         }
 
-        public void InsertRangeFrom(int index, IntList other, int start, int count, int additionOnMovedExisting, int additionOnCopied)
+        internal void IncreaseLength(int count)
         {
-            EnsureCapacity(_length + count);
+            _length += count;
+        }
+
+        internal static void MoveIndex(Span<int> span, int index, int moveIndiceCount, int count, int additionOnMoved)
+        {
+            AvxUtils.InPlaceMemCopyWithAddition(span, index, index + moveIndiceCount, count, additionOnMoved);
+        }
+
+        public void InsertRangeFrom(int index, in IntList other, int start, int count, int additionOnMovedExisting, int additionOnCopied, IMemoryAllocator memoryAllocator)
+        {
+            EnsureCapacity(_length + count, memoryAllocator);
             var span = AccessSpan;
             var sourceSpan = other.AccessSpan;
             AvxUtils.InPlaceMemCopyWithAddition(span, index, index + count, _length - index, additionOnMovedExisting);
@@ -177,9 +206,9 @@ namespace FlowtideDotNet.Core.ColumnStore.Utils
             _length += count;
         }
 
-        public void InsertRangeStaticValue(int index, int count, int staticValue)
+        public void InsertRangeStaticValue(int index, int count, int staticValue, IMemoryAllocator memoryAllocator)
         {
-            EnsureCapacity(_length + count);
+            EnsureCapacity(_length + count, memoryAllocator);
             var span = AccessSpan;
 
             // Move data
@@ -196,22 +225,22 @@ namespace FlowtideDotNet.Core.ColumnStore.Utils
 
         public void InsertRangeFromTypeBasedAddition(
             int index,
-            IntList other,
+            in IntList other,
             int start,
             int count,
             Span<sbyte> thisTypeIds,
             Span<int> thisToAdd,
             Span<sbyte> otherTypeIds,
             Span<int> otherToAdd,
-            int typeCount)
+            int thisTypeCount,
+            int otherTypeCount,
+            IMemoryAllocator memoryAllocator)
         {
-            EnsureCapacity(_length + count);
+            EnsureCapacity(_length + count, memoryAllocator);
             var span = AccessSpan;
             var sourceSpan = other.AccessSpan;
-            var source = other.AccessSpan.Slice(start, count);
-            var dest = span.Slice(index);
-            AvxUtils.InPlaceMemCopyAdditionByType(span, thisTypeIds, index, index + count, _length - index, thisToAdd, typeCount);
-            AvxUtils.MemCopyAdditionByType(sourceSpan, span, otherTypeIds, start, index, count, otherToAdd, typeCount);
+            AvxUtils.InPlaceMemCopyAdditionByType(span, thisTypeIds, index, index + count, _length - index, thisToAdd, thisTypeCount);
+            AvxUtils.MemCopyAdditionByType(sourceSpan, span, otherTypeIds, start, index, count, otherToAdd, otherTypeCount);
             _length += count;
         }
 
@@ -221,9 +250,10 @@ namespace FlowtideDotNet.Core.ColumnStore.Utils
             int count,
             Span<sbyte> conditionalValues,
             sbyte conditionalValue,
-            int additionOnMovedExisting)
+            int additionOnMovedExisting,
+            IMemoryAllocator memoryAllocator)
         {
-            EnsureCapacity(_length + count);
+            EnsureCapacity(_length + count, memoryAllocator);
             var span = AccessSpan;
             AvxUtils.InPlaceMemCopyConditionalAddition(span, conditionalValues, index, index + count, _length - index, additionOnMovedExisting, conditionalValue);
 
@@ -261,9 +291,10 @@ namespace FlowtideDotNet.Core.ColumnStore.Utils
         /// <param name="conditionalValues"></param>
         /// <param name="conditionalValue"></param>
         /// <param name="additionOnMoved"></param>
-        public void InsertAtConditionalAddition(int index, int item, Span<sbyte> conditionalValues, sbyte conditionalValue, int additionOnMoved)
+        /// <param name="memoryAllocator"></param>
+        public void InsertAtConditionalAddition(int index, int item, Span<sbyte> conditionalValues, sbyte conditionalValue, int additionOnMoved, IMemoryAllocator memoryAllocator)
         {
-            EnsureCapacity(_length + 1);
+            EnsureCapacity(_length + 1, memoryAllocator);
             var span = AccessSpan;
             AvxUtils.InPlaceMemCopyConditionalAddition(span, conditionalValues, index, index + 1, _length - index, additionOnMoved, conditionalValue);
             span[index] = item;
@@ -272,7 +303,7 @@ namespace FlowtideDotNet.Core.ColumnStore.Utils
 
         public void Update(int index, int item)
         {
-            _data[index] = item;
+            ((int*)_memory.Pointer)[index] = item;
         }
 
         /// <summary>
@@ -284,40 +315,24 @@ namespace FlowtideDotNet.Core.ColumnStore.Utils
         /// <param name="additionOnAbove"></param>
         public void Update(int index, int item, int additionOnAbove)
         {
-            _data[index] = item;
+            ((int*)_memory.Pointer)[index] = item;
             AvxUtils.AddValueToElements(AccessSpan.Slice(index + 1, _length - index - 1), additionOnAbove);
         }
 
-        public int Get(in int index)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly int Get(in int index)
         {
-            return _data[index];
+            return ((int*)_memory.Pointer)[index];
         }
 
-        protected virtual void Dispose(bool disposing)
+        // No IDisposable since a using local is read only.
+        public void Dispose(IMemoryAllocator memoryAllocator)
         {
-            if (!disposedValue)
+            if (!_memory.IsNull)
             {
-                if (_memoryOwner != null)
-                {
-                    _memoryOwner.Dispose();
-                    _memoryOwner = null;
-                    _data = null;
-                }
-                disposedValue = true;
+                memoryAllocator.Free(ref _memory);
             }
-        }
-
-        ~IntList()
-        {
-            // Do not change this code. Put cleanup code in 'Dispose(bool disposing)' method
-            Dispose(disposing: false);
-        }
-
-        public void Dispose()
-        {
-            // Do not change this code. Put cleanup code in 'Dispose(bool disposing)' method
-            Dispose(disposing: true);
-            GC.SuppressFinalize(this);
+            _length = 0;
         }
 
         public void Clear()
@@ -325,13 +340,13 @@ namespace FlowtideDotNet.Core.ColumnStore.Utils
             _length = 0;
         }
 
-        public IntList Copy(IMemoryAllocator memoryAllocator)
+        public readonly IntList Copy(IMemoryAllocator memoryAllocator)
         {
-            var mem = Memory;
-            var newMemory = memoryAllocator.Allocate(mem.Length, 64);
-            mem.Span.CopyTo(newMemory.Memory.Span);
+            var slicedSpan = SlicedSpan;
+            var newMemory = memoryAllocator.AllocateMemory(slicedSpan.Length);
+            slicedSpan.CopyTo(newMemory.Span);
 
-            return new IntList(newMemory, _length, memoryAllocator);
+            return new IntList(newMemory, _length);
         }
     }
 }

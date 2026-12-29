@@ -37,7 +37,7 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal
 
         private async Task<TableMetadata?> GetTableMetadata(string tableName)
         {
-            var table = await DeltaTransactionReader.ReadTable(deltaLakeOptions.StorageLocation, tableName);
+            var table = await DeltaTransactionReader.ReadTable(deltaLakeOptions.StorageLocation, tableName, options: new DeltaReadOptions() { SkipTombstones = true });
 
             if (table == null)
             {
@@ -51,6 +51,17 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal
             {
                 columnNames.Add(column.Name);
                 types.Add(DeltaToSubstraitTypeVisitor.Instance.Visit(column.Type));
+            }
+
+            // A clash keeps inserts working, the source rejects the read
+            if (deltaLakeOptions.IncludeChangeHistory && !columnNames.Any(DeltaHistoryColumns.IsHistoryColumn))
+            {
+                columnNames.Add(DeltaHistoryColumns.Weight);
+                types.Add(new Int64Type());
+                columnNames.Add(DeltaHistoryColumns.ModificationDate);
+                types.Add(new TimestampType());
+                columnNames.Add(DeltaHistoryColumns.Version);
+                types.Add(new Int64Type());
             }
 
             var schema = new NamedStruct()
@@ -82,7 +93,8 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal
             }
             try
             {
-                var result = GetTableMetadata(path).GetAwaiter().GetResult();
+                // Off the caller's context, blocking it could deadlock
+                var result = Task.Run(() => GetTableMetadata(path)).GetAwaiter().GetResult();
                 if (result != null)
                 {
                     tableMetadataLookup.Add(path, result);
@@ -103,6 +115,12 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal
             nonExistingTables.Add(path);
 
             tableMetadata = null;
+            return false;
+        }
+
+        public bool TryHandleTableFunction(IReadOnlyList<string> tableName, TableProviderTableFunctionArguments sqlTableFunction, [NotNullWhen(true)] out TableProviderTableFunctionResult? relation)
+        {
+            relation = null;
             return false;
         }
     }

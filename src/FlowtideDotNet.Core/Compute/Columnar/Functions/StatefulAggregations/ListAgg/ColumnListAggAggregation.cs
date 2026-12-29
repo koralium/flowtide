@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -46,16 +46,6 @@ namespace FlowtideDotNet.Core.Compute.Columnar.Functions.StatefulAggregations
     {
         private static async Task<ColumnListAggAggregationSingleton> Initialize(int groupingLength, IStateManagerClient stateManagerClient, IMemoryAllocator memoryAllocator)
         {
-            List<int> insertPrimaryKeys = new List<int>();
-            for (int i = 0; i < groupingLength + 1; i++)
-            {
-                insertPrimaryKeys.Add(i);
-            }
-            List<int> searchPrimaryKeys = new List<int>();
-            for (int i = 0; i < groupingLength; i++)
-            {
-                searchPrimaryKeys.Add(i);
-            }
             var tree = await stateManagerClient.GetOrCreateTree("listaggtree",
                 new FlowtideDotNet.Storage.Tree.BPlusTreeOptions<ListAggColumnRowReference, int, ListAggKeyStorageContainer, PrimitiveListValueContainer<int>>()
                 {
@@ -196,7 +186,7 @@ namespace FlowtideDotNet.Core.Compute.Columnar.Functions.StatefulAggregations
         public static void Register(IFunctionsRegister functionsRegister)
         {
             functionsRegister.RegisterStatefulColumnAggregateFunction<ColumnListAggAggregationSingleton>(
-                FunctionsList.Uri,
+                FunctionsList.Urn,
                 FunctionsList.ListAgg,
                 Initialize,
                 (singleton) => { },

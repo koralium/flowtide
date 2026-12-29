@@ -14,6 +14,14 @@ namespace FlowtideDotNet.Storage.Tree
 {
     public class ListKeyContainer<K> : IKeyContainer<K>
     {
+        // Keys of one size each: nothing stored changes
+        public bool TryGetSharedPageGrowth(in K added, out int storedGrowth, out int addedGrowth)
+        {
+            storedGrowth = 0;
+            addedGrowth = 0;
+            return true;
+        }
+
         internal readonly List<K> _list;
 
         public ListKeyContainer()
@@ -45,6 +53,11 @@ namespace FlowtideDotNet.Storage.Tree
             return _list.BinarySearch(key, comparer);
         }
 
+        public void DeleteBatch(ReadOnlySpan<int> positions)
+        {
+            throw new NotImplementedException();
+        }
+
         public void Dispose()
         {
         }
@@ -67,6 +80,11 @@ namespace FlowtideDotNet.Storage.Tree
         public void Insert(int index, K key)
         {
             _list.Insert(index, key);
+        }
+
+        public void InsertFrom(K[] keys, ReadOnlySpan<int> sortedLookup, ReadOnlySpan<int> targetPositions, Span<int> lookupBuffer)
+        {
+            throw new NotImplementedException();
         }
 
         public void Insert_Internal(int index, K key)

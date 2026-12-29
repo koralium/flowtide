@@ -12,6 +12,7 @@
 
 using FlowtideDotNet.Storage.FileCache.Internal;
 using FlowtideDotNet.Storage.StateManager.Internal;
+using Microsoft.Win32.SafeHandles;
 using System.Buffers;
 
 namespace FlowtideDotNet.Storage.FileCache
@@ -21,13 +22,17 @@ namespace FlowtideDotNet.Storage.FileCache
     /// </summary>
     internal class FileCacheSegmentWriter : IFileCacheWriter
     {
-        private FileStream fileStream;
+        private readonly FileStream fileStream;
+        private readonly SafeFileHandle? _overlappedReadHandle;
         private bool disposedValue;
-        private SemaphoreSlim semaphoreSlim;
 
         public FileCacheSegmentWriter(string fileName, FileCacheOptions fileCacheOptions)
+            : this(fileName, fileCacheOptions, enableOverlappedReads: false)
         {
-            semaphoreSlim = new SemaphoreSlim(1, 1);
+        }
+
+        internal FileCacheSegmentWriter(string fileName, FileCacheOptions fileCacheOptions, bool enableOverlappedReads)
+        {
             var directoryName = Path.GetDirectoryName(fileName);
             if (directoryName != null && !Directory.Exists(directoryName))
             {
@@ -47,54 +52,119 @@ namespace FlowtideDotNet.Storage.FileCache
                 }
             }
 
-            fileStream = new FileStream(fileName, FileMode.Create, FileAccess.ReadWrite, fileCacheOptions.FileShare, 512, FileOptions.DeleteOnClose | FileOptions.RandomAccess);
+            bool useOverlappedReadHandle = enableOverlappedReads && OperatingSystem.IsWindows();
+            var share = useOverlappedReadHandle
+                ? (fileCacheOptions.FileShare | FileShare.Read | FileShare.Delete)
+                : fileCacheOptions.FileShare;
+
+            fileStream = new FileStream(fileName, FileMode.Create, FileAccess.ReadWrite, share, 0, FileOptions.DeleteOnClose | FileOptions.RandomAccess);
+            if (useOverlappedReadHandle)
+            {
+                try
+                {
+                    _overlappedReadHandle = File.OpenHandle(
+                        fileName,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete,
+                        FileOptions.Asynchronous | FileOptions.RandomAccess);
+                }
+                catch
+                {
+                    fileStream.Dispose();
+                    throw;
+                }
+            }
         }
+
+        // Read through the open handle, the file is DeleteOnClose
+        internal long FileLengthForTests => RandomAccess.GetLength(fileStream.SafeFileHandle);
+
+        internal bool SupportsAsyncOverlappedReads => _overlappedReadHandle != null;
+
+        internal bool HasAsyncOverlappedHandleForTests => _overlappedReadHandle?.IsAsync == true;
 
         public void Write(long position, Memory<byte> data)
         {
-            semaphoreSlim.Wait();
+            RandomAccess.Write(fileStream.SafeFileHandle, data.Span, position);
+        }
+
+        public void ReadInto(long position, Span<byte> destination)
+        {
+            int length = destination.Length;
+            int totalRead = 0;
+            while (totalRead < length)
+            {
+                int n = RandomAccess.Read(fileStream.SafeFileHandle, destination.Slice(totalRead), position + totalRead);
+                if (n == 0)
+                {
+                    throw new EndOfStreamException();
+                }
+                totalRead += n;
+            }
+        }
+
+        internal async ValueTask ReadIntoAsync(long position, Memory<byte> destination)
+        {
+            var handle = _overlappedReadHandle ?? fileStream.SafeFileHandle;
+            int length = destination.Length;
+            int totalRead = 0;
+            while (totalRead < length)
+            {
+                int n = await RandomAccess.ReadAsync(handle, destination.Slice(totalRead), position + totalRead).ConfigureAwait(false);
+                if (n == 0)
+                {
+                    throw new EndOfStreamException();
+                }
+                totalRead += n;
+            }
+        }
+
+        internal async ValueTask<T> ReadAsync<T>(long position, int length, IStateSerializer<T> serializer)
+            where T : ICacheObject
+        {
+            var handle = _overlappedReadHandle ?? fileStream.SafeFileHandle;
+            var rented = ArrayPool<byte>.Shared.Rent(length);
             try
             {
-                fileStream.Position = position;
-                fileStream.Write(data.Span);
+                int totalRead = 0;
+                while (totalRead < length)
+                {
+                    int n = await RandomAccess.ReadAsync(handle, rented.AsMemory(totalRead, length - totalRead), position + totalRead).ConfigureAwait(false);
+                    if (n == 0)
+                    {
+                        throw new EndOfStreamException();
+                    }
+                    totalRead += n;
+                }
+                return serializer.Deserialize(new ReadOnlySequence<byte>(rented, 0, length), length);
             }
             finally
             {
-                semaphoreSlim.Release();
+                ArrayPool<byte>.Shared.Return(rented);
             }
         }
 
         public T Read<T>(long position, int length, IStateSerializer<T> serializer)
             where T : ICacheObject
         {
-            semaphoreSlim.Wait();
+            var rented = ArrayPool<byte>.Shared.Rent(length);
             try
             {
-                var bytes = new byte[length];
-                fileStream.Position = position;
-                fileStream.Read(bytes);
-                return serializer.Deserialize(new ReadOnlySequence<byte>(bytes), bytes.Length);
+                ReadInto(position, rented.AsSpan(0, length));
+                return serializer.Deserialize(new ReadOnlySequence<byte>(rented, 0, length), length);
             }
             finally
             {
-                semaphoreSlim.Release();
+                ArrayPool<byte>.Shared.Return(rented);
             }
         }
 
         public ReadOnlyMemory<byte> Read(long position, int length)
         {
-            semaphoreSlim.Wait();
-            try
-            {
-                var bytes = new byte[length];
-                fileStream.Position = position;
-                fileStream.Read(bytes);
-                return bytes;
-            }
-            finally
-            {
-                semaphoreSlim.Release();
-            }
+            var bytes = new byte[length];
+            ReadInto(position, bytes.AsSpan());
+            return bytes;
         }
 
         protected virtual void Dispose(bool disposing)
@@ -103,9 +173,8 @@ namespace FlowtideDotNet.Storage.FileCache
             {
                 if (disposing)
                 {
-                    semaphoreSlim.Wait();
+                    _overlappedReadHandle?.Dispose();
                     fileStream.Dispose();
-                    semaphoreSlim.Release();
                 }
 
                 disposedValue = true;
@@ -114,12 +183,8 @@ namespace FlowtideDotNet.Storage.FileCache
 
         public void Flush()
         {
-            semaphoreSlim.Wait();
-            // Flush data
             fileStream.Flush(true);
-            // Clear cache
             PosixUnix.SetAdvice(fileStream.SafeFileHandle, 0, 0, PosixUnix.FileAdvice.POSIX_FADV_DONTNEED);
-            semaphoreSlim.Release();
         }
 
         public void Dispose()

@@ -1,0 +1,66 @@
+<Project>
+  <Import Project="$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../'))" />
+
+  <PropertyGroup>
+    <CentralPackageTransitivePinningEnabled>false</CentralPackageTransitivePinningEnabled>
+    <NuGetAuditMode>all</NuGetAuditMode>
+    <Authors>.NET Foundation and Contributors</Authors>
+    <Company>.NET Foundation</Company>
+    <Copyright>Copyright (c) .NET Foundation and Contributors</Copyright>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageProjectUrl>https://koralium.github.io/flowtide/</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/koralium/flowtide</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageIcon>flowtidelogo_256x256.png</PackageIcon>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageTags>flowtide;streaming;sql;etl;cdc;substrait</PackageTags>
+    <Description>Flowtide.NET streaming SQL query and real-time data integration engine.</Description>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <PackageLicenseExpression Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.MiMalloc' Or '$(MSBuildProjectName)' == 'FlowtideDotNet.Core' Or '$(MSBuildProjectName)' == 'FlowtideDotNet.Base' Or '$(MSBuildProjectName)' == 'FlowtideDotNet.Substrait'">Apache-2.0 AND MIT</PackageLicenseExpression>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.AspNetCore'">ASP.NET Core integration and built-in monitoring UI for Flowtide.NET streams.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Base'">Core streaming dataflow runtime, checkpointing, and watermark engine for Flowtide.NET.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Cluster.Orleans'">Microsoft Orleans 8 clustering integration for Flowtide.NET (targets .NET 8; compatible with .NET 8 and .NET 10 hosts).</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Connector.CosmosDB'">Azure Cosmos DB sink connector for Flowtide.NET.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Connector.DeltaLake'">Delta Lake source, sink, and catalog connector for Flowtide.NET.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Connector.ElasticSearch'">Elasticsearch sink connector for Flowtide.NET.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Connector.Files'">CSV, XML, and text-line file source connector for Flowtide.NET.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Connector.Kafka'">Apache Kafka source and sink connector for Flowtide.NET.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Connector.MongoDB'">MongoDB source and sink connector for Flowtide.NET.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Connector.OpenFGA'">OpenFGA authorization source and sink connector for Flowtide.NET.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Connector.Permify'">Permify authorization source and sink connector for Flowtide.NET.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Connector.Qdrant'">Qdrant vector database sink connector for Flowtide.NET.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Connector.Sharepoint'">Microsoft SharePoint source and sink connector for Flowtide.NET.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Connector.SpiceDB'">SpiceDB authorization source and sink connector for Flowtide.NET.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Connector.SqlServer'">SQL Server Change Tracking source, sink, and catalog connector for Flowtide.NET.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Connector.StarRocks'">StarRocks sink connector for Flowtide.NET.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Core'">Flowtide.NET streaming SQL operators, columnar row engine, and core runtime.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.DependencyInjection'">Microsoft.Extensions.DependencyInjection builders and hosting extensions for Flowtide.NET.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Lineage.DataHub'">Serves Flowtide.NET stream lineage, schemas, assertions, and runs to DataHub as native DataHub metadata.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.MiMalloc'">Managed C# port of the mimalloc memory allocator used by Flowtide.NET for low-overhead native memory management.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Storage'">Storage engine for Flowtide.NET featuring B+Trees, Reservoir cloud-native checkpoint persistence, and tiered disk/remote SpillStore.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Storage.AzureBlobs'">Azure Blob Storage persistence and remote spill provider for Flowtide.NET Reservoir storage.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Storage.FasterKV'">Legacy FasterKV persistent storage provider for Flowtide.NET.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Storage.SqlServer'">Experimental SQL Server persistent storage provider for Flowtide.NET.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Substrait'">Substrait query plan model, SQL-to-Substrait compiler, and protobuf serialization for Flowtide.NET.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.TestFramework'">Testing harness and utilities for writing automated tests against Flowtide.NET streams.</Description>
+    <Description Condition="'$(MSBuildProjectName)' == 'FlowtideDotNet.Zanzibar'">Zanzibar relationship-based access control (ReBAC) parser and query primitives for Flowtide.NET.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="$(MSBuildThisFileDirectory)..\logo\flowtidelogo_256x256.png" Pack="true" PackagePath="\" Visible="false" />
+    <None Include="$(MSBuildThisFileDirectory)..\NOTICE.md" Pack="true" PackagePath="\" Visible="false" />
+    <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="\" Visible="false" />
+  </ItemGroup>
+</Project>

@@ -23,6 +23,14 @@ namespace FlowtideDotNet.Storage.DataStructures
     internal class PrimitiveListKeyContainer<K> : IKeyContainer<K>
         where K : unmanaged
     {
+        // Keys of one size each: nothing stored changes
+        public bool TryGetSharedPageGrowth(in K added, out int storedGrowth, out int addedGrowth)
+        {
+            storedGrowth = 0;
+            addedGrowth = 0;
+            return true;
+        }
+
         internal PrimitiveList<K> _list;
 
         internal PrimitiveListKeyContainer(IMemoryAllocator memoryAllocator)
@@ -81,6 +89,11 @@ namespace FlowtideDotNet.Storage.DataStructures
             return ~lo;
         }
 
+        public void DeleteBatch(ReadOnlySpan<int> positions)
+        {
+            throw new NotImplementedException();
+        }
+
         public void Dispose()
         {
             _list.Dispose();
@@ -93,7 +106,7 @@ namespace FlowtideDotNet.Storage.DataStructures
 
         public int GetByteSize()
         {
-            return _list.SlicedMemory.Length;
+            return _list.SlicedSpan.Length;
         }
 
         public unsafe int GetByteSize(int start, int end)
@@ -104,6 +117,11 @@ namespace FlowtideDotNet.Storage.DataStructures
         public void Insert(int index, K key)
         {
             _list.InsertAt(index, key);
+        }
+
+        public void InsertFrom(K[] keys, ReadOnlySpan<int> sortedLookup, ReadOnlySpan<int> targetPositions, Span<int> lookupBuffer)
+        {
+            throw new NotImplementedException();
         }
 
         public void Insert_Internal(int index, K key)

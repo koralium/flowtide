@@ -29,11 +29,24 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
         private readonly int m_bucketSize;
         private List<long> m_rightInternalNodes;
 
+        private readonly IBPlusTreeKeySerializer<K, TKeyContainer> m_internalKeyFactory;
+
+        // Made as its page serializer reads internal pages
+        private TKeyContainer NewInternalKeys()
+        {
+            return m_internalKeyFactory.CreateEmpty();
+        }
+
         public AppendTree(IStateClient<IBPlusTreeNode, AppendTreeMetadata> stateClient, BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options)
         {
             Debug.Assert(options.BucketSize.HasValue);
+            if (options.SeparatorMode.HasValue && SeparatorModes.Defined(options.SeparatorMode.Value) != SeparatorMode.FullKeys)
+            {
+                throw new NotSupportedException("An append tree stores full keys only.");
+            }
             this.m_stateClient = stateClient;
             this.m_options = options;
+            m_internalKeyFactory = InternalKeySerializerAdapter<K, TKeyContainer>.For(options.KeySerializer);
             m_bucketSize = options.BucketSize.Value;
             this.m_keyComparer = options.Comparer;
             m_rightInternalNodes = new List<long>();
@@ -61,8 +74,8 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
             }
             else
             {
+                // The fetch rent is the tree's rent.
                 m_rightNode = (await m_stateClient.GetValue(m_stateClient.Metadata.Right)) as LeafNode<K, V, TKeyContainer, TValueContainer>;
-                m_rightNode!.TryRent();
                 m_rightInternalNodes.Clear();
                 await CreateInternalNodesList(m_stateClient.Metadata.Root);
             }
@@ -70,24 +83,36 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
 
         internal void ReturnNode(IBPlusTreeNode? node)
         {
-            if (node != null && node.Id != m_rightNode!.Id)
+            if (node != null)
             {
                 node.Return();
             }
         }
 
-        private async ValueTask CreateInternalNodesList(long id)
+        internal void ReleaseHeldNodes()
         {
-            if (m_stateClient.Metadata!.Right == id)
-            {
-                return;
-            }
-            var node = await GetChildNode(id);
+            var rightNode = m_rightNode;
+            m_rightNode = null;
+            rightNode?.Return();
+        }
 
-            if (node is InternalNode<K, V, TKeyContainer> internalNode)
+        private async ValueTask CreateInternalNodesList(long pageId)
+        {
+            var currentId = pageId;
+            while (currentId != m_stateClient.Metadata!.Right)
             {
-                m_rightInternalNodes.Add(internalNode.Id);
-                await CreateInternalNodesList(internalNode.children[internalNode.children.Count - 1]);
+                var node = await m_stateClient.GetValue(currentId);
+                if (node is InternalNode<K, V, TKeyContainer> internalNode)
+                {
+                    m_rightInternalNodes.Add(internalNode.Id);
+                    currentId = internalNode.children[internalNode.children.Count - 1];
+                    internalNode.Return();
+                }
+                else
+                {
+                    node?.Return();
+                    break;
+                }
             }
         }
 
@@ -107,6 +132,7 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
             {
                 m_stateClient.AddOrUpdate(m_rightNode.Id, m_rightNode);
             }
+            // The right node is rented, the client writes it before it returns.
             return m_stateClient.Commit();
         }
 
@@ -114,14 +140,20 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
         {
             Debug.Assert(m_stateClient.Metadata != null);
             var root = (BaseNode<K, TKeyContainer>)(await GetChildNode(m_stateClient.Metadata.Root))!;
-
-            var builder = new StringBuilder();
-            builder.AppendLine("digraph g {");
-            builder.AppendLine("splines=line");
-            builder.AppendLine("node [shape = none,height=.1];");
-            await root.Print(builder, async (id) => (BaseNode<K, TKeyContainer>)(await GetChildNode(id))!);
-            builder.AppendLine("}");
-            return builder.ToString();
+            try
+            {
+                var builder = new StringBuilder();
+                builder.AppendLine("digraph g {");
+                builder.AppendLine("splines=line");
+                builder.AppendLine("node [shape = none,height=.1];");
+                await root.Print(builder, async (id) => (BaseNode<K, TKeyContainer>)(await GetChildNode(id))!);
+                builder.AppendLine("}");
+                return builder.ToString();
+            }
+            finally
+            {
+                ReturnNode(root);
+            }
         }
 
         public IAppendTreeIterator<K, V, TKeyContainer> CreateIterator()
@@ -134,6 +166,8 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
             // Must always check if it is the right node since it is not commited to state before full.
             if (id == m_stateClient.Metadata!.Right)
             {
+                // Renting right leaf preserves reference during tree splits.
+                m_rightNode!.TryRent();
                 return m_rightNode!;
             }
             return await m_stateClient.GetValue(id);
@@ -142,8 +176,21 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
         public async ValueTask Clear()
         {
             Debug.Assert(m_options.BucketSize.HasValue);
+            Debug.Assert(m_stateClient.Metadata != null);
+            // A failed commit throws here, before the tree changes
+            List<long>? storedPages = null;
+            if (await m_stateClient.PrepareClearAsync())
+            {
+                storedPages = new List<long>();
+                await StoredPageWalk.CollectAsync<K, V, TKeyContainer, AppendTreeMetadata>(m_stateClient, m_stateClient.Metadata.Root, m_rightInternalNodes.Count, storedPages);
+            }
+            if (m_rightNode != null)
+            {
+                // Cached like Commit does it, so the reset disposes a right leaf the cache never saw.
+                m_stateClient.AddOrUpdate(m_rightNode.Id, m_rightNode);
+            }
             // Clear the current state from the state storage
-            await m_stateClient.Reset(true);
+            await m_stateClient.ClearAsync(storedPages);
 
             // Create a new root leaf
             var rootId = m_stateClient.GetNewPageId();
@@ -157,7 +204,11 @@ namespace FlowtideDotNet.Storage.AppendTree.Internal
                 Left = rootId,
                 Right = rootId
             };
+            // Held like the root InitializeAsync installs, the previous tree is gone with the reset.
+            m_rightNode?.Return();
             m_rightNode = root;
+            m_rightNode.TryRent();
+            m_rightInternalNodes.Clear();
             m_stateClient.AddOrUpdate(rootId, root);
         }
     }

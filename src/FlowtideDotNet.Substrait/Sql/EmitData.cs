@@ -33,6 +33,7 @@ namespace FlowtideDotNet.Substrait.Sql
         private SortedDictionary<string, Expression.CompoundIdentifier> compundIdentifiers;
         private List<string> _names;
         private List<SubstraitBaseType> _types;
+        private readonly HashSet<int> _hiddenFromWildcard;
 
         public EmitData()
         {
@@ -40,6 +41,7 @@ namespace FlowtideDotNet.Substrait.Sql
             compundIdentifiers = new SortedDictionary<string, Expression.CompoundIdentifier>(StringComparer.OrdinalIgnoreCase);
             _names = new List<string>();
             _types = new List<SubstraitBaseType>();
+            _hiddenFromWildcard = new HashSet<int>();
         }
 
         public EmitData Clone()
@@ -61,12 +63,14 @@ namespace FlowtideDotNet.Substrait.Sql
             {
                 clone._types.Add(type);
             }
+            clone._hiddenFromWildcard.UnionWith(_hiddenFromWildcard);
             return clone;
         }
 
         public EmitData CloneWithAlias(string alias, List<string>? columnNames)
         {
             var clone = new EmitData();
+            clone._hiddenFromWildcard.UnionWith(_hiddenFromWildcard);
 
             if (columnNames != null)
             {
@@ -162,16 +166,50 @@ namespace FlowtideDotNet.Substrait.Sql
             {
                 _types.Add(type);
             }
+            foreach (var hidden in left._hiddenFromWildcard)
+            {
+                _hiddenFromWildcard.Add(hidden + offset);
+            }
         }
 
-        public void Add(Expression expr, int index, string name, SubstraitBaseType type)
+        public void UpdateType(int index, SubstraitBaseType type)
         {
+            _types[index] = type;
+        }
+
+        public void AddSourceColumn(string name, SubstraitBaseType type)
+        {
+            var index = _names.Count;
+            Add(new Expression.CompoundIdentifier(new SqlParser.Sequence<Ident>(new List<Ident>() { new Ident(name) })), index, name, type);
+        }
+
+        /// <param name="expr">The SQL expression associated with the emitted column.</param>
+        /// <param name="index">The column's zero-based index.</param>
+        /// <param name="name">The column name.</param>
+        /// <param name="type">The column's Substrait type.</param>
+        /// <param name="hiddenFromWildcard">Column exists only for internal use, '*' must not expand to it.</param>
+        public void Add(Expression expr, int index, string name, SubstraitBaseType type, bool hiddenFromWildcard = false)
+        {
+            if (hiddenFromWildcard)
+            {
+                _hiddenFromWildcard.Add(index);
+            }
             if (expr is Expression.CompoundIdentifier compound)
             {
                 var k = string.Join(".", compound.Idents.Select(x => x.Value));
                 if (!compundIdentifiers.ContainsKey(k))
                 {
                     compundIdentifiers.Add(string.Join(".", compound.Idents.Select(x => x.Value)), compound);
+                }
+            }
+            else if (expr is Expression.Identifier identifier)
+            {
+                compound = new Expression.CompoundIdentifier(new Sequence<Ident>([identifier.Ident]));
+                expr = compound;
+                var k = identifier.Ident.Value;
+                if (!compundIdentifiers.ContainsKey(k))
+                {
+                    compundIdentifiers.Add(k, compound);
                 }
             }
 
@@ -219,6 +257,11 @@ namespace FlowtideDotNet.Substrait.Sql
                 name = GetName(emitInfo.Index[0]);
                 type = _types[emitInfo.Index[0]];
                 return true;
+            }
+
+            if (expression is Expression.Identifier identifier)
+            {
+                expression = new Expression.CompoundIdentifier(new Sequence<Ident>([identifier.Ident]));
             }
 
             // If it is a compound identifier, we can try to look for it with case insensitive lookup
@@ -379,6 +422,7 @@ namespace FlowtideDotNet.Substrait.Sql
             var indicesToExpression = emitList
                 .Where(x => ExpressionStartsWith(x.Key, objectName))
                 .SelectMany(x => x.Value.Index.Select(y => new { index = y, expression = x.Key }))
+                .Where(x => !_hiddenFromWildcard.Contains(x.index))
                 .GroupBy(x => x.index)
                 .Select(x => new ExpressionInformation(x.Key, GetName(x.Key), x.Select(z => z.expression).ToList(), _types[x.Key]))
                 .OrderBy(x => x.Index)

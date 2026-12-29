@@ -11,29 +11,37 @@
 // limitations under the License.
 
 using FlowtideDotNet.AspNetCore.TimeSeries.Instruments;
+using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
 
 namespace FlowtideDotNet.AspNetCore.TimeSeries
 {
-    internal class MetricGatherer
+    internal class MetricGatherer : IDisposable
     {
         private readonly MeterListener _meterListener;
 
         private readonly ConcurrentDictionary<string, IMetricInstrument> _instruments = new ConcurrentDictionary<string, IMetricInstrument>();
+        private readonly Dictionary<string, int> _liveInstruments = new Dictionary<string, int>();
         private readonly MetricOptions options;
         private readonly MetricSeries series;
-        private Task _gatheringTask;
+        private readonly ILogger? _logger;
+        private readonly Task _gatheringTask;
         private readonly CancellationTokenSource _cancellationTokenSource;
+        private int _disposed;
 
-        public MetricGatherer(MetricOptions options, MetricSeries series)
+        internal Task GatheringTaskForTests => _gatheringTask;
+
+        public MetricGatherer(MetricOptions options, MetricSeries series, ILogger? logger = null)
         {
             this.options = options;
             this.series = series;
+            _logger = logger;
             _cancellationTokenSource = new CancellationTokenSource();
             _meterListener = new MeterListener();
 
             _meterListener.InstrumentPublished = OnInstrumentPublished;
+            _meterListener.MeasurementsCompleted = OnMeasurementsCompleted;
 
             _meterListener.SetMeasurementEventCallback((Instrument instrument, int measurement, ReadOnlySpan<KeyValuePair<string, object?>> tags, object? state) =>
             {
@@ -92,58 +100,101 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
                 }
             });
 
-            _meterListener.Start();
+            try
+            {
+                _meterListener.Start();
 
-
-            _gatheringTask = Task.Factory.StartNew(GatheringLoop, TaskCreationOptions.LongRunning)
-                .Unwrap();
+                _gatheringTask = Task.Factory.StartNew(GatheringLoop, TaskCreationOptions.LongRunning)
+                    .Unwrap();
+            }
+            catch
+            {
+                _meterListener.Dispose();
+                _cancellationTokenSource.Dispose();
+                throw;
+            }
         }
 
         private async Task GatheringLoop()
         {
             int iterationsSinceLastPrune = 0;
-            while (true)
+            var ct = _cancellationTokenSource.Token;
+            try
             {
-                _cancellationTokenSource.Token.ThrowIfCancellationRequested();
-
-                try
+                while (!ct.IsCancellationRequested)
                 {
-                    _meterListener.RecordObservableInstruments();
-                    await series.Lock();
-                    await StoreMeasurements(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), series);
-
-                    if (options.MaxLifetime != null)
+                    try
                     {
-                        if (iterationsSinceLastPrune > 60)
-                        {
-                            await series.Prune(DateTimeOffset.UtcNow.Subtract(options.MaxLifetime.Value).ToUnixTimeMilliseconds());
-                            iterationsSinceLastPrune = 0;
-                        }
-                        else
-                        {
-                            iterationsSinceLastPrune++;
-                        }
+                        RecordObservableInstruments();
+                    }
+                    catch (Exception e)
+                    {
+                        // A throwing observable callback must not stop the values that were
+                        // recorded from being stored.
+                        _logger?.LogWarning(e, "Exception while recording observable instruments.");
                     }
 
-                }
-                catch (Exception)
-                {
+                    // Unlock must only run when the lock was taken, an unbalanced release
+                    // silently breaks the mutual exclusion with the query endpoints.
+                    if (!await series.TryLockAsync(ct))
+                    {
+                        break;
+                    }
+                    try
+                    {
+                        await StoreMeasurements(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), series);
 
-                }
-                finally
-                {
-                    series.Unlock();
-                }
+                        if (options.MaxLifetime != null)
+                        {
+                            if (iterationsSinceLastPrune > 60)
+                            {
+                                await series.Prune(DateTimeOffset.UtcNow.Subtract(options.MaxLifetime.Value).ToUnixTimeMilliseconds());
+                                iterationsSinceLastPrune = 0;
+                            }
+                            else
+                            {
+                                iterationsSinceLastPrune++;
+                            }
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        _logger?.LogWarning(e, "Exception while storing metric measurements.");
+                    }
+                    finally
+                    {
+                        series.Unlock();
+                    }
 
-                await Task.Delay(series.Rate, _cancellationTokenSource.Token);
+                    await Task.Delay(series.Rate, ct);
+                }
             }
+            catch (OperationCanceledException)
+            {
+                // Expected during shutdown.
+            }
+        }
+
+        public void RecordObservableInstruments()
+        {
+            _meterListener.RecordObservableInstruments();
         }
 
         public async ValueTask StoreMeasurements(long timestamp, MetricSeries series)
         {
             foreach (var instrument in _instruments)
             {
-                await instrument.Value.StoreMeasurements(timestamp, series);
+                try
+                {
+                    await instrument.Value.StoreMeasurements(timestamp, series);
+                }
+                catch (Exception e)
+                {
+                    // One faulty instrument must not stop the remaining instruments from
+                    // being stored, otherwise every instrument that enumerates after it
+                    // silently disappears from the metrics API.
+                    _logger?.LogWarning(e, "Exception while storing measurements for instrument {instrument}.", instrument.Key);
+                }
             }
         }
 
@@ -186,25 +237,82 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
             }
         }
 
+        private void Register(Instrument instrument, IMetricInstrument metricInstrument, MeterListener meterListener)
+        {
+            var key = $"{instrument.Meter.Name}.{instrument.Name}";
+            lock (_liveInstruments)
+            {
+                _instruments[key] = metricInstrument;
+                _liveInstruments[key] = _liveInstruments.GetValueOrDefault(key) + 1;
+            }
+            meterListener.EnableMeasurementEvents(instrument);
+        }
+
+        private void OnMeasurementsCompleted(Instrument instrument, object? state)
+        {
+            var key = $"{instrument.Meter.Name}.{instrument.Name}";
+            lock (_liveInstruments)
+            {
+                // Several live instruments can share one name.
+                if (!_liveInstruments.TryGetValue(key, out var count))
+                {
+                    return;
+                }
+                if (count > 1)
+                {
+                    _liveInstruments[key] = count - 1;
+                    return;
+                }
+                _liveInstruments.Remove(key);
+                _instruments.TryRemove(key, out _);
+            }
+        }
+
         private void AddGauge(Type innerType, Instrument instrument, MeterListener meterListener)
         {
             var gauge = new GaugeInstrument(instrument.Name.Replace(".", "_"));
-            _instruments.AddOrUpdate($"{instrument.Meter.Name}.{instrument.Name}", gauge, (key, old) => gauge);
-            meterListener.EnableMeasurementEvents(instrument);
+            Register(instrument, gauge, meterListener);
         }
 
         private void AddHistogram(Type innerType, Instrument instrument, MeterListener meterListener)
         {
             var histogram = new HistogramInstrument(instrument.Name.Replace(".", "_"));
-            _instruments.AddOrUpdate($"{instrument.Meter.Name}.{instrument.Name}", histogram, (key, old) => histogram);
-            meterListener.EnableMeasurementEvents(instrument);
+            Register(instrument, histogram, meterListener);
         }
 
         private void AddCounter(Type innerType, Instrument instrument, MeterListener meterListener, bool isObservable)
         {
             var counter = new CounterInstrument(instrument.Name.Replace(".", "_"), isObservable);
-            _instruments.AddOrUpdate($"{instrument.Meter.Name}.{instrument.Name}", counter, (key, old) => counter);
-            meterListener.EnableMeasurementEvents(instrument);
+            Register(instrument, counter, meterListener);
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                _cancellationTokenSource.Cancel();
+                try
+                {
+                    _gatheringTask.GetAwaiter().GetResult();
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception e)
+                {
+                    _logger?.LogWarning(e, "Exception while stopping metric gatherer.");
+                }
+            }
+            finally
+            {
+                _meterListener.Dispose();
+                _cancellationTokenSource.Dispose();
+            }
         }
     }
 }

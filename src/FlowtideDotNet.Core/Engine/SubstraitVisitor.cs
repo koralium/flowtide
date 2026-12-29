@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -13,15 +13,13 @@
 using FlowtideDotNet.Base;
 using FlowtideDotNet.Base.Engine;
 using FlowtideDotNet.Base.Vertices;
-using FlowtideDotNet.Base.Vertices.Egress;
-using FlowtideDotNet.Base.Vertices.Ingress;
-using FlowtideDotNet.Base.Vertices.MultipleInput;
-using FlowtideDotNet.Base.Vertices.PartitionVertices;
-using FlowtideDotNet.Base.Vertices.Unary;
 using FlowtideDotNet.Core.Compute;
+using FlowtideDotNet.Core.Exceptions;
+using FlowtideDotNet.Core.Operators.LateMaterialization;
 using FlowtideDotNet.Core.Operators.Aggregate;
 using FlowtideDotNet.Core.Operators.Aggregate.Column;
 using FlowtideDotNet.Core.Operators.Buffer;
+using FlowtideDotNet.Core.Operators.Check;
 using FlowtideDotNet.Core.Operators.Filter;
 using FlowtideDotNet.Core.Operators.Iteration;
 using FlowtideDotNet.Core.Operators.Join.MergeJoin;
@@ -40,6 +38,8 @@ using FlowtideDotNet.Substrait.Expressions;
 using FlowtideDotNet.Substrait.Relations;
 using System.Threading.Tasks.Dataflow;
 using FlowtideDotNet.Core.Operators.Exchange;
+using FlowtideDotNet.Core.Operators.Aggregate.Bulk;
+using Microsoft.Extensions.Logging;
 
 namespace FlowtideDotNet.Core.Engine
 {
@@ -67,10 +67,17 @@ namespace FlowtideDotNet.Core.Engine
         private readonly TimeSpan getTimestampInterval;
         private readonly bool _useColumnStore;
         private int _operatorId = 0;
+        private readonly List<(CheckRelation Relation, IReadOnlyList<string> CheckIds)> _builtChecks = new List<(CheckRelation Relation, IReadOnlyList<string> CheckIds)>();
         private Dictionary<int, RelationTree> _doneRelations;
+        private int _relationIndex;
+        private int _loopPlanDepth;
+        private HashSet<int>? _multiJoinLoopBodies;
         private Dictionary<string, ColumnIterationOperator> _iterationOperators = new Dictionary<string, ColumnIterationOperator>();
         private readonly TaskScheduler? _taskScheduler;
+        private readonly DistributedOptions? _distributedOptions;
         private readonly int _queueSize;
+        private readonly Dictionary<string, RowStoreHandle> _rowStoreHandles = new Dictionary<string, RowStoreHandle>();
+        private readonly SubstreamCommunicationPointFactory _communicationPointFactory;
 
         private ExecutionDataflowBlockOptions DefaultBlockOptions
         {
@@ -95,7 +102,46 @@ namespace FlowtideDotNet.Core.Engine
             {
                 GetOrBuildRelation(i);
             }
+            foreach (var handle in _rowStoreHandles.Values)
+            {
+                if (!handle.HasHost)
+                {
+                    throw new InvalidOperationException($"A fetch reads from row store '{handle.Name}', no relation of the plan hosts it.");
+                }
+            }
         }
+
+        // One handle per store, for its host and fetches
+        // Sized by the builder to what the cache can hold
+        internal int RowStoreWriteQueuePages { get; set; } = 16;
+
+        private RowStoreHandle GetRowStoreHandle(string name)
+        {
+            if (!_rowStoreHandles.TryGetValue(name, out var handle))
+            {
+                handle = new RowStoreHandle(name) { WriteQueuePages = RowStoreWriteQueuePages };
+                _rowStoreHandles.Add(name, handle);
+            }
+            return handle;
+        }
+
+        private void AttachRowStore(IStreamVertex vertex, RowStoreDefinition rowStore, string relationName)
+        {
+            if (vertex is not IRowStoreHostVertex host)
+            {
+                throw new NotSupportedException($"{relationName} asks for row store '{rowStore.Name}', its operator '{vertex.GetType().Name}' cannot keep columns in a row store.");
+            }
+            var handle = GetRowStoreHandle(rowStore.Name);
+            if (handle.HasHost)
+            {
+                throw new InvalidOperationException($"Row store '{rowStore.Name}' is hosted by more than one relation.");
+            }
+            handle.HasHost = true;
+            host.AttachRowStoreHandle(handle);
+        }
+
+        // Every check relation built in this stream with the ids its operator reports, filled by BuildPlan.
+        internal IReadOnlyList<(CheckRelation Relation, IReadOnlyList<string> CheckIds)> BuiltChecks => _builtChecks;
 
         private RelationTree GetOrBuildRelation(int index)
         {
@@ -107,7 +153,13 @@ namespace FlowtideDotNet.Core.Engine
             {
                 return tree;
             }
+            int relationBefore = _relationIndex;
+            int loopDepthBefore = _loopPlanDepth;
+            _relationIndex = index;
+            _loopPlanDepth = 0;
             var block = Visit(plan.Relations[index], null);
+            _relationIndex = relationBefore;
+            _loopPlanDepth = loopDepthBefore;
 
             RelationTree? relationTree = null;
             if (block is ISourceBlock<IStreamEvent> sourceBlock)
@@ -133,7 +185,9 @@ namespace FlowtideDotNet.Core.Engine
             int parallelism,
             TimeSpan getTimestampInterval,
             bool useColumnStore,
-            TaskScheduler? taskScheduler = default)
+            ILoggerFactory? loggerFactory,
+            TaskScheduler? taskScheduler = default,
+            DistributedOptions? distributedOptions = default)
         {
             this.plan = plan;
             this.dataflowStreamBuilder = dataflowStreamBuilder;
@@ -145,7 +199,24 @@ namespace FlowtideDotNet.Core.Engine
             _useColumnStore = useColumnStore;
             _queueSize = queueSize;
             _taskScheduler = taskScheduler;
+            _distributedOptions = distributedOptions;
             _doneRelations = new Dictionary<int, RelationTree>();
+            if (distributedOptions != null && distributedOptions.CommunicationHandlerFactory != null)
+            {
+                // From the full plan, the blocks built below only show this substream's part.
+                var group = SubstreamGroupResolver.Resolve(plan, distributedOptions.SubstreamName);
+                if (group.GroupSize > 1)
+                {
+                    dataflowStreamBuilder.RequireDistributedCheckpointRecovery();
+                }
+                _communicationPointFactory = new SubstreamCommunicationPointFactory(loggerFactory, distributedOptions.SubstreamName, distributedOptions.CommunicationHandlerFactory, distributedOptions.AnnounceCleanHandoff, group);
+            }
+            else
+            {
+                // Factory without a communication handler, it throws a descriptive error
+                // if a communication point is requested without distributed options.
+                _communicationPointFactory = new SubstreamCommunicationPointFactory(loggerFactory);
+            }
         }
 
         //private ExecutionDataflowBlockOptions CreateBlockOptions()
@@ -248,7 +319,7 @@ namespace FlowtideDotNet.Core.Engine
                 UnaryVertex<StreamEventBatch>? op;
                 if (_useColumnStore)
                 {
-                    op = new ColumnAggregateOperator(aggregateRelation, functionsRegister, DefaultBlockOptions);
+                    op = new BulkAggregateOperator(aggregateRelation, functionsRegister, DefaultBlockOptions);
                 }
                 else
                 {
@@ -268,6 +339,32 @@ namespace FlowtideDotNet.Core.Engine
 
         public override IStreamVertex VisitMergeJoinRelation(MergeJoinRelation mergeJoinRelation, ITargetBlock<IStreamEvent>? state)
         {
+            if (mergeJoinRelation.MultiJoinGroup != null)
+            {
+                // The root of a marked group, the other joins of the group are consumed by it and never visited
+                _multiJoinLoopBodies ??= Operators.Join.MultiJoin.MultiJoinLoopBodies.Find(plan);
+                if (_loopPlanDepth > 0 || _multiJoinLoopBodies.Contains(_relationIndex))
+                {
+                    throw new NotSupportedException("A multi join cannot run inside a loop.");
+                }
+                if (!_useColumnStore)
+                {
+                    throw new NotSupportedException("A multi join needs the column store.");
+                }
+                var multiJoinPlan = Operators.Join.MultiJoin.MultiJoinPlanBuilder.Build(mergeJoinRelation);
+                var multiJoinId = _operatorId++;
+                var multiJoin = Operators.Join.MultiJoin.MultiJoinOperator.Create(multiJoinPlan, functionsRegister, DefaultBlockOptions);
+                if (state != null)
+                {
+                    multiJoin.LinkTo(state);
+                }
+                for (int i = 0; i < multiJoinPlan.Inputs.Count; i++)
+                {
+                    multiJoinPlan.Inputs[i].Relation.Accept(this, multiJoin.Targets[i]);
+                }
+                dataflowStreamBuilder.AddPropagatorBlock(multiJoinId.ToString(), multiJoin);
+                return multiJoin;
+            }
             if (parallelism > 1)
             {
                 var leftPartitionOperatorId = _operatorId++;
@@ -300,7 +397,7 @@ namespace FlowtideDotNet.Core.Engine
                     MultipleInputVertex<StreamEventBatch> op;
                     if (_useColumnStore)
                     {
-                        op = new ColumnStoreMergeJoin(mergeJoinRelation, functionsRegister, DefaultBlockOptions);
+                        op = ColumnBulkMergeJoin.Create(mergeJoinRelation, functionsRegister, DefaultBlockOptions);
                     }
                     else
                     {
@@ -328,7 +425,7 @@ namespace FlowtideDotNet.Core.Engine
                 MultipleInputVertex<StreamEventBatch> op;
                 if (_useColumnStore)
                 {
-                    op = new ColumnStoreMergeJoin(mergeJoinRelation, functionsRegister, DefaultBlockOptions);
+                    op = ColumnBulkMergeJoin.Create(mergeJoinRelation, functionsRegister, DefaultBlockOptions);
                 }
                 else
                 {
@@ -352,7 +449,7 @@ namespace FlowtideDotNet.Core.Engine
         {
             var id = _operatorId++;
 
-            if (joinRelation.Type == JoinType.Left || joinRelation.Type == JoinType.Inner || joinRelation.Type == JoinType.Right || joinRelation.Type == JoinType.Outer)
+            if (joinRelation.Type == JoinType.Left || joinRelation.Type == JoinType.Inner || joinRelation.Type == JoinType.Right || joinRelation.Type == JoinType.Outer || joinRelation.Type == JoinType.LeftMark)
             {
                 //throw new NotSupportedException();
                 var op = new BlockNestedJoinOperator(joinRelation, functionsRegister, DefaultBlockOptions);
@@ -422,6 +519,7 @@ namespace FlowtideDotNet.Core.Engine
             }
             IStreamIngressVertex? op;
             ITargetBlock<IStreamEvent>? previousState;
+            IStreamVertex? normalized = null;
             // TODO: Remove this if statement after readwritefactory is removed
             if (connectorManager != null)
             {
@@ -453,6 +551,8 @@ namespace FlowtideDotNet.Core.Engine
                         normOp.LinkTo(state);
                     }
                     previousState = normOp;
+                    // A read that is referenced is read behind its normalization
+                    normalized = normOp;
                     dataflowStreamBuilder.AddPropagatorBlock(normId.ToString(), normOp);
                 }
                 op = info.IngressVertex;
@@ -476,8 +576,16 @@ namespace FlowtideDotNet.Core.Engine
             {
                 throw new NotSupportedException("Read relation operator must implement ISourceBlock<IStreamEvent>");
             }
+            if (readRelation.RowStore != null)
+            {
+                AttachRowStore(op, readRelation.RowStore, $"The read of '{readRelation.NamedTable.DotSeperated}'");
+            }
+            if (readRelation.ContentStore != null)
+            {
+                AttachRowStore(op, readRelation.ContentStore, $"The read of '{readRelation.NamedTable.DotSeperated}'");
+            }
             dataflowStreamBuilder.AddIngressBlock(id.ToString(), op);
-            return op;
+            return normalized ?? op;
         }
 
         public override IStreamVertex VisitWriteRelation(WriteRelation writeRelation, ITargetBlock<IStreamEvent>? state)
@@ -485,13 +593,28 @@ namespace FlowtideDotNet.Core.Engine
             var id = _operatorId++;
 
             IStreamEgressVertex? op = default;
+            // Without a connector nothing declares the sink's keys
+            bool fetchAtSink = false;
             if (connectorManager != null)
             {
                 var sinkFactory = connectorManager.GetSinkFactory(writeRelation);
+                // Asked only with a fetch below, keys may cost a lookup
+                fetchAtSink = writeRelation.Input is FetchRequiredColumnsRelation && !writeRelation.EmitSet
+                    && LateMaterialization.RowStoreRoles.FetchesAtSink(writeRelation, LateMaterialization.LateMaterializationPass.AskConnector(writeRelation.NamedObject.DotSeperated, () => sinkFactory.GetRowStoreFetchKeyColumns(writeRelation)));
+                if (writeRelation.PrimaryKeyNames != null && !sinkFactory.SupportsPrimaryKeyDeclaration)
+                {
+                    throw new FlowtidePrimaryKeyDeclarationNotSupportedException(
+                        $"The connector writing to '{writeRelation.NamedObject.DotSeperated}' cannot use primary keys declared in the plan. Remove the 'PRIMARY KEY' declaration from the insert statement, the connector would otherwise write the data with other primary keys than the declared ones.");
+                }
                 op = sinkFactory.CreateSink(writeRelation, functionsRegister, DefaultBlockOptions);
             }
             else if (readWriteFactory != null)
             {
+                if (writeRelation.PrimaryKeyNames != null)
+                {
+                    throw new FlowtidePrimaryKeyDeclarationNotSupportedException(
+                        $"Primary keys declared in the plan for '{writeRelation.NamedObject.DotSeperated}' are only supported by connectors registered in a connector manager. Remove the 'PRIMARY KEY' declaration from the insert statement or register the connector with a connector manager.");
+                }
                 op = readWriteFactory.GetWriteOperator(writeRelation, functionsRegister, DefaultBlockOptions);
             }
             else
@@ -501,7 +624,17 @@ namespace FlowtideDotNet.Core.Engine
 
             if (op is ITargetBlock<IStreamEvent> target)
             {
-                writeRelation.Input.Accept(this, target);
+                if (fetchAtSink && writeRelation.Input is FetchRequiredColumnsRelation fetch && op is IRowStoreFetchHostVertex fetchHost &&
+                    fetchHost.TryAttachFetch(fetch, fetch.Fetches.Select(x => GetRowStoreHandle(x.StoreName)).ToList()))
+                {
+                    // The sink fetches at upload, the fetch's id stays unused
+                    _operatorId++;
+                    fetch.Input.Accept(this, target);
+                }
+                else
+                {
+                    writeRelation.Input.Accept(this, target);
+                }
             }
             else
             {
@@ -549,6 +682,10 @@ namespace FlowtideDotNet.Core.Engine
                 op.LinkTo(state);
             }
 
+            if (normalizationRelation.RowStore != null)
+            {
+                AttachRowStore(op, normalizationRelation.RowStore, "A normalization");
+            }
             normalizationRelation.Input.Accept(this, op);
             dataflowStreamBuilder.AddPropagatorBlock(id.ToString(), op);
             return op;
@@ -593,8 +730,21 @@ namespace FlowtideDotNet.Core.Engine
             }
             dataflowStreamBuilder.AddPropagatorBlock(id.ToString(), op);
 
-            _iterationOperators.Add(iterationRelation.IterationName, op);
+            // Name only lives inside its loop plan
+            var iterationName = iterationRelation.IterationName;
+            _iterationOperators.TryGetValue(iterationName, out var outerOp);
+            _iterationOperators[iterationName] = op;
+            _loopPlanDepth++;
             Visit(iterationRelation.LoopPlan, op.FeedbackTarget);
+            _loopPlanDepth--;
+            if (outerOp != null)
+            {
+                _iterationOperators[iterationName] = outerOp;
+            }
+            else
+            {
+                _iterationOperators.Remove(iterationName);
+            }
 
             return (op.EgressSource as IStreamVertex)!;
         }
@@ -625,6 +775,42 @@ namespace FlowtideDotNet.Core.Engine
             return op;
         }
 
+        public override IStreamVertex VisitFetchRequiredColumnsRelation(FetchRequiredColumnsRelation fetchRequiredColumnsRelation, ITargetBlock<IStreamEvent>? state)
+        {
+            var id = _operatorId++;
+            var handles = new List<RowStoreHandle>(fetchRequiredColumnsRelation.Fetches.Count);
+            foreach (var fetch in fetchRequiredColumnsRelation.Fetches)
+            {
+                handles.Add(GetRowStoreHandle(fetch.StoreName));
+            }
+            var op = new FetchRequiredColumnsOperator(fetchRequiredColumnsRelation, handles, DefaultBlockOptions);
+            if (state != null)
+            {
+                op.LinkTo(state);
+            }
+            fetchRequiredColumnsRelation.Input.Accept(this, op);
+            dataflowStreamBuilder.AddPropagatorBlock(id.ToString(), op);
+            return op;
+        }
+
+        public override IStreamVertex VisitStoreDataColumnsRelation(StoreDataColumnsRelation storeDataColumnsRelation, ITargetBlock<IStreamEvent>? state)
+        {
+            if (storeDataColumnsRelation.RowStore == null)
+            {
+                throw new InvalidOperationException("A store data columns relation has no row store, the stream builder should have placed one or taken the relation out.");
+            }
+            var id = _operatorId++;
+            var op = new StoreDataColumnsOperator(storeDataColumnsRelation, DefaultBlockOptions);
+            if (state != null)
+            {
+                op.LinkTo(state);
+            }
+            AttachRowStore(op, storeDataColumnsRelation.RowStore, "A store data columns relation");
+            storeDataColumnsRelation.Input.Accept(this, op);
+            dataflowStreamBuilder.AddPropagatorBlock(id.ToString(), op);
+            return op;
+        }
+
         public override IStreamVertex VisitTopNRelation(TopNRelation topNRelation, ITargetBlock<IStreamEvent>? state)
         {
             var id = _operatorId++;
@@ -641,6 +827,34 @@ namespace FlowtideDotNet.Core.Engine
         public override IStreamVertex VisitFetchRelation(FetchRelation fetchRelation, ITargetBlock<IStreamEvent>? state)
         {
             throw new NotSupportedException("Fetch operation (top or limit) is not supported without an order by");
+        }
+
+        public override IStreamVertex VisitCheckRelation(CheckRelation checkRelation, ITargetBlock<IStreamEvent>? state)
+        {
+            if (!_useColumnStore)
+            {
+                throw new NotSupportedException("Check functions are only supported with the column store.");
+            }
+
+            var id = _operatorId++;
+
+            // Prefix keeps check ids unique across substreams
+            var prefix = _distributedOptions != null ? $"{_distributedOptions.SubstreamName}/" : string.Empty;
+            var checkIds = new string[checkRelation.Checks.Count];
+            for (int i = 0; i < checkIds.Length; i++)
+            {
+                checkIds[i] = $"{prefix}{id}:{i}";
+            }
+            _builtChecks.Add((checkRelation, checkIds));
+
+            var op = new ColumnCheckOperator(checkRelation, functionsRegister, dataflowStreamBuilder.StreamNotificationReceiver, checkIds, DefaultBlockOptions);
+            if (state != null)
+            {
+                op.LinkTo(state);
+            }
+            checkRelation.Input.Accept(this, op);
+            dataflowStreamBuilder.AddPropagatorBlock(id.ToString(), op);
+            return op;
         }
 
         public override IStreamVertex VisitTableFunctionRelation(TableFunctionRelation tableFunctionRelation, ITargetBlock<IStreamEvent>? state)
@@ -678,7 +892,26 @@ namespace FlowtideDotNet.Core.Engine
         public override IStreamVertex VisitConsistentPartitionWindowRelation(ConsistentPartitionWindowRelation consistentPartitionWindowRelation, ITargetBlock<IStreamEvent>? state)
         {
             var id = _operatorId++;
-            var op = new WindowOperator(consistentPartitionWindowRelation, functionsRegister, DefaultBlockOptions);
+            UnaryVertex<StreamEventBatch> op;
+            if (_useColumnStore)
+            {
+                if (!Operators.Window.Bulk.BulkWindowOperator.TryCreate(consistentPartitionWindowRelation, functionsRegister, DefaultBlockOptions, out var bulkWindowOperator))
+                {
+                    if (consistentPartitionWindowRelation.WindowFunctions.Count == 0)
+                    {
+                        throw new NotSupportedException("The window relation contains no window functions.");
+                    }
+                    throw new NotSupportedException(
+                        "The window relation contains a window function without a bulk window implementation " +
+                        $"(functions: {string.Join(", ", consistentPartitionWindowRelation.WindowFunctions.Select(x => x.ExtensionName))}). " +
+                        "Custom window functions must be registered with RegisterBulkWindowFunction.");
+                }
+                op = bulkWindowOperator;
+            }
+            else
+            {
+                op = new WindowOperator(consistentPartitionWindowRelation, functionsRegister, DefaultBlockOptions);
+            }
             if (state != null)
             {
                 op.LinkTo(state);
@@ -691,7 +924,7 @@ namespace FlowtideDotNet.Core.Engine
         public override IStreamVertex VisitExchangeRelation(ExchangeRelation exchangeRelation, ITargetBlock<IStreamEvent>? state)
         {
             var id = _operatorId++;
-            var op = new ExchangeOperator(exchangeRelation, functionsRegister, DefaultBlockOptions);
+            var op = new ExchangeOperator(exchangeRelation, _communicationPointFactory, functionsRegister, DefaultBlockOptions);
 
             exchangeRelation.Input.Accept(this, op);
             dataflowStreamBuilder.AddEgressBlock(id.ToString(), op);
@@ -714,7 +947,16 @@ namespace FlowtideDotNet.Core.Engine
             {
                 if (state != null)
                 {
-                    exchangeOperator.Sources[standardOutputExchangeReferenceRelation.TargetId].LinkTo(state);
+                    int sourceTargetId = 0;
+                    for (int i = 0; i < exchangeOperator.exchangeRelation.Targets.Count && i < standardOutputExchangeReferenceRelation.TargetId; i++)
+                    {
+                        var target = exchangeOperator.exchangeRelation.Targets[i];
+                        if (target.Type == ExchangeTargetType.StandardOutput)
+                        {
+                            sourceTargetId++;
+                        }
+                    }
+                    exchangeOperator.Sources[sourceTargetId].LinkTo(state);
                 }
                 return exchangeOperator;
             }
@@ -722,6 +964,61 @@ namespace FlowtideDotNet.Core.Engine
             {
                 throw new InvalidOperationException("StandardOutputExchangeReferenceRelation must reference an ExchangeOperator");
             }
+        }
+
+        public override IStreamVertex VisitSubStreamRootRelation(SubStreamRootRelation subStreamRootRelation, ITargetBlock<IStreamEvent>? state)
+        {
+            if (_distributedOptions == null)
+            {
+                return Visit(subStreamRootRelation.Input, state);
+            }
+            else
+            {
+                if (_distributedOptions.SubstreamName == subStreamRootRelation.Name)
+                {
+                    return Visit(subStreamRootRelation.Input, state);
+                }
+                // Substream roots that belong to other substreams are not built in this stream
+                return null!;
+            }
+        }
+
+        public override IStreamVertex VisitPullExchangeReferenceRelation(PullExchangeReferenceRelation pullExchangeReferenceRelation, ITargetBlock<IStreamEvent>? state)
+        {
+            if(_distributedOptions == null)
+            {
+                throw new InvalidOperationException("PullExchangeReferenceRelation is not supported without DistributedOptions");
+            }
+            if (_distributedOptions.PullBucketExchangeReadFactory == null)
+            {
+                throw new InvalidOperationException("PullExchangeReferenceRelation is not supported without a PullBucketExchangeReadFactory in the DistributedOptions");
+            }
+            var op = _distributedOptions.PullBucketExchangeReadFactory.GetOperator(pullExchangeReferenceRelation, DefaultBlockOptions);
+            var id = _operatorId++;
+            if (state != null && op is ISourceBlock<IStreamEvent> sourceBlock)
+            {
+                sourceBlock.LinkTo(state);
+            }
+            dataflowStreamBuilder.AddIngressBlock(id.ToString(), op);
+            return op;
+        }
+
+        public override IStreamVertex VisitSubstreamExchangeReferenceRelation(SubstreamExchangeReferenceRelation substreamExchangeReferenceRelation, ITargetBlock<IStreamEvent>? state)
+        {
+            if (_distributedOptions == null)
+            {
+                throw new InvalidOperationException("SubstreamExchangeReferenceRelation is not supported without DistributedOptions");
+            }
+
+            var comPoint = _communicationPointFactory.GetCommunicationPoint(substreamExchangeReferenceRelation.SubStreamName);
+            var op = new SubstreamReadOperator(comPoint, substreamExchangeReferenceRelation, DefaultBlockOptions);
+            var id = _operatorId++;
+            if (state != null && op is ISourceBlock<IStreamEvent> sourceBlock)
+            {
+                sourceBlock.LinkTo(state);
+            }
+            dataflowStreamBuilder.AddIngressBlock(id.ToString(), op);
+            return op;
         }
     }
 }

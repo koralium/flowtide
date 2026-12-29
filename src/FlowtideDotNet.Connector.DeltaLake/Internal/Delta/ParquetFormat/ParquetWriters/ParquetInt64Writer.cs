@@ -20,7 +20,7 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
 {
     internal class ParquetInt64Writer : IParquetWriter
     {
-        private Int64Array.Builder? _builder;
+        private SizedInt64Builder? _builder;
         private long? _minValue;
         private long? _maxValue;
         private int _nullCount;
@@ -37,10 +37,21 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
 
         public void NewBatch()
         {
-            _builder = new Int64Array.Builder();
+            NewGroup();
             _minValue = null;
             _maxValue = null;
             _nullCount = 0;
+        }
+
+        public void NewGroup()
+        {
+            _builder = new SizedInt64Builder();
+        }
+
+        public void Measure(BuilderSizes sizes)
+        {
+            Debug.Assert(_builder != null);
+            _builder.Measure(sizes);
         }
 
         private void WriteValue(long val)
@@ -55,10 +66,10 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
                 _maxValue = val;
             }
 
-            _builder.Append((short)val);
+            _builder.Append(val);
         }
 
-        public void WriteValue<T>(T value) where T : IDataValue
+        public long WriteValue<T>(T value) where T : IDataValue
         {
             Debug.Assert(_builder != null);
             if (value.IsNull)
@@ -75,6 +86,7 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
             {
                 throw new NotImplementedException($"Tried to write type {value.Type} to int64 column");
             }
+            return 8;
         }
 
         public IStatisticsComparer GetStatisticsComparer()
@@ -89,10 +101,11 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
             _builder.AppendNull();
         }
 
-        public void CopyArray(IArrowArray array, int globalOffset, IDeleteVector deleteVector, int index, int count)
+        public long CopyArray(IArrowArray array, long globalOffset, IDeleteVector deleteVector, int index, int count)
         {
             if (array is Int64Array arr)
             {
+                int added = 0;
                 for (int i = index; i < (index + count); i++)
                 {
                     if (deleteVector.Contains(globalOffset + i))
@@ -100,6 +113,7 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
                         continue;
                     }
 
+                    added++;
                     var val = arr.GetValue(i);
                     if (!val.HasValue)
                     {
@@ -110,7 +124,7 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
                         WriteValue(val.Value);
                     }
                 }
-                return;
+                return added * 8;
             }
             throw new NotImplementedException();
         }

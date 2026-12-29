@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -25,7 +25,7 @@ namespace FlowtideDotNet.Substrait.Tests.EqualityTests.ExpressionEquality
         {
             root = new AggregateFunction()
             {
-                ExtensionUri = "testuri",
+                ExtensionUrn = "testuri",
                 ExtensionName = "func1",
                 Arguments = new List<Expression>()
                 {
@@ -34,7 +34,7 @@ namespace FlowtideDotNet.Substrait.Tests.EqualityTests.ExpressionEquality
             };
             clone = new AggregateFunction()
             {
-                ExtensionUri = "testuri",
+                ExtensionUrn = "testuri",
                 ExtensionName = "func1",
                 Arguments = new List<Expression>()
                 {
@@ -43,7 +43,7 @@ namespace FlowtideDotNet.Substrait.Tests.EqualityTests.ExpressionEquality
             };
             notEqual = new AggregateFunction()
             {
-                ExtensionUri = "testuri2",
+                ExtensionUrn = "testuri2",
                 ExtensionName = "func2",
                 Arguments = new List<Expression>()
                 {
@@ -71,9 +71,9 @@ namespace FlowtideDotNet.Substrait.Tests.EqualityTests.ExpressionEquality
         }
 
         [Fact]
-        public void ExtensionUriChangedIsNotEqual()
+        public void ExtensionUrnChangedIsNotEqual()
         {
-            clone.ExtensionUri = notEqual.ExtensionUri;
+            clone.ExtensionUrn = notEqual.ExtensionUrn;
             Assert.NotEqual(root, clone);
         }
 
@@ -89,6 +89,38 @@ namespace FlowtideDotNet.Substrait.Tests.EqualityTests.ExpressionEquality
         {
             clone.Arguments = notEqual.Arguments;
             Assert.NotEqual(root, clone);
+        }
+
+        [Fact]
+        public void OptionsChangedIsNotEqual()
+        {
+            root.Options = new SortedList<string, string>() { { "NULL_TREATMENT", "IGNORE_NULLS" } };
+            clone.Options = new SortedList<string, string>() { { "NULL_TREATMENT", "ACCEPT_NULLS" } };
+            Assert.NotEqual(root, clone);
+        }
+
+        [Fact]
+        public void OptionsAddedIsNotEqual()
+        {
+            clone.Options = new SortedList<string, string>() { { "NULL_TREATMENT", "IGNORE_NULLS" } };
+            Assert.NotEqual(root, clone);
+        }
+
+        [Fact]
+        public void SameOptionsIsEqual()
+        {
+            root.Options = new SortedList<string, string>() { { "NULL_TREATMENT", "IGNORE_NULLS" } };
+            clone.Options = new SortedList<string, string>() { { "NULL_TREATMENT", "IGNORE_NULLS" } };
+            Assert.Equal(root, clone);
+            Assert.Equal(root.GetHashCode(), clone.GetHashCode());
+        }
+
+        [Fact]
+        public void EmptyOptionsEqualsNullOptions()
+        {
+            clone.Options = new SortedList<string, string>();
+            Assert.Equal(root, clone);
+            Assert.Equal(root.GetHashCode(), clone.GetHashCode());
         }
 
         [Fact]

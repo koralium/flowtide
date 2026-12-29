@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -10,6 +10,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using FlowtideDotNet.Substrait.Expressions.Literals;
+using FlowtideDotNet.Substrait.Relations;
+using FlowtideDotNet.Substrait.Type;
+
 namespace FlowtideDotNet.Substrait.Tests
 {
     public class ModifierTests
@@ -19,16 +23,16 @@ namespace FlowtideDotNet.Substrait.Tests
         {
             var subPlan = @"
 {
-  ""extensionUris"": [
+  ""extensionUrns"": [
     {
-      ""extensionUriAnchor"": 1,
-      ""uri"": ""https://github.com/substrait-io/substrait/blob/main/extensions/functions_comparison.yaml""
+      ""extensionUrnAnchor"": 1,
+      ""urn"": ""extension:io.substrait:functions_comparison""
     }
   ],
   ""extensions"": [
     {
       ""extensionFunction"": {
-        ""extensionUriReference"": 1,
+        ""extensionUrnReference"": 1,
         ""functionAnchor"": 1,
         ""name"": ""equal:any_any""
       }
@@ -112,16 +116,16 @@ namespace FlowtideDotNet.Substrait.Tests
 
             var rootPlan = @"
 {
-  ""extensionUris"": [
+  ""extensionUrns"": [
     {
-      ""extensionUriAnchor"": 1,
-      ""uri"": ""https://github.com/substrait-io/substrait/blob/main/extensions/functions_comparison.yaml""
+      ""extensionUrnAnchor"": 1,
+      ""urn"": ""extension:io.substrait:functions_comparison""
     }
   ],
   ""extensions"": [
     {
       ""extensionFunction"": {
-        ""extensionUriReference"": 1,
+        ""extensionUrnReference"": 1,
         ""functionAnchor"": 1,
         ""name"": ""equal:any_any""
       }
@@ -248,6 +252,63 @@ namespace FlowtideDotNet.Substrait.Tests
 #pragma warning restore CS0618 // Type or member is obsolete
             var modifiedPlan = planModifier.Modify();
 
+        }
+
+        [Fact]
+        public void CheckRelationInputIsModified()
+        {
+            var view = new Plan()
+            {
+                Relations = new List<Relation>()
+                {
+                    new RootRelation()
+                    {
+                        Names = new List<string>() { "a" },
+                        Input = new ReadRelation()
+                        {
+                            BaseSchema = new NamedStruct() { Names = new List<string>() { "a" } },
+                            NamedTable = new NamedTable() { Names = new List<string>() { "basetable" } }
+                        }
+                    }
+                }
+            };
+            var root = new Plan()
+            {
+                Relations = new List<Relation>()
+                {
+                    new RootRelation()
+                    {
+                        Names = new List<string>() { "a" },
+                        Input = new CheckRelation()
+                        {
+                            Input = new ReadRelation()
+                            {
+                                BaseSchema = new NamedStruct() { Names = new List<string>() { "a" } },
+                                NamedTable = new NamedTable() { Names = new List<string>() { "viewtable" } }
+                            },
+                            Checks = new List<CheckDefinition>()
+                            {
+                                new CheckDefinition()
+                                {
+                                    Condition = new BoolLiteral() { Value = true },
+                                    Message = "failed",
+                                    Tags = new List<CheckTag>(),
+                                    Guards = new List<CheckGuard>()
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            var modifiedPlan = new PlanModifier()
+                .AddPlanAsView("viewtable", view)
+                .AddRootPlan(root)
+                .Modify();
+
+            var check = Assert.IsType<CheckRelation>(modifiedPlan.Relations[1]);
+            var reference = Assert.IsType<ReferenceRelation>(check.Input);
+            Assert.Equal(0, reference.RelationId);
         }
     }
 }

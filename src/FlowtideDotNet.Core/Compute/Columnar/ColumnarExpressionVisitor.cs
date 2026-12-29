@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -50,11 +50,11 @@ namespace FlowtideDotNet.Core.Compute.Columnar
 
         public override System.Linq.Expressions.Expression? VisitScalarFunction(ScalarFunction scalarFunction, ColumnParameterInfo state)
         {
-            if (functionsRegister.TryGetColumnScalarFunction(scalarFunction.ExtensionUri, scalarFunction.ExtensionName, out var functionDef))
+            if (functionsRegister.TryGetColumnScalarFunction(scalarFunction.ExtensionUrn, scalarFunction.ExtensionName, out var functionDef))
             {
                 return functionDef.MapFunc(scalarFunction, state, this, functionsRegister.FunctionServices);
             }
-            if (functionsRegister.TryGetScalarFunction(scalarFunction.ExtensionUri, scalarFunction.ExtensionName, out var function))
+            if (functionsRegister.TryGetScalarFunction(scalarFunction.ExtensionUrn, scalarFunction.ExtensionName, out var function))
             {
                 // Use old implementation for now where rows are created from the columns at a specific index
 
@@ -270,6 +270,15 @@ namespace FlowtideDotNet.Core.Compute.Columnar
             {
                 var keyExpr = pair.Key.Accept(this, state.UpdateResultDataValue(System.Linq.Expressions.Expression.Constant(new DataValueContainer())));
                 var valueExpr = pair.Value.Accept(this, state.UpdateResultDataValue(System.Linq.Expressions.Expression.Constant(new DataValueContainer())));
+                // Struct keys and values are value types, as in lists
+                if (keyExpr!.Type != typeof(IDataValue))
+                {
+                    keyExpr = System.Linq.Expressions.Expression.Convert(keyExpr, typeof(IDataValue));
+                }
+                if (valueExpr!.Type != typeof(IDataValue))
+                {
+                    valueExpr = System.Linq.Expressions.Expression.Convert(valueExpr, typeof(IDataValue));
+                }
                 var keyValueExpr = System.Linq.Expressions.Expression.New(typeof(KeyValuePair<IDataValue, IDataValue>).GetConstructor([typeof(IDataValue), typeof(IDataValue)])!, keyExpr, valueExpr);
                 arrInitExpressions.Add(keyValueExpr);
             }
@@ -284,7 +293,7 @@ namespace FlowtideDotNet.Core.Compute.Columnar
         {
             ScalarFunction scalarFunction = new ScalarFunction()
             {
-                ExtensionUri = FunctionsBoolean.Uri,
+                ExtensionUrn = FunctionsBoolean.Urn,
                 ExtensionName = FunctionsBoolean.Or,
                 Arguments = new List<Substrait.Expressions.Expression>()
             };
@@ -293,7 +302,7 @@ namespace FlowtideDotNet.Core.Compute.Columnar
             {
                 scalarFunction.Arguments.Add(new ScalarFunction()
                 {
-                    ExtensionUri = FunctionsComparison.Uri,
+                    ExtensionUrn = FunctionsComparison.Urn,
                     ExtensionName = FunctionsComparison.Equal,
                     Arguments = new List<Substrait.Expressions.Expression>()
                     {

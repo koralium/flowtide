@@ -25,9 +25,26 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         where TValueContainer : IValueContainer<V>
     {
         private readonly IBPlusTreeKeySerializer<K, TKeyContainer> _keySerializer;
+        // For internal pages: the same serializer unless it has internal operations
+        private readonly IBPlusTreeKeySerializer<K, TKeyContainer> _internalKeySerializer;
+        // Null: internal pages are always of type 3
+        private readonly IBPlusTreeInternalKeySerializer<K, TKeyContainer>? _internalOperations;
+        // What pages are written with; null: plainly, as type 3
+        private volatile IBPlusTreeInternalKeySerializer<K, TKeyContainer>? _activeInternalOperations;
+        private volatile IBPlusTreeKeySerializer<K, TKeyContainer> _typeThreeKeySerializer;
         private readonly IBplusTreeValueSerializer<V, TValueContainer> _valueSerializer;
         private readonly IMemoryAllocator _memoryAllocator;
         private readonly BPlusTreeSerializerCheckpointContext _serializeContext;
+
+        // A tree of full keys does not use the internal operations
+        internal void UseInternalOperations(bool use)
+        {
+            _activeInternalOperations = use ? _internalOperations : null;
+            _typeThreeKeySerializer = use ? _internalKeySerializer : _keySerializer;
+        }
+
+        // The key serializer this state's pages are read with
+        internal IBPlusTreeKeySerializer<K, TKeyContainer> KeySerializer => _keySerializer;
 
         public BPlusTreeSerializer(
             IBPlusTreeKeySerializer<K, TKeyContainer> keySerializer,
@@ -36,6 +53,10 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             )
         {
             _keySerializer = keySerializer;
+            _internalKeySerializer = InternalKeySerializerAdapter<K, TKeyContainer>.For(keySerializer);
+            _internalOperations = keySerializer as IBPlusTreeInternalKeySerializer<K, TKeyContainer>;
+            _activeInternalOperations = _internalOperations;
+            _typeThreeKeySerializer = _internalKeySerializer;
             _valueSerializer = valueSerializer;
             _memoryAllocator = memoryAllocator;
             _serializeContext = new BPlusTreeSerializerCheckpointContext();
@@ -124,11 +145,20 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                 }
 
                 var keyContainer = _keySerializer.Deserialize(ref sequenceReader);
-                var valueContainer = _valueSerializer.Deserialize(ref sequenceReader);
-
-                if (sequenceReader.UnreadSpan.Length > 0)
+                TValueContainer valueContainer;
+                try
                 {
-                    throw new Exception("Did not read all bytes");
+                    valueContainer = _valueSerializer.Deserialize(ref sequenceReader);
+                    if (sequenceReader.UnreadSpan.Length > 0)
+                    {
+                        valueContainer.Dispose();
+                        throw new Exception("Did not read all bytes");
+                    }
+                }
+                catch
+                {
+                    keyContainer.Dispose();
+                    throw;
                 }
 
                 var leaf = new LeafNode<K, V, TKeyContainer, TValueContainer>(id, keyContainer, valueContainer);
@@ -143,32 +173,119 @@ namespace FlowtideDotNet.Storage.Tree.Internal
                     throw new Exception("Could not read id");
                 }
 
-                var keyContainer = _keySerializer.Deserialize(ref sequenceReader);
-
-                if (!sequenceReader.TryReadLittleEndian(out int childrenByteLength))
+                var keyContainer = _typeThreeKeySerializer.Deserialize(ref sequenceReader);
+                try
                 {
-                    throw new Exception("Could not read childrenByteLength");
-                }
+                    if (!sequenceReader.TryReadLittleEndian(out int childrenByteLength))
+                    {
+                        throw new Exception("Could not read childrenByteLength");
+                    }
 
-                var childrenMemory = _memoryAllocator.Allocate(childrenByteLength, 64);
-                if (!sequenceReader.TryCopyTo(childrenMemory.Memory.Span.Slice(0, childrenByteLength)))
+                    if (childrenByteLength < 0 ||
+                        (childrenByteLength % sizeof(long)) != 0 ||
+                        childrenByteLength > sequenceReader.Remaining)
+                    {
+                        throw new Exception("Invalid childrenByteLength");
+                    }
+
+                    var childrenMemory = _memoryAllocator.AllocateMemory(childrenByteLength);
+                     if (!sequenceReader.TryCopyTo(childrenMemory.Span.Slice(0, childrenByteLength)))
+                    {
+                        _memoryAllocator.Free(ref childrenMemory);
+                        throw new Exception("Could not read children data");
+                    }
+                    sequenceReader.Advance(childrenByteLength);
+
+                    if (sequenceReader.UnreadSpan.Length > 0)
+                    {
+                        _memoryAllocator.Free(ref childrenMemory);
+                        throw new Exception("Did not read all bytes");
+                    }
+
+                    var childrenList = new PrimitiveList<long>(childrenMemory, childrenByteLength / sizeof(long), _memoryAllocator);
+
+                    var parent = new InternalNode<K, V, TKeyContainer>(id, keyContainer, childrenList);
+
+                    return parent;
+                }
+                catch
                 {
-                    throw new Exception("Could not read children data");
+                    keyContainer.Dispose();
+                    throw;
                 }
-                sequenceReader.Advance(childrenByteLength);
-
-                if (sequenceReader.UnreadSpan.Length > 0)
-                {
-                    throw new Exception("Did not read all bytes");
-                }
-
-                var childrenList = new PrimitiveList<long>(childrenMemory, childrenByteLength / sizeof(long), _memoryAllocator);
-
-                var parent = new InternalNode<K, V, TKeyContainer>(id, keyContainer, childrenList);
-
-                return parent;
+            }
+            if (typeId == 4)
+            {
+                return DeserializeOwnFormat(bytes, length);
             }
             throw new NotImplementedException();
+        }
+
+        // Type 4: keys in the serializer's format, then children
+        private IBPlusTreeNode DeserializeOwnFormat(ReadOnlySequence<byte> bytes, int length)
+        {
+            if (_internalOperations == null)
+            {
+                throw new InvalidOperationException("The page holds separators in a format its key serializer does not read.");
+            }
+            if (length < 1 || length > bytes.Length)
+            {
+                throw new InvalidOperationException("The page's length is not within its bytes.");
+            }
+            // The page is its length, whatever the buffer holds after
+            var reader = new SequenceReader<byte>(bytes.Slice(0, length));
+            reader.Advance(1);
+            if (!reader.TryReadLittleEndian(out long id))
+            {
+                throw new InvalidOperationException("The page ends before its id.");
+            }
+            var keyContainer = _internalOperations.DeserializeInternal(ref reader, 4);
+            try
+            {
+                if (!reader.TryReadLittleEndian(out int childrenByteLength) ||
+                    childrenByteLength < 0 ||
+                    (childrenByteLength % sizeof(long)) != 0 ||
+                    childrenByteLength != reader.Remaining)
+                {
+                    // Nothing may follow the children
+                    throw new InvalidOperationException("The page's children do not end where the page ends.");
+                }
+                if (keyContainer.Count < 0 || childrenByteLength / sizeof(long) != (long)keyContainer.Count + 1)
+                {
+                    throw new InvalidOperationException("The page does not hold one child more than separators.");
+                }
+                var childrenMemory = _memoryAllocator.AllocateMemory(childrenByteLength);
+                PrimitiveList<long> children;
+                try
+                {
+                    if (!reader.TryCopyTo(childrenMemory.Span.Slice(0, childrenByteLength)))
+                    {
+                        throw new InvalidOperationException("The page ends before its children.");
+                    }
+                    reader.Advance(childrenByteLength);
+                    children = new PrimitiveList<long>(childrenMemory, childrenByteLength / sizeof(long), _memoryAllocator);
+                }
+                catch
+                {
+                    // Not yet owned by a list
+                    _memoryAllocator.Free(ref childrenMemory);
+                    throw;
+                }
+                try
+                {
+                    return new InternalNode<K, V, TKeyContainer>(id, keyContainer, children);
+                }
+                catch
+                {
+                    children.Dispose();
+                    throw;
+                }
+            }
+            catch
+            {
+                keyContainer.Dispose();
+                throw;
+            }
         }
 
         public ICacheObject DeserializeCacheObject(ReadOnlySequence<byte> bytes, int length)
@@ -194,14 +311,30 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             if (value is InternalNode<K, V, TKeyContainer> parent)
             {
                 var headerSpan = bufferWriter.GetSpan(9);
-                headerSpan[0] = 3;
-                BinaryPrimitives.WriteInt64LittleEndian(headerSpan.Slice(1), parent.Id);
-                bufferWriter.Advance(9);
-
-                _keySerializer.Serialize(bufferWriter, parent.keys);
+                var internalOperations = _activeInternalOperations;
+                if (internalOperations == null)
+                {
+                    headerSpan[0] = 3;
+                    BinaryPrimitives.WriteInt64LittleEndian(headerSpan.Slice(1), parent.Id);
+                    bufferWriter.Advance(9);
+                    _keySerializer.Serialize(bufferWriter, parent.keys);
+                }
+                else
+                {
+                    // Read once: the header and the keys agree
+                    byte pageType = internalOperations.InternalPageType;
+                    if (pageType != 3 && pageType != 4)
+                    {
+                        throw new InvalidOperationException($"An internal page of type {pageType} is not known.");
+                    }
+                    headerSpan[0] = pageType;
+                    BinaryPrimitives.WriteInt64LittleEndian(headerSpan.Slice(1), parent.Id);
+                    bufferWriter.Advance(9);
+                    internalOperations.SerializeInternal(bufferWriter, parent.keys, pageType);
+                }
 
                 var childrenLengthSpan = bufferWriter.GetSpan(4);
-                var childrenSpan = parent.children.SlicedMemory.Span;
+                var childrenSpan = parent.children.SlicedSpan;
                 BinaryPrimitives.WriteInt32LittleEndian(childrenLengthSpan, childrenSpan.Length);
                 bufferWriter.Advance(4);
                 bufferWriter.Write(childrenSpan);

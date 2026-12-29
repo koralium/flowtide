@@ -25,6 +25,14 @@ namespace FlowtideDotNet.Storage.Tree
     public class PrimitiveListKeyContainer<T> : IKeyContainer<T>
         where T : unmanaged
     {
+        // Keys of one size each: nothing stored changes
+        public bool TryGetSharedPageGrowth(in T added, out int storedGrowth, out int addedGrowth)
+        {
+            storedGrowth = 0;
+            addedGrowth = 0;
+            return true;
+        }
+
         internal readonly PrimitiveList<T> _values;
 
         public Memory<byte> Memory => _values.SlicedMemory;
@@ -34,7 +42,7 @@ namespace FlowtideDotNet.Storage.Tree
             _values = new PrimitiveList<T>(memoryAllocator);
         }
 
-        public PrimitiveListKeyContainer(IMemoryOwner<byte> memory, int count, IMemoryAllocator memoryAllocator)
+        public PrimitiveListKeyContainer(FlowtideMemory memory, int count, IMemoryAllocator memoryAllocator)
         {
             _values = new PrimitiveList<T>(memory, count, memoryAllocator);
         }
@@ -60,7 +68,6 @@ namespace FlowtideDotNet.Storage.Tree
         {
             int lo = 0;
             int hi = _values.Count - 1;
-            int maxNotFound = hi;
 
             bool found = false;
             while (lo <= hi)
@@ -80,7 +87,6 @@ namespace FlowtideDotNet.Storage.Tree
                 else
                 {
                     hi = i - 1;
-                    maxNotFound = hi;
                 }
             }
             int lowerbound = lo;
@@ -100,7 +106,7 @@ namespace FlowtideDotNet.Storage.Tree
 
         public T Get(in int index)
         {
-            return _values.Get(in index);
+            return _values.Get(index);
         }
 
         public unsafe int GetByteSize()
@@ -110,7 +116,8 @@ namespace FlowtideDotNet.Storage.Tree
 
         public unsafe int GetByteSize(int start, int end)
         {
-            return (end - start) * sizeof(T);
+            // Both ends are inclusive
+            return (end - start + 1) * sizeof(T);
         }
 
         public void Insert(int index, T key)
@@ -136,6 +143,19 @@ namespace FlowtideDotNet.Storage.Tree
         public void Update(int index, T key)
         {
             _values.Update(index, key);
+        }
+
+        public void InsertFrom(T[] keys, ReadOnlySpan<int> sortedLookup, ReadOnlySpan<int> targetPositions, Span<int> lookupBuffer)
+        {
+            _values.InsertFrom(keys, sortedLookup, targetPositions);
+        }
+
+        public void DeleteBatch(ReadOnlySpan<int> positions)
+        {
+            for (int i = positions.Length - 1; i >= 0; i--)
+            {
+                _values.RemoveAt(positions[i]);
+            }
         }
     }
 }

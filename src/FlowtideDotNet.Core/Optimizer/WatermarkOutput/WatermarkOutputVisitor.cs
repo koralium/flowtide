@@ -33,6 +33,18 @@ namespace FlowtideDotNet.Core.Optimizer.WatermarkOutput
             return aggregateRelation;
         }
 
+        public override Relation VisitFetchRequiredColumnsRelation(FetchRequiredColumnsRelation fetchRequiredColumnsRelation, bool state)
+        {
+            Visit(fetchRequiredColumnsRelation.Input, state);
+            return fetchRequiredColumnsRelation;
+        }
+
+        public override Relation VisitStoreDataColumnsRelation(StoreDataColumnsRelation storeDataColumnsRelation, bool state)
+        {
+            Visit(storeDataColumnsRelation.Input, state);
+            return storeDataColumnsRelation;
+        }
+
         public override Relation VisitBufferRelation(BufferRelation bufferRelation, bool state)
         {
             Visit(bufferRelation.Input, state);
@@ -54,6 +66,12 @@ namespace FlowtideDotNet.Core.Optimizer.WatermarkOutput
         {
             Visit(filterRelation.Input, state);
             return filterRelation;
+        }
+
+        public override Relation VisitCheckRelation(CheckRelation checkRelation, bool state)
+        {
+            Visit(checkRelation.Input, state);
+            return checkRelation;
         }
 
         public override Relation VisitIterationReferenceReadRelation(IterationReferenceReadRelation iterationReferenceReadRelation, bool state)
@@ -206,6 +224,11 @@ namespace FlowtideDotNet.Core.Optimizer.WatermarkOutput
         public override Relation VisitTopNRelation(TopNRelation topNRelation, bool state)
         {
             return topNRelation;
+        }
+
+        public override Relation VisitSubstreamExchangeReferenceRelation(SubstreamExchangeReferenceRelation substreamExchangeReferenceRelation, bool state)
+        {
+            return substreamExchangeReferenceRelation;
         }
     }
 }

@@ -10,8 +10,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-using FlowtideDotNet.Base.Vertices.Egress;
+using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.Compute;
+using FlowtideDotNet.Core.Lineage;
 using FlowtideDotNet.Substrait.Relations;
 using System.Threading.Tasks.Dataflow;
 
@@ -19,13 +20,28 @@ namespace FlowtideDotNet.Core.Connectors
 {
     public abstract class AbstractConnectorSinkFactory : IConnectorSinkFactory
     {
+        /// <summary>
+        /// <inheritdoc cref="IConnectorSinkFactory.SupportsPrimaryKeyDeclaration"/>
+        /// </summary>
+        public virtual bool SupportsPrimaryKeyDeclaration => false;
+
         public abstract bool CanHandle(WriteRelation writeRelation);
 
         public abstract IStreamEgressVertex CreateSink(WriteRelation writeRelation, IFunctionsRegister functionsRegister, ExecutionDataflowBlockOptions dataflowBlockOptions);
+        
+        public abstract TableLineageMetadata GetLineageMetadata(WriteRelation writeRelation, bool includeSchema);
 
         public virtual Relation ModifyPlan(WriteRelation writeRelation)
         {
             return writeRelation;
+        }
+
+        /// <summary>
+        /// <inheritdoc cref="IConnectorSinkFactory.GetRowStoreFetchKeyColumns"/>
+        /// </summary>
+        public virtual IReadOnlyList<int>? GetRowStoreFetchKeyColumns(WriteRelation writeRelation)
+        {
+            return null;
         }
     }
 }

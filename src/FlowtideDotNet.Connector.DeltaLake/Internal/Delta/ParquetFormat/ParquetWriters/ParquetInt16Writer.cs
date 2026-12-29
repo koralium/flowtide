@@ -20,22 +20,23 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
 {
     internal class ParquetInt16Writer : IParquetWriter
     {
-        private Int16Array.Builder? _builder;
+        private SizedInt16Builder? _builder;
         private long? _minValue;
         private long? _maxValue;
         private int _nullCount;
 
-        public void CopyArray(IArrowArray array, int globalOffset, IDeleteVector deleteVector, int index, int count)
+        public long CopyArray(IArrowArray array, long globalOffset, IDeleteVector deleteVector, int index, int count)
         {
             if (array is Int16Array arr)
             {
+                int added = 0;
                 for (int i = index; i < (index + count); i++)
                 {
                     if (deleteVector.Contains(globalOffset + i))
                     {
                         continue;
                     }
-
+                    added++;
                     var val = arr.GetValue(i);
                     if (!val.HasValue)
                     {
@@ -46,7 +47,7 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
                         WriteValue(val.Value);
                     }
                 }
-                return;
+                return added * 2;
             }
             throw new NotImplementedException();
         }
@@ -64,10 +65,21 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
 
         public void NewBatch()
         {
-            _builder = new Int16Array.Builder();
+            NewGroup();
             _minValue = null;
             _maxValue = null;
             _nullCount = 0;
+        }
+
+        public void NewGroup()
+        {
+            _builder = new SizedInt16Builder();
+        }
+
+        public void Measure(BuilderSizes sizes)
+        {
+            Debug.Assert(_builder != null);
+            _builder.Measure(sizes);
         }
 
         public void WriteNull()
@@ -77,9 +89,11 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
             _builder.AppendNull();
         }
 
-        private void WriteValue(long val)
+        // Statistics bound the stored value, a wider one wraps
+        private void WriteValue(long value)
         {
             Debug.Assert(_builder != null);
+            var val = (short)value;
             if (_minValue == null || val < _minValue)
             {
                 _minValue = val;
@@ -89,21 +103,22 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
                 _maxValue = val;
             }
 
-            _builder.Append((short)val);
+            _builder.Append(val);
         }
 
-        public void WriteValue<T>(T value) where T : IDataValue
+        public long WriteValue<T>(T value) where T : IDataValue
         {
             Debug.Assert(_builder != null);
             if (value.IsNull)
             {
                 _nullCount++;
                 _builder.AppendNull();
-                return;
+                return 2;
             }
 
             var val = value.AsLong;
             WriteValue(val);
+            return 2;
         }
     }
 }

@@ -45,5 +45,30 @@ namespace FlowtideDotNet.Storage.Tree
         /// Allows backwards iteration, comes with an extra cost of one more write per split and merge
         /// </summary>
         public bool UsePreviousPointers { get; set; }
+
+        /// <summary>
+        /// Opts this tree's temporary file cache into a Windows overlapped read handle (used exclusively by B-epsilon buffer stores).
+        /// </summary>
+        internal bool UseOverlappedFileCacheReads { get; set; }
+
+        /// <summary>
+        /// Separator mode (unsupported modes throw; null uses the state manager's mode, else truncated for eligible trees and full keys otherwise).
+        /// </summary>
+        public SeparatorMode? SeparatorMode { get; set; }
+
+        /// <summary>
+        /// True when the default truncated separator mode and the state manager's mode may apply.
+        /// </summary>
+        public bool SeparatorEligible { get; set; }
+
+        /// <summary>
+        /// False: leaves are split by bytes alone, also when separators are cut.
+        /// </summary>
+        internal bool SeparatorCutChoice { get; set; } = true;
+
+        /// <summary>
+        /// False: a leaf is split into even parts also when its rows came in order.
+        /// </summary>
+        internal bool InOrderSplits { get; set; } = true;
     }
 }

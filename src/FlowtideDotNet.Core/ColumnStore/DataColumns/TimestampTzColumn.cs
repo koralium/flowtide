@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -15,9 +15,11 @@ using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
 using FlowtideDotNet.Core.ColumnStore.Comparers;
 using FlowtideDotNet.Core.ColumnStore.DataValues;
+using FlowtideDotNet.Core.ColumnStore.Hash;
 using FlowtideDotNet.Core.ColumnStore.Serialization;
 using FlowtideDotNet.Core.ColumnStore.Serialization.CustomTypes;
 using FlowtideDotNet.Core.ColumnStore.Serialization.Serializer;
+using FlowtideDotNet.Core.ColumnStore.Sort;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
 using FlowtideDotNet.Core.ColumnStore.Utils;
 using FlowtideDotNet.Storage.DataStructures;
@@ -40,23 +42,39 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
     /// </summary>
     internal class TimestampTzColumn : IDataColumn
     {
-        private readonly PrimitiveList<TimestampTzValue> _values;
-        private bool disposedValue;
+        // Not readonly, mutations would run on a copy.
+        private NativeList<TimestampTzValue> _values;
 
         public TimestampTzColumn(IMemoryAllocator memoryAllocator)
         {
-            _values = new PrimitiveList<TimestampTzValue>(memoryAllocator);
         }
 
-        public TimestampTzColumn(IMemoryOwner<byte> memory, int length, IMemoryAllocator memoryAllocator)
+        public TimestampTzColumn(IMemoryAllocator memoryAllocator, ColumnSizeInfo columnSizeInfo)
         {
-            _values = new PrimitiveList<TimestampTzValue>(memory, length, memoryAllocator);
+            _values.EnsureCapacity(columnSizeInfo.TotalRows, memoryAllocator);
         }
 
-        internal TimestampTzColumn(PrimitiveList<TimestampTzValue> values)
+        public TimestampTzColumn(FlowtideMemory memory, int length, IMemoryAllocator memoryAllocator)
+        {
+            _values = new NativeList<TimestampTzValue>(memory, length);
+        }
+
+        internal void Reset(FlowtideMemory memory, int length)
+        {
+            _values = new NativeList<TimestampTzValue>(memory, length);
+        }
+
+        internal void ResetEmpty()
+        {
+            _values = default;
+        }
+
+#pragma warning disable RS0042 // The list moves into the column and is not used again.
+        internal TimestampTzColumn(NativeList<TimestampTzValue> values)
         {
             _values = values;
         }
+#pragma warning restore RS0042
 
         public int Count => _values.Count;
 
@@ -64,34 +82,34 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
 
         public StructHeader StructHeader => throw new NotImplementedException();
 
-        public int Add<T>(in T value) where T : IDataValue
+        public int Add<T>(in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             var index = _values.Count;
             if (value.Type == ArrowTypeId.Null)
             {
-                _values.Add(new TimestampTzValue());
+                _values.Add(new TimestampTzValue(), memoryAllocator);
             }
             else
             {
-                _values.Add(value.AsTimestamp);
+                _values.Add(value.AsTimestamp, memoryAllocator);
             }
             return index;
         }
 
-        public void AddToNewList<T>(in T value) where T : IDataValue
+        public void AddToNewList<T>(in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             // No operation
             throw new NotImplementedException();
         }
 
-        public void Clear()
+        public void Clear(IMemoryAllocator memoryAllocator)
         {
             _values.Clear();
         }
 
-        public int CompareTo<T>(in int index, in T value, in ReferenceSegment? child, in BitmapList? validityList) where T : IDataValue
+        public int CompareTo<T>(in int index, in T value, in ReferenceSegment? child, in BitmapList validityList) where T : IDataValue
         {
-            if (validityList != null &&
+            if (!validityList.IsNull &&
                 !validityList.Get(index))
             {
                 if (value.Type == ArrowTypeId.Null)
@@ -109,11 +127,8 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
 
         public int CompareTo(in IDataColumn otherColumn, in int thisIndex, in int otherIndex)
         {
-            Debug.Assert(_values != null);
-
             if (otherColumn is TimestampTzColumn timestampColumn)
             {
-                Debug.Assert(timestampColumn._values != null);
                 return _values.Get(thisIndex).CompareTo(timestampColumn._values.Get(otherIndex));
             }
             throw new NotImplementedException();
@@ -124,7 +139,7 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             return new TimestampTzColumn(_values.Copy(memoryAllocator));
         }
 
-        public int EndNewList()
+        public int EndNewList(IMemoryAllocator memoryAllocator)
         {
             // No operation
             throw new NotImplementedException();
@@ -138,6 +153,11 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
         public unsafe int GetByteSize()
         {
             return Count * sizeof(TimestampTzValue);
+        }
+
+        public void GetPrefixSumByteSizes(ReadOnlySpan<int> indices, Span<int> sizes)
+        {
+            _values.GetPrefixSumByteSizes(indices, sizes);
         }
 
         public ArrowTypeId GetTypeAt(in int index, in ReferenceSegment? child)
@@ -156,28 +176,28 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             dataValueContainer._timestampValue = _values.Get(index);
         }
 
-        public void InsertAt<T>(in int index, in T value) where T : IDataValue
+        public void InsertAt<T>(in int index, in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             if (value.Type == ArrowTypeId.Null)
             {
-                _values.InsertAt(index, new TimestampTzValue());
+                _values.InsertAt(index, new TimestampTzValue(), memoryAllocator);
             }
             else
             {
-                _values.InsertAt(index, value.AsTimestamp);
+                _values.InsertAt(index, value.AsTimestamp, memoryAllocator);
             }
         }
 
-        public void InsertNullRange(int index, int count)
+        public void InsertNullRange(int index, int count, IMemoryAllocator memoryAllocator)
         {
-            _values.InsertStaticRange(index, new TimestampTzValue(), count);
+            _values.InsertStaticRange(index, new TimestampTzValue(), count, memoryAllocator);
         }
 
-        public void InsertRangeFrom(int index, IDataColumn other, int start, int count, BitmapList? validityList)
+        public void InsertRangeFrom(int index, IDataColumn other, int start, int count, in BitmapList validityList, IMemoryAllocator memoryAllocator)
         {
             if (other is TimestampTzColumn timestampColumn)
             {
-                _values.InsertRangeFrom(index, timestampColumn._values, start, count);
+                _values.InsertRangeFrom(index, in timestampColumn._values, start, count, memoryAllocator);
             }
             else
             {
@@ -185,23 +205,23 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             }
         }
 
-        public void RemoveAt(in int index)
+        public void RemoveAt(in int index, IMemoryAllocator memoryAllocator)
         {
-            _values.RemoveAt(index);
+            _values.RemoveAt(index, memoryAllocator);
         }
 
-        public void RemoveRange(int start, int count)
+        public void RemoveRange(int start, int count, IMemoryAllocator memoryAllocator)
         {
-            _values.RemoveRange(start, count);
+            _values.RemoveRange(start, count, memoryAllocator);
         }
 
         public (int, int) SearchBoundries<T>(in T dataValue, in int start, in int end, in ReferenceSegment? child, bool desc) where T : IDataValue
         {
             if (desc)
             {
-                return BoundarySearch.SearchBoundries(_values, dataValue.AsTimestamp, start, end, TimestampTzComparerDesc.Instance);
+                return BoundarySearch.SearchBoundries(in _values, dataValue.AsTimestamp, start, end, TimestampTzComparerDesc.Instance);
             }
-            return BoundarySearch.SearchBoundries(_values, dataValue.AsTimestamp, start, end, TimestampTzComparer.Instance);
+            return BoundarySearch.SearchBoundries(in _values, dataValue.AsTimestamp, start, end, TimestampTzComparer.Instance);
         }
 
         public (IArrowArray, IArrowType) ToArrowArray(ArrowBuffer nullBuffer, int nullCount)
@@ -215,7 +235,7 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             return (array, TimestampTzType.Default);
         }
 
-        public int Update<T>(in int index, in T value) where T : IDataValue
+        public int Update<T>(in int index, in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             _values.Update(index, value.AsTimestamp);
             return index;
@@ -227,29 +247,9 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             writer.WriteStringValue(dt);
         }
 
-        protected virtual void Dispose(bool disposing)
+        public void Dispose(IMemoryAllocator memoryAllocator)
         {
-            if (!disposedValue)
-            {
-                if (disposing)
-                {
-                    _values.Dispose();
-                }
-                disposedValue = true;
-            }
-        }
-
-        ~TimestampTzColumn()
-        {
-            // Do not change this code. Put cleanup code in 'Dispose(bool disposing)' method
-            Dispose(disposing: false);
-        }
-
-        public void Dispose()
-        {
-            // Do not change this code. Put cleanup code in 'Dispose(bool disposing)' method
-            Dispose(disposing: true);
-            GC.SuppressFinalize(this);
+            _values.Dispose(memoryAllocator);
         }
 
         public void AddToHash(in int index, ReferenceSegment? child, NonCryptographicHashAlgorithm hashAlgorithm)
@@ -257,6 +257,58 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             Span<byte> buffer = stackalloc byte[8];
             BinaryPrimitives.WriteInt64LittleEndian(buffer, _values.Get(index).ticks);
             hashAlgorithm.Append(buffer);
+        }
+
+        bool IDataColumn.AddToIdentityHash(int start, Span<ulong> hashes)
+        {
+            var values = _values.Span.Slice(start, hashes.Length);
+            for (int i = 0; i < hashes.Length; i++)
+            {
+                hashes[i] = RowIdentityHash.AddTimestamp(hashes[i], values[i].ticks);
+            }
+            return true;
+        }
+
+        ulong IDataColumn.AddToIdentityHash(int index, ulong hash)
+        {
+            return RowIdentityHash.AddTimestamp(hash, _values.Get(index).ticks);
+        }
+
+        public void AppendToXxHash32(ReadOnlySpan<int> indices, ReferenceSegment? child, Span<Xxh32RowState> states)
+        {
+            for (int i = 0; i < indices.Length; i++)
+            {
+                var index = indices[i];
+                if (index == -1)
+                {
+                    continue;
+                }
+                ref var state = ref states[i];
+                XxHash32Implementation.AppendLong(_values.Get(index).ticks, ref state);
+            }
+        }
+
+        public void AppendXxHash32Single(int index, ReferenceSegment? child, ref Xxh32RowState state)
+        {
+            XxHash32Implementation.AppendLong(_values.Get(index).ticks, ref state);
+        }
+
+        public void ToXxHash32(ReadOnlySpan<int> indices, ReferenceSegment? child, Span<uint> destination)
+        {
+            for (int i = 0; i < indices.Length; i++)
+            {
+                var index = indices[i];
+                if (index == -1)
+                {
+                    continue;
+                }
+                var val = _values.Get(index).ticks;
+                if (!BitConverter.IsLittleEndian)
+                {
+                    val = BinaryPrimitives.ReverseEndianness(val);
+                }
+                destination[i] = XxHash32Implementation.HashSingleLong(val);
+            }
         }
 
         public SerializationEstimation GetSerializationEstimate()
@@ -281,12 +333,95 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
 
         void IDataColumn.AddBuffers(ref ArrowSerializer arrowSerializer)
         {
-            arrowSerializer.AddBufferForward(_values.SlicedMemory.Length);
+            arrowSerializer.AddBufferForward(_values.SlicedSpan.Length);
         }
 
         void IDataColumn.WriteDataToBuffer(ref ArrowDataWriter dataWriter)
         {
-            dataWriter.WriteArrowBuffer(_values.SlicedMemory.Span);
+            dataWriter.WriteArrowBuffer(_values.SlicedSpan);
+        }
+
+        public void InsertFrom(in IDataColumn other, ref readonly ReadOnlySpan<int> sortedLookup, ref readonly ReadOnlySpan<int> insertPositions, in int lookupNullIndex, IMemoryAllocator memoryAllocator)
+        {
+            if (other is TimestampTzColumn timestampColumn)
+            {
+                _values.InsertFrom(in timestampColumn._values, in sortedLookup, in insertPositions, lookupNullIndex, memoryAllocator);
+            }
+            else
+            {
+                throw new NotImplementedException();
+            }
+        }
+
+        public void DeleteBatch(ReadOnlySpan<int> targets, IMemoryAllocator memoryAllocator)
+        {
+            _values.DeleteBatch(targets, memoryAllocator);
+        }
+
+        public ColumnSizeInfo GetColumnSizeInfo()
+        {
+            return new ColumnSizeInfo()
+            {
+                DataType = ArrowTypeId.Timestamp,
+                TotalRows = Count,
+            };
+        }
+
+        public CompareColumnState GetColumnState()
+        {
+            return CompareColumnStateBuilder.Create(ArrowTypeId.Timestamp);
+        }
+
+        unsafe void IDataColumn.SetSelfComparePointers(ref SelfComparePointers selfComparePointers)
+        {
+            selfComparePointers.dataPointer = _values.GetPointer_Unsafe();
+        }
+
+        System.Linq.Expressions.Expression IDataColumn.CreateSelfCompareExpression(System.Linq.Expressions.Expression selfComparePointerExpression, System.Linq.Expressions.Expression xExpression, System.Linq.Expressions.Expression yExpression)
+        {
+            return NativeSortHelpers.CallCompareTimestampTzValues(selfComparePointerExpression, xExpression, yExpression);
+        }
+
+        bool IDataColumn.SupportSelfCompareExpression => true;
+
+        internal unsafe void* GetRawPointer_Unsafe() => _values.GetPointer_Unsafe();
+
+        internal unsafe void AppendGathered(
+            ReadOnlySpan<nint> srcPtrs,
+            ReadOnlySpan<int> batchIds,
+            ReadOnlySpan<int> rowIndices,
+            IMemoryAllocator memoryAllocator)
+        {
+            int count = batchIds.Length;
+            if (count == 0) return;
+            if (rowIndices.Length < count)
+            {
+                throw new ArgumentException("rowIndices length must be at least batchIds length.", nameof(rowIndices));
+            }
+            uint srcCount = (uint)srcPtrs.Length;
+            for (int i = 0; i < count; i++)
+            {
+                if ((uint)batchIds[i] >= srcCount)
+                {
+                    throw new IndexOutOfRangeException("batchIds index was outside the bounds of srcPtrs.");
+                }
+            }
+            int oldCount = _values.Count;
+            _values.MoveAtIndex(oldCount, count, memoryAllocator);
+            TimestampTzValue* dst = _values.GetPointer_Unsafe() + oldCount;
+            fixed (nint* pSrcs = srcPtrs)
+            fixed (int* pBatches = batchIds)
+            fixed (int* pRows = rowIndices)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    dst[i] = ((TimestampTzValue*)pSrcs[pBatches[i]])[pRows[i]];
+                }
+            }
         }
     }
 }
+
+
+
+

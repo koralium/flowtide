@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -29,7 +29,7 @@ namespace FlowtideDotNet.Core.Optimizer.GetTimestamp
         }
         public override Expression? VisitScalarFunction(ScalarFunction scalarFunction, object state)
         {
-            if (scalarFunction.ExtensionUri == FunctionsDatetime.Uri &&
+            if (scalarFunction.ExtensionUrn == FunctionsDatetime.Urn &&
                 scalarFunction.ExtensionName == FunctionsDatetime.GetTimestamp)
             {
                 ContainsGetTimestamp = true;
@@ -148,6 +148,11 @@ namespace FlowtideDotNet.Core.Optimizer.GetTimestamp
         {
             castExpression.Expression = Visit(castExpression.Expression, state)!;
             return castExpression;
+        }
+
+        public override Expression? VisitSetPredicateExpression(SetPredicateExpression setPredicateExpression, object state)
+        {
+            return setPredicateExpression;
         }
     }
 }

@@ -21,7 +21,13 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
     {
         void NewBatch();
 
-        void WriteValue<T>(T value)
+        // New builders, the statistics carry on
+        void NewGroup();
+
+        // Adds this node's buffers, and its leaves in output order
+        void Measure(BuilderSizes sizes);
+
+        long WriteValue<T>(T value)
             where T : IDataValue;
 
         void WriteNull();
@@ -30,6 +36,6 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
 
         IStatisticsComparer? GetStatisticsComparer();
 
-        void CopyArray(IArrowArray array, int globalOffset, IDeleteVector deleteVector, int index, int count);
+        long CopyArray(IArrowArray array, long globalOffset, IDeleteVector deleteVector, int index, int count);
     }
 }

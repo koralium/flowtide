@@ -14,7 +14,6 @@ using DataflowStream.dataflow.Internal.Extensions;
 using FlowtideDotNet.Base.dataflow;
 using FlowtideDotNet.Base.Metrics;
 using FlowtideDotNet.Base.Utils;
-using FlowtideDotNet.Base.Vertices.MultipleInput;
 using FlowtideDotNet.Storage;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.StateManager;
@@ -25,11 +24,23 @@ using System.Diagnostics.Metrics;
 using System.Text;
 using System.Threading.Tasks.Dataflow;
 
-namespace FlowtideDotNet.Base.Vertices.Unary
+namespace FlowtideDotNet.Base.Vertices
 {
-    public abstract class UnaryVertex<T> : IPropagatorBlock<IStreamEvent, IStreamEvent>, IStreamVertex
+    /// <summary>
+    /// Base class for stream vertices that have a single input stream and one or more output streams.
+    /// </summary>
+    /// <typeparam name="T">The type of the underlying data payload processed by this vertex.</typeparam>
+    /// <remarks>
+    /// This vertex acts as an <see cref="IPropagatorBlock{IStreamEvent, IStreamEvent}"/> in the TPL Dataflow pipeline.
+    /// It handles common stream lifecycle events: restoring state, processing messages, forwarding watermarks, 
+    /// managing backpressure, and handling locking/checkpoint sequences. Derived classes must implement 
+    /// custom data processing logic using <see cref="OnRecieve(T, long)"/>
+    /// </remarks>
+    public abstract class UnaryVertex<T> : IPropagatorBlock<IStreamEvent, IStreamEvent>, IStreamVertex, IStreamVertexCancellation
     {
         private TransformManyBlock<IStreamEvent, IStreamEvent>? _transformBlock;
+        private ActionBlock<IStreamEvent>? _actionBlock;
+        private BoundedOutputSource? _outputBlock;
         private ParallelSource<IStreamEvent>? _parallelSource;
         private ParallelUnaryTarget<IStreamEvent>? _parallelTarget;
         private ITargetBlock<IStreamEvent>? _targetBlock;
@@ -39,23 +50,41 @@ namespace FlowtideDotNet.Base.Vertices.Unary
         private long _currentTime = 0;
         private IVertexHandler? _vertexHandler;
         private bool _isHealthy = true;
-        private TaskCompletionSource? _pauseSource;
+        private readonly PauseGate _pauseGate = new PauseGate();
 
         private string? _name;
+        
+        /// <summary>
+        /// Gets the configured name of the vertex.
+        /// </summary>
         public string Name => _name ?? throw new InvalidOperationException("Name can only be fetched after initialize or setup method calls");
 
         private string? _streamName;
         protected string StreamName => _streamName ?? throw new InvalidOperationException("StreamName can only be fetched after initialize or setup method calls");
 
+        /// <summary>
+        /// Gets the display name for the specific vertex type, used mainly in logging and metrics.
+        /// </summary>
         public abstract string DisplayName { get; }
 
         protected IMeter Metrics => _vertexHandler?.Metrics ?? throw new InvalidOperationException("Metrics can only be fetched after or during initialize");
 
         private ILogger? _logger;
+        
+        /// <summary>
+        /// Gets the logger instance associated with this vertex.
+        /// </summary>
         public ILogger Logger => _logger ?? throw new InvalidOperationException("Logger can only be fetched after or during initialize");
 
         private StreamVersionInformation? _streamVersion;
+        
+        /// <summary>
+        /// Gets the version information of the currently running stream.
+        /// </summary>
         public StreamVersionInformation? StreamVersion => _streamVersion;
+        private CancellationTokenSource? _cancelToken = new CancellationTokenSource();
+
+        protected CancellationToken CancellationToken => _cancelToken?.Token ?? CancellationToken.None;
 
         protected IMemoryAllocator MemoryAllocator => _vertexHandler?.MemoryManager ?? throw new NotSupportedException("Initialize must be called before accessing memory allocator");
 
@@ -66,88 +95,21 @@ namespace FlowtideDotNet.Base.Vertices.Unary
 
         private bool ShouldWait()
         {
+            // After a fault nothing takes the output
+            if (_cancelToken?.IsCancellationRequested == true)
+            {
+                return false;
+            }
             return _transformBlock?.OutputCount >= executionDataflowBlockOptions.BoundedCapacity;
         }
 
-        [MemberNotNull(nameof(_transformBlock), nameof(_targetBlock), nameof(_sourceBlock))]
+        [MemberNotNull(nameof(_targetBlock), nameof(_sourceBlock))]
         private void InitializeBlocks()
         {
-            _transformBlock = new TransformManyBlock<IStreamEvent, IStreamEvent>((streamEvent) =>
-            {
-                // Check if it is a checkpoint event
-                if (streamEvent is ILockingEvent ev)
-                {
-                    Logger.LockingEventInOperator(StreamName, Name);
-                    // TODO: Check if it has a parallel source
-                    if (_parallelSource == null)
-                    {
-                        return HandleCheckpointEnumerable(ev);
-                    }
-                    else
-                    {
-                        return Passthrough(streamEvent);
-                    }
-                }
-                if (streamEvent is LockingEventPrepare lockingEventPrepare)
-                {
-                    return Passthrough(lockingEventPrepare);
-                }
-                if (streamEvent is TriggerEvent triggerEvent)
-                {
-                    var enumerator = OnTrigger(triggerEvent.Name, triggerEvent.State);
-                    // Inject data into the stream from the trigger
-                    return new AsyncEnumerableDowncast<T, IStreamEvent>(enumerator, (source) =>
-                    {
-                        if (source is IRentable rentable)
-                        {
-                            rentable.Rent(_links.Count);
-                        }
-                        return new StreamMessage<T>(source, _currentTime);
-                    });
-                }
-                if (streamEvent is StreamMessage<T> streamMessage)
-                {
-                    var enumerator = OnRecieve(streamMessage.Data, streamMessage.Time);
-
-                    if (_pauseSource != null)
-                    {
-                        enumerator = WaitForPause(enumerator);
-                    }
-
-                    if (streamMessage.Data is IRentable inputRentable)
-                    {
-                        return new AsyncEnumerableReturnRentable<T, IStreamEvent>(inputRentable, enumerator, (source) =>
-                        {
-                            if (source is IRentable rentable)
-                            {
-                                rentable.Rent(_links.Count);
-                            }
-                            return new StreamMessage<T>(source, streamMessage.Time);
-                        });
-                    }
-                    else
-                    {
-                        return new AsyncEnumerableDowncast<T, IStreamEvent>(enumerator, (source) =>
-                        {
-                            if (source is IRentable rentable)
-                            {
-                                rentable.Rent(_links.Count);
-                            }
-                            return new StreamMessage<T>(source, streamMessage.Time);
-                        });
-                    }
-                }
-                if (streamEvent is Watermark watermark)
-                {
-                    return new AsyncEnumerableWithWait<IStreamEvent, IStreamEvent>(HandleWatermark(watermark), (s) => s, ShouldWait);
-                }
-                if (streamEvent is InitialDataDoneEvent initialDataDoneEvent)
-                {
-                    return Passthrough(initialDataDoneEvent);
-                }
-
-                throw new NotSupportedException();
-            }, executionDataflowBlockOptions);
+            var previousOutput = _outputBlock;
+            var previousCancel = _cancelToken;
+            var cancelToken = new CancellationTokenSource();
+            _cancelToken = cancelToken;
 
             if (executionDataflowBlockOptions.GetSupportsParallelExecution())
             {
@@ -155,20 +117,100 @@ namespace FlowtideDotNet.Base.Vertices.Unary
                 {
                     throw new NotSupportedException("Events must be ordered to ensure that checkpointing still works");
                 }
+                var transformBlock = new TransformManyBlock<IStreamEvent, IStreamEvent>(CancellationFault.Wrap<IStreamEvent, IStreamEvent>(this, cancelToken.Token, (streamEvent) =>
+                {
+                    if (streamEvent is ILockingEvent ev)
+                    {
+                        Logger.LockingEventInOperator(StreamName, Name);
+                        return Passthrough(streamEvent);
+                    }
+                    if (streamEvent is LockingEventPrepare lockingEventPrepare)
+                    {
+                        return HandleLockEventPrepare(lockingEventPrepare);
+                    }
+                    if (streamEvent is TriggerEvent triggerEvent)
+                    {
+                        var enumerator = OnTrigger(triggerEvent.Name, triggerEvent.State);
+                        return new AsyncEnumerableDowncast<T, IStreamEvent>(enumerator, (source) =>
+                        {
+                            if (source is IRentable rentable)
+                            {
+                                rentable.Rent(_links.Count);
+                            }
+                            return new StreamMessage<T>(source, _currentTime);
+                        });
+                    }
+                    if (streamEvent is StreamMessage<T> streamMessage)
+                    {
+                        var enumerator = OnRecieve(streamMessage.Data, streamMessage.Time);
+                        if (_pauseGate.IsPaused)
+                        {
+                            enumerator = WaitForPause(enumerator);
+                        }
+                        if (streamMessage.Data is IRentable inputRentable)
+                        {
+                            return new AsyncEnumerableReturnRentable<T, IStreamEvent>(inputRentable, enumerator, (source) =>
+                            {
+                                if (source is IRentable rentable)
+                                {
+                                    rentable.Rent(_links.Count);
+                                }
+                                return new StreamMessage<T>(source, streamMessage.Time);
+                            });
+                        }
+                        else
+                        {
+                            return new AsyncEnumerableDowncast<T, IStreamEvent>(enumerator, (source) =>
+                            {
+                                if (source is IRentable rentable)
+                                {
+                                    rentable.Rent(_links.Count);
+                                }
+                                return new StreamMessage<T>(source, streamMessage.Time);
+                            });
+                        }
+                    }
+                    if (streamEvent is Watermark watermark)
+                    {
+                        return new AsyncEnumerableWithWait<IStreamEvent, IStreamEvent>(HandleWatermark(watermark), (s) => s, ShouldWait);
+                    }
+                    if (streamEvent is InitialDataDoneEvent initialDataDoneEvent)
+                    {
+                        return Passthrough(initialDataDoneEvent);
+                    }
+
+                    throw new NotSupportedException();
+                }), executionDataflowBlockOptions);
+
                 // Create the source for parallel execution to check for checkpoint events and link it.
-                _parallelSource = new ParallelSource<IStreamEvent>(HandleCheckpointParallel, CheckpointSentParallel, executionDataflowBlockOptions);
-                _transformBlock.LinkTo(_parallelSource, new DataflowLinkOptions() { PropagateCompletion = true });
+                var parallelSource = new ParallelSource<IStreamEvent>(HandleCheckpointParallel, CheckpointSentParallel, executionDataflowBlockOptions);
+                transformBlock.LinkTo(parallelSource, new DataflowLinkOptions() { PropagateCompletion = true });
 
-                _parallelTarget = new ParallelUnaryTarget<IStreamEvent>(executionDataflowBlockOptions);
-                _parallelTarget.LinkTo(_transformBlock, new DataflowLinkOptions() { PropagateCompletion = true });
+                var parallelTarget = new ParallelUnaryTarget<IStreamEvent>(executionDataflowBlockOptions);
+                parallelTarget.LinkTo(transformBlock, new DataflowLinkOptions() { PropagateCompletion = true });
 
-                _targetBlock = _parallelTarget;
-                _sourceBlock = _parallelSource;
+                _transformBlock = transformBlock;
+                _parallelSource = parallelSource;
+                _parallelTarget = parallelTarget;
+                _actionBlock = null;
+                _outputBlock = null;
+                _targetBlock = parallelTarget;
+                _sourceBlock = parallelSource;
             }
             else
             {
-                _targetBlock = _transformBlock;
-                _sourceBlock = _transformBlock;
+                var ct = cancelToken.Token;
+                var outputBlock = VertexOutput.CreateOutput<T>(executionDataflowBlockOptions, ct, () => _links.Count);
+                var actionBlock = new ActionBlock<IStreamEvent>(CancellationFault.Wrap<IStreamEvent>(this, ct, (streamEvent) => ProcessEventSingleAsync(streamEvent, outputBlock, ct)), executionDataflowBlockOptions);
+                VertexOutput.LinkCompletion(actionBlock, outputBlock, () => VertexOutput.CancelSafe(cancelToken));
+
+                _outputBlock = outputBlock;
+                _actionBlock = actionBlock;
+                _transformBlock = null;
+                _parallelSource = null;
+                _parallelTarget = null;
+                _targetBlock = actionBlock;
+                _sourceBlock = outputBlock;
             }
 
             if (_links.Count > 1)
@@ -177,6 +219,133 @@ namespace FlowtideDotNet.Base.Vertices.Unary
                 var existingSource = _sourceBlock;
                 _sourceBlock = broadcastBlock;
                 existingSource.LinkTo(broadcastBlock, new DataflowLinkOptions() { PropagateCompletion = true });
+            }
+
+            previousOutput?.Abandon();
+            VertexOutput.CancelAndDisposeSafe(previousCancel);
+        }
+
+        private Task ProcessEventSingleAsync(IStreamEvent streamEvent, BoundedOutputSource outputBlock, CancellationToken ct)
+        {
+            if (outputBlock.IsStopped)
+            {
+                if (streamEvent is StreamMessage<T> dropped && dropped.Data is IRentable droppedRentable)
+                {
+                    droppedRentable.Return();
+                }
+                return Task.CompletedTask;
+            }
+            if (streamEvent is StreamMessage<T> streamMessage)
+            {
+                var inputRentable = streamMessage.Data as IRentable;
+                if (_pauseGate.IsPaused)
+                {
+                    return ProcessPausedReceiveSingleAsync(streamMessage, inputRentable, outputBlock, ct);
+                }
+                IAsyncEnumerable<T> enumerator;
+                try
+                {
+                    enumerator = OnRecieve(streamMessage.Data, streamMessage.Time);
+                }
+                catch
+                {
+                    inputRentable?.Return();
+                    throw;
+                }
+                return VertexOutput.EmitDataAsync(enumerator, outputBlock, inputRentable, _links.Count, streamMessage.Time, _pauseGate, ct);
+            }
+            if (streamEvent is Watermark watermark)
+            {
+                return ProcessWatermarkSingleAsync(watermark, outputBlock);
+            }
+            if (streamEvent is ILockingEvent ev)
+            {
+                Logger.LockingEventInOperator(StreamName, Name);
+                return ProcessCheckpointSingleAsync(ev, outputBlock);
+            }
+            if (streamEvent is LockingEventPrepare lockingEventPrepare)
+            {
+                return ProcessLockEventPrepareSingleAsync(lockingEventPrepare, outputBlock);
+            }
+            if (streamEvent is TriggerEvent triggerEvent)
+            {
+                var enumerator = OnTrigger(triggerEvent.Name, triggerEvent.State);
+                return VertexOutput.EmitDataAsync(enumerator, outputBlock, null, _links.Count, _currentTime, null, ct);
+            }
+            if (streamEvent is InitialDataDoneEvent initialDataDoneEvent)
+            {
+                return VertexOutput.SendEventAsync(outputBlock, initialDataDoneEvent);
+            }
+            throw new NotSupportedException();
+        }
+
+        private async Task ProcessPausedReceiveSingleAsync(
+            StreamMessage<T> streamMessage,
+            IRentable? inputRentable,
+            BoundedOutputSource outputBlock,
+            CancellationToken ct)
+        {
+            try
+            {
+                var pauseTask = _pauseGate.PauseTask;
+                if (pauseTask != null)
+                {
+                    await pauseTask.WaitAsync(ct).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                inputRentable?.Return();
+                throw;
+            }
+            if (outputBlock.IsStopped)
+            {
+                inputRentable?.Return();
+                return;
+            }
+            IAsyncEnumerable<T> enumerator;
+            try
+            {
+                enumerator = OnRecieve(streamMessage.Data, streamMessage.Time);
+            }
+            catch
+            {
+                inputRentable?.Return();
+                throw;
+            }
+            await VertexOutput.EmitDataAsync(enumerator, outputBlock, inputRentable, _links.Count, streamMessage.Time, _pauseGate, ct).ConfigureAwait(false);
+        }
+
+        private async Task ProcessWatermarkSingleAsync(Watermark watermark, BoundedOutputSource outputBlock)
+        {
+            if (await VertexOutput.EmitManyCheckedAsync(OnWatermark(watermark), outputBlock, _links.Count, _currentTime).ConfigureAwait(false))
+            {
+                await VertexOutput.SendEventAsync(outputBlock, watermark).ConfigureAwait(false);
+            }
+        }
+
+        private async Task ProcessCheckpointSingleAsync(ILockingEvent checkpointEvent, BoundedOutputSource outputBlock)
+        {
+            if (checkpointEvent is ICheckpointEvent)
+            {
+                if (!await VertexOutput.EmitManyCheckedAsync(OnCheckpointFlush(), outputBlock, _links.Count, _currentTime).ConfigureAwait(false))
+                {
+                    return;
+                }
+            }
+            if (outputBlock.IsStopped)
+            {
+                return;
+            }
+            var transformedCheckpoint = await HandleCheckpoint(checkpointEvent).ConfigureAwait(false);
+            await VertexOutput.SendEventAsync(outputBlock, transformedCheckpoint).ConfigureAwait(false);
+        }
+
+        private async Task ProcessLockEventPrepareSingleAsync(LockingEventPrepare prepare, BoundedOutputSource outputBlock)
+        {
+            if (await VertexOutput.EmitManyCheckedAsync(OnLockingEventPrepare(), outputBlock, _links.Count, _currentTime).ConfigureAwait(false))
+            {
+                await VertexOutput.SendEventAsync(outputBlock, prepare).ConfigureAwait(false);
             }
         }
 
@@ -198,6 +367,14 @@ namespace FlowtideDotNet.Base.Vertices.Unary
             return EmptyAsyncEnumerable<T>.Instance;
         }
 
+        /// <summary>
+        /// Asynchronously initializes the vertex, wiring up metrics, dependencies, and persistent state retrieval.
+        /// </summary>
+        /// <param name="name">The name assigned to the vertex.</param>
+        /// <param name="restoreTime">The time representing the last known good state to restore from.</param>
+        /// <param name="newTime">The new logical stream execution time.</param>
+        /// <param name="vertexHandler">The handler containing stream environment references like state client and metrics.</param>
+        /// <param name="streamVersionInformation">Configuration tracking the overall version of stream changes.</param>
         public async Task Initialize(string name, long restoreTime, long newTime, IVertexHandler vertexHandler, StreamVersionInformation? streamVersionInformation)
         {
             _name = name;
@@ -206,18 +383,23 @@ namespace FlowtideDotNet.Base.Vertices.Unary
 
             _logger = vertexHandler.LoggerFactory.CreateLogger(DisplayName);
             _streamVersion = streamVersionInformation;
+            _cancelToken ??= new CancellationTokenSource();
 
             await InitializeOrRestore(vertexHandler.StateClient);
 
             Metrics.CreateObservableGauge("busy", () =>
             {
-                Debug.Assert(_transformBlock != null, nameof(_transformBlock));
-                return ((float)_transformBlock.InputCount) / executionDataflowBlockOptions.BoundedCapacity;
+                var action = _actionBlock;
+                var transform = _transformBlock;
+                int inputCount = action?.InputCount ?? transform?.InputCount ?? 0;
+                return ((float)inputCount) / executionDataflowBlockOptions.BoundedCapacity;
             });
             Metrics.CreateObservableGauge("backpressure", () =>
             {
-                Debug.Assert(_transformBlock != null, nameof(_transformBlock));
-                return ((float)_transformBlock.OutputCount) / executionDataflowBlockOptions.BoundedCapacity;
+                var output = _outputBlock;
+                var transform = _transformBlock;
+                int outputCount = output?.Count ?? transform?.OutputCount ?? 0;
+                return ((float)outputCount) / executionDataflowBlockOptions.BoundedCapacity;
             });
             Metrics.CreateObservableGauge("health", () =>
             {
@@ -294,14 +476,37 @@ namespace FlowtideDotNet.Base.Vertices.Unary
             return _vertexHandler.RegisterTrigger(name, scheduleInterval);
         }
 
+        /// <summary>
+        /// Requests the operator to compact its persistent storage.
+        /// </summary>
         public abstract Task Compact();
 
         protected abstract Task InitializeOrRestore(IStateManagerClient stateManagerClient);
 
-        private async IAsyncEnumerable<IStreamEvent> HandleCheckpointEnumerable(ILockingEvent checkpointEvent)
+        /// <summary>
+        /// Flush data before the checkpoint event is forwarded, not called in parallel mode
+        /// </summary>
+        protected virtual IAsyncEnumerable<T> OnCheckpointFlush()
         {
-            var transformedCheckpoint = await HandleCheckpoint(checkpointEvent);
-            yield return transformedCheckpoint;
+            return EmptyAsyncEnumerable<T>.Instance;
+        }
+
+        private async IAsyncEnumerable<IStreamEvent> HandleLockEventPrepare(LockingEventPrepare prepare)
+        {
+            await foreach (var e in OnLockingEventPrepare())
+            {
+                if (e is IRentable rentable)
+                {
+                    rentable.Rent(_links.Count);
+                }
+                yield return new StreamMessage<T>(e, _currentTime);
+            }
+            yield return prepare;
+        }
+
+        protected virtual IAsyncEnumerable<T> OnLockingEventPrepare()
+        {
+            return EmptyAsyncEnumerable<T>.Instance;
         }
 
         private async Task<ILockingEvent> HandleCheckpointParallel(ILockingEvent checkpointEvent)
@@ -316,7 +521,7 @@ namespace FlowtideDotNet.Base.Vertices.Unary
 
         private async IAsyncEnumerable<T> WaitForPause(IAsyncEnumerable<T> input)
         {
-            var task = _pauseSource?.Task;
+            var task = _pauseGate.PauseTask;
             if (task != null)
             {
                 await task;
@@ -340,10 +545,25 @@ namespace FlowtideDotNet.Base.Vertices.Unary
             return lockingEvent;
         }
 
+        /// <summary>
+        /// Called when the vertex receives data. Determines how incoming data is processed and sent downstream.
+        /// </summary>
+        /// <param name="msg">The message payload received.</param>
+        /// <param name="time">The stream logical time when the message was generated.</param>
+        /// <returns>An asynchronous stream of new outgoing payloads.</returns>
         public abstract IAsyncEnumerable<T> OnRecieve(T msg, long time);
 
+        /// <summary>
+        /// Executed when an actual checkpoint boundary occurs. Derived classes can clear state or commit offsets.
+        /// </summary>
         public abstract Task OnCheckpoint();
 
+        /// <summary>
+        /// Fired when an internal registered trigger interval or manual call activates.
+        /// </summary>
+        /// <param name="name">The name identifying the current trigger.</param>
+        /// <param name="state">Associated state.</param>
+        /// <returns>Data elements generated directly as a result of the trigger.</returns>
         public virtual IAsyncEnumerable<T> OnTrigger(string name, object? state)
         {
             return Empty();
@@ -359,30 +579,81 @@ namespace FlowtideDotNet.Base.Vertices.Unary
             return new SingleAsyncEnumerable<IStreamEvent>(streamEvent);
         }
 
-        public Task Completion => _transformBlock?.Completion ?? throw new InvalidOperationException("Completion can only be fetched after CreateBlocks.");
+        /// <summary>
+        /// Gets a task that represents the completion of the vertex processing block.
+        /// </summary>
+        public Task Completion => _outputBlock?.Completion ?? _transformBlock?.Completion ?? throw new InvalidOperationException("Completion can only be fetched after CreateBlocks.");
 
+        /// <summary>
+        /// Signals to the dataflow block that it should not process any new elements and complete its execution gracefully.
+        /// </summary>
         public void Complete()
         {
+            if (_actionBlock != null)
+            {
+                _actionBlock.Complete();
+                return;
+            }
             Debug.Assert(_transformBlock != null, nameof(_transformBlock));
             _transformBlock.Complete();
         }
 
+        /// <summary>
+        /// Consumes a message from this block. Mostly used via underlying TPL dataflow interfaces.
+        /// </summary>
         public IStreamEvent? ConsumeMessage(DataflowMessageHeader messageHeader, ITargetBlock<IStreamEvent> target, out bool messageConsumed)
         {
             if (_parallelSource != null)
             {
                 return (_parallelSource as ISourceBlock<IStreamEvent>).ConsumeMessage(messageHeader, target, out messageConsumed);
             }
-            Debug.Assert(_transformBlock != null, nameof(_transformBlock));
-            return (_transformBlock as ISourceBlock<IStreamEvent>).ConsumeMessage(messageHeader, target, out messageConsumed);
+            Debug.Assert(_outputBlock != null, nameof(_outputBlock));
+            return _outputBlock.ConsumeMessage(messageHeader, target, out messageConsumed);
         }
 
+        Task IStreamVertexCancellation.CancelPendingOperations() => VertexOutput.CancelPendingOperationsSafe(_cancelToken);
+
+        /// <summary>
+        /// Puts the underlying block immediately into a faulted state due to a severe exception.
+        /// </summary>
+        /// <param name="exception">The triggering exception.</param>
         public void Fault(Exception exception)
         {
-            Debug.Assert(_transformBlock != null, nameof(_transformBlock));
-            (_transformBlock as IDataflowBlock).Fault(exception);
+            if (_actionBlock == null && _transformBlock == null)
+            {
+                // The block is created first at start, a failure before that (for example
+                // storage initialization) has nothing to fault.
+                return;
+            }
+            if (_actionBlock != null)
+            {
+                VertexOutput.FaultVertex(_actionBlock, _outputBlock!, exception);
+                VertexOutput.CancelSafe(_cancelToken);
+                return;
+            }
+            VertexOutput.CancelSafe(_cancelToken);
+            (_transformBlock as IDataflowBlock)!.Fault(exception);
+            if (_transformBlock!.TryReceiveAll(out var pendingMessages))
+            {
+                foreach (var pendingMessage in pendingMessages)
+                {
+                    if (pendingMessage is StreamMessage<T> streamMessage && streamMessage.Data is IRentable rentable)
+                    {
+                        for (var i = 0; i < _links.Count; i++)
+                        {
+                            rentable.Return();
+                        }
+                    }
+                }
+            }
         }
 
+        /// <summary>
+        /// Links the output of this vertex to a new target block.
+        /// </summary>
+        /// <param name="target">The target block.</param>
+        /// <param name="linkOptions">Link behavior options.</param>
+        /// <returns>Null, breaking a link is not possible in a stream</returns>
         public IDisposable LinkTo(ITargetBlock<IStreamEvent> target, DataflowLinkOptions linkOptions)
         {
             _links.Add((target, linkOptions));
@@ -395,35 +666,58 @@ namespace FlowtideDotNet.Base.Vertices.Unary
             return _sourceBlock.LinkTo(target, linkOptions);
         }
 
+        /// <summary>
+        /// Offers a message to this block. Generally called automatically by preceding linked blocks.
+        /// </summary>
         public DataflowMessageStatus OfferMessage(DataflowMessageHeader messageHeader, IStreamEvent messageValue, ISourceBlock<IStreamEvent>? source, bool consumeToAccept)
         {
             Debug.Assert(_targetBlock != null, nameof(_targetBlock));
             return _targetBlock.OfferMessage(messageHeader, messageValue, source, consumeToAccept);
         }
 
+        /// <summary>
+        /// Releases a previously reserved message.
+        /// </summary>
         public void ReleaseReservation(DataflowMessageHeader messageHeader, ITargetBlock<IStreamEvent> target)
         {
             Debug.Assert(_sourceBlock != null, nameof(_sourceBlock));
             _sourceBlock.ReleaseReservation(messageHeader, target);
         }
 
+        /// <summary>
+        /// Reserves a message that is about to be consumed.
+        /// </summary>
         public bool ReserveMessage(DataflowMessageHeader messageHeader, ITargetBlock<IStreamEvent> target)
         {
             Debug.Assert(_sourceBlock != null, nameof(_sourceBlock));
             return _sourceBlock.ReserveMessage(messageHeader, target);
         }
 
+        /// <summary>
+        /// Enqueues an execution trigger.
+        /// </summary>
+        /// <param name="triggerEvent">The event data concerning the trigger schedule and state.</param>
         public Task QueueTrigger(TriggerEvent triggerEvent)
         {
             Debug.Assert(_targetBlock != null, nameof(_targetBlock));
             return _targetBlock.SendAsync(triggerEvent);
         }
 
+        /// <summary>
+        /// Disposes internal async resources asynchronously.
+        /// </summary>
         public virtual ValueTask DisposeAsync()
         {
+            _outputBlock?.Abandon();
+            var cts = _cancelToken;
+            _cancelToken = null;
+            VertexOutput.CancelAndDisposeSafe(cts);
             return ValueTask.CompletedTask;
         }
 
+        /// <summary>
+        /// Translates logical linkages created over Setup/Initialize phases to physical Dataflow block links.
+        /// </summary>
         public void Link()
         {
             if (_links.Count > 0)
@@ -435,46 +729,67 @@ namespace FlowtideDotNet.Base.Vertices.Unary
             }
         }
 
+        /// <summary>
+        /// Instantiates underlying processing blocks. Must be called before linkages or message pushing.
+        /// </summary>
         public void CreateBlock()
         {
             InitializeBlocks();
         }
 
+        /// <summary>
+        /// Initiates the deletion process, allowing derived classes to clean up disk storage or other unmanaged environments permanently.
+        /// </summary>
         public abstract Task DeleteAsync();
 
+        /// <summary>
+        /// Sets up the basic identifying information for the vertex within the pipeline.
+        /// </summary>
+        /// <param name="streamName">The globally scoped stream name.</param>
+        /// <param name="operatorName">The explicit component name associated tightly with state storage.</param>
         public void Setup(string streamName, string operatorName)
         {
             _name = operatorName;
             _streamName = streamName;
         }
 
+        /// <summary>
+        /// Fetches the current targets attached to this node.
+        /// </summary>
         public IEnumerable<ITargetBlock<IStreamEvent>> GetLinks()
         {
             return _links.Select(x => x.Item1);
         }
 
+        /// <summary>
+        /// Halts current processing. Used during debug or suspension states.
+        /// </summary>
         public void Pause()
         {
-            if (_pauseSource == null)
-            {
-                _pauseSource = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            }
+            _pauseGate.Pause();
         }
 
+        /// <summary>
+        /// Resumes processing of events queued while suspended.
+        /// </summary>
         public void Resume()
         {
-            if (_pauseSource != null)
-            {
-                _pauseSource.SetResult();
-                _pauseSource = null;
-            }
+            _pauseGate.Resume();
         }
 
+        /// <summary>
+        /// A notification hook invoked prior to finalizing changes in persistent stores for a checkpoint.
+        /// Can be used cautiously to record minimal forward state markers (e.g. streaming offsets).
+        /// </summary>
         public virtual Task BeforeSaveCheckpoint()
         {
             return Task.CompletedTask;
         }
 
+        /// <summary>
+        /// Indicates a rollback behavior hook whenever a previous version is targeted for restoring due to errors.
+        /// </summary>
+        /// <param name="rollbackVersion">The version that the stream will be rolled back to.</param>
         public virtual Task OnFailure(long rollbackVersion)
         {
             return Task.CompletedTask;

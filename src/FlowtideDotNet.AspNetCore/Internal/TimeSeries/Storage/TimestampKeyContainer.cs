@@ -63,7 +63,7 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
                 int c = comparer.Compare(_list.Get(i), key);
                 if (c == 0)
                 {
-                    return lo;
+                    return i;
                 }
                 else if (c < 0)
                 {
@@ -75,6 +75,11 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
                 }
             }
             return ~lo;
+        }
+
+        public void DeleteBatch(ReadOnlySpan<int> positions)
+        {
+            throw new NotImplementedException();
         }
 
         public void Dispose()
@@ -89,7 +94,7 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
 
         public int GetByteSize()
         {
-            return _list.SlicedMemory.Length;
+            return _list.SlicedSpan.Length;
         }
 
         public int GetByteSize(int start, int end)
@@ -100,6 +105,11 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
         public void Insert(int index, long key)
         {
             _list.InsertAt(index, key);
+        }
+
+        public void InsertFrom(long[] keys, ReadOnlySpan<int> sortedLookup, ReadOnlySpan<int> targetPositions, Span<int> lookupBuffer)
+        {
+            throw new NotImplementedException();
         }
 
         public void Insert_Internal(int index, long key)

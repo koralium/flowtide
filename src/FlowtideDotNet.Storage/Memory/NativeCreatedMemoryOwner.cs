@@ -19,16 +19,18 @@ namespace FlowtideDotNet.Storage.Memory
     {
         internal void* ptr;
         internal int length;
+        private nuint alignment;
         private IMemoryAllocator? memoryManager;
 
         public NativeCreatedMemoryOwner()
         {
         }
 
-        public void Assign(void* ptr, int length, IMemoryAllocator memoryManager)
+        public void Assign(void* ptr, int length, nuint alignment, IMemoryAllocator memoryManager)
         {
             this.ptr = ptr;
             this.length = length;
+            this.alignment = alignment;
             this.memoryManager = memoryManager;
         }
 
@@ -50,7 +52,7 @@ namespace FlowtideDotNet.Storage.Memory
         {
             if (ptr != null)
             {
-                NativeMemory.AlignedFree(ptr);
+                FlowtideMemoryAllocation.FreeAligned(ptr, alignment);
                 memoryManager!.RegisterFreeToMetrics(length);
                 ptr = null;
                 length = 0;

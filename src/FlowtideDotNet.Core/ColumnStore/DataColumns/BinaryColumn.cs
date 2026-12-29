@@ -14,37 +14,74 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using FlowtideDotNet.Core.ColumnStore.Comparers;
 using FlowtideDotNet.Core.ColumnStore.DataValues;
+using FlowtideDotNet.Core.ColumnStore.Hash;
 using FlowtideDotNet.Core.ColumnStore.Serialization;
 using FlowtideDotNet.Core.ColumnStore.Serialization.Serializer;
+using FlowtideDotNet.Core.ColumnStore.Sort;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
 using FlowtideDotNet.Core.ColumnStore.Utils;
+using FlowtideDotNet.Storage.DataStructures;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Substrait.Expressions;
 using System.Buffers;
-using System.Diagnostics;
 using System.IO.Hashing;
 using System.Text.Json;
 
 namespace FlowtideDotNet.Core.ColumnStore
 {
-    public class BinaryColumn : IDataColumn
+    /// <summary>
+    /// Binary column that is also the MemoryManager over its data.
+    /// </summary>
+    public class BinaryColumn : MemoryManager<byte>, IDataColumn
     {
-        private readonly BinaryList _data;
-        private bool disposedValue;
+        // Not readonly, mutations would run on a copy.
+        private BinaryList _data;
+
+        public override Span<byte> GetSpan()
+        {
+            return _data.CapacitySpan;
+        }
+
+        public override unsafe MemoryHandle Pin(int elementIndex = 0)
+        {
+            return new MemoryHandle(((byte*)_data.GetDataPointer_Unsafe()) + elementIndex, default, default);
+        }
+
+        public override void Unpin()
+        {
+        }
 
         public BinaryColumn(IMemoryAllocator memoryAllocator)
         {
             _data = new BinaryList(memoryAllocator);
         }
 
-        public BinaryColumn(IMemoryOwner<byte> offsetMemory, int offsetLength, IMemoryOwner<byte>? dataMemory, IMemoryAllocator memoryAllocator)
+        public BinaryColumn(IMemoryAllocator memoryAllocator, ColumnSizeInfo columnSizeInfo)
         {
-            _data = new BinaryList(offsetMemory, offsetLength, dataMemory, memoryAllocator);
+            _data = new BinaryList(memoryAllocator, columnSizeInfo.TotalRows, columnSizeInfo.TotalVariableBytes);
+        }
+
+        public BinaryColumn(FlowtideMemory offsetMemory, int offsetLength, FlowtideMemory dataMemory, IMemoryAllocator memoryAllocator)
+        {
+            _data = new BinaryList(offsetMemory, offsetLength, dataMemory);
+        }
+
+        internal void Reset(FlowtideMemory offsetMemory, int offsetLength, FlowtideMemory dataMemory)
+        {
+            _data = new BinaryList(offsetMemory, offsetLength, dataMemory);
+        }
+
+        internal void ResetEmpty(IMemoryAllocator memoryAllocator)
+        {
+            _data = new BinaryList(memoryAllocator);
         }
 
         internal BinaryColumn(BinaryList data)
         {
+            // The argument is a fresh copy that is never used again.
+#pragma warning disable RS0042
             _data = data;
+#pragma warning restore RS0042
         }
 
         public int Count => _data.Count;
@@ -53,24 +90,24 @@ namespace FlowtideDotNet.Core.ColumnStore
 
         public StructHeader StructHeader => throw new NotImplementedException();
 
-        public int Add<T>(in T value) where T : IDataValue
+        public int Add<T>(in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             var index = _data.Count;
             if (value.Type == ArrowTypeId.Null)
             {
-                _data.Add(Span<byte>.Empty);
+                _data.Add(Span<byte>.Empty, memoryAllocator);
                 return index;
             }
             else
             {
-                _data.Add(value.AsBinary);
+                _data.Add(value.AsBinary, memoryAllocator);
                 return index;
             }
         }
 
-        public int CompareTo<T>(in int index, in T value, in ReferenceSegment? child, in BitmapList? validityList) where T : IDataValue
+        public int CompareTo<T>(in int index, in T value, in ReferenceSegment? child, in BitmapList validityList) where T : IDataValue
         {
-            if (validityList != null &&
+            if (!validityList.IsNull &&
                 !validityList.Get(index))
             {
                 if (value.Type == ArrowTypeId.Null)
@@ -88,11 +125,8 @@ namespace FlowtideDotNet.Core.ColumnStore
 
         public int CompareTo(in IDataColumn otherColumn, in int thisIndex, in int otherIndex)
         {
-            Debug.Assert(_data != null);
-
             if (otherColumn is BinaryColumn binaryColumn)
             {
-                Debug.Assert(binaryColumn._data != null);
                 return _data.Get(thisIndex).SequenceCompareTo(binaryColumn._data.Get(otherIndex));
             }
             throw new NotImplementedException();
@@ -100,30 +134,32 @@ namespace FlowtideDotNet.Core.ColumnStore
 
         public IDataValue GetValueAt(in int index, in ReferenceSegment? child)
         {
-            return new BinaryValue(_data.GetMemory(index));
+            var (offset, length) = _data.GetOffsetAndLength(in index);
+            return new BinaryValue(CreateMemory(offset, length));
         }
 
         public void GetValueAt(in int index, in DataValueContainer dataValueContainer, in ReferenceSegment? child)
         {
+            var (offset, length) = _data.GetOffsetAndLength(in index);
             dataValueContainer._type = ArrowTypeId.Binary;
-            dataValueContainer._binaryValue = new BinaryValue(_data.GetMemory(index));
+            dataValueContainer._binaryValue = new BinaryValue(CreateMemory(offset, length));
         }
 
-        public void InsertAt<T>(in int index, in T value) where T : IDataValue
+        public void InsertAt<T>(in int index, in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             if (value.Type == ArrowTypeId.Null)
             {
-                _data.Insert(index, Span<byte>.Empty);
+                _data.Insert(index, Span<byte>.Empty, memoryAllocator);
             }
             else
             {
-                _data.Insert(index, value.AsBinary);
+                _data.Insert(index, value.AsBinary, memoryAllocator);
             }
         }
 
-        public void RemoveAt(in int index)
+        public void RemoveAt(in int index, IMemoryAllocator memoryAllocator)
         {
-            _data.RemoveAt(index);
+            _data.RemoveAt(index, memoryAllocator);
         }
 
         public (int, int) SearchBoundries<T>(in T dataValue, in int start, in int end, in ReferenceSegment? child, bool desc) where T : IDataValue
@@ -138,34 +174,25 @@ namespace FlowtideDotNet.Core.ColumnStore
         public (IArrowArray, IArrowType) ToArrowArray(ArrowBuffer nullBuffer, int nullCount)
         {
             var valueOffsetBuffer = new ArrowBuffer(_data.OffsetMemory);
-            var dataBuffer = new ArrowBuffer(_data.DataMemory);
+            var dataBuffer = new ArrowBuffer(CreateMemory(0, _data.DataSpan.Length));
             var array = new BinaryArray(BinaryType.Default, Count, valueOffsetBuffer, dataBuffer, nullBuffer, nullCount);
             return (array, BinaryType.Default);
         }
 
-        public int Update<T>(in int index, in T value) where T : IDataValue
+        public int Update<T>(in int index, in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
-            _data.UpdateAt(index, value.AsBinary);
+            _data.UpdateAt(index, value.AsBinary, memoryAllocator);
             return index;
         }
 
-        protected virtual void Dispose(bool disposing)
+        public void Dispose(IMemoryAllocator memoryAllocator)
         {
-            if (!disposedValue)
-            {
-                if (disposing)
-                {
-                    _data.Dispose();
-                }
-                disposedValue = true;
-            }
+            _data.Dispose(memoryAllocator);
         }
 
-        public void Dispose()
+        protected override void Dispose(bool disposing)
         {
-            // Do not change this code. Put cleanup code in 'Dispose(bool disposing)' method
-            Dispose(disposing: true);
-            GC.SuppressFinalize(this);
+            // Freeing needs the allocator, the owning column calls Dispose(IMemoryAllocator).
         }
 
         public ArrowTypeId GetTypeAt(in int index, in ReferenceSegment? child)
@@ -173,24 +200,24 @@ namespace FlowtideDotNet.Core.ColumnStore
             return ArrowTypeId.Binary;
         }
 
-        public void Clear()
+        public void Clear(IMemoryAllocator memoryAllocator)
         {
-            _data.Clear();
+            _data.Clear(memoryAllocator);
         }
 
-        public void AddToNewList<T>(in T value) where T : IDataValue
+        public void AddToNewList<T>(in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             throw new NotImplementedException();
         }
 
-        public int EndNewList()
+        public int EndNewList(IMemoryAllocator memoryAllocator)
         {
             throw new NotImplementedException();
         }
 
-        public void RemoveRange(int start, int count)
+        public void RemoveRange(int start, int count, IMemoryAllocator memoryAllocator)
         {
-            _data.RemoveRange(start, count);
+            _data.RemoveRange(start, count, memoryAllocator);
         }
 
         public int GetByteSize(int start, int end)
@@ -203,11 +230,16 @@ namespace FlowtideDotNet.Core.ColumnStore
             return _data.GetByteSize(0, Count - 1);
         }
 
-        public void InsertRangeFrom(int index, IDataColumn other, int start, int count, BitmapList? validityList)
+        public void GetPrefixSumByteSizes(ReadOnlySpan<int> indices, Span<int> sizes)
+        {
+            _data.GetPrefixSumByteSizes(indices, sizes);
+        }
+
+        public void InsertRangeFrom(int index, IDataColumn other, int start, int count, in BitmapList validityList, IMemoryAllocator memoryAllocator)
         {
             if (other is BinaryColumn binaryColumn)
             {
-                _data.InsertRangeFrom(index, binaryColumn._data, start, count);
+                _data.InsertRangeFrom(index, binaryColumn._data, start, count, memoryAllocator);
             }
             else
             {
@@ -215,14 +247,14 @@ namespace FlowtideDotNet.Core.ColumnStore
             }
         }
 
-        public void InsertNullRange(int index, int count)
+        public void InsertNullRange(int index, int count, IMemoryAllocator memoryAllocator)
         {
-            _data.InsertNullRange(index, count);
+            _data.InsertNullRange(index, count, memoryAllocator);
         }
 
         public void WriteToJson(ref readonly Utf8JsonWriter writer, in int index)
         {
-            writer.WriteBase64StringValue(_data.GetMemory(index).Span);
+            writer.WriteBase64StringValue(_data.Get(in index));
         }
 
         public IDataColumn Copy(IMemoryAllocator memoryAllocator)
@@ -232,7 +264,53 @@ namespace FlowtideDotNet.Core.ColumnStore
 
         public void AddToHash(in int index, ReferenceSegment? child, NonCryptographicHashAlgorithm hashAlgorithm)
         {
-            hashAlgorithm.Append(_data.GetMemory(index).Span);
+            hashAlgorithm.Append(_data.Get(in index));
+        }
+
+        bool IDataColumn.AddToIdentityHash(int start, Span<ulong> hashes)
+        {
+            for (int i = 0; i < hashes.Length; i++)
+            {
+                hashes[i] = RowIdentityHash.AddBinary(hashes[i], _data.Get(start + i));
+            }
+            return true;
+        }
+
+        ulong IDataColumn.AddToIdentityHash(int index, ulong hash)
+        {
+            return RowIdentityHash.AddBinary(hash, _data.Get(index));
+        }
+
+        public void AppendToXxHash32(ReadOnlySpan<int> indices, ReferenceSegment? child, Span<Xxh32RowState> states)
+        {
+            for (int i = 0; i < indices.Length; i++)
+            {
+                var index = indices[i];
+                if (index == -1)
+                {
+                    continue;
+                }
+                ref var state = ref states[i];
+                XxHash32Implementation.Append(_data.Get(index), ref state);
+            }
+        }
+
+        public void ToXxHash32(ReadOnlySpan<int> indices, ReferenceSegment? child, Span<uint> destination)
+        {
+            for (int i = 0; i < indices.Length; i++)
+            {
+                var index = indices[i];
+                if (index == -1)
+                {
+                    continue;
+                }
+                destination[i] = XxHash32Implementation.Hash(_data.Get(index));
+            }
+        }
+
+        public void AppendXxHash32Single(int index, ReferenceSegment? child, ref Xxh32RowState state)
+        {
+            XxHash32Implementation.Append(_data.Get(index), ref state);
         }
 
         int IDataColumn.CreateSchemaField(ref ArrowSerializer arrowSerializer, int emptyStringPointer, Span<int> pointerStack)
@@ -253,18 +331,84 @@ namespace FlowtideDotNet.Core.ColumnStore
 
         void IDataColumn.AddBuffers(ref ArrowSerializer arrowSerializer)
         {
-            arrowSerializer.AddBufferForward(_data.OffsetMemory.Length);
-            arrowSerializer.AddBufferForward(_data.DataMemory.Length);
+            arrowSerializer.AddBufferForward(_data.OffsetSpan.Length);
+            arrowSerializer.AddBufferForward(_data.DataSpan.Length);
         }
 
         void IDataColumn.WriteDataToBuffer(ref ArrowDataWriter dataWriter)
         {
             // Write offset data
-            dataWriter.WriteArrowBuffer(_data.OffsetMemory.Span);
+            dataWriter.WriteArrowBuffer(_data.OffsetSpan);
 
 
             // Write binary data
-            dataWriter.WriteArrowBuffer(_data.DataMemory.Span);
+            dataWriter.WriteArrowBuffer(_data.DataSpan);
+        }
+
+        public void InsertFrom(in IDataColumn other, ref readonly ReadOnlySpan<int> sortedLookup, ref readonly ReadOnlySpan<int> insertPositions, in int lookupNullIndex, IMemoryAllocator memoryAllocator)
+        {
+            if (other is BinaryColumn binaryColumn)
+            {
+                _data.InsertFrom(in binaryColumn._data, in sortedLookup, in insertPositions, lookupNullIndex, memoryAllocator);
+            }
+            else
+            {
+                throw new NotImplementedException();
+            }
+        }
+
+        public void DeleteBatch(ReadOnlySpan<int> targets, IMemoryAllocator memoryAllocator)
+        {
+            _data.DeleteBatch(targets, memoryAllocator);
+        }
+
+        public ColumnSizeInfo GetColumnSizeInfo()
+        {
+            return new ColumnSizeInfo()
+            {
+                TotalRows = Count,
+                DataType = ArrowTypeId.Binary,
+                TotalVariableBytes = _data.DataSpan.Length,
+            };
+        }
+
+        public CompareColumnState GetColumnState()
+        {
+            return CompareColumnStateBuilder.Create(ArrowTypeId.Binary);
+        }
+
+        unsafe void IDataColumn.SetSelfComparePointers(ref SelfComparePointers selfComparePointers)
+        {
+            selfComparePointers.dataPointer = _data.GetDataPointer_Unsafe();
+            selfComparePointers.secondaryPointer = _data.GetOffsetPointer_Unsafe();
+        }
+
+        System.Linq.Expressions.Expression IDataColumn.CreateSelfCompareExpression(System.Linq.Expressions.Expression selfComparePointerExpression, System.Linq.Expressions.Expression xExpression, System.Linq.Expressions.Expression yExpression)
+        {
+            return NativeSortHelpers.CallCompareBinary(selfComparePointerExpression, xExpression, yExpression);
+        }
+
+        bool IDataColumn.SupportSelfCompareExpression => true;
+
+        internal unsafe void GetRawPointers_Unsafe(out void* dataPtr, out void* offsetPtr)
+        {
+            dataPtr = _data.GetDataPointer_Unsafe();
+            offsetPtr = _data.GetOffsetPointer_Unsafe();
+        }
+
+        internal void AppendGathered(
+            ReadOnlySpan<nint> srcDataPtrs,
+            ReadOnlySpan<nint> srcOffsetPtrs,
+            ReadOnlySpan<int> batchIds,
+            ReadOnlySpan<int> rowIndices,
+            IMemoryAllocator memoryAllocator,
+            bool exactCapacity = false)
+        {
+            _data.AppendGathered(srcDataPtrs, srcOffsetPtrs, batchIds, rowIndices, memoryAllocator, exactCapacity);
         }
     }
 }
+
+
+
+

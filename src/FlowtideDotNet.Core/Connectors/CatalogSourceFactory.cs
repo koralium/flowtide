@@ -10,8 +10,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-using FlowtideDotNet.Base.Vertices.Ingress;
+using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.Compute;
+using FlowtideDotNet.Core.Lineage;
 using FlowtideDotNet.Substrait.Relations;
 using System.Threading.Tasks.Dataflow;
 
@@ -39,6 +40,32 @@ namespace FlowtideDotNet.Core.Connectors
             var copy = readRelation.Copy();
             copy.NamedTable.Names = readRelation.NamedTable.Names.Skip(1).ToList();
             return _inner.CreateSource(copy, functionsRegister, dataflowBlockOptions);
+        }
+
+        public TableLineageMetadata GetLineageMetadata(ReadRelation readRelation, bool includeSchema)
+        {
+            var copy = readRelation.Copy();
+            copy.NamedTable.Names = readRelation.NamedTable.Names.Skip(1).ToList();
+            return _inner.GetLineageMetadata(copy, includeSchema);
+        }
+
+        public bool CanShareRead(ReadRelation shared, IReadOnlyList<ReadRelation> places)
+        {
+            return _inner.CanShareRead(WithoutCatalog(shared), places.Select(WithoutCatalog).ToList());
+        }
+
+        private static ReadRelation WithoutCatalog(ReadRelation readRelation)
+        {
+            var copy = readRelation.Copy();
+            copy.NamedTable.Names = readRelation.NamedTable.Names.Skip(1).ToList();
+            return copy;
+        }
+
+        public IReadOnlyList<string>? GetRowStoreKeyColumns(ReadRelation readRelation)
+        {
+            var copy = readRelation.Copy();
+            copy.NamedTable.Names = readRelation.NamedTable.Names.Skip(1).ToList();
+            return _inner.GetRowStoreKeyColumns(copy);
         }
 
         public Relation ModifyPlan(ReadRelation readRelation)

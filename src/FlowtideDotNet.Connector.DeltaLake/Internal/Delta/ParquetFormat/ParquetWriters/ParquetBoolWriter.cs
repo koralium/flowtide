@@ -20,22 +20,25 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
 {
     internal class ParquetBoolWriter : IParquetWriter
     {
-        private BooleanArray.Builder? _builder;
+        // Raw bitmaps, BooleanArray.Builder keeps its buffers private
+        private ArrowBuffer.BitmapBuilder? _values;
+        private ArrowBuffer.BitmapBuilder? _validity;
         private bool? _minValue;
         private bool? _maxValue;
         private int _nullCount;
 
-        public void CopyArray(IArrowArray array, int globalOffset, IDeleteVector deleteVector, int index, int count)
+        public long CopyArray(IArrowArray array, long globalOffset, IDeleteVector deleteVector, int index, int count)
         {
             if (array is BooleanArray boolArray)
             {
+                int added = 0;
                 for (int i = index; i < (index + count); i++)
                 {
                     if (deleteVector.Contains(globalOffset + i))
                     {
                         continue;
                     }
-
+                    added++;
                     var val = boolArray.GetValue(i);
                     if (!val.HasValue)
                     {
@@ -46,15 +49,18 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
                         WriteValue(val.Value);
                     }
                 }
-                return;
+                // Parquet encodes boolean values as bits, so we calculate the number of bytes needed to store the added values and multiply by 2 for the validity bitmap.
+                return (long)Math.Ceiling(added / 8.0) * 2;
             }
             throw new NotImplementedException();
         }
 
         public IArrowArray GetArray()
         {
-            Debug.Assert(_builder != null);
-            return _builder.Build();
+            Debug.Assert(_values != null && _validity != null);
+            // Without nulls skip validity, as BooleanArray.Builder did
+            var validity = _validity.UnsetBitCount > 0 ? _validity.Build() : ArrowBuffer.Empty;
+            return new BooleanArray(_values.Build(), validity, _values.Length, _validity.UnsetBitCount, 0);
         }
 
         public IStatisticsComparer GetStatisticsComparer()
@@ -64,23 +70,39 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
 
         public void NewBatch()
         {
-            _builder = new BooleanArray.Builder();
+            NewGroup();
             _minValue = null;
             _maxValue = null;
             _nullCount = 0;
         }
 
+        public void NewGroup()
+        {
+            _values = new ArrowBuffer.BitmapBuilder();
+            _validity = new ArrowBuffer.BitmapBuilder();
+        }
+
+        public void Measure(BuilderSizes sizes)
+        {
+            Debug.Assert(_values != null && _validity != null);
+            sizes.Add(_values);
+            sizes.Add(_validity);
+            sizes.EndLeaf(_values.Length);
+        }
+
         public void WriteNull()
         {
-            Debug.Assert(_builder != null);
+            Debug.Assert(_values != null && _validity != null);
             _nullCount++;
-            _builder.AppendNull();
+            _values.Append(false);
+            _validity.Append(false);
         }
 
         private void WriteValue(bool boolValue)
         {
-            Debug.Assert(_builder != null);
-            _builder.Append(boolValue);
+            Debug.Assert(_values != null && _validity != null);
+            _values.Append(boolValue);
+            _validity.Append(true);
             if (_minValue == null || _minValue.Value.CompareTo(boolValue) > 0)
             {
                 _minValue = boolValue;
@@ -91,17 +113,16 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
             }
         }
 
-        public void WriteValue<T>(T value) where T : IDataValue
+        public long WriteValue<T>(T value) where T : IDataValue
         {
-            Debug.Assert(_builder != null);
             if (value.IsNull)
             {
-                _nullCount++;
-                _builder.AppendNull();
-                return;
+                WriteNull();
+                return 1;
             }
             var boolValue = value.AsBool;
             WriteValue(boolValue);
+            return 1; // It is not actually 1 but it is the closest, size is only an estimate
         }
     }
 }

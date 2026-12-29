@@ -10,9 +10,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-using FlowtideDotNet.Base.Vertices.Ingress;
+using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.Compute;
 using FlowtideDotNet.Core.Connectors;
+using FlowtideDotNet.Core.Lineage;
 using FlowtideDotNet.Substrait.Relations;
 using FlowtideDotNet.Substrait.Type;
 using System.Threading.Tasks.Dataflow;
@@ -22,14 +23,49 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
     internal class MockSourceFactory : RegexConnectorSourceFactory
     {
         private readonly MockDatabase mockDatabase;
+        private readonly bool immutable;
+        private readonly TimeSpan? initialDataDelay;
+        private readonly bool failInitialize;
+        private readonly Func<bool>? failInitializeWhen;
+        private readonly Func<bool>? rollbackInitializeWhen;
+        private readonly Action<long>? onFailure;
+        private readonly int? batchSize;
 
-        public MockSourceFactory(string regexPattern, MockDatabase mockDatabase) : base(regexPattern)
+        /// <param name="initialDataDelay">
+        /// Delays the initial data send, keeping the stream in its starting phase for the
+        /// duration. Used to test streams whose startup is slower than their peers.
+        /// </param>
+        /// <param name="failInitialize">
+        /// Makes every created source operator throw during initialization, used to test
+        /// how a stream host handles a substream that cannot start.
+        /// </param>
+        /// <param name="failInitializeWhen">
+        /// Asked on every initialization attempt, true makes that attempt throw like failInitialize.
+        /// </param>
+        /// <param name="rollbackInitializeWhen">
+        /// Asked on every initialization attempt, true makes that attempt await a rollback of its own stream.
+        /// </param>
+        /// <param name="onFailure">
+        /// Called with the rollback version whenever a created source operator gets OnFailure.
+        /// </param>
+        public MockSourceFactory(string regexPattern, MockDatabase mockDatabase, bool immutable, TimeSpan? initialDataDelay = null, bool failInitialize = false, int? batchSize = null, Func<bool>? failInitializeWhen = null, Func<bool>? rollbackInitializeWhen = null, Action<long>? onFailure = null) : base(regexPattern)
         {
             this.mockDatabase = mockDatabase;
+            this.immutable = immutable;
+            this.initialDataDelay = initialDataDelay;
+            this.failInitialize = failInitialize;
+            this.failInitializeWhen = failInitializeWhen;
+            this.rollbackInitializeWhen = rollbackInitializeWhen;
+            this.onFailure = onFailure;
+            this.batchSize = batchSize;
         }
 
         public override Relation ModifyPlan(ReadRelation readRelation)
         {
+            if (immutable)
+            {
+                return readRelation;
+            }
             var table = mockDatabase.GetTable(readRelation.NamedTable.DotSeperated);
 
             var emit = readRelation.Emit?.ToList();
@@ -74,7 +110,12 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
 
         public override IStreamIngressVertex CreateSource(ReadRelation readRelation, IFunctionsRegister functionsRegister, DataflowBlockOptions dataflowBlockOptions)
         {
-            return new MockDataSourceOperator(readRelation, mockDatabase, dataflowBlockOptions);
+            return new MockDataSourceOperator(readRelation, mockDatabase, dataflowBlockOptions, initialDataDelay, failInitialize, batchSize, failInitializeWhen, rollbackInitializeWhen, onFailure);
+        }
+
+        public override TableLineageMetadata GetLineageMetadata(ReadRelation readRelation, bool includeSchema)
+        {
+            return new TableLineageMetadata("mock", readRelation.NamedTable.DotSeperated, default);
         }
     }
 }

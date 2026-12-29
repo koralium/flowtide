@@ -282,11 +282,15 @@ namespace FlowtideDotNet.Storage.SqlServer.Data
             DebugWriter!.WriteCall();
 #endif
 
-            if (!pages.Any())
+            // Two parameters per page, a statement takes 2100
+            foreach (var chunk in pages.ToArray().Chunk(1000))
             {
-                return;
+                await DeletePagesInDbAsync(chunk, transaction);
             }
+        }
 
+        private async Task DeletePagesInDbAsync(ManagedStreamPage[] pages, SqlTransaction transaction)
+        {
             using var cmd = new SqlCommand();
             cmd.Connection = transaction.Connection;
             cmd.Transaction = transaction;

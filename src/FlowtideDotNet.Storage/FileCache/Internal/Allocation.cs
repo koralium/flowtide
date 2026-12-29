@@ -20,5 +20,8 @@ namespace FlowtideDotNet.Storage.FileCache
         public long position;
         public int fileNumber;
         public string removeLocation;
+        public int activeReaders;
+        public bool pendingFree;
+        public int freeBucketIndex;
     }
 }

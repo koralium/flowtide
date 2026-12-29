@@ -21,6 +21,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
         public const string Buffered = "BUFFERED";
         public const string Distributed = "DISTRIBUTED";
         public const string PartitionCount = "PARTITION_COUNT";
+        public const string RowStore = "ROW_STORE";
 
     }
 }

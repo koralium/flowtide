@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -18,6 +18,7 @@ using FlowtideDotNet.Substrait.Sql.Internal.TableFunctions;
 using FlowtideDotNet.Substrait.Type;
 using SqlParser.Ast;
 using System.Diagnostics;
+using System.Linq;
 using static SqlParser.Ast.WindowType;
 
 namespace FlowtideDotNet.Substrait.Sql.Internal
@@ -30,11 +31,11 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
             {
                 return listArguments.ArgumentList;
             }
-            if (arguments is FunctionArguments.None noneArguments)
+            if (arguments is FunctionArguments.None)
             {
                 return new FunctionArgumentList(new SqlParser.Sequence<FunctionArg>());
             }
-            if (arguments is FunctionArguments.Subquery subQueryArgument)
+            if (arguments is FunctionArguments.Subquery)
             {
                 throw new SubstraitParseException("Subquery is not supported as an argument");
             }
@@ -43,6 +44,30 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                 throw new SubstraitParseException("Unknown function argument type");
             }
         }
+
+        /// <summary>
+        /// Rejects DISTINCT and ORDER BY on an aggregate that does not honour them (e.g. list_agg/string_agg,
+        /// which order by the aggregated value via their shared tree). Without this they are silently dropped,
+        /// producing a wrong (duplicate-bearing or wrongly-ordered) result rather than an error.
+        /// </summary>
+        private static void RejectOrderByAndDistinct(string functionName, SqlParser.Ast.Expression.Function f, FunctionArgumentList argList)
+        {
+            if (argList.DuplicateTreatment == DuplicateTreatment.Distinct)
+            {
+                throw new InvalidOperationException($"{functionName} does not support DISTINCT.");
+            }
+            if (f.WithinGroup != null || HasOrderByClause(argList))
+            {
+                throw new InvalidOperationException($"{functionName} does not support ORDER BY.");
+            }
+        }
+
+        private static bool HasOrderByClause(FunctionArgumentList argList)
+        {
+            var clauses = argList.Clauses;
+            return clauses != null && clauses.Any(clause => clause is FunctionArgumentClause.OrderBy);
+        }
+
         public static void AddBuiltInFunctions(SqlFunctionRegister sqlFunctionRegister)
         {
             sqlFunctionRegister.RegisterScalarFunction("ceiling", (f, visitor, emitData) =>
@@ -58,7 +83,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new ScalarResponse(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsRounding.Uri,
+                            ExtensionUrn = FunctionsRounding.Urn,
                             ExtensionName = FunctionsRounding.Ceil,
                             Arguments = new List<Expressions.Expression>() { expr.Expr }
                         },
@@ -83,7 +108,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new ScalarResponse(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsRounding.Uri,
+                            ExtensionUrn = FunctionsRounding.FlowtideUrn,
                             ExtensionName = FunctionsRounding.Round,
                             Arguments = new List<Expressions.Expression>() { expr.Expr }
                         },
@@ -126,7 +151,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new ScalarResponse(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsComparison.Uri,
+                            ExtensionUrn = FunctionsComparison.Urn,
                             ExtensionName = FunctionsComparison.isInfinite,
                             Arguments = new List<Expressions.Expression>() { expr.Expr }
                         },
@@ -152,7 +177,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new ScalarResponse(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsComparison.Uri,
+                            ExtensionUrn = FunctionsComparison.Urn,
                             ExtensionName = FunctionsComparison.IsFinite,
                             Arguments = new List<Expressions.Expression>() { expr.Expr }
                         },
@@ -178,7 +203,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new ScalarResponse(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsComparison.Uri,
+                            ExtensionUrn = FunctionsComparison.Urn,
                             ExtensionName = FunctionsComparison.IsNan,
                             Arguments = new List<Expressions.Expression>() { expr.Expr }
                         },
@@ -198,14 +223,22 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                 {
                     throw new InvalidOperationException("nullif must have exactly two arguments");
                 }
-                SubstraitBaseType returnType = new AnyType();
+                SubstraitBaseType returnType;
                 var arguments = new List<Expressions.Expression>();
                 if (argList.Args[0] is FunctionArg.Unnamed unnamed && unnamed.FunctionArgExpression is FunctionArgExpression.FunctionExpression funcExpr)
                 {
                     var expr = visitor.Visit(funcExpr.Expression, emitData);
                     arguments.Add(expr.Expr);
                     returnType = expr.Type;
-                    returnType.Nullable = true;
+                    if (returnType is NullType)
+                    {
+                        // The null type is one shared object
+                        returnType = new NullType() { Nullable = true };
+                    }
+                    else
+                    {
+                        returnType.Nullable = true;
+                    }
                 }
                 else
                 {
@@ -224,7 +257,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                 return new ScalarResponse(
                     new ScalarFunction()
                     {
-                        ExtensionUri = FunctionsComparison.Uri,
+                        ExtensionUrn = FunctionsComparison.Urn,
                         ExtensionName = FunctionsComparison.NullIf,
                         Arguments = arguments
                     },
@@ -246,7 +279,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new ScalarResponse(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsString.Uri,
+                            ExtensionUrn = FunctionsString.Urn,
                             ExtensionName = FunctionsString.Lower,
                             Arguments = new List<Expressions.Expression>() { expr.Expr }
                         },
@@ -273,7 +306,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new ScalarResponse(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsString.Uri,
+                            ExtensionUrn = FunctionsString.Urn,
                             ExtensionName = FunctionsString.Upper,
                             Arguments = new List<Expressions.Expression>() { expr.Expr }
                         },
@@ -299,7 +332,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new ScalarResponse(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsString.Uri,
+                            ExtensionUrn = FunctionsString.FlowtideUrn,
                             ExtensionName = FunctionsString.LTrim,
                             Arguments = new List<Expressions.Expression>() { expr.Expr }
                         },
@@ -326,7 +359,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new ScalarResponse(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsString.Uri,
+                            ExtensionUrn = FunctionsString.FlowtideUrn,
                             ExtensionName = FunctionsString.RTrim,
                             Arguments = new List<Expressions.Expression>() { expr.Expr }
                         },
@@ -353,7 +386,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new ScalarResponse(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsString.Uri,
+                            ExtensionUrn = FunctionsString.FlowtideUrn,
                             ExtensionName = FunctionsString.To_String,
                             Arguments = new List<Expressions.Expression>() { expr.Expr }
                         },
@@ -380,7 +413,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new ScalarResponse(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsGuid.Uri,
+                            ExtensionUrn = FunctionsGuid.Urn,
                             ExtensionName = FunctionsGuid.ParseGuid,
                             Arguments = new List<Expressions.Expression>() { expr.Expr }
                         },
@@ -409,7 +442,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new ScalarResponse(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsDatetime.Uri,
+                            ExtensionUrn = FunctionsDatetime.Urn,
                             ExtensionName = FunctionsDatetime.Strftime,
                             Arguments = new List<Expressions.Expression>() { expr1.Expr, expr2.Expr }
                         },
@@ -427,7 +460,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                 return new ScalarResponse(
                     new ScalarFunction()
                     {
-                        ExtensionUri = FunctionsDatetime.Uri,
+                        ExtensionUrn = FunctionsDatetime.Urn,
                         ExtensionName = FunctionsDatetime.GetTimestamp,
                         Arguments = new List<Expressions.Expression>()
                     },
@@ -487,7 +520,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new ScalarResponse(new ScalarFunction()
                     {
                         Arguments = new List<Expressions.Expression>(),
-                        ExtensionUri = FunctionsStruct.Uri,
+                        ExtensionUrn = FunctionsStruct.Urn,
                         ExtensionName = FunctionsStruct.Create
                     }, new NamedStruct()
                     {
@@ -553,7 +586,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                 return new ScalarResponse(new ScalarFunction()
                 {
                     Arguments = arguments,
-                    ExtensionUri = FunctionsStruct.Uri,
+                    ExtensionUrn = FunctionsStruct.Urn,
                     ExtensionName = FunctionsStruct.Create
                 }, new NamedStruct()
                 {
@@ -617,12 +650,31 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                 }
                 if (!(argList.Args[0] is FunctionArg.Unnamed unnamed && unnamed.FunctionArgExpression is FunctionArgExpression.Wildcard))
                 {
-                    throw new InvalidOperationException("count must have exactly one argument, and be '*'");
+                    if (argList.Args[0] is FunctionArg.Unnamed unnamed2 && 
+                        unnamed2.FunctionArgExpression is FunctionArgExpression.FunctionExpression funcExpr2 &&
+                        argList.DuplicateTreatment == DuplicateTreatment.Distinct)
+                    {
+                        // Visit the argument to ensure it is valid and pass it as the argument to the count_distinct aggregate function
+                        var columnExpr = visitor.Visit(funcExpr2.Expression, emitData);
+                        return new AggregateResponse(
+                            new AggregateFunction()
+                            {
+                                ExtensionUrn = FunctionsAggregateGeneric.FlowtideUrn,
+                                ExtensionName = FunctionsAggregateGeneric.CountDistinct,
+                                Arguments = new List<Expressions.Expression>() { columnExpr.Expr }
+                            },
+                            new Int64Type()
+                        );
+                    }
+                    else
+                    {
+                        throw new InvalidOperationException("count must have exactly one argument, and be '*'");
+                    }
                 }
                 return new AggregateResponse(
                     new AggregateFunction()
                     {
-                        ExtensionUri = FunctionsAggregateGeneric.Uri,
+                        ExtensionUrn = FunctionsAggregateGeneric.Urn,
                         ExtensionName = FunctionsAggregateGeneric.Count,
                         Arguments = new List<Expressions.Expression>()
                     },
@@ -636,6 +688,11 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                 if (argList.Args == null || argList.Args.Count != 1)
                 {
                     throw new InvalidOperationException("sum must have exactly one argument, and not be '*'");
+                }
+                if (argList.DuplicateTreatment == DuplicateTreatment.Distinct)
+                {
+                    // DISTINCT is not honoured for sum; reject rather than silently summing duplicates.
+                    throw new InvalidOperationException("sum does not support DISTINCT.");
                 }
                 if ((argList.Args[0] is FunctionArg.Unnamed unnamed && unnamed.FunctionArgExpression is FunctionArgExpression.Wildcard))
                 {
@@ -666,7 +723,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new AggregateResponse(
                         new AggregateFunction()
                         {
-                            ExtensionUri = FunctionsArithmetic.Uri,
+                            ExtensionUrn = FunctionsArithmetic.GetAggregateUrn(FunctionsArithmetic.Sum, argExpr.Type),
                             ExtensionName = FunctionsArithmetic.Sum,
                             Arguments = new List<Expressions.Expression>() { argExpr.Expr }
                         },
@@ -683,6 +740,11 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                 {
                     throw new InvalidOperationException("sum0 must have exactly one argument, and not be '*'");
                 }
+                if (argList.DuplicateTreatment == DuplicateTreatment.Distinct)
+                {
+                    // DISTINCT is not honoured for sum0; reject rather than silently summing duplicates.
+                    throw new InvalidOperationException("sum0 does not support DISTINCT.");
+                }
                 if ((argList.Args[0] is FunctionArg.Unnamed unnamed && unnamed.FunctionArgExpression is FunctionArgExpression.Wildcard))
                 {
                     throw new InvalidOperationException("sum0 must have exactly one argument, and not be '*'");
@@ -708,11 +770,21 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     {
                         returnType = new Fp64Type();
                     }
+                    else if (argExpr.Type.Type == SubstraitType.Decimal)
+                    {
+                        // Preserve the decimal type so an empty/all-null group emits a Decimal zero rather
+                        // than the untyped (Double) floor, which would mismatch valued Decimal groups.
+                        returnType = new DecimalType()
+                        {
+                            Precision = (argExpr.Type as DecimalType)?.Precision,
+                            Scale = (argExpr.Type as DecimalType)?.Scale
+                        };
+                    }
 
                     return new AggregateResponse(
                         new AggregateFunction()
                         {
-                            ExtensionUri = FunctionsArithmetic.Uri,
+                            ExtensionUrn = FunctionsArithmetic.GetAggregateUrn(FunctionsArithmetic.Sum0, argExpr.Type),
                             ExtensionName = FunctionsArithmetic.Sum0,
                             Arguments = new List<Expressions.Expression>() { argExpr.Expr }
                         },
@@ -722,10 +794,22 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                 throw new InvalidOperationException("sum0 must have exactly one argument, and not be '*'");
             });
 
-            RegisterSingleVariableAggregateFunction(sqlFunctionRegister, "min", FunctionsArithmetic.Uri, FunctionsArithmetic.Min, p1 => p1);
-            RegisterSingleVariableAggregateFunction(sqlFunctionRegister, "max", FunctionsArithmetic.Uri, FunctionsArithmetic.Max, p1 => p1);
-            RegisterTwoVariableAggregateFunction(sqlFunctionRegister, "min_by", FunctionsArithmetic.Uri, FunctionsArithmetic.MinBy, (p1type, p2type) => p1type);
-            RegisterTwoVariableAggregateFunction(sqlFunctionRegister, "max_by", FunctionsArithmetic.Uri, FunctionsArithmetic.MaxBy, (p1type, p2type) => p1type);
+            RegisterSingleVariableAggregateFunction(sqlFunctionRegister, "min", FunctionsArithmetic.FlowtideUrn, FunctionsArithmetic.Min, p1 => p1);
+            RegisterSingleVariableAggregateFunction(sqlFunctionRegister, "max", FunctionsArithmetic.FlowtideUrn, FunctionsArithmetic.Max, p1 => p1);
+            RegisterSingleVariableAggregateFunction(sqlFunctionRegister, "avg", FunctionsArithmetic.FlowtideUrn, FunctionsArithmetic.Average, p1 =>
+            {
+                if (p1.Type == SubstraitType.Int64 || p1.Type == SubstraitType.Fp64 || p1.Type == SubstraitType.Int32 || p1.Type == SubstraitType.Fp32)
+                {
+                    return new Fp64Type() { Nullable = true };
+                }
+                else if (p1.Type == SubstraitType.Decimal)
+                {
+                    return p1;
+                }
+                return AnyType.Instance;
+            }, rejectDistinct: true);
+            RegisterTwoVariableAggregateFunction(sqlFunctionRegister, "min_by", FunctionsArithmetic.FlowtideUrn, FunctionsArithmetic.MinBy, (p1type, p2type) => p1type);
+            RegisterTwoVariableAggregateFunction(sqlFunctionRegister, "max_by", FunctionsArithmetic.FlowtideUrn, FunctionsArithmetic.MaxBy, (p1type, p2type) => p1type);
 
             sqlFunctionRegister.RegisterAggregateFunction("list_agg", (f, visitor, emitData) =>
             {
@@ -734,6 +818,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                 {
                     throw new InvalidOperationException("list_agg must have exactly one argument, and not be '*'");
                 }
+                RejectOrderByAndDistinct("list_agg", f, argList);
                 if ((argList.Args[0] is FunctionArg.Unnamed unnamed && unnamed.FunctionArgExpression is FunctionArgExpression.Wildcard))
                 {
                     throw new InvalidOperationException("list_agg must have exactly one argument, and not be '*'");
@@ -745,7 +830,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new AggregateResponse(
                         new AggregateFunction()
                         {
-                            ExtensionUri = FunctionsList.Uri,
+                            ExtensionUrn = FunctionsList.Urn,
                             ExtensionName = FunctionsList.ListAgg,
                             Arguments = new List<Expressions.Expression>() { argExpr.Expr }
                         },
@@ -762,6 +847,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                 {
                     throw new InvalidOperationException("list_union_distinct_agg must have exactly one argument, and not be '*'");
                 }
+                RejectOrderByAndDistinct("list_union_distinct_agg", f, argList);
                 if ((argList.Args[0] is FunctionArg.Unnamed unnamed && unnamed.FunctionArgExpression is FunctionArgExpression.Wildcard))
                 {
                     throw new InvalidOperationException("list_union_distinct_agg must have exactly one argument, and not be '*'");
@@ -773,7 +859,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new AggregateResponse(
                         new AggregateFunction()
                         {
-                            ExtensionUri = FunctionsList.Uri,
+                            ExtensionUrn = FunctionsList.Urn,
                             ExtensionName = FunctionsList.ListUnionDistinctAgg,
                             Arguments = new List<Expressions.Expression>() { argExpr.Expr }
                         },
@@ -790,6 +876,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                 {
                     throw new InvalidOperationException("string_agg must have exactly two arguments, and not be '*'");
                 }
+                RejectOrderByAndDistinct("string_agg", f, argList);
                 if ((argList.Args[0] is FunctionArg.Unnamed unnamed && unnamed.FunctionArgExpression is FunctionArgExpression.Wildcard))
                 {
                     throw new InvalidOperationException("string_agg must have exactly two arguments, and not be '*'");
@@ -807,7 +894,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new AggregateResponse(
                         new AggregateFunction()
                         {
-                            ExtensionUri = FunctionsString.Uri,
+                            ExtensionUrn = FunctionsString.Urn,
                             ExtensionName = FunctionsString.StringAgg,
                             Arguments = new List<Expressions.Expression>() { argExpr, argExpr2 }
                         },
@@ -828,7 +915,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                 return new AggregateResponse(
                         new AggregateFunction()
                         {
-                            ExtensionUri = FunctionsAggregateGeneric.Uri,
+                            ExtensionUrn = FunctionsAggregateGeneric.FlowtideUrn,
                             ExtensionName = FunctionsAggregateGeneric.SurrogateKeyInt64,
                             Arguments = new List<Expressions.Expression>()
                         },
@@ -838,50 +925,67 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
 
 
 
-            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "power", FunctionsArithmetic.Uri, FunctionsArithmetic.Power);
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "sqrt", FunctionsArithmetic.Uri, FunctionsArithmetic.Sqrt);
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "exp", FunctionsArithmetic.Uri, FunctionsArithmetic.Exp);
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "cos", FunctionsArithmetic.Uri, FunctionsArithmetic.Cos);
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "sin", FunctionsArithmetic.Uri, FunctionsArithmetic.Sin);
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "tan", FunctionsArithmetic.Uri, FunctionsArithmetic.Tan);
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "cosh", FunctionsArithmetic.Uri, FunctionsArithmetic.Cosh);
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "sinh", FunctionsArithmetic.Uri, FunctionsArithmetic.Sinh);
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "tanh", FunctionsArithmetic.Uri, FunctionsArithmetic.Tanh);
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "acos", FunctionsArithmetic.Uri, FunctionsArithmetic.Acos);
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "asin", FunctionsArithmetic.Uri, FunctionsArithmetic.Asin);
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "atan", FunctionsArithmetic.Uri, FunctionsArithmetic.Atan);
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "acosh", FunctionsArithmetic.Uri, FunctionsArithmetic.Acosh);
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "asinh", FunctionsArithmetic.Uri, FunctionsArithmetic.Asinh);
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "atanh", FunctionsArithmetic.Uri, FunctionsArithmetic.Atanh);
-            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "atan2", FunctionsArithmetic.Uri, FunctionsArithmetic.Atan2);
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "radians", FunctionsArithmetic.Uri, FunctionsArithmetic.Radians);
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "degrees", FunctionsArithmetic.Uri, FunctionsArithmetic.Degrees);
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "abs", FunctionsArithmetic.Uri, FunctionsArithmetic.Abs);
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "sign", FunctionsArithmetic.Uri, FunctionsArithmetic.Sign);
+            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "power", FunctionsArithmetic.Urn, FunctionsArithmetic.Power);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "sqrt", FunctionsArithmetic.Urn, FunctionsArithmetic.Sqrt);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "exp", FunctionsArithmetic.Urn, FunctionsArithmetic.Exp);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "cos", FunctionsArithmetic.Urn, FunctionsArithmetic.Cos);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "sin", FunctionsArithmetic.Urn, FunctionsArithmetic.Sin);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "tan", FunctionsArithmetic.Urn, FunctionsArithmetic.Tan);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "cosh", FunctionsArithmetic.Urn, FunctionsArithmetic.Cosh);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "sinh", FunctionsArithmetic.Urn, FunctionsArithmetic.Sinh);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "tanh", FunctionsArithmetic.Urn, FunctionsArithmetic.Tanh);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "acos", FunctionsArithmetic.Urn, FunctionsArithmetic.Acos);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "asin", FunctionsArithmetic.Urn, FunctionsArithmetic.Asin);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "atan", FunctionsArithmetic.Urn, FunctionsArithmetic.Atan);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "acosh", FunctionsArithmetic.Urn, FunctionsArithmetic.Acosh);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "asinh", FunctionsArithmetic.Urn, FunctionsArithmetic.Asinh);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "atanh", FunctionsArithmetic.Urn, FunctionsArithmetic.Atanh);
+            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "atan2", FunctionsArithmetic.Urn, FunctionsArithmetic.Atan2);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "radians", FunctionsArithmetic.Urn, FunctionsArithmetic.Radians);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "degrees", FunctionsArithmetic.Urn, FunctionsArithmetic.Degrees);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "abs", FunctionsArithmetic.Urn, FunctionsArithmetic.Abs);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "sign", FunctionsArithmetic.Urn, FunctionsArithmetic.Sign);
 
-            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "starts_with", FunctionsString.Uri, FunctionsString.StartsWith);
-            RegisterThreeVariableScalarFunction(sqlFunctionRegister, "replace", FunctionsString.Uri, FunctionsString.Replace);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "log10", FunctionsLogarithmic.Urn, FunctionsLogarithmic.Log10, (p1) =>
+            {
+                if (p1.Type == SubstraitType.Int64)
+                {
+                    return new Fp64Type();
+                }
+                else if (p1.Type == SubstraitType.Decimal)
+                {
+                    return new DecimalType();
+                }
+                else
+                {
+                    return new Fp64Type();
+                }
+            });
 
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "string_base64_encode", FunctionsString.Uri, FunctionsString.StringBase64Encode);
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "string_base64_decode", FunctionsString.Uri, FunctionsString.StringBase64Decode);
+            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "starts_with", FunctionsString.Urn, FunctionsString.StartsWith);
+            RegisterThreeVariableScalarFunction(sqlFunctionRegister, "replace", FunctionsString.Urn, FunctionsString.Replace);
 
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "len", FunctionsString.Uri, FunctionsString.CharLength);
-            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "strpos", FunctionsString.Uri, FunctionsString.StrPos);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "string_base64_encode", FunctionsString.FlowtideUrn, FunctionsString.StringBase64Encode);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "string_base64_decode", FunctionsString.FlowtideUrn, FunctionsString.StringBase64Decode);
 
-            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "string_split", FunctionsString.Uri, FunctionsString.StringSplit);
-            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "regexp_string_split", FunctionsString.Uri, FunctionsString.RegexStringSplit);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "len", FunctionsString.Urn, FunctionsString.CharLength);
+            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "strpos", FunctionsString.Urn, FunctionsString.StrPos);
 
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "to_json", FunctionsString.Uri, FunctionsString.ToJson);
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "from_json", FunctionsString.Uri, FunctionsString.FromJson);
+            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "string_split", FunctionsString.Urn, FunctionsString.StringSplit);
+            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "regexp_string_split", FunctionsString.Urn, FunctionsString.RegexStringSplit);
 
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "floor_timestamp_day", FunctionsDatetime.Uri, FunctionsDatetime.FloorTimestampDay, (p1) => new TimestampType());
-            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "timestamp_extract", FunctionsDatetime.Uri, FunctionsDatetime.Extract, (p1, p2) => new Int64Type());
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "to_json", FunctionsString.FlowtideUrn, FunctionsString.ToJson);
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "from_json", FunctionsString.FlowtideUrn, FunctionsString.FromJson);
 
-            RegisterOneVariableScalarFunction(sqlFunctionRegister, "list_sort_asc_null_last", FunctionsList.Uri, FunctionsList.ListSortAscendingNullLast, p1 =>
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "floor_timestamp_day", FunctionsDatetime.Urn, FunctionsDatetime.FloorTimestampDay, (p1) => new TimestampType());
+            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "timestamp_extract", FunctionsDatetime.Urn, FunctionsDatetime.Extract, (p1, p2) => new Int64Type());
+            RegisterFiveVariableScalarFunction(sqlFunctionRegister, "round_calendar", FunctionsDatetime.Urn, FunctionsDatetime.RoundCalendar, (p1, p2, p3, p4, p5) => new TimestampType());
+
+            RegisterOneVariableScalarFunction(sqlFunctionRegister, "list_sort_asc_null_last", FunctionsList.Urn, FunctionsList.ListSortAscendingNullLast, p1 =>
             {
                 return p1;
             });
-            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "list_first_difference", FunctionsList.Uri, FunctionsList.ListFirstDifference, (list1type, list2type) => 
+            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "list_first_difference", FunctionsList.Urn, FunctionsList.ListFirstDifference, (list1type, list2type) =>
             { 
                 if (list1type is ListType listType)
                 {
@@ -890,21 +994,113 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                 return AnyType.Instance;
             });
 
-            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "string_join", FunctionsString.Uri, FunctionsString.StringJoin, (p1, p2) => new StringType());
+            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "string_join", FunctionsString.FlowtideUrn, FunctionsString.StringJoin, (p1, p2) => new StringType());
 
-            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "timestamp_parse", FunctionsDatetime.Uri, FunctionsDatetime.ParseTimestamp, (p1, p2) => new TimestampType());
-            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "timestamp_format", FunctionsDatetime.Uri, FunctionsDatetime.Format, (p1, p2) => new StringType());
+            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "timestamp_parse", FunctionsDatetime.Urn, FunctionsDatetime.ParseTimestamp, (p1, p2) => new TimestampType());
+            RegisterTwoVariableScalarFunction(sqlFunctionRegister, "timestamp_format", FunctionsDatetime.Urn, FunctionsDatetime.Format, (p1, p2) => new StringType());
 
             // Table functions
             UnnestSqlFunction.AddUnnest(sqlFunctionRegister);
+            HoppingWindowSqlFunction.AddHoppingWindow(sqlFunctionRegister);
+            TumblingWindowSqlFunction.AddTumblingWindow(sqlFunctionRegister);
 
             // WindowFunction
-            RegisterSingleVariableWindowFunction(sqlFunctionRegister, "sum", FunctionsArithmetic.Uri, FunctionsArithmetic.Sum, (p1) => p1, true, false);
-            RegisterZeroVariableWindowFunction(sqlFunctionRegister, "row_number", FunctionsArithmetic.Uri, FunctionsArithmetic.RowNumber, new Int64Type(), false, true);
-            RegisterZeroVariableWindowFunction(sqlFunctionRegister, "surrogate_key_int64", FunctionsAggregateGeneric.Uri, FunctionsAggregateGeneric.SurrogateKeyInt64, new Int64Type(), false, false);
-            RegisterSingleVariableWindowFunction(sqlFunctionRegister, "last_value", FunctionsArithmetic.Uri, FunctionsArithmetic.LastValue, (p1) => p1, true, true);
-            RegisterTwoVariableWindowFunction(sqlFunctionRegister, "min_by", FunctionsArithmetic.Uri, FunctionsArithmetic.MinBy, (p1, p2) => p1, true, true);
-            RegisterTwoVariableWindowFunction(sqlFunctionRegister, "max_by", FunctionsArithmetic.Uri, FunctionsArithmetic.MaxBy, (p1, p2) => p1, true, true);
+            RegisterSingleVariableWindowFunction(sqlFunctionRegister, "sum", FunctionsArithmetic.Urn, FunctionsArithmetic.Sum, (p1) => p1, true, false);
+            RegisterZeroVariableWindowFunction(sqlFunctionRegister, "row_number", FunctionsArithmetic.Urn, FunctionsArithmetic.RowNumber, new Int64Type(), false, true);
+            RegisterZeroVariableWindowFunction(sqlFunctionRegister, "surrogate_key_int64", FunctionsAggregateGeneric.FlowtideUrn, FunctionsAggregateGeneric.SurrogateKeyInt64, new Int64Type(), false, false);
+            RegisterSingleVariableWindowFunction(sqlFunctionRegister, "last_value", FunctionsArithmetic.Urn, FunctionsArithmetic.LastValue, (p1) => p1, true, true);
+            RegisterTwoVariableWindowFunction(sqlFunctionRegister, "min_by", FunctionsArithmetic.FlowtideUrn, FunctionsArithmetic.MinBy, (p1, p2) => p1, true, true);
+            RegisterTwoVariableWindowFunction(sqlFunctionRegister, "max_by", FunctionsArithmetic.FlowtideUrn, FunctionsArithmetic.MaxBy, (p1, p2) => p1, true, true);
+            RegisterSingleVariableWindowFunction(sqlFunctionRegister, "avg", FunctionsArithmetic.FlowtideUrn, FunctionsArithmetic.Average, (p1) =>
+            {
+                if (p1.Type == SubstraitType.Int64 || p1.Type == SubstraitType.Fp64)
+                {
+                    return new Fp64Type() { Nullable = true };
+                }
+                else if (p1.Type == SubstraitType.Decimal)
+                {
+                    return p1;
+                }
+                return NullType.Instance;
+            }, true, false);
+
+            sqlFunctionRegister.RegisterWindowFunction("session_window",
+                (func, visitor, emitData) =>
+                {
+                    var argList = GetFunctionArguments(func.Args);
+                    if (argList.Args == null || argList.Args.Count != 2)
+                    {
+                        throw new InvalidOperationException("session_window must have exactly two arguments: (gap_amount, gap_unit)");
+                    }
+
+                    // The gap is measured on the order by column.
+                    if (func.Over is not WindowSpecType windowSpecType)
+                    {
+                        throw new SubstraitParseException("'session_window' function must have an over clause");
+                    }
+                    if (windowSpecType.Spec.OrderBy == null || windowSpecType.Spec.OrderBy.Count != 1)
+                    {
+                        throw new SubstraitParseException("'session_window' function must have exactly one order by column, it is the timestamp the gap is measured on");
+                    }
+                    if (windowSpecType.Spec.OrderBy[0].Asc == false)
+                    {
+                        throw new SubstraitParseException("'session_window' function must have an ascending order by column");
+                    }
+                    if (windowSpecType.Spec.WindowFrame != null)
+                    {
+                        throw new SubstraitParseException("'session_window' function does not support a frame, the session is the frame");
+                    }
+
+                    WindowFunction sessionWindowFunc = new WindowFunction()
+                    {
+                        Arguments = new List<Expressions.Expression>(),
+                        ExtensionName = FunctionsDatetime.SessionWindow,
+                        ExtensionUrn = FunctionsDatetime.Urn,
+                    };
+
+                    for (int i = 0; i < argList.Args.Count; i++)
+                    {
+                        if (argList.Args[i] is FunctionArg.Unnamed unnamedSessionArg &&
+                            unnamedSessionArg.FunctionArgExpression is FunctionArgExpression.FunctionExpression sessionFuncExpr)
+                        {
+                            sessionWindowFunc.Arguments.Add(visitor.Visit(sessionFuncExpr.Expression, emitData).Expr);
+                        }
+                        else
+                        {
+                            throw new NotImplementedException("session_window does not support the input parameter");
+                        }
+                    }
+
+                    return new WindowResponse(sessionWindowFunc, new TimestampType());
+                });
+
+            // Accessors for a 'GROUP BY ... SESSION(ts, amount, unit)'.
+            // An aggregate, so the group by resolves it.
+            // Reaching this mapper means there was no session.
+            sqlFunctionRegister.RegisterAggregateFunction("session_start", (f, visitor, emitData) =>
+                throw new SubstraitParseException("session_start requires a 'SESSION(...)' expression in the GROUP BY"));
+
+            sqlFunctionRegister.RegisterAggregateFunction("session_end", (f, visitor, emitData) =>
+            {
+                var (timestamp, amount, unit) = VisitSessionAccessorArguments(f, visitor, emitData, "session_end");
+
+                // max(ts + gap) is max(ts) + gap, order preserved.
+                var shifted = new ScalarFunction()
+                {
+                    ExtensionUrn = FunctionsDatetime.Urn,
+                    ExtensionName = FunctionsDatetime.TimestampAdd,
+                    Arguments = new List<Expressions.Expression>() { unit, amount, timestamp }
+                };
+
+                return new AggregateResponse(
+                    new AggregateFunction()
+                    {
+                        ExtensionUrn = FunctionsArithmetic.FlowtideUrn,
+                        ExtensionName = FunctionsArithmetic.Max,
+                        Arguments = new List<Expressions.Expression>() { shifted }
+                    },
+                    new TimestampType());
+            });
 
             sqlFunctionRegister.RegisterWindowFunction("lead",
                 (func, visitor, emitData) =>
@@ -942,7 +1138,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     {
                         Arguments = new List<Expressions.Expression>(),
                         ExtensionName = FunctionsArithmetic.Lead,
-                        ExtensionUri = FunctionsArithmetic.Uri,
+                        ExtensionUrn = FunctionsArithmetic.Urn,
                     };
 
                     SubstraitBaseType? returnType = null;
@@ -955,6 +1151,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                             {
                                 var expr = visitor.Visit(funcExpr.Expression, emitData);
                                 windowFunc.Arguments.Add(expr.Expr);
+                                if (i == 1) windowFunc.ExtensionUrn = expr.Type.Type == SubstraitType.Int32 ? FunctionsArithmetic.Urn : FunctionsArithmetic.FlowtideUrn;
 
                                 if (i == 0)
                                 {
@@ -1020,7 +1217,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     {
                         Arguments = new List<Expressions.Expression>(),
                         ExtensionName = FunctionsArithmetic.Lag,
-                        ExtensionUri = FunctionsArithmetic.Uri,
+                        ExtensionUrn = FunctionsArithmetic.Urn,
                     };
 
                     SubstraitBaseType? returnType = null;
@@ -1033,6 +1230,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                             {
                                 var expr = visitor.Visit(funcExpr.Expression, emitData);
                                 windowFunc.Arguments.Add(expr.Expr);
+                                if (i == 1) windowFunc.ExtensionUrn = expr.Type.Type == SubstraitType.Int32 ? FunctionsArithmetic.Urn : FunctionsArithmetic.FlowtideUrn;
 
                                 if (i == 0)
                                 {
@@ -1120,7 +1318,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new ScalarResponse(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsCheck.Uri,
+                            ExtensionUrn = FunctionsCheck.Urn,
                             ExtensionName = FunctionsCheck.CheckValue,
                             Arguments = argumentList
                         },
@@ -1182,7 +1380,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new ScalarResponse(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsCheck.Uri,
+                            ExtensionUrn = FunctionsCheck.Urn,
                             ExtensionName = FunctionsCheck.CheckTrue,
                             Arguments = argumentList
                         },
@@ -1193,8 +1391,8 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                 throw new InvalidOperationException($"check_true must have at least two arguments, and not be '*'");
             });
 
-            RegisterThreeVariableScalarFunction(sqlFunctionRegister, "timestamp_add", FunctionsDatetime.Uri, FunctionsDatetime.TimestampAdd, (p1, p2, p3) => new TimestampType());
-            RegisterThreeVariableScalarFunction(sqlFunctionRegister, "datediff", FunctionsDatetime.Uri, FunctionsDatetime.Datediff, (p1, p2, p3) => new Int64Type());
+            RegisterThreeVariableScalarFunction(sqlFunctionRegister, "timestamp_add", FunctionsDatetime.Urn, FunctionsDatetime.TimestampAdd, (p1, p2, p3) => new TimestampType());
+            RegisterThreeVariableScalarFunction(sqlFunctionRegister, "datediff", FunctionsDatetime.Urn, FunctionsDatetime.Datediff, (p1, p2, p3) => new Int64Type());
 
             // Hash functions
             sqlFunctionRegister.RegisterScalarFunction("xxhash128_guid_string", (sqlFunc, visitor, emitData) =>
@@ -1224,17 +1422,49 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                 {
                     Arguments = argumentList,
                     ExtensionName = FunctionsHash.XxHash128GuidString,
-                    ExtensionUri = FunctionsHash.Uri
+                    ExtensionUrn = FunctionsHash.Urn
                 }, new StringType());
+            });
+
+            sqlFunctionRegister.RegisterScalarFunction("xxhash64", (sqlFunc, visitor, emitData) =>
+            {
+                var argList = GetFunctionArguments(sqlFunc.Args);
+
+                if (argList.Args == null || argList.Args.Count < 1)
+                {
+                    throw new SubstraitParseException("xxhash64 requires at least one argument");
+                }
+
+                List<Expressions.Expression> argumentList = new List<Expressions.Expression>();
+                for (int i = 0; i < argList.Args.Count; i++)
+                {
+                    if (argList.Args[i] is FunctionArg.Unnamed unnamedTag && unnamedTag.FunctionArgExpression is FunctionArgExpression.FunctionExpression unnamedExpr)
+                    {
+                        var expr = visitor.Visit(unnamedExpr.Expression, emitData);
+                        argumentList.Add(expr.Expr);
+                    }
+                    else
+                    {
+                        throw new SubstraitParseException($"xxhash64 value arguments cannot be '*'");
+                    }
+                }
+
+                return new ScalarResponse(new ScalarFunction()
+                {
+                    Arguments = argumentList,
+                    ExtensionName = FunctionsHash.XxHash64,
+                    ExtensionUrn = FunctionsHash.Urn
+                }, new Int64Type());
             });
         }
 
         private static void RegisterSingleVariableAggregateFunction(
             SqlFunctionRegister sqlFunctionRegister,
             string functionName,
-            string extensionUri,
+            string extensionUrn,
             string extensionName,
-            Func<SubstraitBaseType, SubstraitBaseType> returnTypeFunc)
+            Func<SubstraitBaseType, SubstraitBaseType> returnTypeFunc,
+            bool rejectDistinct = false)
         {
             sqlFunctionRegister.RegisterAggregateFunction(functionName, (f, visitor, emitData) =>
             {
@@ -1242,6 +1472,12 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                 if (argList.Args == null || argList.Args.Count != 1)
                 {
                     throw new InvalidOperationException($"{functionName} must have exactly one argument, and not be '*'");
+                }
+                if (rejectDistinct && argList.DuplicateTreatment == DuplicateTreatment.Distinct)
+                {
+                    // DISTINCT is not honoured for this aggregate; reject rather than silently return a
+                    // wrong result. (count(DISTINCT) is routed to count_distinct; min/max DISTINCT is a no-op.)
+                    throw new InvalidOperationException($"{functionName} does not support DISTINCT.");
                 }
                 if ((argList.Args[0] is FunctionArg.Unnamed unnamed && unnamed.FunctionArgExpression is FunctionArgExpression.Wildcard))
                 {
@@ -1256,7 +1492,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new AggregateResponse(
                         new AggregateFunction()
                         {
-                            ExtensionUri = extensionUri,
+                            ExtensionUrn = extensionUrn == FunctionsArithmetic.Urn || extensionUrn == FunctionsArithmetic.FlowtideUrn ? FunctionsArithmetic.GetAggregateUrn(extensionName, argExpr.Type) : extensionUrn,
                             ExtensionName = extensionName,
                             Arguments = new List<Expressions.Expression>() { argExpr.Expr }
                         },
@@ -1270,7 +1506,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
         private static void RegisterTwoVariableAggregateFunction(
             SqlFunctionRegister sqlFunctionRegister,
             string functionName,
-            string extensionUri,
+            string extensionUrn,
             string extensionName,
             Func<SubstraitBaseType, SubstraitBaseType, SubstraitBaseType> returnTypeFunc)
         {
@@ -1299,7 +1535,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new AggregateResponse(
                         new AggregateFunction()
                         {
-                            ExtensionUri = extensionUri,
+                            ExtensionUrn = extensionUrn,
                             ExtensionName = extensionName,
                             Arguments = new List<Expressions.Expression>() { argExpr1.Expr, argExpr2.Expr }
                         },
@@ -1313,7 +1549,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
         private static void RegisterOneVariableScalarFunction(
             SqlFunctionRegister sqlFunctionRegister,
             string functionName,
-            string extensionUri,
+            string extensionUrn,
             string extensionName,
             Func<SubstraitBaseType, SubstraitBaseType>? typeFunc = default)
         {
@@ -1343,7 +1579,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new ScalarResponse(
                         new ScalarFunction()
                         {
-                            ExtensionUri = extensionUri,
+                            ExtensionUrn = extensionUrn,
                             ExtensionName = extensionName,
                             Arguments = new List<Expressions.Expression>() { argExpr.Expr }
                         },
@@ -1357,7 +1593,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
         private static void RegisterTwoVariableScalarFunction(
             SqlFunctionRegister sqlFunctionRegister,
             string functionName,
-            string extensionUri,
+            string extensionUrn,
             string extensionName,
             Func<SubstraitBaseType, SubstraitBaseType, SubstraitBaseType>? typeFunc = default)
         {
@@ -1393,7 +1629,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new ScalarResponse(
                         new ScalarFunction()
                         {
-                            ExtensionUri = extensionUri,
+                            ExtensionUrn = extensionUrn,
                             ExtensionName = extensionName,
                             Arguments = new List<Expressions.Expression>() { argExpr.Expr, argExpr2.Expr }
                         },
@@ -1404,10 +1640,38 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
             });
         }
 
+        /// <summary>
+        /// Visits the shared '(timestamp, gap_amount, gap_unit)' accessor arguments.
+        /// </summary>
+        private static (Expressions.Expression timestamp, Expressions.Expression amount, Expressions.Expression unit) VisitSessionAccessorArguments(
+            SqlParser.Ast.Expression.Function function,
+            SqlExpressionVisitor visitor,
+            EmitData emitData,
+            string functionName)
+        {
+            var argList = GetFunctionArguments(function.Args);
+            if (argList.Args == null || argList.Args.Count != 3)
+            {
+                throw new SubstraitParseException($"{functionName} must have three arguments: (timestamp, gap_amount, gap_unit)");
+            }
+
+            Expressions.Expression VisitArgument(int index)
+            {
+                if (argList.Args[index] is FunctionArg.Unnamed unnamed &&
+                    unnamed.FunctionArgExpression is FunctionArgExpression.FunctionExpression funcArg)
+                {
+                    return visitor.Visit(funcArg.Expression, emitData).Expr;
+                }
+                throw new SubstraitParseException($"{functionName} argument {index} is not a valid expression");
+            }
+
+            return (VisitArgument(0), VisitArgument(1), VisitArgument(2));
+        }
+
         private static void RegisterThreeVariableScalarFunction(
             SqlFunctionRegister sqlFunctionRegister,
             string functionName,
-            string extensionUri,
+            string extensionUrn,
             string extensionName,
             Func<SubstraitBaseType, SubstraitBaseType, SubstraitBaseType, SubstraitBaseType>? typeFunc = default)
         {
@@ -1448,7 +1712,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new ScalarResponse(
                         new ScalarFunction()
                         {
-                            ExtensionUri = extensionUri,
+                            ExtensionUrn = extensionUrn,
                             ExtensionName = extensionName,
                             Arguments = new List<Expressions.Expression>() { argExpr.Expr, argExpr2.Expr, argExpr3.Expr }
                         },
@@ -1459,11 +1723,78 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
             });
         }
 
+        private static void RegisterFiveVariableScalarFunction(
+            SqlFunctionRegister sqlFunctionRegister,
+            string functionName,
+            string extensionUrn,
+            string extensionName,
+            Func<SubstraitBaseType, SubstraitBaseType, SubstraitBaseType, SubstraitBaseType, SubstraitBaseType, SubstraitBaseType>? typeFunc = default)
+        {
+            sqlFunctionRegister.RegisterScalarFunction(functionName, (f, visitor, emitData) =>
+            {
+                var argList = GetFunctionArguments(f.Args);
+                if (argList.Args == null || argList.Args.Count != 5)
+                {
+                    throw new InvalidOperationException($"{functionName} must have exactly five arguments, and not be '*'");
+                }
+                if ((argList.Args[0] is FunctionArg.Unnamed unnamed && unnamed.FunctionArgExpression is FunctionArgExpression.Wildcard))
+                {
+                    throw new InvalidOperationException($"{functionName} must have exactly five arguments, and not be '*'");
+                }
+                if ((argList.Args[1] is FunctionArg.Unnamed unnamed2 && unnamed2.FunctionArgExpression is FunctionArgExpression.Wildcard))
+                {
+                    throw new InvalidOperationException($"{functionName} must have exactly five arguments, and not be '*'");
+                }
+                if ((argList.Args[2] is FunctionArg.Unnamed unnamed3 && unnamed3.FunctionArgExpression is FunctionArgExpression.Wildcard))
+                {
+                    throw new InvalidOperationException($"{functionName} must have exactly five arguments, and not be '*'");
+                }
+                if ((argList.Args[3] is FunctionArg.Unnamed unnamed4 && unnamed4.FunctionArgExpression is FunctionArgExpression.Wildcard))
+                {
+                    throw new InvalidOperationException($"{functionName} must have exactly five arguments, and not be '*'");
+                }
+                if ((argList.Args[4] is FunctionArg.Unnamed unnamed5 && unnamed5.FunctionArgExpression is FunctionArgExpression.Wildcard))
+                {
+                    throw new InvalidOperationException($"{functionName} must have exactly five arguments, and not be '*'");
+                }
+                if (argList.Args[0] is FunctionArg.Unnamed arg && arg.FunctionArgExpression is FunctionArgExpression.FunctionExpression funcExpr &&
+                argList.Args[1] is FunctionArg.Unnamed arg2 && arg2.FunctionArgExpression is FunctionArgExpression.FunctionExpression funcExpr2 &&
+                argList.Args[2] is FunctionArg.Unnamed arg3 && arg3.FunctionArgExpression is FunctionArgExpression.FunctionExpression funcExpr3 &&
+                argList.Args[3] is FunctionArg.Unnamed arg4 && arg4.FunctionArgExpression is FunctionArgExpression.FunctionExpression funcExpr4 &&
+                argList.Args[4] is FunctionArg.Unnamed arg5 && arg5.FunctionArgExpression is FunctionArgExpression.FunctionExpression funcExpr5)
+                {
+                    var argExpr = visitor.Visit(funcExpr.Expression, emitData);
+                    var argExpr2 = visitor.Visit(funcExpr2.Expression, emitData);
+                    var argExpr3 = visitor.Visit(funcExpr3.Expression, emitData);
+                    var argExpr4 = visitor.Visit(funcExpr4.Expression, emitData);
+                    var argExpr5 = visitor.Visit(funcExpr5.Expression, emitData);
+
+                    SubstraitBaseType returnType = AnyType.Instance;
+
+                    if (typeFunc != null)
+                    {
+                        returnType = typeFunc(argExpr.Type, argExpr2.Type, argExpr3.Type, argExpr4.Type, argExpr5.Type);
+                    }
+
+                    return new ScalarResponse(
+                        new ScalarFunction()
+                        {
+                            ExtensionUrn = extensionUrn,
+                            ExtensionName = extensionName,
+                            Arguments = new List<Expressions.Expression>() { argExpr.Expr, argExpr2.Expr, argExpr3.Expr, argExpr4.Expr, argExpr5.Expr }
+                        },
+                        returnType
+                        );
+                }
+                throw new InvalidOperationException($"{functionName} must have exactly five arguments, and not be '*'");
+            });
+        }
+
         private static ExpressionData VisitCoalesce(SqlParser.Ast.Expression.Function function, SqlExpressionVisitor visitor, EmitData state)
         {
             var coalesceFunction = new ScalarFunction()
             {
-                ExtensionUri = FunctionsComparison.Uri,
+                ExtensionUrn = FunctionsComparison.Urn,
                 ExtensionName = FunctionsComparison.Coalesce,
                 Arguments = new List<Expressions.Expression>()
             };
@@ -1517,7 +1848,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
         {
             var coalesceFunction = new ScalarFunction()
             {
-                ExtensionUri = FunctionsString.Uri,
+                ExtensionUrn = FunctionsString.Urn,
                 ExtensionName = FunctionsString.Concat,
                 Arguments = new List<Expressions.Expression>()
             };
@@ -1571,7 +1902,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
         {
             var greatestFunction = new ScalarFunction()
             {
-                ExtensionUri = FunctionsComparison.Uri,
+                ExtensionUrn = FunctionsComparison.Urn,
                 ExtensionName = FunctionsComparison.Greatest,
                 Arguments = new List<Expressions.Expression>()
             };
@@ -1683,7 +2014,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
         private static void RegisterSingleVariableWindowFunction(
             SqlFunctionRegister sqlFunctionRegister,
             string functionName,
-            string extensionUri,
+            string extensionUrn,
             string extensionName,
             Func<SubstraitBaseType, SubstraitBaseType> returnTypeFunc,
             bool supportRowBounds,
@@ -1755,7 +2086,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new WindowResponse(
                         new WindowFunction()
                         {
-                            ExtensionUri = extensionUri,
+                            ExtensionUrn = GetWindowUrn(extensionUrn, extensionName, argExpr.Type, f.NullTreatment),
                             ExtensionName = extensionName,
                             Arguments = new List<Expressions.Expression>() { argExpr.Expr },
                             LowerBound = lowerBound,
@@ -1769,10 +2100,23 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
             });
         }
 
+        private static string GetWindowUrn(string urn, string name, SubstraitBaseType inputType, NullTreatment? nullTreatment)
+        {
+            if (urn != FunctionsArithmetic.Urn && urn != FunctionsArithmetic.FlowtideUrn)
+            {
+                return urn;
+            }
+            if (name == FunctionsArithmetic.LastValue)
+            {
+                return nullTreatment is NullTreatment.IgnoreNulls ? FunctionsArithmetic.FlowtideUrn : FunctionsArithmetic.Urn;
+            }
+            return FunctionsArithmetic.GetAggregateUrn(name, inputType);
+        }
+
         private static void RegisterZeroVariableWindowFunction(
             SqlFunctionRegister sqlFunctionRegister,
             string functionName,
-            string extensionUri,
+            string extensionUrn,
             string extensionName,
             SubstraitBaseType returnType,
             bool supportRowBounds,
@@ -1823,7 +2167,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                 return new WindowResponse(
                     new WindowFunction()
                     {
-                        ExtensionUri = extensionUri,
+                        ExtensionUrn = extensionUrn,
                         ExtensionName = extensionName,
                         Arguments = new List<Expressions.Expression>(),
                         LowerBound = lowerBound,
@@ -1838,7 +2182,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
         private static void RegisterTwoVariableWindowFunction(
             SqlFunctionRegister sqlFunctionRegister,
             string functionName,
-            string extensionUri,
+            string extensionUrn,
             string extensionName,
             Func<SubstraitBaseType, SubstraitBaseType, SubstraitBaseType> returnTypeFunc,
             bool supportRowBounds,
@@ -1916,7 +2260,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     return new WindowResponse(
                         new WindowFunction()
                         {
-                            ExtensionUri = extensionUri,
+                            ExtensionUrn = extensionUrn,
                             ExtensionName = extensionName,
                             Arguments = new List<Expressions.Expression>() { argExpr.Expr, argExpr2.Expr },
                             LowerBound = lowerBound,

@@ -17,6 +17,7 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
     internal class MetricSerie : IMetricExecutor
     {
         private readonly AppendTree<long, double, TimestampKeyContainer, DoubleValueContainer> tree;
+        private long _lastTimestamp = long.MinValue;
         public MetricSerie(
             string name,
             IReadOnlyDictionary<string, string> tags,
@@ -33,14 +34,35 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
 
         public SerieType SerieType => SerieType.Matrix;
 
-        public ValueTask SetValue(long timestamp, double value)
+        /// <summary>
+        /// Time of the first value ever stored, also after pruning.
+        /// </summary>
+        public long? FirstTimestamp { get; private set; }
+
+        public async ValueTask SetValue(long timestamp, double value)
         {
-            return tree.Append(timestamp, value);
+            // The append tree requires strictly increasing keys. Multiple instruments can map to
+            // the same serie (same name and tags, for instance the same untagged instrument
+            // registered by several streams in one process), which stores the same timestamp more
+            // than once per gather pass. First value wins, later duplicates are skipped.
+            if (timestamp <= _lastTimestamp)
+            {
+                return;
+            }
+
+            await tree.Append(timestamp, value);
+            _lastTimestamp = timestamp;
+            FirstTimestamp ??= timestamp;
         }
 
         public ValueTask Prune(long timestamp)
         {
             return tree.Prune(timestamp);
+        }
+
+        internal void ReleaseResources()
+        {
+            tree.ReleaseHeldNodes();
         }
 
         public async IAsyncEnumerable<MetricResult> GetValues(long startTimestamp, long endTimestamp, int stepWidth)
@@ -72,7 +94,7 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
                 // Remove the step width from the info to help match in aggregate operators.
                 var timestamp = (kv.Key / stepWidth) * stepWidth;
                 lastTimestamp = timestamp;
-                yield return new MetricResult(kv.Value, timestamp);
+                yield return new MetricResult(kv.Value, timestamp, kv.Key);
                 //}
             }
         }

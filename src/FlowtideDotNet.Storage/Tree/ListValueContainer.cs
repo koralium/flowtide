@@ -16,6 +16,14 @@ namespace FlowtideDotNet.Storage.Tree
 {
     public class ListValueContainer<V> : IValueContainer<V>
     {
+        // Values of one size each: nothing stored changes
+        public bool TryGetSharedPageGrowth(in V added, out int storedGrowth, out int addedGrowth)
+        {
+            storedGrowth = 0;
+            addedGrowth = 0;
+            return true;
+        }
+
         internal readonly List<V> _values;
 
         public ListValueContainer()
@@ -35,6 +43,28 @@ namespace FlowtideDotNet.Storage.Tree
             {
                 throw new NotImplementedException();
             }
+        }
+
+        public void DeleteBatch(ReadOnlySpan<int> positions)
+        {
+            if (positions.Length == 0)
+            {
+                return;
+            }
+            // One pass: what stays moves down over what goes
+            var values = CollectionsMarshal.AsSpan(_values);
+            int write = positions[0];
+            int next = 0;
+            for (int read = positions[0]; read < values.Length; read++)
+            {
+                if (next < positions.Length && positions[next] == read)
+                {
+                    next++;
+                    continue;
+                }
+                values[write++] = values[read];
+            }
+            _values.RemoveRange(write, _values.Count - write);
         }
 
         public void Dispose()
@@ -64,6 +94,16 @@ namespace FlowtideDotNet.Storage.Tree
         public void Insert(int index, V value)
         {
             _values.Insert(index, value);
+        }
+
+        public void InsertFrom(V[] values, ReadOnlySpan<int> sortedLookup, ReadOnlySpan<int> targetPositions)
+        {
+            for (int i = sortedLookup.Length - 1; i >= 0; i--)
+            {
+                int oIdx = sortedLookup[i];
+                var value = values[oIdx];
+                _values.Insert(targetPositions[i], value);
+            }
         }
 
         public void RemoveAt(int index)

@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -15,45 +15,87 @@ using FlowtideDotNet.Substrait.Expressions.IfThen;
 using FlowtideDotNet.Substrait.Expressions.Literals;
 using FlowtideDotNet.Substrait.Relations;
 using FlowtideDotNet.Substrait.Type;
+using FlowtideDotNet.Substrait.FunctionExtensions;
 using Google.Protobuf;
+using System.Buffers.Binary;
 using Substrait.Protobuf;
 using Protobuf = Substrait.Protobuf;
 
 namespace FlowtideDotNet.Substrait
 {
-    internal class SubstraitSerializer
+    /// <summary>
+    /// Serializes a <see cref="Plan"/> into the Substrait protobuf format or its JSON
+    /// representation, the counterpart of <see cref="SubstraitDeserializer"/>. A serialized
+    /// plan is how plans travel between processes, for example to Orleans grains, and a
+    /// deserialization always produces a fresh plan instance, which matters because building
+    /// a stream mutates the plan in place.
+    /// </summary>
+    public class SubstraitSerializer
     {
+        /// <summary>
+        /// Writes function options, each option keeps a single preference value.
+        /// </summary>
+        private static void AddOptions(
+            Google.Protobuf.Collections.RepeatedField<Protobuf.FunctionOption> target,
+            SortedList<string, string>? options)
+        {
+            if (options == null)
+            {
+                return;
+            }
+            foreach (var option in options)
+            {
+                var functionOption = new Protobuf.FunctionOption()
+                {
+                    Name = option.Key
+                };
+                functionOption.Preference.Add(option.Value);
+                target.Add(functionOption);
+            }
+        }
+
+        internal const string NullTypeMarker = "null";
+
         private sealed class SerializerVisitorState
         {
-            public int uriCounter = 0;
-            public int extensionCounter = 0;
-            public Dictionary<string, int> _typeExtensions = new Dictionary<string, int>();
-            public Dictionary<string, uint> _functionsExtensions = new Dictionary<string, uint>();
+            private uint urnCounter = 1;
+            private uint extensionCounter = 1;
+            private readonly Dictionary<string, uint> _urns = new(StringComparer.Ordinal);
+            private readonly Dictionary<(string Urn, string Name), uint> _typeExtensions = new();
+            private readonly Dictionary<(string Urn, string Name), uint> _functionsExtensions = new();
 
-            public SerializerVisitorState(Protobuf.Plan root)
+            public SerializerVisitorState(Protobuf.Plan root, bool includeHints)
             {
                 Root = root;
+                IncludeHints = includeHints;
             }
 
-            public uint GetFunctionExtensionAnchor(string uri, string name)
+            public bool IncludeHints { get; }
+
+            private uint GetUrnAnchor(string urn)
             {
-                var key = $"{uri}:{name}";
+                ExtensionUrn.Validate(urn);
+                if (_urns.TryGetValue(urn, out var existing)) return existing;
+                var anchor = urnCounter++;
+                _urns.Add(urn, anchor);
+                Root.ExtensionUrns.Add(new Protobuf.SimpleExtensionURN { Urn = urn, ExtensionUrnAnchor = anchor });
+                return anchor;
+            }
+
+            public uint GetFunctionExtensionAnchor(string urn, string name)
+            {
+                var key = (urn, name);
                 if (_functionsExtensions.TryGetValue(key, out var id))
                 {
                     return id;
                 }
-                var anchor = uriCounter++;
-                Root.ExtensionUris.Add(new Protobuf.SimpleExtensionURI
-                {
-                    Uri = uri,
-                    ExtensionUriAnchor = (uint)anchor
-                });
-                var functionAnchor = (uint)extensionCounter++;
+                var anchor = GetUrnAnchor(urn);
+                var functionAnchor = extensionCounter++;
                 Root.Extensions.Add(new Protobuf.SimpleExtensionDeclaration()
                 {
                     ExtensionFunction = new Protobuf.SimpleExtensionDeclaration.Types.ExtensionFunction()
                     {
-                        ExtensionUriReference = (uint)anchor,
+                        ExtensionUrnReference = (uint)anchor,
                         FunctionAnchor = functionAnchor,
                         Name = name
                     }
@@ -62,30 +104,66 @@ namespace FlowtideDotNet.Substrait
                 return functionAnchor;
             }
 
-            private uint GetAnyTypeId()
+            private uint GetUserDefinedTypeId(string urn, string name)
             {
-                if (!_typeExtensions.TryGetValue("any", out var id))
+                var key = (urn, name);
+                if (!_typeExtensions.TryGetValue(key, out var id))
                 {
-                    var anchor = uriCounter++;
-                    Root.ExtensionUris.Add(new Protobuf.SimpleExtensionURI
-                    {
-                        Uri = $"/any_type.yaml",
-                        ExtensionUriAnchor = (uint)anchor
-                    });
-                    var typeAnchor = (uint)extensionCounter++;
+                    var anchor = GetUrnAnchor(urn);
+                    var typeAnchor = extensionCounter++;
                     Root.Extensions.Add(new Protobuf.SimpleExtensionDeclaration()
                     {
                         ExtensionType = new Protobuf.SimpleExtensionDeclaration.Types.ExtensionType()
                         {
-                            ExtensionUriReference = (uint)anchor,
-                            Name = "any",
+                            ExtensionUrnReference = (uint)anchor,
+                            Name = name,
                             TypeAnchor = typeAnchor
                         }
                     });
-                    id = (int)typeAnchor;
-                    _typeExtensions.Add("any", id);
+                    id = typeAnchor;
+                    _typeExtensions.Add(key, id);
                 }
-                return (uint)id;
+                return id;
+            }
+
+            private uint GetAnyTypeId()
+            {
+                return GetUserDefinedTypeId(FunctionsTypes.Urn, FunctionsTypes.Dynamic);
+            }
+
+            private Protobuf.Type GetNamedStructAsUserDefinedType(Type.NamedStruct namedStruct, Protobuf.Type.Types.Nullability nullability)
+            {
+                var userDefined = new Protobuf.Type.Types.UserDefined()
+                {
+                    Nullability = nullability,
+                    TypeReference = GetUserDefinedTypeId(FunctionsTypes.Urn, FunctionsTypes.NamedStruct)
+                };
+                foreach (var name in namedStruct.Names)
+                {
+                    userDefined.TypeParameters.Add(new Protobuf.Type.Types.Parameter()
+                    {
+                        String = name
+                    });
+                }
+                if (namedStruct.Struct != null)
+                {
+                    var structType = new Protobuf.Type.Types.Struct();
+                    foreach (var fieldType in namedStruct.Struct.Types)
+                    {
+                        structType.Types_.Add(GetType(fieldType));
+                    }
+                    userDefined.TypeParameters.Add(new Protobuf.Type.Types.Parameter()
+                    {
+                        DataType = new Protobuf.Type()
+                        {
+                            Struct = structType
+                        }
+                    });
+                }
+                return new Protobuf.Type()
+                {
+                    UserDefined = userDefined
+                };
             }
 
             public Protobuf.Type GetType(SubstraitBaseType type, List<string>? names = default)
@@ -144,11 +222,14 @@ namespace FlowtideDotNet.Substrait
                             }
                         };
                     case SubstraitType.Decimal:
+                        var decimalType = (DecimalType)type;
                         return new Protobuf.Type()
                         {
                             Decimal = new Protobuf.Type.Types.Decimal()
                             {
-                                Nullability = nullable
+                                Nullability = nullable,
+                                Precision = decimalType.Precision ?? 0,
+                                Scale = decimalType.Scale ?? 0
                             }
                         };
                     case SubstraitType.Fp32:
@@ -176,34 +257,35 @@ namespace FlowtideDotNet.Substrait
                             }
                         };
                     case SubstraitType.Struct:
-                        if (names == null)
-                        {
-                            throw new NotSupportedException("names list must be provided with serializing named structs");
-                        }
-                        var structType = new Protobuf.Type.Types.Struct();
-                        if (type is Type.NamedStruct namedStruct)
-                        {
-                            if (namedStruct.Struct != null)
-                            {
-                                for (int i = 0; i < namedStruct.Names.Count; i++)
-                                {
-                                    names.Add(namedStruct.Names[i]);
-                                    structType.Types_.Add(GetType(namedStruct.Struct.Types[i], names));
-                                }
-                                return new Protobuf.Type()
-                                {
-                                    Struct = structType
-                                };
-                            }
-                            else
-                            {
-                                throw new NotSupportedException("Inner structs must have data types");
-                            }
-                        }
-                        else
+                        if (type is not Type.NamedStruct namedStruct)
                         {
                             throw new InvalidOperationException("Struct must be NamedStruct");
                         }
+                        if (names == null)
+                        {
+                            // No names list means the type is stored on its own, substrait keeps struct field
+                            // names in a named struct only, so the names travel along in a user defined type.
+                            return GetNamedStructAsUserDefinedType(namedStruct, nullable);
+                        }
+                        if (namedStruct.Struct == null)
+                        {
+                            throw new NotSupportedException("Inner structs must have data types");
+                        }
+                        var structType = new Protobuf.Type.Types.Struct();
+                        for (int i = 0; i < namedStruct.Names.Count; i++)
+                        {
+                            names.Add(namedStruct.Names[i]);
+                            structType.Types_.Add(GetType(namedStruct.Struct.Types[i], names));
+                        }
+                        if (namedStruct.Nullable)
+                        {
+                            // Written only when set, other plans keep their text
+                            structType.Nullability = Protobuf.Type.Types.Nullability.Nullable;
+                        }
+                        return new Protobuf.Type()
+                        {
+                            Struct = structType
+                        };
                     case SubstraitType.List:
                         if (type is ListType listType)
                         {
@@ -239,6 +321,26 @@ namespace FlowtideDotNet.Substrait
                         {
                             throw new InvalidOperationException("Map type must be MapType");
                         }
+                    case SubstraitType.Null:
+                        // The dynamic type with a marker, read back as null
+                        var nullType = new Protobuf.Type.Types.UserDefined()
+                        {
+                            Nullability = nullable,
+                            TypeReference = GetAnyTypeId()
+                        };
+                        nullType.TypeParameters.Add(new Protobuf.Type.Types.Parameter() { String = NullTypeMarker });
+                        return new Protobuf.Type()
+                        {
+                            UserDefined = nullType
+                        };
+                    case SubstraitType.TimestampTz:
+                        return new Protobuf.Type()
+                        {
+                            TimestampTz = new Protobuf.Type.Types.TimestampTZ()
+                            {
+                                Nullability = nullable
+                            }
+                        };
                     default:
                         throw new NotImplementedException(type.Type.ToString());
                 }
@@ -251,7 +353,7 @@ namespace FlowtideDotNet.Substrait
         {
             public override Protobuf.Expression? VisitScalarFunction(ScalarFunction scalarFunction, SerializerVisitorState state)
             {
-                var anchor = state.GetFunctionExtensionAnchor(scalarFunction.ExtensionUri, scalarFunction.ExtensionName);
+                var anchor = state.GetFunctionExtensionAnchor(scalarFunction.ExtensionUrn, scalarFunction.ExtensionName);
 
                 var scalar = new Protobuf.Expression.Types.ScalarFunction()
                 {
@@ -264,6 +366,7 @@ namespace FlowtideDotNet.Substrait
                         Value = Visit(arg, state)
                     });
                 }
+                AddOptions(scalar.Options, scalarFunction.Options);
 
                 return new Protobuf.Expression()
                 {
@@ -295,23 +398,53 @@ namespace FlowtideDotNet.Substrait
 
             public override Protobuf.Expression? VisitNumericLiteral(NumericLiteral numericLiteral, SerializerVisitorState state)
             {
-                if (numericLiteral.Value % 1 == 0)
+                decimal value = numericLiteral.Value;
+                var literal = new Protobuf.Expression.Types.Literal();
+                if (value % 1 == 0)
                 {
-                    return new Protobuf.Expression()
+                    if (value >= long.MinValue && value <= long.MaxValue)
                     {
-                        Literal = new Protobuf.Expression.Types.Literal()
-                        {
-                            I64 = (int)numericLiteral.Value
-                        }
-                    };
+                        literal.I64 = (long)value;
+                    }
+                    else
+                    {
+                        literal.Decimal = DecimalLiteral(value);
+                    }
                 }
-
+                else
+                {
+                    double asDouble = (double)value;
+                    decimal back = (decimal)asDouble;
+                    // A double keeps about fifteen digits
+                    if (back == value && (double)back == asDouble)
+                    {
+                        literal.Fp64 = asDouble;
+                    }
+                    else
+                    {
+                        literal.Decimal = DecimalLiteral(value);
+                    }
+                }
                 return new Protobuf.Expression()
                 {
-                    Literal = new Protobuf.Expression.Types.Literal()
-                    {
-                        Fp64 = (double)numericLiteral.Value
-                    }
+                    Literal = literal
+                };
+            }
+
+            private static Protobuf.Expression.Types.Literal.Types.Decimal DecimalLiteral(decimal value)
+            {
+                Span<int> parts = stackalloc int[4];
+                decimal.GetBits(value, parts);
+                var unscaled = new UInt128((uint)parts[2], ((ulong)(uint)parts[1] << 32) | (uint)parts[0]);
+                Int128 signed = value < 0 ? -(Int128)unscaled : (Int128)unscaled;
+                // Sixteen bytes with the lowest byte first
+                Span<byte> bytes = stackalloc byte[16];
+                BinaryPrimitives.WriteInt128LittleEndian(bytes, signed);
+                return new Protobuf.Expression.Types.Literal.Types.Decimal()
+                {
+                    Value = ByteString.CopyFrom(bytes),
+                    Precision = 38,
+                    Scale = (parts[3] >> 16) & 0xFF
                 };
             }
 
@@ -403,26 +536,63 @@ namespace FlowtideDotNet.Substrait
 
             public override Protobuf.Expression? VisitDirectFieldReference(DirectFieldReference directFieldReference, SerializerVisitorState state)
             {
-                if (directFieldReference.ReferenceSegment is StructReferenceSegment structReferenceSegment)
+                var fieldRef = new Protobuf.Expression.Types.FieldReference()
                 {
-                    var expr = new Protobuf.Expression()
-                    {
-                        Selection = new Protobuf.Expression.Types.FieldReference()
-                        {
-                            DirectReference = new Protobuf.Expression.Types.ReferenceSegment()
-                            {
-                                StructField = new Protobuf.Expression.Types.ReferenceSegment.Types.StructField()
-                                {
-                                    Field = structReferenceSegment.Field
-                                }
-                            }
-                        }
-                    };
+                    DirectReference = SerializeSegment(directFieldReference.ReferenceSegment)
+                };
 
-                    return expr;
+                if (directFieldReference.Root is OuterReference outerReference)
+                {
+                    fieldRef.OuterReference = new Protobuf.Expression.Types.FieldReference.Types.OuterReference()
+                    {
+                        StepsOut = outerReference.StepsOut
+                    };
+                }
+                else if (directFieldReference.Root is RootReference)
+                {
+                    fieldRef.RootReference = new Protobuf.Expression.Types.FieldReference.Types.RootReference();
                 }
 
-                throw new NotImplementedException();
+                return new Protobuf.Expression()
+                {
+                    Selection = fieldRef
+                };
+            }
+
+            /// <summary>
+            /// Writes a segment with the segments nested under it.
+            /// </summary>
+            internal static Protobuf.Expression.Types.ReferenceSegment SerializeSegment(ReferenceSegment segment)
+            {
+                var result = new Protobuf.Expression.Types.ReferenceSegment();
+                if (segment is StructReferenceSegment structSegment)
+                {
+                    result.StructField = new Protobuf.Expression.Types.ReferenceSegment.Types.StructField()
+                    {
+                        Field = structSegment.Field
+                    };
+                    if (segment.Child != null)
+                    {
+                        result.StructField.Child = SerializeSegment(segment.Child);
+                    }
+                    return result;
+                }
+                if (segment is MapKeyReferenceSegment mapSegment)
+                {
+                    result.MapKey = new Protobuf.Expression.Types.ReferenceSegment.Types.MapKey()
+                    {
+                        MapKey_ = new Protobuf.Expression.Types.Literal()
+                        {
+                            String = mapSegment.Key
+                        }
+                    };
+                    if (segment.Child != null)
+                    {
+                        result.MapKey.Child = SerializeSegment(segment.Child);
+                    }
+                    return result;
+                }
+                throw new NotSupportedException($"A reference segment of type {segment.GetType().Name} cannot be serialized.");
             }
 
             public override Protobuf.Expression? VisitSingularOrList(SingularOrListExpression singularOrList, SerializerVisitorState state)
@@ -494,6 +664,16 @@ namespace FlowtideDotNet.Substrait
                 };
             }
 
+            public override Protobuf.Expression? VisitBinaryLiteral(BinaryLiteral binaryLiteral, SerializerVisitorState state)
+            {
+                var literal = new Protobuf.Expression.Types.Literal();
+                literal.Binary = ByteString.CopyFrom(binaryLiteral.Value);
+                return new Protobuf.Expression()
+                {
+                    Literal = literal
+                };
+            }
+
             public override Protobuf.Expression? VisitMapNestedExpression(MapNestedExpression mapNestedExpression, SerializerVisitorState state)
             {
                 var output = new Protobuf.Expression()
@@ -517,12 +697,87 @@ namespace FlowtideDotNet.Substrait
 
                 return output;
             }
+
+            public override Protobuf.Expression? VisitSetPredicateExpression(SetPredicateExpression setPredicateExpression, SerializerVisitorState state)
+            {
+                var relVisitor = new SerializerVisitor();
+                var relProto = relVisitor.Visit(setPredicateExpression.Relation, state);
+
+                var subquery = new Protobuf.Expression.Types.Subquery()
+                {
+                    SetPredicate = new Protobuf.Expression.Types.Subquery.Types.SetPredicate()
+                    {
+                        PredicateOp = Protobuf.Expression.Types.Subquery.Types.SetPredicate.Types.PredicateOp.Exists,
+                        Tuples = relProto
+                    }
+                };
+
+                return new Protobuf.Expression()
+                {
+                    Subquery = subquery
+                };
+            }
         }
 
         private sealed class SerializerVisitor : RelationVisitor<Protobuf.Rel, SerializerVisitorState>
         {
             public SerializerVisitor()
             {
+            }
+
+            public override Protobuf.Rel Visit(Relation relation, SerializerVisitorState state)
+            {
+                var rel = base.Visit(relation, state);
+                WriteCommon(relation, rel, state);
+                return rel;
+            }
+
+            /// <summary>
+            /// Writes the emit and hints of any relation.
+            /// </summary>
+            private static void WriteCommon(Relation relation, Protobuf.Rel rel, SerializerVisitorState state)
+            {
+                bool hints = state.IncludeHints && relation.Hint.HasHints;
+                if (!relation.EmitSet && !hints)
+                {
+                    return;
+                }
+                var common = RelCommonAccess.GetOrCreate(rel);
+                if (common == null)
+                {
+                    if (relation.EmitSet)
+                    {
+                        throw new NotSupportedException($"A {relation.GetType().Name} with an emit cannot be serialized.");
+                    }
+                    // Hints may be left out, they change no result
+                    return;
+                }
+                if (relation.EmitSet && common.EmitKindCase != Protobuf.RelCommon.EmitKindOneofCase.Emit)
+                {
+                    common.Emit = new Protobuf.RelCommon.Types.Emit();
+                    common.Emit.OutputMapping.AddRange(relation.Emit);
+                }
+                if (hints)
+                {
+                    common.Hint = new Protobuf.RelCommon.Types.Hint();
+                    if (relation.Hint.Alias != null)
+                    {
+                        common.Hint.Alias = relation.Hint.Alias;
+                    }
+                    if (relation.Hint.Optimizations.Properties.Count > 0)
+                    {
+                        var optimizations = new CustomProtobuf.HintOptimizations();
+                        // Sorted, so one plan always gives one text
+                        foreach (var property in relation.Hint.Optimizations.Properties.OrderBy(x => x.Key, StringComparer.Ordinal))
+                        {
+                            optimizations.Properties.Add(property.Key, property.Value);
+                        }
+                        common.Hint.AdvancedExtension = new Protobuf.AdvancedExtension()
+                        {
+                            Optimization = Google.Protobuf.WellKnownTypes.Any.Pack(optimizations)
+                        };
+                    }
+                }
             }
 
             public override Protobuf.Rel VisitReadRelation(ReadRelation readRelation, SerializerVisitorState state)
@@ -548,6 +803,25 @@ namespace FlowtideDotNet.Substrait
                     readRel.Common = new Protobuf.RelCommon();
                     readRel.Common.Emit = new Protobuf.RelCommon.Types.Emit();
                     readRel.Common.Emit.OutputMapping.AddRange(readRelation.Emit);
+                }
+                if (readRelation.ContentStore != null)
+                {
+                    var stores = new CustomProtobuf.ReadRowStores() { ContentStore = SerializeRowStore(readRelation.ContentStore) };
+                    if (readRelation.RowStore != null)
+                    {
+                        stores.RowStore = SerializeRowStore(readRelation.RowStore);
+                    }
+                    readRel.AdvancedExtension = new Protobuf.AdvancedExtension()
+                    {
+                        Enhancement = Google.Protobuf.WellKnownTypes.Any.Pack(stores)
+                    };
+                }
+                else if (readRelation.RowStore != null)
+                {
+                    readRel.AdvancedExtension = new Protobuf.AdvancedExtension()
+                    {
+                        Enhancement = Google.Protobuf.WellKnownTypes.Any.Pack(SerializeRowStore(readRelation.RowStore))
+                    };
                 }
 
                 return new Protobuf.Rel()
@@ -612,6 +886,8 @@ namespace FlowtideDotNet.Substrait
 
                 if (aggregateRelation.Groupings != null)
                 {
+                    List<Expressions.Expression> uniqueExpresions = new List<Expressions.Expression>();
+
                     var exprVisitor = new SerializerExpressionVisitor();
 
                     foreach (var grouping in aggregateRelation.Groupings)
@@ -619,10 +895,20 @@ namespace FlowtideDotNet.Substrait
                         var grp = new Protobuf.AggregateRel.Types.Grouping();
                         foreach (var groupExpr in grouping.GroupingExpressions)
                         {
-                            grp.GroupingExpressions.Add(exprVisitor.Visit(groupExpr, state));
+                            var index = uniqueExpresions.IndexOf(groupExpr);
+
+                            if (index >= 0)
+                            {
+                                grp.ExpressionReferences.Add((uint)index);
+                                continue;
+                            }
+
+                            uniqueExpresions.Add(groupExpr);
+                            grp.ExpressionReferences.Add((uint)uniqueExpresions.Count - 1);
                         }
                         aggRel.Groupings.Add(grp);
                     }
+                    aggRel.GroupingExpressions.AddRange(uniqueExpresions.Select(e => exprVisitor.Visit(e, state)));
                 }
 
                 if (aggregateRelation.Measures != null)
@@ -639,7 +925,7 @@ namespace FlowtideDotNet.Substrait
                         {
                             m.Measure_ = new Protobuf.AggregateFunction()
                             {
-                                FunctionReference = state.GetFunctionExtensionAnchor(measure.Measure.ExtensionUri, measure.Measure.ExtensionName)
+                                FunctionReference = state.GetFunctionExtensionAnchor(measure.Measure.ExtensionUrn, measure.Measure.ExtensionName)
                             };
                             if (measure.Measure.Arguments != null)
                             {
@@ -650,6 +936,11 @@ namespace FlowtideDotNet.Substrait
                                         Value = exprVisitor.Visit(arg, state)
                                     });
                                 }
+                            }
+                            AddOptions(m.Measure_.Options, measure.Measure.Options);
+                            if (measure.Measure.OutputType != null)
+                            {
+                                m.Measure_.OutputType = state.GetType(measure.Measure.OutputType);
                             }
                         }
                         aggRel.Measures.Add(m);
@@ -675,6 +966,14 @@ namespace FlowtideDotNet.Substrait
             {
                 FlowtideDotNet.Substrait.CustomProtobuf.IterationRelation iterRel = new FlowtideDotNet.Substrait.CustomProtobuf.IterationRelation();
                 iterRel.IterationName = iterationRelation.IterationName;
+                if (iterationRelation.SkipIterateCondition != null)
+                {
+                    iterRel.SkipIterateCondition = new SerializerExpressionVisitor().Visit(iterationRelation.SkipIterateCondition, state);
+                }
+                if (iterationRelation.MaxIterations.HasValue)
+                {
+                    iterRel.MaxIterations = iterationRelation.MaxIterations.Value;
+                }
 
                 var rel = new Protobuf.ExtensionMultiRel()
                 {
@@ -734,7 +1033,7 @@ namespace FlowtideDotNet.Substrait
 
                 if (joinRelation.PostJoinFilter != null)
                 {
-                    joinRel.Expression = exprVisitor.Visit(joinRelation.PostJoinFilter, state);
+                    joinRel.PostJoinFilter = exprVisitor.Visit(joinRelation.PostJoinFilter, state);
                 }
 
                 if (joinRelation.EmitSet)
@@ -746,12 +1045,6 @@ namespace FlowtideDotNet.Substrait
 
                 switch (joinRelation.Type)
                 {
-                    case JoinType.Anti:
-                        joinRel.Type = Protobuf.JoinRel.Types.JoinType.Anti;
-                        break;
-                    case JoinType.Semi:
-                        joinRel.Type = Protobuf.JoinRel.Types.JoinType.Semi;
-                        break;
                     case JoinType.Inner:
                         joinRel.Type = Protobuf.JoinRel.Types.JoinType.Inner;
                         break;
@@ -767,8 +1060,8 @@ namespace FlowtideDotNet.Substrait
                     case JoinType.Right:
                         joinRel.Type = Protobuf.JoinRel.Types.JoinType.Right;
                         break;
-                    case JoinType.Single:
-                        joinRel.Type = Protobuf.JoinRel.Types.JoinType.Single;
+                    case JoinType.LeftMark:
+                        joinRel.Type = Protobuf.JoinRel.Types.JoinType.LeftMark;
                         break;
                 }
 
@@ -840,9 +1133,11 @@ namespace FlowtideDotNet.Substrait
                     });
                 }
 
-                output.FunctionReference = state.GetFunctionExtensionAnchor(windowFunction.ExtensionUri, windowFunction.ExtensionName);
+                output.FunctionReference = state.GetFunctionExtensionAnchor(windowFunction.ExtensionUrn, windowFunction.ExtensionName);
                 output.Invocation = Protobuf.AggregateFunction.Types.AggregationInvocation.Unspecified;
                 
+                AddOptions(output.Options, windowFunction.Options);
+
                 if (windowFunction.LowerBound != null)
                 {
                     output.LowerBound = GetWindowBound(windowFunction.LowerBound);
@@ -908,6 +1203,44 @@ namespace FlowtideDotNet.Substrait
                 {
                     var leftKey = mergeJoinRelation.LeftKeys[i];
                     var rightKey = mergeJoinRelation.RightKeys[i];
+                    var comparisonType = mergeJoinRelation.ComparisonTypes != null && i < mergeJoinRelation.ComparisonTypes.Count 
+                        ? mergeJoinRelation.ComparisonTypes[i] 
+                        : JoinComparisonType.Equal;
+
+                    ComparisonJoinKey.Types.ComparisonType comparison;
+                    if (comparisonType == JoinComparisonType.Equal)
+                    {
+                        comparison = new ComparisonJoinKey.Types.ComparisonType()
+                        {
+                            Simple = ComparisonJoinKey.Types.SimpleComparisonType.Eq
+                        };
+                    }
+                    else
+                    {
+                        string extensionName;
+                        if (comparisonType == JoinComparisonType.LessThan)
+                        {
+                            extensionName = "lt";
+                        }
+                        else if (comparisonType == JoinComparisonType.LessThanOrEqual)
+                        {
+                            extensionName = "lte";
+                        }
+                        else if (comparisonType == JoinComparisonType.GreaterThan)
+                        {
+                            extensionName = "gt";
+                        }
+                        else // GreaterThanOrEqual
+                        {
+                            extensionName = "gte";
+                        }
+                        var anchor = state.GetFunctionExtensionAnchor(FunctionsComparison.Urn, extensionName);
+                        comparison = new ComparisonJoinKey.Types.ComparisonType()
+                        {
+                            CustomFunctionReference = anchor
+                        };
+                    }
+
                     if (leftKey is DirectFieldReference directFieldReferenceLeft &&
                         directFieldReferenceLeft.ReferenceSegment is StructReferenceSegment structReferenceSegmentLeft &&
                         rightKey is DirectFieldReference directFieldReferenceRight &&
@@ -915,29 +1248,14 @@ namespace FlowtideDotNet.Substrait
                     {
                         rel.Keys.Add(new ComparisonJoinKey()
                         {
-                            Comparison = new ComparisonJoinKey.Types.ComparisonType()
-                            {
-                                Simple = ComparisonJoinKey.Types.SimpleComparisonType.Eq
-                            },
+                            Comparison = comparison,
                             Left = new Protobuf.Expression.Types.FieldReference()
                             {
-                                DirectReference = new Protobuf.Expression.Types.ReferenceSegment()
-                                {
-                                    StructField = new Protobuf.Expression.Types.ReferenceSegment.Types.StructField()
-                                    {
-                                        Field = structReferenceSegmentLeft.Field
-                                    }
-                                }
+                                DirectReference = SerializerExpressionVisitor.SerializeSegment(structReferenceSegmentLeft)
                             },
                             Right = new Protobuf.Expression.Types.FieldReference()
                             {
-                                DirectReference = new Protobuf.Expression.Types.ReferenceSegment()
-                                {
-                                    StructField = new Protobuf.Expression.Types.ReferenceSegment.Types.StructField()
-                                    {
-                                        Field = structReferenceSegmentRight.Field
-                                    }
-                                }
+                                DirectReference = SerializerExpressionVisitor.SerializeSegment(structReferenceSegmentRight)
                             }
                         });
                     }
@@ -954,10 +1272,6 @@ namespace FlowtideDotNet.Substrait
 
                 switch (mergeJoinRelation.Type)
                 {
-                    case JoinType.Anti:
-                        throw new NotSupportedException("Anti not supported in merge join");
-                    case JoinType.Semi:
-                        throw new NotSupportedException("Semi not supported in merge join");
                     case JoinType.Inner:
                         rel.Type = Protobuf.MergeJoinRel.Types.JoinType.Inner;
                         break;
@@ -973,8 +1287,9 @@ namespace FlowtideDotNet.Substrait
                     case JoinType.Right:
                         rel.Type = Protobuf.MergeJoinRel.Types.JoinType.Right;
                         break;
-                    case JoinType.Single:
-                        throw new NotSupportedException("Single not supported in merge join");
+                    case JoinType.LeftMark:
+                        rel.Type = Protobuf.MergeJoinRel.Types.JoinType.LeftMark;
+                        break;
                 }
 
                 if (mergeJoinRelation.EmitSet)
@@ -982,6 +1297,15 @@ namespace FlowtideDotNet.Substrait
                     rel.Common = new Protobuf.RelCommon();
                     rel.Common.Emit = new Protobuf.RelCommon.Types.Emit();
                     rel.Common.Emit.OutputMapping.AddRange(mergeJoinRelation.Emit);
+                }
+
+                if (mergeJoinRelation.MultiJoinGroup != null)
+                {
+                    // Nothing is written for a join that is not marked
+                    rel.AdvancedExtension = new Protobuf.AdvancedExtension()
+                    {
+                        Optimization = Google.Protobuf.WellKnownTypes.Any.Pack(new CustomProtobuf.MultiJoinHint() { Group = mergeJoinRelation.MultiJoinGroup.Value })
+                    };
                 }
 
                 rel.Left = Visit(mergeJoinRelation.Left, state);
@@ -1008,6 +1332,10 @@ namespace FlowtideDotNet.Substrait
                 {
                     customRel.KeyIndex.Add(k);
                 }
+                if (normalizationRelation.RowStore != null)
+                {
+                    customRel.RowStore = SerializeRowStore(normalizationRelation.RowStore);
+                }
                 rel.Detail = Google.Protobuf.WellKnownTypes.Any.Pack(customRel);
 
                 if (normalizationRelation.EmitSet)
@@ -1027,6 +1355,20 @@ namespace FlowtideDotNet.Substrait
 
             public override Rel VisitReferenceRelation(ReferenceRelation referenceRelation, SerializerVisitorState state)
             {
+                if (referenceRelation.EmitSet || (state.IncludeHints && referenceRelation.Hint.HasHints))
+                {
+                    // The plain reference has no common part to carry them
+                    return new Rel()
+                    {
+                        ExtensionLeaf = new Protobuf.ExtensionLeafRel()
+                        {
+                            Detail = Google.Protobuf.WellKnownTypes.Any.Pack(new CustomProtobuf.ReferenceRelation()
+                            {
+                                RelationId = referenceRelation.RelationId
+                            })
+                        }
+                    };
+                }
                 var refRel = new ReferenceRel()
                 {
                     SubtreeOrdinal = referenceRelation.RelationId
@@ -1035,6 +1377,70 @@ namespace FlowtideDotNet.Substrait
                 return new Rel()
                 {
                     Reference = refRel
+                };
+            }
+
+            private static CustomProtobuf.RowStoreDefinition SerializeRowStore(RowStoreDefinition rowStore)
+            {
+                var definition = new CustomProtobuf.RowStoreDefinition()
+                {
+                    Name = rowStore.Name
+                };
+                definition.StoredColumns.AddRange(rowStore.StoredColumns);
+                return definition;
+            }
+
+            public override Rel VisitFetchRequiredColumnsRelation(FetchRequiredColumnsRelation fetchRequiredColumnsRelation, SerializerVisitorState state)
+            {
+                var rel = new Protobuf.ExtensionSingleRel();
+                var fetchRel = new CustomProtobuf.FetchRequiredColumnsRelation();
+                foreach (var fetch in fetchRequiredColumnsRelation.Fetches)
+                {
+                    var fetchMessage = new CustomProtobuf.FetchRequiredColumnsRelation.Types.Fetch()
+                    {
+                        ReferenceColumn = fetch.ReferenceColumn,
+                        StoreName = fetch.StoreName
+                    };
+                    fetchMessage.Columns.AddRange(fetch.Columns);
+                    fetchRel.Fetches.Add(fetchMessage);
+                }
+                rel.Detail = Google.Protobuf.WellKnownTypes.Any.Pack(fetchRel);
+
+                if (fetchRequiredColumnsRelation.EmitSet)
+                {
+                    rel.Common = new Protobuf.RelCommon();
+                    rel.Common.Emit = new Protobuf.RelCommon.Types.Emit();
+                    rel.Common.Emit.OutputMapping.AddRange(fetchRequiredColumnsRelation.Emit);
+                }
+                rel.Input = Visit(fetchRequiredColumnsRelation.Input, state);
+
+                return new Protobuf.Rel()
+                {
+                    ExtensionSingle = rel
+                };
+            }
+
+            public override Rel VisitStoreDataColumnsRelation(StoreDataColumnsRelation storeDataColumnsRelation, SerializerVisitorState state)
+            {
+                var rel = new Protobuf.ExtensionSingleRel();
+                var storeRel = new CustomProtobuf.StoreDataColumnsRelation();
+                if (storeDataColumnsRelation.RowStore != null)
+                {
+                    storeRel.RowStore = SerializeRowStore(storeDataColumnsRelation.RowStore);
+                }
+                else if (storeDataColumnsRelation.EmitSet)
+                {
+                    // Only a place for a store has an emit
+                    rel.Common = new Protobuf.RelCommon();
+                    rel.Common.Emit = new Protobuf.RelCommon.Types.Emit();
+                    rel.Common.Emit.OutputMapping.AddRange(storeDataColumnsRelation.Emit);
+                }
+                rel.Detail = Google.Protobuf.WellKnownTypes.Any.Pack(storeRel);
+                rel.Input = Visit(storeDataColumnsRelation.Input, state);
+
+                return new Protobuf.Rel()
+                {
+                    ExtensionSingle = rel
                 };
             }
 
@@ -1058,33 +1464,74 @@ namespace FlowtideDotNet.Substrait
                 };
             }
 
+            public override Rel VisitCheckRelation(CheckRelation checkRelation, SerializerVisitorState state)
+            {
+                var rel = new Protobuf.ExtensionSingleRel();
+                var checkRel = new CustomProtobuf.CheckRelation();
+                var exprVisitor = new SerializerExpressionVisitor();
+
+                foreach (var check in checkRelation.Checks)
+                {
+                    var protoCheck = new CustomProtobuf.CheckRelation.Types.Check()
+                    {
+                        Condition = exprVisitor.Visit(check.Condition, state),
+                        Message = check.Message
+                    };
+                    foreach (var tag in check.Tags)
+                    {
+                        protoCheck.Tags.Add(new CustomProtobuf.CheckRelation.Types.Tag()
+                        {
+                            Key = tag.Key,
+                            Value = exprVisitor.Visit(tag.Value, state)
+                        });
+                    }
+                    foreach (var guard in check.Guards)
+                    {
+                        protoCheck.Guards.Add(new CustomProtobuf.CheckRelation.Types.Guard()
+                        {
+                            Expression = exprVisitor.Visit(guard.Expression, state),
+                            Kind = GetCheckGuardKind(guard.Kind)
+                        });
+                    }
+                    checkRel.Checks.Add(protoCheck);
+                }
+
+                rel.Detail = Google.Protobuf.WellKnownTypes.Any.Pack(checkRel);
+
+                if (checkRelation.EmitSet)
+                {
+                    rel.Common = new Protobuf.RelCommon();
+                    rel.Common.Emit = new Protobuf.RelCommon.Types.Emit();
+                    rel.Common.Emit.OutputMapping.AddRange(checkRelation.Emit);
+                }
+                rel.Input = Visit(checkRelation.Input, state);
+
+                return new Protobuf.Rel()
+                {
+                    ExtensionSingle = rel
+                };
+            }
+
+            private static CustomProtobuf.CheckRelation.Types.Guard.Types.Kind GetCheckGuardKind(CheckGuardKind kind)
+            {
+                switch (kind)
+                {
+                    case CheckGuardKind.IsTrue:
+                        return CustomProtobuf.CheckRelation.Types.Guard.Types.Kind.IsTrue;
+                    case CheckGuardKind.IsNotTrue:
+                        return CustomProtobuf.CheckRelation.Types.Guard.Types.Kind.IsNotTrue;
+                    case CheckGuardKind.IsNull:
+                        return CustomProtobuf.CheckRelation.Types.Guard.Types.Kind.IsNull;
+                    default:
+                        throw new NotSupportedException($"Check guard kind {kind} is not supported.");
+                }
+            }
+
             public override Rel VisitSetRelation(SetRelation setRelation, SerializerVisitorState state)
             {
                 var rel = new Protobuf.SetRel();
-                switch (setRelation.Operation)
-                {
-                    case SetOperation.UnionDistinct:
-                        rel.Op = Protobuf.SetRel.Types.SetOp.UnionDistinct;
-                        break;
-                    case SetOperation.IntersectionPrimary:
-                        rel.Op = Protobuf.SetRel.Types.SetOp.IntersectionPrimary;
-                        break;
-                    case SetOperation.MinusPrimary:
-                        rel.Op = Protobuf.SetRel.Types.SetOp.MinusPrimary;
-                        break;
-                    case SetOperation.IntersectionMultiset:
-                        rel.Op = Protobuf.SetRel.Types.SetOp.IntersectionMultiset;
-                        break;
-                    case SetOperation.MinusMultiset:
-                        rel.Op = Protobuf.SetRel.Types.SetOp.MinusMultiset;
-                        break;
-                    case SetOperation.UnionAll:
-                        rel.Op = Protobuf.SetRel.Types.SetOp.UnionAll;
-                        break;
-                    case SetOperation.Unspecified:
-                        rel.Op = Protobuf.SetRel.Types.SetOp.Unspecified;
-                        break;
-                }
+                // Both enums use the numbers of the Substrait specification
+                rel.Op = (Protobuf.SetRel.Types.SetOp)(int)setRelation.Operation;
 
                 if (setRelation.EmitSet)
                 {
@@ -1118,6 +1565,7 @@ namespace FlowtideDotNet.Substrait
                         rel.VirtualTable.Expressions.Add(expr.Nested.Struct);
                     }
                 }
+                rel.BaseSchema = SerializeNamedStruct(virtualTableReadRelation.BaseSchema, state);
                 if (virtualTableReadRelation.EmitSet)
                 {
                     rel.Common = new Protobuf.RelCommon();
@@ -1143,6 +1591,23 @@ namespace FlowtideDotNet.Substrait
                     writeRel.NamedTable = new Protobuf.NamedObjectWrite();
                     writeRel.NamedTable.Names.AddRange(writeRelation.NamedObject.Names);
                 }
+                writeRel.CreateMode = WriteRel.Types.CreateMode.Unspecified;
+
+                if (writeRelation.Overwrite)
+                {
+                    writeRel.CreateMode = WriteRel.Types.CreateMode.ReplaceIfExists;
+                }
+
+                if (writeRelation.PrimaryKeyNames != null)
+                {
+                    var primaryKeys = new CustomProtobuf.WriteRelationPrimaryKeys();
+                    primaryKeys.Names.AddRange(writeRelation.PrimaryKeyNames);
+                    writeRel.AdvancedExtension = new Protobuf.AdvancedExtension()
+                    {
+                        Enhancement = Google.Protobuf.WellKnownTypes.Any.Pack(primaryKeys)
+                    };
+                }
+
                 writeRel.Input = Visit(writeRelation.Input, state);
 
                 return new Protobuf.Rel()
@@ -1177,9 +1642,13 @@ namespace FlowtideDotNet.Substrait
                         }
                     }
                 }
+                else if (exchangeRelation.ExchangeKind.Type == ExchangeKindType.Broadcast)
+                {
+                    output.Broadcast = new ExchangeRel.Types.Broadcast();
+                }
                 else
                 {
-                    throw new NotImplementedException("Only scatter exchange kind is implemented");
+                    throw new NotImplementedException("Unsupported exchange kind type");
                 }
 
                 output.Input = Visit(exchangeRelation.Input, state);
@@ -1191,14 +1660,26 @@ namespace FlowtideDotNet.Substrait
                     {
                         protoTarget.PartitionId.Add(partitionId);
                     }
-                    switch (target.Type)
+                    switch (target)
                     {
-                        case ExchangeTargetType.StandardOutput:
+                        case StandardOutputExchangeTarget:
                             protoTarget.Uri = "standard_output";
                             break;
-                        case ExchangeTargetType.PullBucket:
-                            // TODO: Fix later on when distributed mode is on.
-                            throw new NotImplementedException();
+                        case SubstreamExchangeTarget substreamTarget:
+                            protoTarget.Extended = Google.Protobuf.WellKnownTypes.Any.Pack(new CustomProtobuf.SubstreamExchangeTarget()
+                            {
+                                SubstreamName = substreamTarget.SubstreamName,
+                                ExchangeTargetId = substreamTarget.ExchangeTargetId
+                            });
+                            break;
+                        case PullBucketExchangeTarget pullBucketTarget:
+                            protoTarget.Extended = Google.Protobuf.WellKnownTypes.Any.Pack(new CustomProtobuf.PullBucketExchangeTarget()
+                            {
+                                ExchangeTargetId = pullBucketTarget.ExchangeTargetId
+                            });
+                            break;
+                        default:
+                            throw new NotImplementedException($"Exchange target type '{target.Type}' is not supported by serialization");
                     }
                     output.Targets.Add(protoTarget);
                 }
@@ -1228,7 +1709,61 @@ namespace FlowtideDotNet.Substrait
                 {
                     Detail = Google.Protobuf.WellKnownTypes.Any.Pack(target)
                 };
-                
+
+
+                return new Rel()
+                {
+                    ExtensionLeaf = rel
+                };
+            }
+
+            public override Rel VisitSubstreamExchangeReferenceRelation(SubstreamExchangeReferenceRelation substreamExchangeReferenceRelation, SerializerVisitorState state)
+            {
+                var reference = new CustomProtobuf.SubstreamExchangeReferenceRelation()
+                {
+                    SubstreamName = substreamExchangeReferenceRelation.SubStreamName,
+                    ExchangeTargetId = substreamExchangeReferenceRelation.ExchangeTargetId,
+                    OutputLength = substreamExchangeReferenceRelation.ReferenceOutputLength
+                };
+
+                var rel = new Protobuf.ExtensionLeafRel()
+                {
+                    Detail = Google.Protobuf.WellKnownTypes.Any.Pack(reference)
+                };
+
+                if (substreamExchangeReferenceRelation.EmitSet)
+                {
+                    rel.Common = new Protobuf.RelCommon();
+                    rel.Common.Emit = new Protobuf.RelCommon.Types.Emit();
+                    rel.Common.Emit.OutputMapping.AddRange(substreamExchangeReferenceRelation.Emit);
+                }
+
+                return new Rel()
+                {
+                    ExtensionLeaf = rel
+                };
+            }
+
+            public override Rel VisitPullExchangeReferenceRelation(PullExchangeReferenceRelation pullExchangeReferenceRelation, SerializerVisitorState state)
+            {
+                var reference = new CustomProtobuf.PullExchangeReferenceRelation()
+                {
+                    SubstreamName = pullExchangeReferenceRelation.SubStreamName,
+                    ExchangeTargetId = pullExchangeReferenceRelation.ExchangeTargetId,
+                    OutputLength = pullExchangeReferenceRelation.ReferenceOutputLength
+                };
+
+                var rel = new Protobuf.ExtensionLeafRel()
+                {
+                    Detail = Google.Protobuf.WellKnownTypes.Any.Pack(reference)
+                };
+
+                if (pullExchangeReferenceRelation.EmitSet)
+                {
+                    rel.Common = new Protobuf.RelCommon();
+                    rel.Common.Emit = new Protobuf.RelCommon.Types.Emit();
+                    rel.Common.Emit.OutputMapping.AddRange(pullExchangeReferenceRelation.Emit);
+                }
 
                 return new Rel()
                 {
@@ -1336,7 +1871,7 @@ namespace FlowtideDotNet.Substrait
                 var protoDef = new CustomProtobuf.TableFunction();
 
                 // Serialize the table function
-                protoDef.FunctionReference = state.GetFunctionExtensionAnchor(tableFunction.ExtensionUri, tableFunction.ExtensionName);
+                protoDef.FunctionReference = state.GetFunctionExtensionAnchor(tableFunction.ExtensionUrn, tableFunction.ExtensionName);
 
                 // Serialize the table schema if it exists
                 if (tableFunction.TableSchema != null)
@@ -1455,33 +1990,86 @@ namespace FlowtideDotNet.Substrait
                     ExtensionSingle = rel
                 };
             }
+
+            public override Rel VisitFetchRelation(FetchRelation fetchRelation, SerializerVisitorState state)
+            {
+                var fetchRel = new Protobuf.FetchRel();
+
+                fetchRel.OffsetExpr = new Protobuf.Expression()
+                {
+                    Literal = new Protobuf.Expression.Types.Literal()
+                    {
+                        I64 = fetchRelation.Offset
+                    }
+                };
+                fetchRel.CountExpr = new Protobuf.Expression()
+                {
+                    Literal = new Protobuf.Expression.Types.Literal()
+                    {
+                        I64 = fetchRelation.Count
+                    }
+                };
+                if (fetchRelation.EmitSet)
+                {
+                    fetchRel.Common = new Protobuf.RelCommon();
+                    fetchRel.Common.Emit = new Protobuf.RelCommon.Types.Emit();
+                    fetchRel.Common.Emit.OutputMapping.AddRange(fetchRelation.Emit);
+                }
+
+                fetchRel.Input = Visit(fetchRelation.Input, state);
+                return new Rel()
+                {
+                    Fetch = fetchRel
+                };
+            }
         }
 
-        public static Protobuf.Plan Serialize(Plan plan)
+        /// <summary>
+        /// The plan hash is taken without hints.
+        /// </summary>
+        public static Protobuf.Plan Serialize(Plan plan, bool includeHints = true)
         {
             var rootPlan = new Protobuf.Plan();
 
+            var state = new SerializerVisitorState(rootPlan, includeHints);
             var visitor = new SerializerVisitor();
             foreach (var relation in plan.Relations)
             {
+                if (relation is RootRelation rootRelation)
+                {
+                    rootPlan.Relations.Add(new Protobuf.PlanRel()
+                    {
+                        Root = SerializeRoot(rootRelation, visitor, state)
+                    });
+                    continue;
+                }
                 rootPlan.Relations.Add(new Protobuf.PlanRel()
                 {
-                    Rel = visitor.Visit(relation, new SerializerVisitorState(rootPlan))
+                    Rel = visitor.Visit(relation, state)
                 });
             }
             return rootPlan;
         }
 
-        public static string SerializeToJson(Plan plan)
+        private static Protobuf.RelRoot SerializeRoot(RootRelation rootRelation, SerializerVisitor visitor, SerializerVisitorState state)
         {
-            var protoPlan = Serialize(plan);
-            var typeRegistry = Google.Protobuf.Reflection.TypeRegistry.FromMessages(
-                CustomProtobuf.IterationReferenceReadRelation.Descriptor,
-                CustomProtobuf.IterationRelation.Descriptor,
-                CustomProtobuf.NormalizationRelation.Descriptor,
-                CustomProtobuf.TopNRelation.Descriptor,
-                CustomProtobuf.StandardOutputTargetReferenceRelation.Descriptor);
-            var settings = new Google.Protobuf.JsonFormatter.Settings(true, typeRegistry)
+            if (rootRelation.EmitSet)
+            {
+                // The root message has no place for an emit
+                throw new NotSupportedException("A root relation with an emit cannot be serialized.");
+            }
+            var root = new Protobuf.RelRoot()
+            {
+                Input = visitor.Visit(rootRelation.Input, state)
+            };
+            root.Names.AddRange(rootRelation.Names);
+            return root;
+        }
+
+        public static string SerializeToJson(Plan plan, bool includeHints = true)
+        {
+            var protoPlan = Serialize(plan, includeHints);
+            var settings = new Google.Protobuf.JsonFormatter.Settings(true, CustomProtoTypeRegistry.Instance)
                 .WithIndentation();
             var formatter = new Google.Protobuf.JsonFormatter(settings);
             return formatter.Format(protoPlan);

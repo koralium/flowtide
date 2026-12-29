@@ -42,12 +42,13 @@ namespace FlowtideDotNet.Connector.CosmosDB.Tests
 
         public async Task InitializeAsync()
         {
-            container = new ContainerBuilder()
-                .WithImage("elasticsearch:8.6.1")
+            container = new ContainerBuilder("elasticsearch:9.5.3")
                 .WithPortBinding(9200, true)
                 .WithPortBinding(9300, true)
                 .WithEnvironment("discovery.type", "single-node")
                 .WithEnvironment("xpack.security.enabled", "false")
+                // Without a fixed heap Elasticsearch takes half of the host memory
+                .WithEnvironment("ES_JAVA_OPTS", "-Xms512m -Xmx512m")
                 .WithWaitStrategy(Wait.ForUnixContainer().AddCustomWaitStrategy(new WaitUntil()))
                 .Build();
             await container.StartAsync();

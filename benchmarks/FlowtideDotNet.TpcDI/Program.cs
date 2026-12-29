@@ -109,7 +109,7 @@ builder.Services.AddFlowtideStream("stream")
     })
     .AddStorage(s =>
     {
-        s.AddFasterKVFileSystemStorage("./tmpdir");
+        s.AddFileStorage("./tmpdir");
         //s.MaxProcessMemory = 8 * 1024 * 1024 * 1024L; // 8GB
         s.MinPageCount = 200_000;
         s.MaxPageCount = 800_000;

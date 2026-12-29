@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -20,17 +20,33 @@ using FlowtideDotNet.Substrait.Type;
 using SqlParser;
 using SqlParser.Ast;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using static SqlParser.Ast.Expression;
 
 namespace FlowtideDotNet.Substrait.Sql
 {
     public class SqlExpressionVisitor : BaseExpressionVisitor<ExpressionData, EmitData>
     {
-        private readonly SqlFunctionRegister sqlFunctionRegister;
+        private static readonly Dictionary<string, SqlParser.Ast.Expression> EmptyColumnAliases = new Dictionary<string, SqlParser.Ast.Expression>();
 
-        internal SqlExpressionVisitor(SqlFunctionRegister sqlFunctionRegister)
+        private readonly SqlFunctionRegister sqlFunctionRegister;
+        private readonly Func<Query, RelationData?>? compileQuery;
+        private readonly IReadOnlyList<EmitData> parentScopes;
+        private readonly IReadOnlyDictionary<string, SqlParser.Ast.Expression> columnAliases;
+        private readonly HashSet<string> aliasesBeingResolved;
+
+        internal SqlExpressionVisitor(
+            SqlFunctionRegister sqlFunctionRegister,
+            Func<Query, RelationData?>? compileQuery = null,
+            IReadOnlyList<EmitData>? parentScopes = null,
+            IReadOnlyDictionary<string, SqlParser.Ast.Expression>? columnAliases = null)
         {
             this.sqlFunctionRegister = sqlFunctionRegister;
+            this.compileQuery = compileQuery;
+            this.parentScopes = parentScopes ?? System.Array.Empty<EmitData>();
+            this.columnAliases = columnAliases ?? EmptyColumnAliases;
+            this.aliasesBeingResolved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
 
         public override ExpressionData Visit(SqlParser.Ast.Expression expression, EmitData state)
@@ -39,11 +55,78 @@ namespace FlowtideDotNet.Substrait.Sql
             {
                 var r = new DirectFieldReference()
                 {
-                    ReferenceSegment = segment
+                    ReferenceSegment = segment,
+                    Root = new RootReference()
                 };
                 return new ExpressionData(r, name, type);
             }
+
+            for (int i = 0; i < parentScopes.Count; i++)
+            {
+                var parentScope = parentScopes[i];
+                if (parentScope.TryGetEmitIndex(expression, out var parentSegment, out var parentName, out var parentType))
+                {
+                    var r = new DirectFieldReference()
+                    {
+                        ReferenceSegment = parentSegment,
+                        Root = new OuterReference() { StepsOut = (uint)(i + 1) }
+                    };
+                    return new ExpressionData(r, parentName, parentType);
+                }
+            }
+
+            // Fall back on aliases declared in the select list, e.g. 'WHERE rownum <= 1'
+            if (TryGetColumnAlias(expression, out var aliasName, out var aliasExpression))
+            {
+                if (!aliasesBeingResolved.Add(aliasName))
+                {
+                    throw new SubstraitParseException($"Column alias '{aliasName}' references itself.");
+                }
+                try
+                {
+                    return Visit(aliasExpression, state);
+                }
+                finally
+                {
+                    aliasesBeingResolved.Remove(aliasName);
+                }
+            }
+
             return base.Visit(expression, state);
+        }
+
+        private bool TryGetColumnAlias(
+            SqlParser.Ast.Expression expression,
+            [NotNullWhen(true)] out string? aliasName,
+            [NotNullWhen(true)] out SqlParser.Ast.Expression? aliasExpression)
+        {
+            aliasName = default;
+            aliasExpression = default;
+
+            if (columnAliases.Count == 0)
+            {
+                return false;
+            }
+
+            string? identifierName = default;
+            if (expression is SqlParser.Ast.Expression.Identifier identifier)
+            {
+                identifierName = identifier.Ident.Value;
+            }
+            else if (expression is SqlParser.Ast.Expression.CompoundIdentifier compoundIdentifier &&
+                compoundIdentifier.Idents.Count == 1)
+            {
+                identifierName = compoundIdentifier.Idents[0].Value;
+            }
+
+            if (identifierName == null ||
+                !columnAliases.TryGetValue(identifierName, out aliasExpression))
+            {
+                return false;
+            }
+
+            aliasName = identifierName;
+            return true;
         }
 
         protected override ExpressionData VisitBinaryOperation(SqlParser.Ast.Expression.BinaryOp binaryOp, EmitData state)
@@ -66,7 +149,7 @@ namespace FlowtideDotNet.Substrait.Sql
                     }
                     var func = new ScalarFunction()
                     {
-                        ExtensionUri = FunctionsComparison.Uri,
+                        ExtensionUrn = FunctionsComparison.Urn,
                         ExtensionName = FunctionsComparison.Equal,
                         Arguments = new List<Expressions.Expression>()
                         {
@@ -79,7 +162,7 @@ namespace FlowtideDotNet.Substrait.Sql
                     return new ExpressionData(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsComparison.Uri,
+                            ExtensionUrn = FunctionsComparison.Urn,
                             ExtensionName = FunctionsComparison.GreaterThan,
                             Arguments = new List<Expressions.Expression>()
                             {
@@ -92,7 +175,7 @@ namespace FlowtideDotNet.Substrait.Sql
                     return new ExpressionData(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsComparison.Uri,
+                            ExtensionUrn = FunctionsComparison.Urn,
                             ExtensionName = FunctionsComparison.GreaterThanOrEqual,
                             Arguments = new List<Expressions.Expression>()
                             {
@@ -105,7 +188,7 @@ namespace FlowtideDotNet.Substrait.Sql
                     return new ExpressionData(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsComparison.Uri,
+                            ExtensionUrn = FunctionsComparison.Urn,
                             ExtensionName = FunctionsComparison.LessThan,
                             Arguments = new List<Expressions.Expression>()
                             {
@@ -118,7 +201,7 @@ namespace FlowtideDotNet.Substrait.Sql
                     return new ExpressionData(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsComparison.Uri,
+                            ExtensionUrn = FunctionsComparison.Urn,
                             ExtensionName = FunctionsComparison.LessThanOrEqual,
                             Arguments = new List<Expressions.Expression>()
                             {
@@ -131,7 +214,7 @@ namespace FlowtideDotNet.Substrait.Sql
                     return new ExpressionData(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsComparison.Uri,
+                            ExtensionUrn = FunctionsComparison.Urn,
                             ExtensionName = FunctionsComparison.NotEqual,
                             Arguments = new List<Expressions.Expression>()
                             {
@@ -144,7 +227,7 @@ namespace FlowtideDotNet.Substrait.Sql
                     // Merge and functions together into one big list
                     List<Expressions.Expression> expressions = new List<Expressions.Expression>();
                     if (left.Expr is ScalarFunction leftScalar &&
-                        leftScalar.ExtensionUri == FunctionsBoolean.Uri &&
+                        leftScalar.ExtensionUrn == FunctionsBoolean.Urn &&
                         leftScalar.ExtensionName == FunctionsBoolean.And)
                     {
                         expressions.AddRange(leftScalar.Arguments);
@@ -154,7 +237,7 @@ namespace FlowtideDotNet.Substrait.Sql
                         expressions.Add(left.Expr);
                     }
                     if (right.Expr is ScalarFunction rightScalar &&
-                        rightScalar.ExtensionUri == FunctionsBoolean.Uri &&
+                        rightScalar.ExtensionUrn == FunctionsBoolean.Urn &&
                         rightScalar.ExtensionName == FunctionsBoolean.And)
                     {
                         expressions.AddRange(rightScalar.Arguments);
@@ -169,14 +252,14 @@ namespace FlowtideDotNet.Substrait.Sql
                         {
                             Arguments = expressions,
                             ExtensionName = FunctionsBoolean.And,
-                            ExtensionUri = FunctionsBoolean.Uri
+                            ExtensionUrn = FunctionsBoolean.Urn
                         }, $"{left.Name}_{right.Name}", returnType
                         );
                 case BinaryOperator.Or:
                     return new ExpressionData(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsBoolean.Uri,
+                            ExtensionUrn = FunctionsBoolean.Urn,
                             ExtensionName = FunctionsBoolean.Or,
                             Arguments = new List<Expressions.Expression>()
                             {
@@ -189,7 +272,7 @@ namespace FlowtideDotNet.Substrait.Sql
                     returnType = new StringType() { Nullable = true };
                     List<Expressions.Expression> concatExpressions = new List<Expressions.Expression>();
                     if (left.Expr is ScalarFunction leftConcat &&
-                        leftConcat.ExtensionUri == FunctionsString.Uri &&
+                        leftConcat.ExtensionUrn == FunctionsString.Urn &&
                         leftConcat.ExtensionName == FunctionsString.Concat)
                     {
                         concatExpressions.AddRange(leftConcat.Arguments);
@@ -199,7 +282,7 @@ namespace FlowtideDotNet.Substrait.Sql
                         concatExpressions.Add(left.Expr);
                     }
                     if (right.Expr is ScalarFunction rightConcat &&
-                        rightConcat.ExtensionUri == FunctionsString.Uri &&
+                        rightConcat.ExtensionUrn == FunctionsString.Urn &&
                         rightConcat.ExtensionName == FunctionsString.Concat)
                     {
                         concatExpressions.AddRange(rightConcat.Arguments);
@@ -211,7 +294,7 @@ namespace FlowtideDotNet.Substrait.Sql
                     return new ExpressionData(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsString.Uri,
+                            ExtensionUrn = FunctionsString.Urn,
                             ExtensionName = FunctionsString.Concat,
                             Arguments = concatExpressions
                         }, $"$concat", returnType);
@@ -220,7 +303,7 @@ namespace FlowtideDotNet.Substrait.Sql
                     return new ExpressionData(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsArithmetic.Uri,
+                            ExtensionUrn = FunctionsArithmetic.Urn,
                             ExtensionName = FunctionsArithmetic.Add,
                             Arguments = new List<Expressions.Expression>()
                             {
@@ -236,7 +319,7 @@ namespace FlowtideDotNet.Substrait.Sql
                     return new ExpressionData(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsArithmetic.Uri,
+                            ExtensionUrn = FunctionsArithmetic.Urn,
                             ExtensionName = FunctionsArithmetic.Subtract,
                             Arguments = new List<Expressions.Expression>()
                             {
@@ -252,7 +335,7 @@ namespace FlowtideDotNet.Substrait.Sql
                     return new ExpressionData(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsArithmetic.Uri,
+                            ExtensionUrn = FunctionsArithmetic.Urn,
                             ExtensionName = FunctionsArithmetic.Multiply,
                             Arguments = new List<Expressions.Expression>()
                             {
@@ -265,7 +348,7 @@ namespace FlowtideDotNet.Substrait.Sql
                     return new ExpressionData(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsArithmetic.Uri,
+                            ExtensionUrn = FunctionsArithmetic.Urn,
                             ExtensionName = FunctionsArithmetic.Divide,
                             Arguments = new List<Expressions.Expression>()
                             {
@@ -274,24 +357,39 @@ namespace FlowtideDotNet.Substrait.Sql
                             }
                         }, "$divide", returnType);
                 case BinaryOperator.Modulo:
-                    returnType = ArithmeticReturnType(left.Type, right.Type);
-                    return new ExpressionData(
-                        new ScalarFunction()
+                    var decimalModulusType = InferDecimalModulusType(left.Type, right.Type);
+                    returnType = decimalModulusType ?? ArithmeticReturnType(left.Type, right.Type);
+                    var integerModulus = left.Type.Type is SubstraitType.Int32 or SubstraitType.Int64
+                        && right.Type.Type is SubstraitType.Int32 or SubstraitType.Int64;
+                    var modulusFunction = new ScalarFunction
+                    {
+                        ExtensionUrn = FunctionsArithmetic.FlowtideUrn,
+                        ExtensionName = FunctionsArithmetic.Modulus,
+                        Arguments = [left.Expr, right.Expr]
+                    };
+                    if (integerModulus)
+                    {
+                        returnType.Nullable = true;
+                        modulusFunction.ExtensionUrn = FunctionsArithmetic.Urn;
+                        modulusFunction.Options = new()
                         {
-                            ExtensionUri = FunctionsArithmetic.Uri,
-                            ExtensionName = FunctionsArithmetic.Modulo,
-                            Arguments = new List<Expressions.Expression>()
-                            {
-                                left.Expr,
-                                right.Expr
-                            }
-                        }, "$modulo", returnType);
+                            ["division_type"] = "TRUNCATE",
+                            ["overflow"] = "ERROR",
+                            ["on_domain_error"] = "NULL"
+                        };
+                    }
+                    else if (decimalModulusType != null)
+                    {
+                        modulusFunction.ExtensionUrn = FunctionsArithmetic.DecimalUrn;
+                        modulusFunction.Options = new() { ["overflow"] = "ERROR" };
+                    }
+                    return new ExpressionData(modulusFunction, "$modulus", returnType);
                 case BinaryOperator.Xor:
                     returnType = left.Type;
                     return new ExpressionData(
                         new ScalarFunction()
                         {
-                            ExtensionUri = FunctionsBoolean.Uri,
+                            ExtensionUrn = FunctionsBoolean.Urn,
                             ExtensionName = FunctionsBoolean.Xor,
                             Arguments = new List<Expressions.Expression>()
                             {
@@ -305,6 +403,26 @@ namespace FlowtideDotNet.Substrait.Sql
                 default:
                     throw new NotImplementedException($"Binary operation {binaryOp.Op.ToString()}' is not yet supported in SQL mode.");
             }
+        }
+
+        private static DecimalType? InferDecimalModulusType(SubstraitBaseType left, SubstraitBaseType right)
+        {
+            if (left is not DecimalType { Precision: int leftPrecision, Scale: int leftScale }
+                || right is not DecimalType { Precision: int rightPrecision, Scale: int rightScale }
+                || leftPrecision is < 1 or > 28 || rightPrecision is < 1 or > 28
+                || leftScale < 0 || leftScale > leftPrecision || rightScale < 0 || rightScale > rightPrecision)
+            {
+                return null;
+            }
+            // With input precision <= 28, Substrait's decimal modulus result also fits <= 28;
+            // its 38-digit precision cap and scale-reduction branch are never reached.
+            var scale = Math.Max(leftScale, rightScale);
+            return new DecimalType
+            {
+                Precision = Math.Min(leftPrecision - leftScale, rightPrecision - rightScale) + scale,
+                Scale = scale,
+                Nullable = left.Nullable || right.Nullable
+            };
         }
 
         private SubstraitBaseType ArithmeticReturnType(SubstraitBaseType left, SubstraitBaseType right)
@@ -356,7 +474,7 @@ namespace FlowtideDotNet.Substrait.Sql
                 return new ExpressionData(
                     new ScalarFunction()
                     {
-                        ExtensionUri = FunctionsString.Uri,
+                        ExtensionUrn = FunctionsString.FlowtideUrn,
                         ExtensionName = FunctionsString.Trim,
                         Arguments = new List<Expressions.Expression>() { expr.Expr }
                     },
@@ -369,7 +487,7 @@ namespace FlowtideDotNet.Substrait.Sql
                 return new ExpressionData(
                     new ScalarFunction()
                     {
-                        ExtensionUri = FunctionsString.Uri,
+                        ExtensionUrn = FunctionsString.FlowtideUrn,
                         ExtensionName = FunctionsString.RTrim,
                         Arguments = new List<Expressions.Expression>() { expr.Expr }
                     },
@@ -382,7 +500,7 @@ namespace FlowtideDotNet.Substrait.Sql
                 return new ExpressionData(
                     new ScalarFunction()
                     {
-                        ExtensionUri = FunctionsString.Uri,
+                        ExtensionUrn = FunctionsString.FlowtideUrn,
                         ExtensionName = FunctionsString.LTrim,
                         Arguments = new List<Expressions.Expression>() { expr.Expr }
                     },
@@ -405,9 +523,24 @@ namespace FlowtideDotNet.Substrait.Sql
             {
                 var r = new DirectFieldReference()
                 {
-                    ReferenceSegment = segment
+                    ReferenceSegment = segment,
+                    Root = new RootReference()
                 };
                 return new ExpressionData(r, name, type);
+            }
+
+            for (int i = 0; i < parentScopes.Count; i++)
+            {
+                var parentScope = parentScopes[i];
+                if (parentScope.TryGetEmitIndex(removedQuotaIdentifier, out var parentSegment, out var parentName, out var parentType))
+                {
+                    var r = new DirectFieldReference()
+                    {
+                        ReferenceSegment = parentSegment,
+                        Root = new OuterReference() { StepsOut = (uint)(i + 1) }
+                    };
+                    return new ExpressionData(r, parentName, parentType);
+                }
             }
 
             // Otherwise try and find a a part of it.
@@ -447,7 +580,7 @@ namespace FlowtideDotNet.Substrait.Sql
                 }
                 return new ExpressionData(new NumericLiteral()
                 {
-                    Value = decimal.Parse(number.Value)
+                    Value = decimal.Parse(number.Value, CultureInfo.InvariantCulture)
                 }, "$number", substraitBaseType);
             }
             if (literalValue.Value is Value.Null)
@@ -529,6 +662,17 @@ namespace FlowtideDotNet.Substrait.Sql
                     );
             }
 
+            // This part is only to get out the return type of window functions
+            if (sqlFunctionRegister.TryGetWindowMapper(functionName, out var windowMapper))
+            {
+                var expr = windowMapper(function, this, state);
+                return new ExpressionData(
+                    default!,
+                    $"${functionName}",
+                    expr.Type
+                    );
+            }
+
             return base.VisitFunction(function, state);
         }
 
@@ -537,7 +681,7 @@ namespace FlowtideDotNet.Substrait.Sql
             var expr = Visit(isNotNull.Expression, state);
             return new ExpressionData(new ScalarFunction()
             {
-                ExtensionUri = FunctionsComparison.Uri,
+                ExtensionUrn = FunctionsComparison.Urn,
                 ExtensionName = FunctionsComparison.IsNotNull,
                 Arguments = new List<Expressions.Expression>()
                 {
@@ -552,7 +696,7 @@ namespace FlowtideDotNet.Substrait.Sql
             return new ExpressionData(
                 new ScalarFunction()
                 {
-                    ExtensionUri = FunctionsRounding.Uri,
+                    ExtensionUrn = FunctionsRounding.Urn,
                     ExtensionName = FunctionsRounding.Floor,
                     Arguments = new List<Expressions.Expression>() { expr.Expr }
                 }, "$floor", expr.Type);
@@ -564,7 +708,7 @@ namespace FlowtideDotNet.Substrait.Sql
             return new ExpressionData(
                 new ScalarFunction()
                 {
-                    ExtensionUri = FunctionsRounding.Uri,
+                    ExtensionUrn = FunctionsRounding.Urn,
                     ExtensionName = FunctionsRounding.Ceil,
                     Arguments = new List<Expressions.Expression>() { expr.Expr }
                 }, "ceil", expr.Type);
@@ -588,7 +732,7 @@ namespace FlowtideDotNet.Substrait.Sql
             return new ExpressionData(
                 new ScalarFunction()
                 {
-                    ExtensionUri = FunctionsBoolean.Uri,
+                    ExtensionUrn = FunctionsBoolean.Urn,
                     ExtensionName = FunctionsBoolean.Not,
                     Arguments = new List<Expressions.Expression>() { expressionData.Expr }
                 }, expressionData.Name,
@@ -608,7 +752,7 @@ namespace FlowtideDotNet.Substrait.Sql
             return new ExpressionData(
                 new ScalarFunction()
                 {
-                    ExtensionUri = FunctionsArithmetic.Uri,
+                    ExtensionUrn = FunctionsArithmetic.Urn,
                     ExtensionName = FunctionsArithmetic.Negate,
                     Arguments = new List<Expressions.Expression>() { expressionData.Expr }
                 }, "$negate",
@@ -621,17 +765,34 @@ namespace FlowtideDotNet.Substrait.Sql
             var expr = Visit(between.Expression, state);
             var low = Visit(between.Low, state);
             var high = Visit(between.High, state);
-
+            
             return new ExpressionData(
                 new ScalarFunction()
                 {
-                    ExtensionUri = FunctionsComparison.Uri,
-                    ExtensionName = FunctionsComparison.Between,
+                    ExtensionUrn = FunctionsBoolean.Urn,
+                    ExtensionName = FunctionsBoolean.And,
                     Arguments = new List<Expressions.Expression>()
                     {
-                        expr.Expr,
-                        low.Expr,
-                        high.Expr
+                        new ScalarFunction()
+                        {
+                            ExtensionUrn = FunctionsComparison.Urn,
+                            ExtensionName = FunctionsComparison.GreaterThanOrEqual,
+                            Arguments = new List<Expressions.Expression>()
+                            {
+                                expr.Expr,
+                                low.Expr
+                            }
+                        },
+                        new ScalarFunction()
+                        {
+                            ExtensionUrn = FunctionsComparison.Urn,
+                            ExtensionName = FunctionsComparison.LessThanOrEqual,
+                            Arguments = new List<Expressions.Expression>()
+                            {
+                                expr.Expr,
+                                high.Expr
+                            }
+                        }
                     }
                 }, "$between",
                 new BoolType() { Nullable = true }
@@ -644,7 +805,7 @@ namespace FlowtideDotNet.Substrait.Sql
             return new ExpressionData(
                 new ScalarFunction()
                 {
-                    ExtensionUri = FunctionsComparison.Uri,
+                    ExtensionUrn = FunctionsComparison.Urn,
                     ExtensionName = FunctionsComparison.IsNull,
                     Arguments = new List<Expressions.Expression>()
                     {
@@ -743,7 +904,7 @@ namespace FlowtideDotNet.Substrait.Sql
             {
                 var substringFunction = new ScalarFunction()
                 {
-                    ExtensionUri = FunctionsString.Uri,
+                    ExtensionUrn = FunctionsString.Urn,
                     ExtensionName = FunctionsString.Substring,
                     Arguments = new List<Expressions.Expression>()
                     {
@@ -758,7 +919,7 @@ namespace FlowtideDotNet.Substrait.Sql
                 var length = Visit(substring.SubstringFor, state);
                 var substringFunction = new ScalarFunction()
                 {
-                    ExtensionUri = FunctionsString.Uri,
+                    ExtensionUrn = FunctionsString.Urn,
                     ExtensionName = FunctionsString.Substring,
                     Arguments = new List<Expressions.Expression>()
                     {
@@ -778,7 +939,7 @@ namespace FlowtideDotNet.Substrait.Sql
 
             return new ExpressionData(new ScalarFunction()
             {
-                ExtensionUri = FunctionsComparison.Uri,
+                ExtensionUrn = FunctionsComparison.Urn,
                 ExtensionName = FunctionsComparison.IsDistinctFrom,
                 Arguments = new List<Expressions.Expression>()
                 {
@@ -795,7 +956,7 @@ namespace FlowtideDotNet.Substrait.Sql
 
             return new ExpressionData(new ScalarFunction()
             {
-                ExtensionUri = FunctionsComparison.Uri,
+                ExtensionUrn = FunctionsComparison.Urn,
                 ExtensionName = FunctionsComparison.IsNotDistinctFrom,
                 Arguments = new List<Expressions.Expression>()
                 {
@@ -814,23 +975,17 @@ namespace FlowtideDotNet.Substrait.Sql
             var expr = Visit(like.Expression, state);
             var pattern = Visit(like.Pattern, state);
 
-            Expressions.Expression escapeChar = new NullLiteral();
-            if (like.EscapeChar != null)
-            {
-                escapeChar = new StringLiteral() { Value = like.EscapeChar };
-            }
-
             var likeFunction = new ScalarFunction()
             {
-                ExtensionUri = FunctionsString.Uri,
+                ExtensionUrn = like.EscapeChar == null ? FunctionsString.Urn : FunctionsString.FlowtideUrn,
                 ExtensionName = FunctionsString.Like,
                 Arguments = new List<Expressions.Expression>()
                 {
                     expr.Expr,
-                    pattern.Expr,
-                    escapeChar
+                    pattern.Expr
                 }
             };
+            if (like.EscapeChar != null) likeFunction.Arguments.Add(new StringLiteral { Value = like.EscapeChar });
 
             var result = new ExpressionData(likeFunction, expr.Name, new BoolType() { Nullable = true });
 
@@ -840,6 +995,134 @@ namespace FlowtideDotNet.Substrait.Sql
             }
 
             return result;
+        }
+
+        protected override ExpressionData VisitExists(SqlParser.Ast.Expression.Exists exists, EmitData state)
+        {
+            if (compileQuery == null)
+            {
+                throw new InvalidOperationException("Subquery compilation is not supported in this context.");
+            }
+
+            var subqueryData = compileQuery(exists.SubQuery);
+            if (subqueryData == null)
+            {
+                throw new InvalidOperationException("Failed to compile subquery.");
+            }
+
+            var expr = new SetPredicateExpression()
+            {
+                Relation = subqueryData.Relation
+            };
+
+            var result = new ExpressionData(expr, "$exists", new BoolType());
+            if (exists.Negated)
+            {
+                return VisitNotUnaryOp(result);
+            }
+            return result;
+        }
+
+        protected override ExpressionData VisitInSubquery(InSubquery inSubquery, EmitData state)
+        {
+            if (compileQuery == null)
+            {
+                throw new InvalidOperationException("Subquery compilation is not supported in this context.");
+            }
+
+            var subqueryData = compileQuery(inSubquery.SubQuery);
+            if (subqueryData == null)
+            {
+                throw new InvalidOperationException("Failed to compile subquery.");
+            }
+
+            var subqueryRel = subqueryData.Relation;
+            
+            if (inSubquery.Expression == null)
+            {
+                throw new InvalidOperationException("IN subquery expression cannot be null.");
+            }
+            var leftExprData = Visit(inSubquery.Expression, state);
+            var leftExpr = leftExprData.Expr;
+
+            var scopeIncrementer = new ScopeIncrementVisitor();
+            scopeIncrementer.Visit(leftExpr, null);
+
+            Expressions.Expression subqueryColRef;
+            if (subqueryRel is FlowtideDotNet.Substrait.Relations.ProjectRelation projectRel)
+            {
+                if (projectRel.Expressions.Count != 1)
+                {
+                    throw new InvalidOperationException("IN subquery must return exactly one column.");
+                }
+                subqueryColRef = projectRel.Expressions[0];
+
+                var eqFunc = new ScalarFunction()
+                {
+                    ExtensionUrn = FunctionsComparison.Urn,
+                    ExtensionName = FunctionsComparison.Equal,
+                    Arguments = new List<Expressions.Expression>() { subqueryColRef, leftExpr }
+                };
+
+                var filterRel = new FlowtideDotNet.Substrait.Relations.FilterRelation()
+                {
+                    Input = projectRel.Input,
+                    Condition = eqFunc
+                };
+
+                projectRel.Input = filterRel;
+            }
+            else
+            {
+                subqueryColRef = new DirectFieldReference()
+                {
+                    ReferenceSegment = new StructReferenceSegment() { Field = 0 },
+                    Root = new RootReference()
+                };
+
+                var eqFunc = new ScalarFunction()
+                {
+                    ExtensionUrn = FunctionsComparison.Urn,
+                    ExtensionName = FunctionsComparison.Equal,
+                    Arguments = new List<Expressions.Expression>() { subqueryColRef, leftExpr }
+                };
+
+                var filterRel = new FlowtideDotNet.Substrait.Relations.FilterRelation()
+                {
+                    Input = subqueryRel,
+                    Condition = eqFunc
+                };
+
+                subqueryRel = filterRel;
+            }
+
+            var setPredicate = new SetPredicateExpression()
+            {
+                Relation = subqueryRel
+            };
+
+            var result = new ExpressionData(setPredicate, "$exists", new BoolType());
+            if (inSubquery.Negated)
+            {
+                return VisitNotUnaryOp(result);
+            }
+            return result;
+        }
+
+        private class ScopeIncrementVisitor : ExpressionVisitor<object?, object?>
+        {
+            public override object? VisitDirectFieldReference(DirectFieldReference directFieldReference, object? state)
+            {
+                if (directFieldReference.Root is RootReference)
+                {
+                    directFieldReference.Root = new OuterReference() { StepsOut = 1 };
+                }
+                else if (directFieldReference.Root is OuterReference outerRef)
+                {
+                    directFieldReference.Root = new OuterReference() { StepsOut = outerRef.StepsOut + 1 };
+                }
+                return null;
+            }
         }
     }
 }

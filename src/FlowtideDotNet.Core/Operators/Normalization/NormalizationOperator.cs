@@ -11,7 +11,7 @@
 // limitations under the License.
 
 using FlowtideDotNet.Base.Metrics;
-using FlowtideDotNet.Base.Vertices.Unary;
+using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.Compute;
 using FlowtideDotNet.Core.Compute.Internal;
 using FlowtideDotNet.Core.Operators.Read;
@@ -33,8 +33,10 @@ namespace FlowtideDotNet.Core.Operators.Normalization
     {
 #if DEBUG_WRITE
         private StreamWriter? allOutput;
+        private bool _debugFileOpened;
 #endif
         private readonly NormalizationRelation normalizationRelation;
+        private readonly int _outputLength;
         private IBPlusTree<string, IngressData, ListKeyContainer<string>, ListValueContainer<IngressData>>? _tree;
         private readonly Func<RowEvent, bool>? _filter;
 
@@ -49,6 +51,7 @@ namespace FlowtideDotNet.Core.Operators.Normalization
             ExecutionDataflowBlockOptions executionDataflowBlockOptions) : base(executionDataflowBlockOptions)
         {
             this.normalizationRelation = normalizationRelation;
+            _outputLength = normalizationRelation.OutputLength;
             if (normalizationRelation.Filter != null)
             {
                 _filter = BooleanCompiler.Compile<RowEvent>(normalizationRelation.Filter, functionsRegister);
@@ -115,7 +118,7 @@ namespace FlowtideDotNet.Core.Operators.Normalization
             {
                 Debug.Assert(_eventsCounter != null, nameof(_eventsCounter));
                 _eventsCounter.Add(output.Count);
-                yield return new StreamEventBatch(output, normalizationRelation.OutputLength);
+                yield return new StreamEventBatch(output, _outputLength);
             }
 
         }
@@ -214,7 +217,7 @@ namespace FlowtideDotNet.Core.Operators.Normalization
             bool isFound = false;
             IngressData? data;
 
-            var (op, val) = await _tree.RMW(ke, default, (input, current, found) =>
+            var (_, val) = await _tree.RMW(ke, default, (input, current, found) =>
             {
                 if (found)
                 {
@@ -241,7 +244,14 @@ namespace FlowtideDotNet.Core.Operators.Normalization
             }
             if (allOutput == null)
             {
-                allOutput = File.CreateText($"debugwrite/{StreamName}_{Name}.alloutput.txt");
+                // Closed on dispose, a recovering stream appends
+                allOutput = new StreamWriter($"debugwrite/{StreamName}_{Name}.alloutput.txt", append: _debugFileOpened);
+                if (_debugFileOpened)
+                {
+                    allOutput.WriteLine("Restart");
+                    allOutput.Flush();
+                }
+                _debugFileOpened = true;
             }
             else
             {
@@ -270,7 +280,10 @@ namespace FlowtideDotNet.Core.Operators.Normalization
 
         public override ValueTask DisposeAsync()
         {
-            // No operation required
+#if DEBUG_WRITE
+            allOutput?.Dispose();
+            allOutput = null;
+#endif
             return base.DisposeAsync();
         }
 

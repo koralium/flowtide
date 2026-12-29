@@ -10,29 +10,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-using FlowtideDotNet.Base.Engine.Internal;
+using FlowtideDotNet.Base;
 using FlowtideDotNet.Base.Engine;
+using FlowtideDotNet.Base.Engine.Internal;
 using FlowtideDotNet.Base.Metrics;
 using FlowtideDotNet.Base.Vertices;
+using FlowtideDotNet.Core.ColumnStore.ObjectConverter;
 using FlowtideDotNet.Core.Compute;
 using FlowtideDotNet.Core.Compute.Internal;
-using FlowtideDotNet.Storage.StateManager;
-using Microsoft.Extensions.Logging.Debug;
-using Microsoft.Extensions.Logging;
-using System;
-using System.Collections.Generic;
-using System.Diagnostics.Metrics;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
-using FlowtideDotNet.Storage.Memory;
-using System.Threading.Tasks.Dataflow;
-using FlowtideDotNet.Base;
-using FlowtideDotNet.Core.ColumnStore.ObjectConverter.Converters;
-using FlowtideDotNet.Core.ColumnStore.ObjectConverter;
 using FlowtideDotNet.Storage.DataStructures;
-using FlowtideDotNet.Base.Vertices.Egress;
+using FlowtideDotNet.Storage.Memory;
+using FlowtideDotNet.Storage.StateManager;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using System.Collections.Immutable;
+using System.Diagnostics.Metrics;
+using System.Threading.Tasks.Dataflow;
 
 namespace FlowtideDotNet.Core.Tests
 {
@@ -43,6 +36,7 @@ namespace FlowtideDotNet.Core.Tests
     {
         private TaskCompletionSource? _taskCompletion;
         private StateManagerSync<StreamState>? _stateManager;
+        private Meter? _operatorMemoryMeter;
         internal FunctionsRegister FunctionsRegister { get; private set; }
 
         public OperatorTestBase()
@@ -53,19 +47,63 @@ namespace FlowtideDotNet.Core.Tests
 
         public async Task InitializeOperator(IStreamVertex @operator)
         {
+            await InitializeOperatorCore(@operator, wireEgressFunctions: true);
+        }
+
+        /// <summary>
+        /// Initializes the operator but leaves the egress checkpoint done callbacks
+        /// unwired, the state a starting stream is in when messages from a running peer
+        /// arrive before the stream finished starting.
+        /// </summary>
+        public async Task InitializeOperatorWithoutWiring(IStreamVertex @operator)
+        {
+            await InitializeOperatorCore(@operator, wireEgressFunctions: false);
+        }
+
+        /// <summary>
+        /// Options for the state manager, the default shares one storage directory per process.
+        /// </summary>
+        protected virtual StateManagerOptions CreateStateManagerOptions()
+        {
+            return new StateManagerOptions();
+        }
+
+        private async Task InitializeOperatorCore(IStreamVertex @operator, bool wireEgressFunctions)
+        {
             @operator.Setup("stream", "1");
             @operator.CreateBlock();
             @operator.Link();
-            
+
             var statemanagermeter = new Meter("statemanager");
-            _stateManager = new StateManagerSync<StreamState>(new StateManagerOptions()
-            {
-            }, new DebugLoggerProvider().CreateLogger("state"), statemanagermeter, "stream");
+            _stateManager = new StateManagerSync<StreamState>(CreateStateManagerOptions(), NullLoggerFactory.Instance, statemanagermeter, "stream", GlobalMemoryManager.Instance);
             await _stateManager.InitializeAsync();
-            await ReinitializeOperator(@operator);
+            if (wireEgressFunctions)
+            {
+                await ReinitializeOperator(@operator);
+            }
+            else
+            {
+                await InitializeVertex(@operator);
+            }
         }
 
         public async Task ReinitializeOperator(IStreamVertex @operator)
+        {
+            await InitializeVertex(@operator);
+
+            if (@operator is IStreamEgressVertex egressVertex)
+            {
+                egressVertex.SetCheckpointDoneFunction((name, lockingEvent) =>
+                {
+                    if (_taskCompletion != null)
+                    {
+                        _taskCompletion.SetResult();
+                    }
+                }, (name, lockingEvent) => { });
+            }
+        }
+
+        private async Task InitializeVertex(IStreamVertex @operator)
         {
             if (_stateManager == null)
             {
@@ -76,7 +114,7 @@ namespace FlowtideDotNet.Core.Tests
             var vertexHandler = new VertexHandler(
                 "stream",
                 "1",
-                (time) =>
+                (time, version) =>
                 {
 
                 },
@@ -84,20 +122,36 @@ namespace FlowtideDotNet.Core.Tests
                 metrics.GetOrCreateVertexMeter("1", () => ""),
                 _stateManager.GetOrCreateClient("1"),
                 new LoggerFactory(),
-                new OperatorMemoryManager("stream", "op", new Meter("stream")),
+                new OperatorMemoryManager("stream", "op", _operatorMemoryMeter ??= new Meter("stream"), new StreamMemoryManager("stream")),
                 (exception, version) => Task.CompletedTask);
             await @operator.Initialize("1", 0, 0, vertexHandler, null);
+        }
 
-            if (@operator is IStreamEgressVertex egressVertex)
+        // Saves the storage checkpoint, as a stream does after a barrier
+        public async Task SaveCheckpoint()
+        {
+            if (_stateManager != null)
             {
-                egressVertex.SetCheckpointDoneFunction((name) =>
-                {
-                    if (_taskCompletion != null)
-                    {
-                        _taskCompletion.SetResult();
-                    }
-                }, (name) => { });
+                await _stateManager.CheckpointAsync();
             }
+        }
+
+        // Restores the state manager to the last saved checkpoint (rolling back uncommitted pages)
+        public async Task RestoreStateManager()
+        {
+            if (_stateManager != null)
+            {
+                await _stateManager.InitializeAsync();
+            }
+        }
+
+        protected IStateManagerClient GetStateClient(string name = "1")
+        {
+            if (_stateManager == null)
+            {
+                throw new InvalidOperationException("State manager is not initialized");
+            }
+            return _stateManager.GetOrCreateClient(name);
         }
 
         public void ClearCache()
@@ -135,7 +189,7 @@ namespace FlowtideDotNet.Core.Tests
         public async Task SendCheckpoint(ITargetBlock<IStreamEvent> target, long checkpointTime)
         {
             _taskCompletion = new TaskCompletionSource();
-            await target.SendAsync(new Checkpoint(checkpointTime, checkpointTime + 1));
+            await target.SendAsync(new Checkpoint(checkpointTime, checkpointTime + 1, 1));
         }
 
         public async Task SendWatermark(ITargetBlock<IStreamEvent> target, IReadOnlyDictionary<string, AbstractWatermarkValue> values)
@@ -160,6 +214,8 @@ namespace FlowtideDotNet.Core.Tests
             if (_stateManager != null)
             {
                 _stateManager.Dispose();
+                _operatorMemoryMeter?.Dispose();
+                _operatorMemoryMeter = null;
             }
             
         }

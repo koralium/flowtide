@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -13,8 +13,10 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using FlowtideDotNet.Core.ColumnStore.DataValues;
+using FlowtideDotNet.Core.ColumnStore.Hash;
 using FlowtideDotNet.Core.ColumnStore.Serialization;
 using FlowtideDotNet.Core.ColumnStore.Serialization.Serializer;
+using FlowtideDotNet.Core.ColumnStore.Sort;
 using FlowtideDotNet.Core.ColumnStore.Utils;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Substrait.Expressions;
@@ -42,7 +44,7 @@ namespace FlowtideDotNet.Core.ColumnStore
 
         int IColumn.Count => throw new NotImplementedException();
 
-        ArrowTypeId IColumn.Type => throw new NotImplementedException();
+        ArrowTypeId IColumn.Type => ArrowTypeId.Null;
 
         StructHeader? IColumn.StructHeader => default;
 
@@ -53,12 +55,12 @@ namespace FlowtideDotNet.Core.ColumnStore
 
         public int CompareTo<T>(in int index, in T dataValue, in ReferenceSegment? child) where T : IDataValue
         {
-            return 0;
+            return ArrowTypeId.Null - dataValue.Type;
         }
 
         public int CompareTo(in IColumn otherColumn, in int thisIndex, in int otherIndex)
         {
-            return 0;
+            return ArrowTypeId.Null - otherColumn.GetTypeAt(otherIndex, default);
         }
 
         public void Dispose()
@@ -73,6 +75,11 @@ namespace FlowtideDotNet.Core.ColumnStore
         public int GetByteSize(int start, int end)
         {
             return 0;
+        }
+
+        public void GetPrefixSumByteSizes(ReadOnlySpan<int> indices, Span<int> sizes)
+        {
+            // Do nothing, no sizes
         }
 
         public ArrowTypeId GetTypeAt(in int index, in ReferenceSegment? child)
@@ -148,6 +155,19 @@ namespace FlowtideDotNet.Core.ColumnStore
             hashAlgorithm.Append(ByteArrayUtils.nullBytes);
         }
 
+        public void AppendToXxHash32(ReadOnlySpan<int> indices, ReferenceSegment? child, Span<Xxh32RowState> states, Span<int> scratch)
+        {
+            for (int i = 0; i < indices.Length; i++)
+            {
+                XxHash32Implementation.Append(ByteArrayUtils.nullBytes, ref states[i]);
+            }
+        }
+
+        public void AppendXxHash32Single(int index, ReferenceSegment? child, ref Xxh32RowState state)
+        {
+            XxHash32Implementation.AppendByte(0, ref state);
+        }
+
         int IColumn.CreateSchemaField(ref ArrowSerializer arrowSerializer, int emptyStringPointer, Span<int> pointerStack)
         {
             throw new NotSupportedException();
@@ -172,5 +192,61 @@ namespace FlowtideDotNet.Core.ColumnStore
         {
             throw new NotSupportedException();
         }
+
+        public void InsertFrom(IColumn column, ref readonly ReadOnlySpan<int> sortedLookup, ref readonly ReadOnlySpan<int> insertPositions, in int lookupNullIndex)
+        {
+            throw new NotSupportedException();
+        }
+
+        public void DeleteBatch(ReadOnlySpan<int> targets)
+        {
+            throw new NotSupportedException();
+        }
+
+        public ColumnSizeInfo GetColumnSizeInfo()
+        {
+            return new ColumnSizeInfo()
+            {
+                DataType = ArrowTypeId.Null
+            };
+        }
+
+        bool IColumn.SupportSelfCompareExpression => true;
+
+        public CompareColumnState GetColumnState()
+        {
+            return CompareColumnStateBuilder.Create(ArrowTypeId.Null);
+        }
+
+        public System.Linq.Expressions.Expression CreateSelfCompareExpression(System.Linq.Expressions.Expression selfComparePointerExpression, System.Linq.Expressions.Expression xExpression, System.Linq.Expressions.Expression yExpression)
+        {
+            return System.Linq.Expressions.Expression.Constant(0);
+        }
+
+        public void SetSelfComparePointers(ref SelfComparePointers selfComparePointers)
+        {
+            // Nothing required
+        }
+
+        public RadixCapability SupportsRadixSort(int bytesLeft, bool hasNullByte)
+        {
+            return RadixCapability.None();
+        }
+
+        public int SetRadixPrefix(Span<RadixItem> items, int insertBytePosition)
+        {
+            return 0;
+        }
+
+        public int SetRadixPrefix(Span<RadixItem> items, int insertBytePosition, int nullBytePosition, Span<int> selectionVector)
+        {
+            return 0;
+        }
+
+        public void ToXxHash32(ReadOnlySpan<int> indices, ReferenceSegment? child, Span<uint> destination, Span<int> scratch)
+        {
+            destination.Slice(0, indices.Length).Fill(XxHash32Implementation.HashNullByte());
+        }
     }
 }
+

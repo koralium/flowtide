@@ -25,7 +25,10 @@ namespace FlowtideDotNet.Core
         //public IReadOnlyList<RowEvent> Events { get; }
 
         private EventBatchWeighted? _data;
-        private List<RowEvent>? _events;
+        // Volatile: read outside the lock that makes it
+        private volatile List<RowEvent>? _events;
+        // Made of row events: converted on demand, under this lock
+        private readonly List<RowEvent>? _rowEvents;
         // Remove later when row events have been removed
         private int _columnCount;
 
@@ -36,6 +39,11 @@ namespace FlowtideDotNet.Core
 
         public IReadOnlyList<RowEvent> Events => GetEvents();
 
+#if DEBUG_WRITE
+        // Row events for debug files, a reference is shown as text
+        internal IReadOnlyList<RowEvent> DebugEvents => _data != null ? RowEventToEventBatchData.EventBatchWeightedToDebugRowEvents(_data) : GetEvents();
+#endif
+
         private IReadOnlyList<RowEvent> GetEvents()
         {
             if (_events != null)
@@ -44,67 +52,105 @@ namespace FlowtideDotNet.Core
             }
             if (_data != null)
             {
-                _events = RowEventToEventBatchData.EventBatchWeightedToRowEvents(_data);
-                return _events;
+                // Two readers may ask at once, the view is made once
+                lock (_data)
+                {
+                    _events ??= RowEventToEventBatchData.EventBatchWeightedToRowEvents(_data);
+                    return _events;
+                }
             }
             throw new Exception("No events or data available");
         }
 
         private EventBatchWeighted GetData()
         {
-            if (_data != null)
+            if (_rowEvents == null)
             {
-                return _data;
+                // Made of columns: set once, before anyone could read
+                return _data ?? throw new Exception("No events or data available");
             }
-            if (_events != null)
             {
-                var columnCount = _columnCount;
-                if (_events.Count > 0)
+                // Two readers of one source may ask at once: converted once
+                lock (_rowEvents)
                 {
-                    columnCount = _events[0].RowData.Length;
+                    if (_data != null)
+                    {
+                        return _data;
+                    }
+                    var columnCount = _columnCount;
+                    if (_rowEvents.Count > 0)
+                    {
+                        columnCount = _rowEvents[0].RowData.Length;
+                    }
+                    var data = RowEventToEventBatchData.ConvertToEventBatchData(_rowEvents, columnCount);
+                    data.Rent(_rentCount);
+                    // Shared with every reader from here, as columns sent as such
+                    data.EventBatchData.SealForHandoff();
+                    data.Weights.SealForHandoff();
+                    data.Iterations.SealForHandoff();
+                    _data = data;
+                    return data;
                 }
-                _data = RowEventToEventBatchData.ConvertToEventBatchData(_events, columnCount);
-                _data.Rent(_rentCount);
-                return _data;
             }
-            throw new Exception("No events or data available");
         }
 
         public StreamEventBatch(EventBatchWeighted data)
         {
             _data = data;
             _columnCount = _data.EventBatchData.Columns.Count;
+
+            // From here the data is shared with downstream readers, so writes to it are bugs.
+            data.EventBatchData.SealForHandoff();
+            data.Weights.SealForHandoff();
+            data.Iterations.SealForHandoff();
         }
 
         public StreamEventBatch(List<RowEvent> events, int columnCount)
         {
             _events = events;
+            _rowEvents = events;
             _columnCount = columnCount;
         }
 
         public void Rent(int count)
         {
-            if (_data != null)
+            if (_rowEvents == null)
             {
-                _data.Rent(count);
+                _data!.Rent(count);
+                return;
             }
-            else
+            // Row events: counted until they are converted, under their lock
+            lock (_rowEvents)
             {
-                _rentCount += count;
+                if (_data != null)
+                {
+                    _data.Rent(count);
+                }
+                else
+                {
+                    _rentCount += count;
+                }
             }
         }
 
         public void Return()
         {
-            if (_data != null)
+            if (_rowEvents == null)
             {
-                _data.Return();
+                _data!.Return();
+                return;
             }
-            else
+            lock (_rowEvents)
             {
-                _rentCount -= 1;
+                if (_data != null)
+                {
+                    _data.Return();
+                }
+                else
+                {
+                    _rentCount -= 1;
+                }
             }
-
         }
     }
 }

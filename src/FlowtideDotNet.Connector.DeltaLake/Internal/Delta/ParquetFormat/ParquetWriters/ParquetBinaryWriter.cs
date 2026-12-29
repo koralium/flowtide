@@ -20,22 +20,24 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
 {
     internal class ParquetBinaryWriter : IParquetWriter
     {
-        private BinaryArray.Builder? _arrayBuilder;
+        private SizedBinaryBuilder? _arrayBuilder;
         private byte[]? _minValue;
         private byte[]? _maxValue;
         private int _nullCount;
 
-        public void CopyArray(IArrowArray array, int globalOffset, IDeleteVector deleteVector, int index, int count)
+        public long CopyArray(IArrowArray array, long globalOffset, IDeleteVector deleteVector, int index, int count)
         {
             if (array is BinaryArray arr)
             {
+                int addedCount = 0;
+                long writtenBytes = 0;
                 for (int i = index; i < (index + count); i++)
                 {
                     if (deleteVector.Contains(globalOffset + i))
                     {
                         continue;
                     }
-
+                    addedCount++;
                     if (arr.IsNull(i))
                     {
                         WriteNull();
@@ -43,10 +45,11 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
                     else
                     {
                         var val = arr.GetBytes(i);
+                        writtenBytes += val.Length;
                         WriteValue(val);
                     }
                 }
-                return;
+                return (addedCount * 4) + writtenBytes;
             }
             throw new NotImplementedException();
         }
@@ -59,15 +62,26 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
 
         public IStatisticsComparer GetStatisticsComparer()
         {
-            return new StringStatisticsComparer(_minValue, _maxValue, _nullCount);
+            return new BinaryStatisticsComparer(_minValue, _maxValue, _nullCount);
         }
 
         public void NewBatch()
         {
-            _arrayBuilder = new BinaryArray.Builder();
+            NewGroup();
             _minValue = null;
             _maxValue = null;
             _nullCount = 0;
+        }
+
+        public void NewGroup()
+        {
+            _arrayBuilder = new SizedBinaryBuilder();
+        }
+
+        public void Measure(BuilderSizes sizes)
+        {
+            Debug.Assert(_arrayBuilder != null);
+            _arrayBuilder.Measure(sizes);
         }
 
         public void WriteNull()
@@ -77,7 +91,7 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
             _arrayBuilder.AppendNull();
         }
 
-        private void WriteValue(in ReadOnlySpan<byte> value)
+        private long WriteValue(in ReadOnlySpan<byte> value)
         {
             Debug.Assert(_arrayBuilder != null);
             if (_minValue == null)
@@ -99,19 +113,21 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
             }
 
             _arrayBuilder.Append(value);
+            return value.Length + 4;
         }
 
-        public void WriteValue<T>(T value) where T : IDataValue
+        public long WriteValue<T>(T value) where T : IDataValue
         {
             Debug.Assert(_arrayBuilder != null);
             if (value.IsNull)
             {
                 _nullCount++;
                 _arrayBuilder.AppendNull();
+                return 4;
             }
             else
             {
-                WriteValue(value.AsBinary);
+                return WriteValue(value.AsBinary);
             }
         }
     }

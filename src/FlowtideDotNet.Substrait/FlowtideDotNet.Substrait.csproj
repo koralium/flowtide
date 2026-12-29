@@ -1,19 +1,23 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>$(DefaultNetTargetFramework)</TargetFramework>
+	<TargetFrameworks>$(DefaultNetTargetFramework)</TargetFrameworks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!-- Existing and generated protobuf members are not all documented. -->
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <WarningsAsErrors>$(WarningsAsErrors);CS1570;CS1574;CS1589</WarningsAsErrors>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Grpc.Tools" Version="2.60.0">
+    <PackageReference Include="Grpc.Tools">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
-	  <PackageReference Include="Google.Protobuf" Version="3.26.1" />
-	  <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="9.0.0" />
-	  <PackageReference Include="SqlParserCS" Version="0.6.3" />
+	  <PackageReference Include="Google.Protobuf" />
+	  <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+	  <PackageReference Include="SqlParserCS" />
   </ItemGroup>
 
 	<ItemGroup>
@@ -28,4 +32,7 @@
 	  <Protobuf Include="CustomProto\custom_proto.proto" AdditionalImportDirs="proto/" />
 	</ItemGroup>
 
+  <ItemGroup>
+    <AdditionalFiles Include="../../docs/reference/sql-functions.xml" />
+  </ItemGroup>
 </Project>

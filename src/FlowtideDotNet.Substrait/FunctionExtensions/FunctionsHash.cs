@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -20,11 +20,13 @@ namespace FlowtideDotNet.Substrait.FunctionExtensions
 {
     public static class FunctionsHash
     {
-        public const string Uri = "/functions_hash.yaml";
+        public const string Urn = "extension:io.github.koralium.flowtide:functions_hash";
 
         /// <summary>
         /// Does an XxHash128 and returns a guid
         /// </summary>
         public const string XxHash128GuidString = "xxhash128_guid_string";
+
+        public const string XxHash64 = "xxhash64";
     }
 }

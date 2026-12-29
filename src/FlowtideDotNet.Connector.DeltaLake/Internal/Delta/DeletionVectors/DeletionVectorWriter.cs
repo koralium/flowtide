@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -12,13 +12,18 @@
 
 using FlowtideDotNet.Connector.DeltaLake.Internal.Delta.DeletionVectors.RoaringBitmap;
 using FlowtideDotNet.Connector.DeltaLake.Internal.Delta.Utils;
-using Stowage;
 using System.Buffers.Binary;
+using System.IO.Hashing;
 
 namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.DeletionVectors
 {
     internal static class DeletionVectorWriter
     {
+        // An entry's size and checksum around its data
+        public const int FrameOverhead = 8;
+
+        private const int MagicNumber = 1681511377;
+
         public static (string path, string z85string) GenerateDestination()
         {
             var guid = Guid.NewGuid();
@@ -29,41 +34,24 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.DeletionVectors
             return (path, str);
         }
 
-        public static async Task<int> WriteDeletionVector(IFileStorage storage, IOPath table, string fileName, RoaringBitmapArray array)
+        // One entry: size, magic number and bitmap, checksum
+        public static byte[] Frame(RoaringBitmapArray array)
         {
-            using var stream = await storage.OpenWrite(table.Combine(fileName));
-
-            if (stream == null)
-            {
-                throw new Exception("Failed to open stream");
-            }
-
-            using MemoryStream memoryStream = new MemoryStream();
+            using var memoryStream = new MemoryStream();
             using var writer = new BinaryWriter(memoryStream);
 
+            writer.Write(0);
+            writer.Write(MagicNumber);
             array.Serialize(writer);
 
-            var bytes = new byte[4];
-            BinaryPrimitives.WriteInt32BigEndian(bytes, (int)memoryStream.Position);
+            // dataSize is magic number (4 bytes) + roaring bitmap size
+            var dataSize = (int)memoryStream.Length - 4;
+            writer.Write(0);
 
-            stream.WriteByte(1);
-            // Write data size
-            stream.Write(bytes);
-
-            BinaryPrimitives.WriteInt32LittleEndian(bytes, 1681511377);
-            stream.Write(bytes);
-
-            memoryStream.Position = 0;
-            await memoryStream.CopyToAsync(stream);
-
-            await stream.FlushAsync();
-
-            int fileSize = (int)stream.Position;
-
-            writer.Close();
-            stream.Close();
-
-            return fileSize;
+            var frame = memoryStream.ToArray();
+            BinaryPrimitives.WriteInt32BigEndian(frame, dataSize);
+            BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(4 + dataSize), Crc32.HashToUInt32(frame.AsSpan(4, dataSize)));
+            return frame;
         }
     }
 }

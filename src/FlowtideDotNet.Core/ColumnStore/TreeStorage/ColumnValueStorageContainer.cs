@@ -38,6 +38,19 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
             _data = eventBatchData;
         }
 
+        // The same rule as for keys held in columns
+        public bool TryGetSharedPageGrowth(in ColumnRowReference added, out int storedGrowth, out int addedGrowth)
+        {
+            if (added.referenceBatch == null)
+            {
+                // A value without rows behind it says nothing
+                storedGrowth = 0;
+                addedGrowth = 0;
+                return false;
+            }
+            return FlowtideDotNet.Core.ColumnStore.TreeStorage.ColumnPageGrowth.TryGet(_data.Columns, added.referenceBatch.Columns, columnCount, out storedGrowth, out addedGrowth);
+        }
+
         public int Count => _data.Count;
 
         public void Add(ColumnRowReference key)
@@ -61,6 +74,11 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
             {
                 throw new NotImplementedException();
             }
+        }
+
+        public void DeleteBatch(ReadOnlySpan<int> positions)
+        {
+            throw new NotImplementedException();
         }
 
         public void Dispose()
@@ -98,6 +116,11 @@ namespace FlowtideDotNet.Core.ColumnStore.TreeStorage
             {
                 _data.Columns[i].InsertAt(index, key.referenceBatch.Columns[i].GetValueAt(key.RowIndex, default));
             }
+        }
+
+        public void InsertFrom(ColumnRowReference[] values, ReadOnlySpan<int> sortedLookup, ReadOnlySpan<int> targetPositions)
+        {
+            throw new NotImplementedException();
         }
 
         public void RemoveAt(int index)

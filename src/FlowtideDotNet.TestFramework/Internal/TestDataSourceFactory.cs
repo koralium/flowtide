@@ -10,9 +10,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-using FlowtideDotNet.Base.Vertices.Ingress;
+using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.Compute;
 using FlowtideDotNet.Core.Connectors;
+using FlowtideDotNet.Core.Lineage;
 using FlowtideDotNet.Substrait.Relations;
 using FlowtideDotNet.Substrait.Sql;
 using System;
@@ -53,16 +54,24 @@ namespace FlowtideDotNet.TestFramework.Internal
             return new TestDataSource(_table, readRelation, dataflowBlockOptions);
         }
 
+        public TableLineageMetadata GetLineageMetadata(ReadRelation readRelation, bool includeSchema)
+        {
+            return new TableLineageMetadata("test", readRelation.NamedTable.DotSeperated, default);
+        }
+
         public Relation ModifyPlan(ReadRelation readRelation)
         {
             if (readRelation.Filter != null)
             {
-                return new FilterRelation()
+                var filterRelation = new FilterRelation()
                 {
                     Emit = readRelation.Emit,
                     Condition = readRelation.Filter,
                     Input = readRelation,
                 };
+                // Condition indexes the base schema, the filter emits instead
+                readRelation.Emit = null;
+                return filterRelation;
             }
 
             return readRelation;

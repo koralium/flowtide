@@ -11,11 +11,10 @@
 // limitations under the License.
 
 using FlowtideDotNet.Base.Utils;
-using FlowtideDotNet.Base.Vertices.Unary;
 using System.Diagnostics;
 using System.Threading.Tasks.Dataflow;
 
-namespace FlowtideDotNet.Base.Vertices.Egress.Internal
+namespace FlowtideDotNet.Base.Vertices.Internal
 {
     internal class ParallelEgressVertex<T> : IEgressImplementation
     {
@@ -25,11 +24,11 @@ namespace FlowtideDotNet.Base.Vertices.Egress.Internal
         private readonly ExecutionDataflowBlockOptions executionDataflowBlockOptions;
         private readonly Func<T, long, Task> _recieveFunc;
         private readonly Func<ILockingEvent, Task> _doCheckpoint;
-        private readonly Action _checkpointDone;
+        private readonly Action<ILockingEvent> _checkpointDone;
         private readonly Func<string, object?, Task> _onTrigger;
         private readonly Func<Watermark, Task> _onWatermark;
 
-        public ParallelEgressVertex(ExecutionDataflowBlockOptions executionDataflowBlockOptions, Func<T, long, Task> recieveFunc, Func<ILockingEvent, Task> doCheckpoint, Action checkpointDone, Func<string, object?, Task> onTrigger, Func<Watermark, Task> onWatermark)
+        public ParallelEgressVertex(ExecutionDataflowBlockOptions executionDataflowBlockOptions, Func<T, long, Task> recieveFunc, Func<ILockingEvent, Task> doCheckpoint, Action<ILockingEvent> checkpointDone, Func<string, object?, Task> onTrigger, Func<Watermark, Task> onWatermark)
         {
             this.executionDataflowBlockOptions = executionDataflowBlockOptions;
             _recieveFunc = recieveFunc;
@@ -76,12 +75,12 @@ namespace FlowtideDotNet.Base.Vertices.Egress.Internal
             _transformBlock.LinkTo(_source);
         }
 
-        private void HandleCheckpointDone()
+        private void HandleCheckpointDone(ILockingEvent lockingEvent)
         {
             Debug.Assert(_target != null, nameof(_target));
             // Release the lock on the target to allow it to start ingesting new data
             _target.ReleaseCheckpoint();
-            _checkpointDone();
+            _checkpointDone(lockingEvent);
         }
 
         private static IAsyncEnumerable<IStreamEvent> Passthrough(IStreamEvent streamEvent)

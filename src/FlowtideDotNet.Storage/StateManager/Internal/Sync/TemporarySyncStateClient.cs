@@ -12,7 +12,7 @@
 
 namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
 {
-    internal class TemporarySyncStateClient<V, TMetadata> : StateClient, IStateClient<V, TMetadata>, ILruEvictHandler
+    internal class TemporarySyncStateClient<V, TMetadata> : StateClient, IStateClient<V, TMetadata>, ICacheEvictHandler
         where V : ICacheObject
         where TMetadata : class, IStorageMetadata
     {
@@ -53,12 +53,14 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
 
         public ValueTask Commit()
         {
+            // Temporary state is never persisted. With no commits the inherited PauseCommitsAsync
+            // no-op is correct, forwarding it would double-acquire the base client's lock.
             return ValueTask.CompletedTask;
         }
 
         public void Delete(in long key)
         {
-            baseClient.Delete(key);
+            ((IStateClient<V, TMetadata>)baseClient).Delete(key);
         }
 
         public override void Dispose()
@@ -81,14 +83,41 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             return baseClient.Reset(clearMetadata);
         }
 
+        // Never stored, so there is nothing to join or delete
+        public ValueTask<bool> PrepareClearAsync() => ValueTask.FromResult(false);
+
+        public bool IsStored(long pageId) => false;
+
+        public ValueTask ClearAsync(List<long>? storedPages) => baseClient.Reset(true);
+
         public Task WaitForNotFullAsync()
         {
-            return baseClient.WaitForNotFullAsync();
+            // Rented right leaves can fill the cache, waiting frees nothing.
+            return Task.CompletedTask;
         }
 
-        public void Evict(List<(LinkedListNode<LruTableSync.LinkedListValue>, long)> valuesToEvict, bool isCleanup)
+        public long AllocateTempPageId() => baseClient.AllocateTempPageId();
+        public void WriteDirectToTempFileCache(in long key, V value) => baseClient.WriteDirectToTempFileCache(key, value);
+        public ValueTask<V> ReadAndFreeFromTempFileCacheAsync(long key) => baseClient.ReadAndFreeFromTempFileCacheAsync(key);
+        public bool SupportsBatchDirectRead => baseClient.SupportsBatchDirectRead;
+        public ValueTask ReadAndFreeBatchFromTempFileCacheAsync(ReadOnlyMemory<long> keys, V?[] results, CancellationToken cancellationToken = default)
+            => baseClient.ReadAndFreeBatchFromTempFileCacheAsync(keys, results, cancellationToken);
+        public void FreeFromTempFileCache(in long key) => baseClient.FreeFromTempFileCache(key);
+        public void ClearTempFileCacheAllocations() => baseClient.ClearTempFileCacheAllocations();
+        public bool HasSpilledPages => baseClient.HasSpilledPages;
+        public ValueTask FetchUncachedBatchAsync(ReadOnlyMemory<long> keys, V?[] results) => baseClient.FetchUncachedBatchAsync(keys, results);
+        public IStateBatchPrefetchHandle<V>? StartPrefetchUncachedBatch(ReadOnlyMemory<long> keys) => baseClient.StartPrefetchUncachedBatch(keys);
+
+        public int MaxHeldPages => baseClient.MaxHeldPages;
+
+        public bool TryGetCachedValue(in long key, out V? value)
         {
-            baseClient.Evict(valuesToEvict, isCleanup);
+            return baseClient.TryGetCachedValue(key, out value);
+        }
+
+        public Task<int> Evict(List<(S3FifoCacheEntry, long)> valuesToEvict, bool isCleanup)
+        {
+            return baseClient.Evict(valuesToEvict, isCleanup);
         }
 
         public Task InitializeSerializerAsync()

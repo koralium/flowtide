@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -11,7 +11,7 @@
 // limitations under the License.
 
 using FlowtideDotNet.Base.Metrics;
-using FlowtideDotNet.Base.Vertices.MultipleInput;
+using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.ColumnStore;
 using FlowtideDotNet.Core.ColumnStore.DataValues;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
@@ -34,16 +34,16 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
         protected IBPlusTree<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer>? _rightTree;
 
         private readonly MergeJoinRelation _mergeJoinRelation;
-        private MergeJoinInsertComparer _leftInsertComparer;
-        private MergeJoinInsertComparer _rightInsertComparer;
-        private MergeJoinSearchComparer _searchLeftComparer;
-        private MergeJoinSearchComparer _searchRightComparer;
+        private readonly MergeJoinInsertComparer _leftInsertComparer;
+        private readonly MergeJoinInsertComparer _rightInsertComparer;
+        private readonly MergeJoinSearchComparer _searchLeftComparer;
+        private readonly MergeJoinSearchComparer _searchRightComparer;
 
-        private List<int> _leftOutputColumns;
-        private List<int> _rightOutputColumns;
+        private readonly List<int> _leftOutputColumns;
+        private readonly List<int> _rightOutputColumns;
 
-        private List<int> _leftOutputIndices;
-        private List<int> _rightOutputIndices;
+        private readonly List<int> _leftOutputIndices;
+        private readonly List<int> _rightOutputIndices;
 
         // Metrics
         private ICounter<long>? _eventsCounter;
@@ -65,6 +65,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
         private StreamWriter? leftInput;
         private StreamWriter? rightInput;
         private StreamWriter? outputWriter;
+        private bool _debugFileOpened;
 #endif
 
         public ColumnStoreMergeJoin(MergeJoinRelation mergeJoinRelation, FunctionsRegister functionsRegister, ExecutionDataflowBlockOptions executionDataflowBlockOptions) : base(2, executionDataflowBlockOptions)
@@ -123,22 +124,26 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             return (columns, outgoingIndices);
         }
 
-        private static List<KeyValuePair<int, ReferenceSegment?>> GetCompareColumns(List<FieldReference> fieldReferences, int relativeIndex)
+        private static List<int> GetCompareColumns(List<FieldReference> fieldReferences, int relativeIndex)
         {
-            List<KeyValuePair<int, ReferenceSegment?>> leftKeys = new List<KeyValuePair<int, ReferenceSegment?>>();
+            List<int> keys = new List<int>();
             for (int i = 0; i < fieldReferences.Count; i++)
             {
                 if (fieldReferences[i] is DirectFieldReference directFieldReference &&
                     directFieldReference.ReferenceSegment is StructReferenceSegment structReferenceSegment)
                 {
-                    leftKeys.Add(new KeyValuePair<int, ReferenceSegment?>(structReferenceSegment.Field - relativeIndex, structReferenceSegment.Child));
+                    if (structReferenceSegment.Child != null)
+                    {
+                        throw new NotSupportedException("Nested struct join keys are not supported in ColumnStoreMergeJoin. Use a projection to flatten nested keys before the join.");
+                    }
+                    keys.Add(structReferenceSegment.Field - relativeIndex);
                 }
                 else
                 {
                     throw new NotImplementedException("Merge join can only have keys that use struct reference segments at this time");
                 }
             }
-            return leftKeys;
+            return keys;
         }
 
         public override string DisplayName => "Merge Join";
@@ -245,9 +250,19 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                                 IColumn[] outputColumns = new IColumn[_leftOutputColumns.Count + rightColumns.Count];
                                 if (_leftOutputColumns.Count > 0)
                                 {
+                                    bool shouldDisposeOffsets = true;
                                     for (int l = 0; l < _leftOutputColumns.Count; l++)
                                     {
-                                        outputColumns[_leftOutputIndices[l]] = new ColumnWithOffset(msg.Data.EventBatchData.Columns[_leftOutputColumns[l]], foundOffsets, true);
+                                        outputColumns[_leftOutputIndices[l]] = ColumnWithOffset.CreateFlattened(msg.Data.EventBatchData.Columns[_leftOutputColumns[l]], foundOffsets, MemoryAllocator, out var offsetUsed);
+                                        if (offsetUsed)
+                                        {
+                                            shouldDisposeOffsets = false;
+                                        }
+                                    }
+
+                                    if (shouldDisposeOffsets)
+                                    {
+                                        foundOffsets.Dispose();
                                     }
                                 }
                                 else
@@ -325,9 +340,18 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                 IColumn[] outputColumns = new IColumn[_leftOutputColumns.Count + rightColumns.Count];
                 if (_leftOutputColumns.Count > 0)
                 {
+                    bool shouldDisposeOffsets = true;
                     for (int i = 0; i < _leftOutputColumns.Count; i++)
                     {
-                        outputColumns[_leftOutputIndices[i]] = new ColumnWithOffset(msg.Data.EventBatchData.Columns[_leftOutputColumns[i]], foundOffsets, true);
+                        outputColumns[_leftOutputIndices[i]] = ColumnWithOffset.CreateFlattened(msg.Data.EventBatchData.Columns[_leftOutputColumns[i]], foundOffsets, MemoryAllocator, out var offsetUsed);
+                        if (offsetUsed)
+                        {
+                            shouldDisposeOffsets = false;
+                        }
+                    }
+                    if (shouldDisposeOffsets)
+                    {
+                        foundOffsets.Dispose();
                     }
                 }
                 else
@@ -454,9 +478,18 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                                 }
                                 if (_rightOutputColumns.Count > 0)
                                 {
+                                    bool shouldDisposeOffsets = true;
                                     for (int l = 0; l < _rightOutputColumns.Count; l++)
                                     {
-                                        outputColumns[_rightOutputIndices[l]] = new ColumnWithOffset(msg.Data.EventBatchData.Columns[_rightOutputColumns[l]], foundOffsets, true);
+                                        outputColumns[_rightOutputIndices[l]] = ColumnWithOffset.CreateFlattened(msg.Data.EventBatchData.Columns[_rightOutputColumns[l]], foundOffsets, MemoryAllocator, out var offsetUsed);
+                                        if (offsetUsed)
+                                        {
+                                            shouldDisposeOffsets = false;
+                                        }
+                                    }
+                                    if (shouldDisposeOffsets)
+                                    {
+                                        foundOffsets.Dispose();
                                     }
                                 }
                                 else
@@ -535,9 +568,18 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                 }
                 if (_rightOutputColumns.Count > 0)
                 {
+                    bool shouldDisposeOffsets = true;
                     for (int i = 0; i < _rightOutputColumns.Count; i++)
                     {
-                        outputColumns[_rightOutputIndices[i]] = new ColumnWithOffset(msg.Data.EventBatchData.Columns[_rightOutputColumns[i]], foundOffsets, true);
+                        outputColumns[_rightOutputIndices[i]] = ColumnWithOffset.CreateFlattened(msg.Data.EventBatchData.Columns[_rightOutputColumns[i]], foundOffsets, MemoryAllocator, out var offsetUsed);
+                        if (offsetUsed)
+                        {
+                            shouldDisposeOffsets = false;
+                        }
+                    }
+                    if (shouldDisposeOffsets)
+                    {
+                        foundOffsets.Dispose();
                     }
                 }
                 else
@@ -613,7 +655,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                         pageKeyStorage!._data.Columns[_leftOutputColumns[z]].GetValueAt(k, _dataValueContainer, default);
                         leftColumns[z].Add(_dataValueContainer);
                     }
-                    foundOffsets.Add(msg.Data.Weights.Count);
+                    foundOffsets.Add(ColumnWithOffset.NullValueIndex);
                     weights.Add(-joinStorageValue.weight);
                     iterations.Add(msg.Data.Iterations[i]);
                 }
@@ -628,7 +670,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                         pageKeyStorage!._data.Columns[_leftOutputColumns[z]].GetValueAt(k, _dataValueContainer, default);
                         leftColumns[z].Add(_dataValueContainer);
                     }
-                    foundOffsets.Add(msg.Data.Weights.Count);
+                    foundOffsets.Add(ColumnWithOffset.NullValueIndex);
                     weights.Add(joinStorageValue.weight);
                     iterations.Add(msg.Data.Iterations[i]);
                 }
@@ -676,7 +718,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                         pageKeyStorage!._data.Columns[_rightOutputColumns[z]].GetValueAt(k, _dataValueContainer, default);
                         rightColumns[z].Add(_dataValueContainer);
                     }
-                    foundOffsets.Add(msg.Data.Weights.Count);
+                    foundOffsets.Add(ColumnWithOffset.NullValueIndex);
                     weights.Add(-joinStorageValue.weight);
                     iterations.Add(msg.Data.Iterations[i]);
                 }
@@ -691,7 +733,7 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                         pageKeyStorage!._data.Columns[_rightOutputColumns[z]].GetValueAt(k, _dataValueContainer, default);
                         rightColumns[z].Add(_dataValueContainer);
                     }
-                    foundOffsets.Add(msg.Data.Weights.Count);
+                    foundOffsets.Add(ColumnWithOffset.NullValueIndex);
                     weights.Add(joinStorageValue.weight);
                     iterations.Add(msg.Data.Iterations[i]);
                 }
@@ -738,6 +780,21 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             }
         }
 
+#if DEBUG_WRITE
+        public override async ValueTask DisposeAsync()
+        {
+            await base.DisposeAsync();
+            allInput?.Dispose();
+            allInput = null;
+            leftInput?.Dispose();
+            leftInput = null;
+            rightInput?.Dispose();
+            rightInput = null;
+            outputWriter?.Dispose();
+            outputWriter = null;
+        }
+#endif
+
         protected override async Task InitializeOrRestore(IStateManagerClient stateManagerClient)
         {
 #if DEBUG_WRITE
@@ -751,10 +808,16 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
             }
             else
             {
-                allInput = File.CreateText($"debugwrite/{StreamName}-{Name}.all.txt");
-                leftInput = File.CreateText($"debugwrite/{StreamName}-{Name}.left.txt");
-                rightInput = File.CreateText($"debugwrite/{StreamName}-{Name}.right.txt");
-                outputWriter = File.CreateText($"debugwrite/{StreamName}-{Name}.output.txt");
+                // Closed on dispose, a recovering stream appends
+                allInput = new StreamWriter($"debugwrite/{StreamName}-{Name}.all.txt", append: _debugFileOpened);
+                leftInput = new StreamWriter($"debugwrite/{StreamName}-{Name}.left.txt", append: _debugFileOpened);
+                rightInput = new StreamWriter($"debugwrite/{StreamName}-{Name}.right.txt", append: _debugFileOpened);
+                outputWriter = new StreamWriter($"debugwrite/{StreamName}-{Name}.output.txt", append: _debugFileOpened);
+                if (_debugFileOpened)
+                {
+                    allInput.WriteLine("Restart");
+                }
+                _debugFileOpened = true;
             }
 #endif
             Logger.InitializingMergeJoinOperator(StreamName, Name);
@@ -771,7 +834,9 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                 new BPlusTreeOptions<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer>()
                 {
                     Comparer = _leftInsertComparer,
-                    KeySerializer = new ColumnStoreSerializer(_mergeJoinRelation.Left.OutputLength, MemoryAllocator),
+                    // Its own serializer: it may hold the tree's separator layout
+                    KeySerializer = new ColumnSeparatorStoreSerializer(_mergeJoinRelation.Left.OutputLength, MemoryAllocator),
+                    SeparatorEligible = true,
                     ValueSerializer = new JoinWeightsSerializer(MemoryAllocator),
                     UseByteBasedPageSizes = true,
                     MemoryAllocator = MemoryAllocator
@@ -780,7 +845,8 @@ namespace FlowtideDotNet.Core.Operators.Join.MergeJoin
                 new BPlusTreeOptions<ColumnRowReference, JoinWeights, ColumnKeyStorageContainer, JoinWeightsValueContainer>()
                 {
                     Comparer = _rightInsertComparer,
-                    KeySerializer = new ColumnStoreSerializer(_mergeJoinRelation.Right.OutputLength, MemoryAllocator),
+                    KeySerializer = new ColumnSeparatorStoreSerializer(_mergeJoinRelation.Right.OutputLength, MemoryAllocator),
+                    SeparatorEligible = true,
                     ValueSerializer = new JoinWeightsSerializer(MemoryAllocator),
                     UseByteBasedPageSizes = true,
                     MemoryAllocator = MemoryAllocator

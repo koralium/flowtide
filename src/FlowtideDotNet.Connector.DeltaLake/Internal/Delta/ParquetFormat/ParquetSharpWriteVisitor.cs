@@ -18,6 +18,19 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat
 {
     internal class ParquetSharpWriteVisitor : DeltaTypeVisitor<IParquetWriter>
     {
+        private readonly IReadOnlyList<Apache.Arrow.Types.TimeUnit>? _units;
+        private readonly bool _countNulls;
+        private int _unitsRead;
+
+        // Timestamp leaves take the units in schema order, milliseconds without
+        public ParquetSharpWriteVisitor(IReadOnlyList<Apache.Arrow.Types.TimeUnit>? units = null, bool countNulls = false)
+        {
+            _units = units;
+            _countNulls = countNulls;
+        }
+
+        public int UnitsRead => _unitsRead;
+
         public override IParquetWriter VisitStringType(StringType type)
         {
             return new ParquetStringWriter();
@@ -70,7 +83,7 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat
 
         public override IParquetWriter VisitTimestampType(TimestampType type)
         {
-            return new ParquetTimestampWriter();
+            return new ParquetTimestampWriter(_units == null ? Apache.Arrow.Types.TimeUnit.Millisecond : _units[_unitsRead++]);
         }
 
         public override IParquetWriter VisitBinaryType(BinaryType type)
@@ -89,11 +102,13 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat
 
         public override IParquetWriter VisitStructType(StructType type)
         {
-            List<KeyValuePair<string, IParquetWriter>> fields = new List<KeyValuePair<string, IParquetWriter>>();
+            List<StructFieldWriter> fields = new List<StructFieldWriter>();
             foreach (var field in type.Fields)
             {
                 var writer = Visit(field.Type);
-                fields.Add(new KeyValuePair<string, IParquetWriter>(field.Name, writer));
+                // A null field's slots, counted only for the delete batch
+                var nullWidth = _countNulls ? ParquetSharpWriter.NullWidth(new DeltaTypeArrowTypeVisitor(null).Visit(field.Type)) : 0;
+                fields.Add(new StructFieldWriter(field.Name, field.PhysicalName ?? field.Name, field.FieldId, writer, nullWidth));
             }
             return new ParquetStructWriter(fields);
         }

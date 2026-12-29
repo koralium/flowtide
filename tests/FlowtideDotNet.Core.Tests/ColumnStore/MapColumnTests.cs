@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -12,9 +12,11 @@
 
 using FlowtideDotNet.Core.ColumnStore;
 using FlowtideDotNet.Core.ColumnStore.DataValues;
+using FlowtideDotNet.Core.ColumnStore.Serialization;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Substrait.Expressions;
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO.Hashing;
 using System.Linq;
@@ -28,7 +30,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void FetchSubProperty()
         {
-            Column column = new Column(GlobalMemoryManager.Instance);
+            using Column column = new Column(GlobalMemoryManager.Instance);
             column.Add(new MapValue(new Dictionary<IDataValue, IDataValue>()
             {
                 { new StringValue("key"), new Int64Value(1) },
@@ -52,7 +54,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void UpdateFirstElement()
         {
-            Column column = new Column(GlobalMemoryManager.Instance);
+            using Column column = new Column(GlobalMemoryManager.Instance);
             column.Add(new MapValue(new Dictionary<IDataValue, IDataValue>()
             {
                 { new StringValue("key"), new Int64Value(1) },
@@ -77,7 +79,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void UpdateSecondElement()
         {
-            Column column = new Column(GlobalMemoryManager.Instance);
+            using Column column = new Column(GlobalMemoryManager.Instance);
             column.Add(new MapValue(new Dictionary<IDataValue, IDataValue>()
             {
                 { new StringValue("key"), new Int64Value(1) },
@@ -108,7 +110,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void RemoveRangeNonNull()
         {
-            Column column = new Column(GlobalMemoryManager.Instance);
+            using Column column = new Column(GlobalMemoryManager.Instance);
 
             List<SortedDictionary<string, string>?> expected = new List<SortedDictionary<string, string>?>();
             Random r = new Random(123);
@@ -164,7 +166,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void RemoveRangeWithNull()
         {
-            Column column = new Column(GlobalMemoryManager.Instance);
+            using Column column = new Column(GlobalMemoryManager.Instance);
 
             List<SortedDictionary<string, string>?> expected = new List<SortedDictionary<string, string>?>();
             Random r = new Random(123);
@@ -231,8 +233,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void InsertRangeNonNull()
         {
-            Column column = new Column(GlobalMemoryManager.Instance);
-            Column other = new Column(GlobalMemoryManager.Instance);
+            using Column column = new Column(GlobalMemoryManager.Instance);
+            using Column other = new Column(GlobalMemoryManager.Instance);
 
             List<SortedDictionary<string, string>?> otherList = new List<SortedDictionary<string, string>?>();
             List<SortedDictionary<string, string>?> expected = new List<SortedDictionary<string, string>?>();
@@ -307,7 +309,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void InsertRangeWithNullValues()
         {
-            Column column = new Column(GlobalMemoryManager.Instance);
+            using Column column = new Column(GlobalMemoryManager.Instance);
             column.Add(new MapValue(new Dictionary<IDataValue, IDataValue>()
             {
                 { new StringValue("key"), new StringValue("hello1") },
@@ -324,7 +326,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 { new StringValue("value"), new StringValue("hello3") }
             }));
 
-            Column other = new Column(GlobalMemoryManager.Instance);
+            using Column other = new Column(GlobalMemoryManager.Instance);
 
             // Add so the null happens on the 32 element so it will be a new segment in the bitmap list
             for (int i = 0; i < 32; i++)
@@ -349,7 +351,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void RemoveRangeWithNullInLastBitmapSegment()
         {
-            Column column = new Column(GlobalMemoryManager.Instance);
+            using Column column = new Column(GlobalMemoryManager.Instance);
 
             // Add so the null happens on the 32 element so it will be a new segment in the bitmap list
             for (int i = 0; i < 32; i++)
@@ -371,7 +373,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void TestJsonEncoding()
         {
-            Column column = new Column(GlobalMemoryManager.Instance);
+            using Column column = new Column(GlobalMemoryManager.Instance);
 
             column.Add(new MapValue(new KeyValuePair<IDataValue, IDataValue>(new StringValue("a"), new Int64Value(2)), new KeyValuePair<IDataValue, IDataValue>(new Int64Value(5), new StringValue("hello"))));
 
@@ -389,7 +391,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void TestCopy()
         {
-            Column column = new Column(GlobalMemoryManager.Instance);
+            using Column column = new Column(GlobalMemoryManager.Instance);
 
             Random r = new Random(123);
             for (int i = 0; i < 1000; i++)
@@ -404,7 +406,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 column.Add(new MapValue(actual));
             }
 
-            Column copy = column.Copy(GlobalMemoryManager.Instance);
+            using Column copy = column.Copy(GlobalMemoryManager.Instance);
 
             Assert.Equal(1000, copy.Count);
 
@@ -433,7 +435,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void TestAddToHash()
         {
-            Column column = new Column(GlobalMemoryManager.Instance)
+            using Column column = new Column(GlobalMemoryManager.Instance)
             {
                 new MapValue(new KeyValuePair<IDataValue, IDataValue>(new StringValue("a"), new Int64Value(2)), new KeyValuePair<IDataValue, IDataValue>(new Int64Value(5), new StringValue("hello")))
             };
@@ -453,10 +455,173 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         {
             MapColumn column = new MapColumn(GlobalMemoryManager.Instance);
 
-            column.InsertAt(0, new MapValue(new KeyValuePair<IDataValue, IDataValue>(new StringValue("a"), new StringValue("b"))));
-            column.InsertAt(0, NullValue.Instance);
+            column.InsertAt(0, new MapValue(new KeyValuePair<IDataValue, IDataValue>(new StringValue("a"), new StringValue("b"))), GlobalMemoryManager.Instance);
+            column.InsertAt(0, NullValue.Instance, GlobalMemoryManager.Instance);
             var val = column.GetValueAt(0, default);
             Assert.Equal(0, val.AsMap.GetLength());
+            column.Dispose(GlobalMemoryManager.Instance);
+        }
+
+        [Fact]
+        public void TestUpdateEmptyMap()
+        {
+            using Column column = new Column(GlobalMemoryManager.Instance);
+
+            column.Add(new MapValue(new Dictionary<IDataValue, IDataValue>()
+            {
+                { new StringValue("k"), new Int64Value(10) }
+            }));
+
+            column.Add(new MapValue(new Dictionary<IDataValue, IDataValue>()));
+
+            column.UpdateAt(1, new MapValue(new Dictionary<IDataValue, IDataValue>()
+            {
+                { new StringValue("a"), new Int64Value(1) }
+            }));
+
+            var val = column.GetValueAt(1, new MapKeyReferenceSegment() { Key = "a" });
+            Assert.Equal(1, val.AsLong);
+        }
+
+        [Fact]
+        public void TestRemoveAtEmptyMap()
+        {
+            using Column column = new Column(GlobalMemoryManager.Instance);
+
+            column.Add(new MapValue(new Dictionary<IDataValue, IDataValue>()
+            {
+                { new StringValue("k"), new Int64Value(10) }
+            }));
+            column.Add(new MapValue(new Dictionary<IDataValue, IDataValue>()));
+
+            column.RemoveAt(1);
+            Assert.Equal(1, column.Count);
+        }
+
+        [Fact]
+        public void TestUpdateMapWithMixedTypes()
+        {
+            using Column column = new Column(GlobalMemoryManager.Instance);
+
+            column.Add(new MapValue(new Dictionary<IDataValue, IDataValue>()
+            {
+                { new StringValue("k1"), new StringValue("v1") },
+                { new StringValue("k2"), new Int64Value(100) }
+            }));
+
+            column.UpdateAt(0, new MapValue(new Dictionary<IDataValue, IDataValue>()
+            {
+                { new StringValue("k1"), new StringValue("updated_v1") }
+            }));
+
+            var val = column.GetValueAt(0, new MapKeyReferenceSegment() { Key = "k1" });
+            Assert.Equal("updated_v1", val.AsString.ToString());
+
+            var missingVal = column.GetValueAt(0, new MapKeyReferenceSegment() { Key = "k2" });
+            Assert.True(missingVal.IsNull);
+        }
+
+        [Fact]
+        public void TestUpdateDeserializedMapColumn()
+        {
+            var memoryManager = GlobalMemoryManager.Instance;
+            var mapColumn = new MapColumn(memoryManager);
+
+            mapColumn.Add(new MapValue(new Dictionary<IDataValue, IDataValue>()
+            {
+                { new StringValue("k1"), new Int64Value(10) }
+            }), memoryManager);
+
+            mapColumn.Add(new MapValue(new Dictionary<IDataValue, IDataValue>()), memoryManager);
+            mapColumn.RemoveAt(0, memoryManager);
+
+            var serializer = new EventBatchSerializer();
+            var bufferWriter = new ArrayBufferWriter<byte>();
+            serializer.SerializeDataColumns(bufferWriter, [mapColumn], 2);
+
+            var batchDeserializer = new EventBatchDeserializer(memoryManager);
+            var sequenceReader = new SequenceReader<byte>(new ReadOnlySequence<byte>(bufferWriter.WrittenMemory));
+            var deserializeResult = batchDeserializer.DeserializeDataColumns(ref sequenceReader);
+            var deserializedMapColumn = (MapColumn)deserializeResult.DataColumns[0];
+
+            Assert.NotNull(deserializedMapColumn);
+
+            deserializedMapColumn.Update(0, new MapValue(new Dictionary<IDataValue, IDataValue>()
+            {
+                { new StringValue("k2"), new Int64Value(42) }
+            }), memoryManager);
+
+            var val = deserializedMapColumn.GetValueAt(0, new MapKeyReferenceSegment() { Key = "k2" });
+            Assert.Equal(42, val.AsLong);
+
+            mapColumn.Dispose(memoryManager);
+            deserializedMapColumn.Dispose(memoryManager);
+        }
+
+        [Fact]
+        public void TestUpdateColumnCreatedFromSizeInfo()
+        {
+            var sizeInfo = new ColumnSizeInfo
+            {
+                DataType = ArrowTypeId.Map,
+                TotalRows = 2,
+                Children = new List<ColumnSizeInfo>
+                {
+                    new ColumnSizeInfo { DataType = ArrowTypeId.String, TotalRows = 10, TotalVariableBytes = 100 },
+                    new ColumnSizeInfo { DataType = ArrowTypeId.Int64, TotalRows = 10, BitWidth = 64 },
+                }
+            };
+            using var column = new Column(GlobalMemoryManager.Instance, sizeInfo);
+            column.Add(new MapValue(new Dictionary<IDataValue, IDataValue>()
+            {
+                { new StringValue("k1"), new Int64Value(10) }
+            }));
+            column.Add(new MapValue(new Dictionary<IDataValue, IDataValue>()));
+
+            column.UpdateAt(1, new MapValue(new Dictionary<IDataValue, IDataValue>()
+            {
+                { new StringValue("k2"), new Int64Value(42) }
+            }));
+
+            var val = column.GetValueAt(1, new MapKeyReferenceSegment() { Key = "k2" });
+            Assert.Equal(42, val.AsLong);
+        }
+
+        [Fact]
+        public void ARangeOfEmptyMapsCountsAnOffsetForEveryRow()
+        {
+            MapColumn column = new MapColumn(GlobalMemoryManager.Instance);
+            for (int i = 0; i < 100; i++)
+            {
+                column.Add(new MapValue(Array.Empty<KeyValuePair<IDataValue, IDataValue>>()), GlobalMemoryManager.Instance);
+            }
+
+            Assert.Equal(sizeof(int), column.GetByteSize(0, 0));
+            Assert.Equal(100 * sizeof(int), column.GetByteSize(0, 99));
+            Assert.Equal(10 * sizeof(int), column.GetByteSize(40, 49));
+            column.Dispose(GlobalMemoryManager.Instance);
+        }
+
+        [Fact]
+        public void AMapOfEmptyListsCountsEveryOffsetInside()
+        {
+            using var keys = new Column(GlobalMemoryManager.Instance);
+            var pairs = new KeyValuePair<IDataValue, IDataValue>[1000];
+            for (int i = 0; i < pairs.Length; i++)
+            {
+                keys.Add(new Int64Value(i));
+                pairs[i] = new KeyValuePair<IDataValue, IDataValue>(new Int64Value(i), new ListValue(Array.Empty<IDataValue>()));
+            }
+            int expected = keys.GetByteSize(0, 999) + 1001 * sizeof(int);
+            MapColumn column = new MapColumn(GlobalMemoryManager.Instance);
+            column.Add(new MapValue(pairs), GlobalMemoryManager.Instance);
+            var sizes = new int[1];
+
+            column.GetPrefixSumByteSizes(new int[] { 0 }, sizes);
+
+            Assert.True(column.GetByteSize(0, 0) >= expected, $"The row is counted as {column.GetByteSize(0, 0)} bytes, its parts are {expected}.");
+            Assert.True(sizes[0] >= expected, $"The row is counted as {sizes[0]} bytes, its parts are {expected}.");
+            column.Dispose(GlobalMemoryManager.Instance);
         }
     }
 }

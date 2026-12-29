@@ -29,7 +29,9 @@ namespace FlowtideDotNet.Connector.StarRocks.Internal
         private readonly StarRocksSinkOptions _options;
         private readonly ExecutionMode executionMode;
         private readonly WriteRelation _writeRelation;
-        private readonly IStarrocksClient _httpClient;
+        private readonly IStarrocksClient _innerClient;
+        // Wrapped with retries per run, needs that run's logger and token
+        private IStarrocksClient _httpClient;
         private StarRocksJsonWriter _jsonWriter;
 
         private IReadOnlyList<int>? _primaryKeyOrdinals;
@@ -55,16 +57,25 @@ namespace FlowtideDotNet.Connector.StarRocks.Internal
             {
                 throw new StarRocksConfigurationException("Starrocks table name must be in the format 'database.table'");
             }
+            if (options.MaxParallelLoads < 1)
+            {
+                throw new StarRocksConfigurationException("MaxParallelLoads must be at least 1.");
+            }
 
             _tableName = writeRelation.NamedObject.Names[1];
             _databaseName = writeRelation.NamedObject.Names[0];
-            _httpClient = _options.ClientFactory.CreateClient(_options);
+            _innerClient = _options.ClientFactory.CreateClient(_options);
+            _httpClient = _innerClient;
         }
 
         public override string DisplayName => "Starrocks";
 
+        // Checkpoint mode keeps its synchronous transaction
+        protected override bool UsesBackgroundSend => executionMode != ExecutionMode.OnCheckpoint;
+
         protected override async Task InitializeOrRestore(long restoreTime, IStateManagerClient stateManagerClient)
         {
+            _httpClient = new ResilientStarRocksClient(_innerClient, _options.ResiliencePipeline, Logger, StreamName, Name, CancellationToken);
             _labelId = await stateManagerClient.GetOrCreateObjectStateAsync<long>("labelIdCounter");
 
             if (executionMode == ExecutionMode.OnCheckpoint)
@@ -105,7 +116,19 @@ namespace FlowtideDotNet.Connector.StarRocks.Internal
 
             _primaryKeyOrdinals = primaryKeyOrdinals;
             _primaryKeyColumnNames = primaryKeyColumnNames;
-            _jsonWriter = new StarRocksJsonWriter(tableInfo.ColumnNames);
+
+            List<string> starrocksColumnNames = new List<string>();
+            for(int i = 0; i < _writeRelation.TableSchema.Names.Count; i++)
+            {
+                var starrocksName = tableInfo.ColumnNames.FirstOrDefault(x => x.Equals(_writeRelation.TableSchema.Names[i], StringComparison.OrdinalIgnoreCase));
+                if (starrocksName == null)
+                {
+                    throw new StarRocksConfigurationException($"The column '{_writeRelation.TableSchema.Names[i]}' does not exist in the target Starrocks table.");
+                }
+                starrocksColumnNames.Add(starrocksName);
+            }
+
+            _jsonWriter = new StarRocksJsonWriter(starrocksColumnNames, tableInfo.NotNullColumnTypes);
             await base.InitializeOrRestore(restoreTime, stateManagerClient);
         }
 
@@ -126,7 +149,7 @@ namespace FlowtideDotNet.Connector.StarRocks.Internal
                 var commitResult = await _httpClient.TransactionCommit(new StarRocksTransactionId(_databaseName, _tableName, label));
                 if (commitResult.Status != StarRocksStatus.Ok)
                 {
-                    throw new StarRocksTransactionException($"Transaction commit failed with status '{commitResult.Status}' and message '{commitResult.Message}'");
+                    throw new StarRocksTransactionException($"Transaction commit failed with status '{commitResult.Status}' and message '{commitResult.GetErrorMessage()}'");
                 }
             }
             await base.Compact();
@@ -173,7 +196,7 @@ namespace FlowtideDotNet.Connector.StarRocks.Internal
             try
             {
                 ArrayBufferWriter<byte> bufferWriter = new ArrayBufferWriter<byte>();
-                Utf8JsonWriter jsonWriter = new Utf8JsonWriter(bufferWriter);
+                using Utf8JsonWriter jsonWriter = new Utf8JsonWriter(bufferWriter);
                 int rowCount = 0;
 
                 jsonWriter.WriteStartArray();
@@ -187,7 +210,7 @@ namespace FlowtideDotNet.Connector.StarRocks.Internal
                             throw new StarRocksInvalidDataException($"Received a row with primary key '{_primaryKeyColumnNames[i]}' set to 'null'");
                         }
                     }
-                    _jsonWriter.WriteObject(ref jsonWriter, row.EventBatchData, row.Index, row.IsDeleted);
+                    _jsonWriter.WriteObject(in jsonWriter, row.EventBatchData, row.Index, row.IsDeleted);
                     rowCount++;
 
                     if (rowCount >= _options.BatchSize)
@@ -212,7 +235,11 @@ namespace FlowtideDotNet.Connector.StarRocks.Internal
                 var prepareResponse = await _httpClient.TransactionPrepare(new StarRocksTransactionId(_databaseName, _tableName, labelIdentifier));
                 if (prepareResponse.Status != StarRocksStatus.Ok)
                 {
-                    throw new StarRocksTransactionException(prepareResponse.Message);
+                    if (prepareResponse.HasRejectedRows)
+                    {
+                        throw new StarRocksInvalidDataException(prepareResponse.GetErrorMessage());
+                    }
+                    throw new StarRocksTransactionException(prepareResponse.GetErrorMessage());
                 }
 
                 // Update the label id after we prepared and commit it to the checkpoint data
@@ -241,41 +268,96 @@ namespace FlowtideDotNet.Connector.StarRocks.Internal
                 await UploadChangesOnCheckpoint(rows, watermark, isInitialData, cancellationToken);
                 return;
             }
-            ArrayBufferWriter<byte> bufferWriter = new ArrayBufferWriter<byte>();
-            Utf8JsonWriter jsonWriter = new Utf8JsonWriter(bufferWriter);
-            int rowCount = 0;
-            jsonWriter.WriteStartArray();
-            await foreach(var row in rows)
+
+            // Keys are unique per upload, batches may land in any order
+            var inFlight = new List<(Task Load, ArrayBufferWriter<byte> Buffer)>();
+            var freeBuffers = new Stack<ArrayBufferWriter<byte>>();
+            var buffer = new ArrayBufferWriter<byte>();
+            try
             {
-                for (int i = 0; i < _primaryKeyOrdinals.Count; i++)
+                using Utf8JsonWriter jsonWriter = new Utf8JsonWriter(buffer);
+                int rowCount = 0;
+                jsonWriter.WriteStartArray();
+                await foreach (var row in rows)
                 {
-                    var keyType = row.EventBatchData.Columns[_primaryKeyOrdinals[i]].GetTypeAt(row.Index, default);
-                    if (keyType == Core.ColumnStore.ArrowTypeId.Null)
+                    for (int i = 0; i < _primaryKeyOrdinals.Count; i++)
                     {
-                        throw new StarRocksInvalidDataException($"Received a row with primary key '{_primaryKeyColumnNames[i]}' set to 'null'");
+                        var keyType = row.EventBatchData.Columns[_primaryKeyOrdinals[i]].GetTypeAt(row.Index, default);
+                        if (keyType == Core.ColumnStore.ArrowTypeId.Null)
+                        {
+                            throw new StarRocksInvalidDataException($"Received a row with primary key '{_primaryKeyColumnNames[i]}' set to 'null'");
+                        }
+                    }
+                    _jsonWriter.WriteObject(in jsonWriter, row.EventBatchData, row.Index, row.IsDeleted);
+                    rowCount++;
+
+                    if (rowCount >= _options.BatchSize)
+                    {
+                        jsonWriter.WriteEndArray();
+                        jsonWriter.Flush();
+                        if (inFlight.Count >= _options.MaxParallelLoads)
+                        {
+                            // At the limit, first finished load frees its slot
+                            var finished = await Task.WhenAny(inFlight.Select(x => x.Load));
+                            var index = inFlight.FindIndex(x => x.Load == finished);
+                            var freed = inFlight[index];
+                            inFlight.RemoveAt(index);
+                            await freed.Load;
+                            freed.Buffer.Clear();
+                            freeBuffers.Push(freed.Buffer);
+                        }
+                        inFlight.Add((_httpClient.StreamLoad(new StarRocksStreamLoadInfo(_databaseName, _tableName, buffer.WrittenMemory)), buffer));
+                        buffer = freeBuffers.Count > 0 ? freeBuffers.Pop() : new ArrayBufferWriter<byte>();
+                        jsonWriter.Reset(buffer);
+                        jsonWriter.WriteStartArray();
+                        rowCount = 0;
                     }
                 }
-                _jsonWriter.WriteObject(ref jsonWriter, row.EventBatchData, row.Index, row.IsDeleted);
-                rowCount++;
 
-                if(rowCount >= _options.BatchSize)
+                if (rowCount > 0)
                 {
                     jsonWriter.WriteEndArray();
                     jsonWriter.Flush();
-                    await _httpClient.StreamLoad(new StarRocksStreamLoadInfo(_databaseName, _tableName, bufferWriter.WrittenMemory));
-                    jsonWriter.Reset();
-                    bufferWriter.Clear();
-                    jsonWriter.WriteStartArray();
-                    rowCount = 0;
+                    // At the limit, tail waits for a slot in the background
+                    var tail = inFlight.Count >= _options.MaxParallelLoads
+                        ? StreamLoadWhenSlotFree(inFlight.Select(x => x.Load).ToArray(), buffer.WrittenMemory)
+                        : _httpClient.StreamLoad(new StarRocksStreamLoadInfo(_databaseName, _tableName, buffer.WrittenMemory));
+                    inFlight.Add((tail, buffer));
                 }
             }
-            jsonWriter.WriteEndArray();
-            jsonWriter.Flush();
-
-            if (rowCount > 0)
+            catch
             {
-                await _httpClient.StreamLoad(new StarRocksStreamLoadInfo(_databaseName, _tableName, bufferWriter.WrittenMemory));
+                // Do not leave a batch unobserved
+                try
+                {
+                    await Task.WhenAll(inFlight.Select(x => x.Load));
+                }
+                catch
+                {
+                }
+                throw;
             }
+
+            if (inFlight.Count == 0)
+            {
+                return;
+            }
+            var sending = inFlight.Count == 1 ? inFlight[0].Load : Task.WhenAll(inFlight.Select(x => x.Load));
+            if (sending.IsCompleted)
+            {
+                await sending;
+                return;
+            }
+            // Base waits for this before the next send or checkpoint
+            SendInBackground(sending);
+        }
+
+        private async Task StreamLoadWhenSlotFree(Task[] running, ReadOnlyMemory<byte> data)
+        {
+            var finished = await Task.WhenAny(running);
+            // Failed or canceled predecessor, tail never starts
+            await finished;
+            await _httpClient.StreamLoad(new StarRocksStreamLoadInfo(_databaseName, _tableName, data));
         }
 
         protected override void Checkpoint(long checkpointTime)

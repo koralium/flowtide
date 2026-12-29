@@ -16,9 +16,9 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Threading.Tasks.Dataflow;
 
-namespace FlowtideDotNet.Base.Vertices.MultipleInput
+namespace FlowtideDotNet.Base.Vertices
 {
-    public class MultipleInputTarget<T> : ITargetBlock<T>, IReceivableSourceBlock<KeyValuePair<int, T>>, IDebuggerDisplay
+    internal class MultipleInputTarget<T> : ITargetBlock<T>, IReceivableSourceBlock<KeyValuePair<int, T>>, IDebuggerDisplay
     {
         /// <summary>The core logic for the buffer block.</summary>
         private readonly SourceCore<KeyValuePair<int, T>> _source;
@@ -104,7 +104,10 @@ namespace FlowtideDotNet.Base.Vertices.MultipleInput
             lock (IncomingLock)
             {
                 _inCheckpoint = false;
-                ConsumeAsyncIfNecessary();
+                if (_boundingState != null)
+                {
+                    ConsumeAsyncIfNecessary();
+                }
             }
         }
 
@@ -276,6 +279,7 @@ namespace FlowtideDotNet.Base.Vertices.MultipleInput
             Debug.Assert(_boundingState != null, "Must be in bounded mode.");
 
             if (!_targetDecliningPermanently &&
+                !_inCheckpoint &&
                 _boundingState.TaskForInputProcessing == null &&
                 _boundingState.PostponedMessages.Count > 0 &&
                 _boundingState.CountIsLessThanBound)

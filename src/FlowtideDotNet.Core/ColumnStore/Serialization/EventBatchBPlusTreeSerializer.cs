@@ -20,9 +20,6 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
     public class EventBatchBPlusTreeSerializer
     {
         private readonly EventBatchSerializer _batchSerializer;
-        private readonly object _lock = new object();
-
-
 
         public EventBatchBPlusTreeSerializer()
         {
@@ -31,16 +28,31 @@ namespace FlowtideDotNet.Core.ColumnStore.Serialization
 
         public EventBatchDeserializeResult Deserialize(ref SequenceReader<byte> reader, IMemoryAllocator memoryAllocator)
         {
+            return Deserialize(ref reader, memoryAllocator, padForMutation: true);
+        }
+
+        internal EventBatchDeserializeResult Deserialize(ref SequenceReader<byte> reader, IMemoryAllocator memoryAllocator, bool padForMutation)
+        {
             var deserializer = new EventBatchDeserializer(memoryAllocator);
-            return deserializer.DeserializeBatch(ref reader);
+            return deserializer.DeserializeBatch(ref reader, padForMutation);
+        }
+
+        internal EventBatchDeserializeResult DeserializeInto(ref SequenceReader<byte> reader, IMemoryAllocator memoryAllocator, Column[] reusableColumns, bool padForMutation = true)
+        {
+            var deserializer = new EventBatchDeserializer(memoryAllocator);
+            return deserializer.DeserializeBatchInto(ref reader, reusableColumns, padForMutation);
+        }
+
+        // Columns that are not one batch's own; it owns none
+        public void Serialize(IBufferWriter<byte> bufferWriter, ReadOnlySpan<IColumn> columns, int count)
+        {
+            _batchSerializer.SerializeEventBatch(bufferWriter, columns, count);
         }
 
         public void Serialize(IBufferWriter<byte> bufferWriter, EventBatchData eventBatch, int count)
         {
-            lock (_lock)
-            {
-                _batchSerializer.SerializeEventBatch(bufferWriter, eventBatch, count);
-            }
+            // EventBatchSerializer is stateless with [ThreadStatic] build scratch, so concurrent callers serialize lock-free.
+            _batchSerializer.SerializeEventBatch(bufferWriter, eventBatch, count);
         }
 
         public Task CheckpointAsync(IBPlusTreeSerializerCheckpointContext context)

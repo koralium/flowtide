@@ -91,6 +91,12 @@ namespace FlowtideDotNet.Core.Optimizer.WatermarkOutput
             return filterRelation;
         }
 
+        public override Relation VisitCheckRelation(CheckRelation checkRelation, bool state)
+        {
+            checkRelation.Input = Visit(checkRelation.Input, state);
+            return checkRelation;
+        }
+
         public override Relation VisitJoinRelation(JoinRelation joinRelation, bool state)
         {
             if (joinRelation.Type == JoinType.Left)
@@ -252,6 +258,18 @@ namespace FlowtideDotNet.Core.Optimizer.WatermarkOutput
             return iterationReferenceReadRelation;
         }
 
+        public override Relation VisitFetchRequiredColumnsRelation(FetchRequiredColumnsRelation fetchRequiredColumnsRelation, bool state)
+        {
+            fetchRequiredColumnsRelation.Input = Visit(fetchRequiredColumnsRelation.Input, state);
+            return fetchRequiredColumnsRelation;
+        }
+
+        public override Relation VisitStoreDataColumnsRelation(StoreDataColumnsRelation storeDataColumnsRelation, bool state)
+        {
+            storeDataColumnsRelation.Input = Visit(storeDataColumnsRelation.Input, state);
+            return storeDataColumnsRelation;
+        }
+
         public override Relation VisitBufferRelation(BufferRelation bufferRelation, bool state)
         {
             bufferRelation.Input = Visit(bufferRelation.Input, state);
@@ -306,6 +324,22 @@ namespace FlowtideDotNet.Core.Optimizer.WatermarkOutput
         {
             consistentPartitionWindowRelation.Input = Visit(consistentPartitionWindowRelation.Input, false);
             return consistentPartitionWindowRelation;
+        }
+
+        public override Relation VisitSubStreamRootRelation(SubStreamRootRelation subStreamRootRelation, bool state)
+        {
+            subStreamRootRelation.Input = Visit(subStreamRootRelation.Input, false);
+            return subStreamRootRelation;
+        }
+
+        public override Relation VisitPullExchangeReferenceRelation(PullExchangeReferenceRelation pullExchangeReferenceRelation, bool state)
+        {
+            return pullExchangeReferenceRelation;
+        }
+
+        public override Relation VisitSubstreamExchangeReferenceRelation(SubstreamExchangeReferenceRelation substreamExchangeReferenceRelation, bool state)
+        {
+            return substreamExchangeReferenceRelation;
         }
     }
 }

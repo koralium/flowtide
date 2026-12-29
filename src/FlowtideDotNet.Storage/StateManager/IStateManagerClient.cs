@@ -26,6 +26,14 @@ namespace FlowtideDotNet.Storage.StateManager
             where TKeyContainer : IKeyContainer<K>
             where TValueContainer : IValueContainer<V>;
 
+        /// <summary>
+        /// Gets or creates a BPlusTree that is never persisted and starts empty after a restart or recovery.
+        /// </summary>
+        ValueTask<IBPlusTree<K, V, TKeyContainer, TValueContainer>> GetOrCreateEphemeralTree<K, V, TKeyContainer, TValueContainer>(string name, BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options)
+            where TKeyContainer : IKeyContainer<K>
+            where TValueContainer : IValueContainer<V>
+            => throw new NotSupportedException("This state manager client does not support ephemeral trees.");
+
         ValueTask<IAppendTree<K, V, TKeyContainer, TValueContainer>> GetOrCreateAppendTree<K, V, TKeyContainer, TValueContainer>(string name, BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options)
             where TKeyContainer : IKeyContainer<K>
             where TValueContainer : IValueContainer<V>;
@@ -35,6 +43,13 @@ namespace FlowtideDotNet.Storage.StateManager
 
         ValueTask<IObjectState<T>> GetOrCreateObjectStateAsync<T>(string name);
 
+        /// <summary>
+        /// Checks whether state with the given name has already been registered for this client, without
+        /// creating it. Allows an operator to detect state written by a previous, incompatible
+        /// implementation and fail loudly on restore instead of silently starting from empty state.
+        /// </summary>
+        /// <param name="name">The state name, scoped the same way as the GetOrCreate methods.</param>
+        bool StateExists(string name);
 
         IStateManagerClient GetChildManager(string name);
     }

@@ -20,5 +20,11 @@ namespace FlowtideDotNet.Storage.StateManager.Internal
         public IStateSerializer<V>? ValueSerializer { get; set; }
 
         public TagList TagList { get; set; }
+
+        /// <summary>
+        /// Enables an opt-in Windows overlapped read handle for parallel B-epsilon buffer stores.
+        /// Ordinary persisted and ephemeral trees leave this false.
+        /// </summary>
+        public bool UseOverlappedFileCacheReads { get; set; }
     }
 }

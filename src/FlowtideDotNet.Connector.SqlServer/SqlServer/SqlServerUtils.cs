@@ -625,10 +625,16 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
             {
                 throw new FlowtideException("Struct must be defined in the base schema for SQL Server.");
             }
+
+            string? firstPrimaryKeyColumn = default;
             for (int i = 0; i < readRelation.BaseSchema.Struct.Types.Count; i++)
             {
                 if (primaryKeys.Contains(readRelation.BaseSchema.Names[i], StringComparer.OrdinalIgnoreCase))
                 {
+                    if (firstPrimaryKeyColumn == null)
+                    {
+                        firstPrimaryKeyColumn = readRelation.BaseSchema.Names[i];
+                    }
                     columnSelects.Add($"c.[{readRelation.BaseSchema.Names[i]}]");
                     primaryKeyEquals.Add($"c.{readRelation.BaseSchema.Names[i]} = t.{readRelation.BaseSchema.Names[i]}");
                 }
@@ -644,7 +650,16 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
 
             stringBuilder.Append(string.Join(", ", columnSelects));
 
-            stringBuilder.Append(", c.SYS_CHANGE_VERSION, c.SYS_CHANGE_OPERATION from CHANGETABLE(CHANGES ");
+            stringBuilder.Append(", c.SYS_CHANGE_VERSION, CASE WHEN t.");
+
+            if (firstPrimaryKeyColumn == null)
+            {
+                throw new InvalidOperationException("No primary key column");
+            }
+
+            stringBuilder.Append(firstPrimaryKeyColumn);
+            stringBuilder.Append(" IS NULL THEN 'D' ELSE 'U' END AS SYS_CHANGE_OPERATION");
+            stringBuilder.Append(" from CHANGETABLE(CHANGES ");
             stringBuilder.Append(string.Join(".", readRelation.NamedTable.Names.Select(x => $"[{x}]")));
             stringBuilder.AppendLine(", @ChangeVersion) as c");
             stringBuilder.Append("LEFT JOIN ");
@@ -655,6 +670,37 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
             stringBuilder.AppendLine("ORDER BY c.SYS_CHANGE_VERSION");
 
             return stringBuilder.ToString();
+        }
+
+        /// <summary>
+        /// Matches primary key names against the written columns.
+        /// Returns their positions and the casing of the destination table.
+        /// </summary>
+        public static (List<int> Indices, List<string> ColumnNames) ResolvePrimaryKeyColumns(
+            IReadOnlyList<string> writtenColumnNames,
+            IReadOnlyList<string> primaryKeyNames,
+            string destinationTableName)
+        {
+            var indices = new List<int>();
+            var columnNames = new List<string>();
+            foreach (var primaryKey in primaryKeyNames)
+            {
+                int index = -1;
+                for (int i = 0; i < writtenColumnNames.Count; i++)
+                {
+                    if (writtenColumnNames[i].Equals(primaryKey, StringComparison.OrdinalIgnoreCase))
+                    {
+                        index = i;
+                    }
+                }
+                if (index == -1)
+                {
+                    throw new InvalidOperationException($"All primary keys of the sink table must be sent to the sink operator, '{primaryKey}' is not written to '{destinationTableName}'.");
+                }
+                indices.Add(index);
+                columnNames.Add(writtenColumnNames[index]);
+            }
+            return (indices, columnNames);
         }
 
         public static string CreateMergeIntoProcedure(string tmpTableName, string destinationTableName, HashSet<string> primaryKeys, DataTable dataTable)
@@ -678,18 +724,6 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
             }
 
             stringBuilder.AppendLine(string.Join(" AND ", pkComparisons));
-
-            List<string> updateNotEquals = new List<string>();
-            for (int i = 1; i < dataTable.Columns.Count; i++)
-            {
-                var col = dataTable.Columns[i];
-                if (primaryKeys.Contains(col.ColumnName))
-                {
-                    continue;
-                }
-
-                updateNotEquals.Add($"src.[{col.ColumnName}] != tgt.[{col.ColumnName}]");
-            }
 
             // Add update statement
             // This statement only updates rows if there is a difference
@@ -1137,7 +1171,7 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
                     var val = mapFuncs[i](e);
                     if (val == null)
                     {
-                        val = DBNull.Value;
+                        row[columnNames[i]] = DBNull.Value;
                     }
                     else
                     {
@@ -1348,7 +1382,7 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
                     }
                     if (dataValueContainer.Type == ArrowTypeId.Timestamp)
                     {
-                        return dataValueContainer.AsTimestamp.ToDateTimeOffset().DateTime;
+                        return new DateTime(dataValueContainer.AsTimestamp.ticks);
                     }
                     throw new NotSupportedException($"The data type {dataValueContainer.Type} cant be used as datetime");
                 };
@@ -1747,6 +1781,66 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
             }
 
             throw new NotImplementedException();
+        }
+
+        // Match column type, avoids implicit conversion scans
+        public static ColumnParameterType GetColumnParameterType(DbColumn column)
+        {
+            var sqlDbType = GetSqlDbType(column.DataTypeName);
+
+            switch (sqlDbType)
+            {
+                case null:
+                    return new ColumnParameterType(null, null, null, null);
+                case SqlDbType.Char:
+                case SqlDbType.NChar:
+                case SqlDbType.VarChar:
+                case SqlDbType.NVarChar:
+                case SqlDbType.Binary:
+                case SqlDbType.VarBinary:
+                    // max columns report int.MaxValue
+                    int? size = column.ColumnSize is int s ? (s <= 0 || s > 8000 ? -1 : s) : null;
+                    return new ColumnParameterType(sqlDbType, size, null, null);
+                case SqlDbType.Decimal:
+                    return new ColumnParameterType(sqlDbType, null, (byte?)column.NumericPrecision, (byte?)column.NumericScale);
+                case SqlDbType.DateTime2:
+                case SqlDbType.DateTimeOffset:
+                case SqlDbType.Time:
+                    return new ColumnParameterType(sqlDbType, null, null, (byte?)column.NumericScale);
+                default:
+                    return new ColumnParameterType(sqlDbType, null, null, null);
+            }
+        }
+
+        private static SqlDbType? GetSqlDbType(string? dataTypeName)
+        {
+            return dataTypeName switch
+            {
+                "bigint" => SqlDbType.BigInt,
+                "binary" => SqlDbType.Binary,
+                "bit" => SqlDbType.Bit,
+                "char" => SqlDbType.Char,
+                "date" => SqlDbType.Date,
+                "datetime" => SqlDbType.DateTime,
+                "datetime2" => SqlDbType.DateTime2,
+                "datetimeoffset" => SqlDbType.DateTimeOffset,
+                "decimal" or "numeric" => SqlDbType.Decimal,
+                "float" => SqlDbType.Float,
+                "int" => SqlDbType.Int,
+                "money" => SqlDbType.Money,
+                "nchar" => SqlDbType.NChar,
+                "nvarchar" => SqlDbType.NVarChar,
+                "real" => SqlDbType.Real,
+                "smalldatetime" => SqlDbType.SmallDateTime,
+                "smallint" => SqlDbType.SmallInt,
+                "smallmoney" => SqlDbType.SmallMoney,
+                "time" => SqlDbType.Time,
+                "tinyint" => SqlDbType.TinyInt,
+                "uniqueidentifier" => SqlDbType.UniqueIdentifier,
+                "varbinary" => SqlDbType.VarBinary,
+                "varchar" => SqlDbType.VarChar,
+                _ => null
+            };
         }
 
         public static string? GetInitialLoadWhereStatement(List<string> primaryKeys)

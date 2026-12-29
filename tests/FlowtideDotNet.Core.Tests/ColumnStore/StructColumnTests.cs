@@ -14,6 +14,7 @@ using FlowtideDotNet.Core.ColumnStore;
 using FlowtideDotNet.Core.ColumnStore.DataValues;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Substrait.Expressions;
+using System.IO.Hashing;
 
 namespace FlowtideDotNet.Core.Tests.ColumnStore
 {
@@ -22,7 +23,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void AddToEmptyColumn()
         {
-            Column column = Column.Create(GlobalMemoryManager.Instance);
+            using Column column = Column.Create(GlobalMemoryManager.Instance);
 
             var structHeader = StructHeader.Create("colum1", "column2");
             column.Add(new StructValue(structHeader, new Int64Value(123), new StringValue("hello")));
@@ -40,8 +41,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void InsertIntoEmpty()
         {
-
-            Column column = Column.Create(GlobalMemoryManager.Instance);
+            using Column column = Column.Create(GlobalMemoryManager.Instance);
 
             var structHeader = StructHeader.Create("colum1", "column2");
             column.InsertAt(0, new StructValue(structHeader, new Int64Value(123), new StringValue("hello")));
@@ -59,7 +59,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void UpdateRow()
         {
-            Column column = Column.Create(GlobalMemoryManager.Instance);
+            using Column column = Column.Create(GlobalMemoryManager.Instance);
 
             var structHeader = StructHeader.Create("colum1", "column2");
             column.Add(new StructValue(structHeader, new Int64Value(123), new StringValue("hello")));
@@ -76,7 +76,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void AddStructToIntColumn()
         {
-            Column column = Column.Create(GlobalMemoryManager.Instance);
+            using Column column = Column.Create(GlobalMemoryManager.Instance);
 
             var structHeader = StructHeader.Create("colum1", "column2");
             column.Add(new Int64Value(123));
@@ -94,7 +94,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void AddIntToStructColumn()
         {
-            Column column = Column.Create(GlobalMemoryManager.Instance);
+            using Column column = Column.Create(GlobalMemoryManager.Instance);
 
             var structHeader = StructHeader.Create("colum1", "column2");
             var structVal = new StructValue(structHeader, new Int64Value(123), new StringValue("hello"));
@@ -115,13 +115,13 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void InsertStructRangeIntoIntColumn()
         {
-            Column intColumn = Column.Create(GlobalMemoryManager.Instance);
+            using Column intColumn = Column.Create(GlobalMemoryManager.Instance);
 
             var structHeader = StructHeader.Create("colum1", "column2");
             intColumn.Add(new Int64Value(123));
             var structVal = new StructValue(structHeader, new Int64Value(321), new StringValue("world"));
 
-            Column structColumn = Column.Create(GlobalMemoryManager.Instance);
+            using Column structColumn = Column.Create(GlobalMemoryManager.Instance);
 
             structColumn.Add(structVal);
 
@@ -138,7 +138,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void InsertUnionWithStructIntoUnionColumn()
         {
-            Column unionWithoutStructColumn = Column.Create(GlobalMemoryManager.Instance);
+            using Column unionWithoutStructColumn = Column.Create(GlobalMemoryManager.Instance);
             unionWithoutStructColumn.Add(new Int64Value(123));
             unionWithoutStructColumn.Add(new StringValue("hello"));
 
@@ -146,7 +146,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
 
             var structVal = new StructValue(structHeader, new Int64Value(321), new StringValue("world"));
 
-            Column unionWithStructColumn = Column.Create(GlobalMemoryManager.Instance);
+            using Column unionWithStructColumn = Column.Create(GlobalMemoryManager.Instance);
 
             unionWithStructColumn.Add(structVal);
             unionWithStructColumn.Add(new Int64Value(7));
@@ -169,7 +169,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void RemoveAtInStruct()
         {
-            Column column = Column.Create(GlobalMemoryManager.Instance);
+            using Column column = Column.Create(GlobalMemoryManager.Instance);
 
             var structHeader = StructHeader.Create("colum1", "column2");
             column.Add(new StructValue(structHeader, new Int64Value(123), new StringValue("hello")));
@@ -188,7 +188,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void RemoveRangeInStruct()
         {
-            Column column = Column.Create(GlobalMemoryManager.Instance);
+            using Column column = Column.Create(GlobalMemoryManager.Instance);
 
             var structHeader = StructHeader.Create("colum1", "column2");
             column.Add(new StructValue(structHeader, new Int64Value(123), new StringValue("hello")));
@@ -207,7 +207,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void SearchBoundaryAscending()
         {
-            Column column = Column.Create(GlobalMemoryManager.Instance);
+            using Column column = Column.Create(GlobalMemoryManager.Instance);
 
             var structHeader = StructHeader.Create("colum1", "column2");
             column.Add(new StructValue(structHeader, new Int64Value(123), new StringValue("hello")));
@@ -236,7 +236,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void SearchBoundaryAscendingWithChild()
         {
-            Column column = Column.Create(GlobalMemoryManager.Instance);
+            using Column column = Column.Create(GlobalMemoryManager.Instance);
 
             var structHeader = StructHeader.Create("column1", "column2");
             column.Add(new StructValue(structHeader, new Int64Value(123), new StringValue("hello")));
@@ -265,7 +265,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void SearchBoundaryDescending()
         {
-            Column column = Column.Create(GlobalMemoryManager.Instance);
+            using Column column = Column.Create(GlobalMemoryManager.Instance);
 
             var structHeader = StructHeader.Create("colum1", "column2");
             column.Add(new StructValue(structHeader, new Int64Value(123), new StringValue("world")));
@@ -294,7 +294,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         [Fact]
         public void SearchBoundaryDescendingWithChild()
         {
-            Column column = Column.Create(GlobalMemoryManager.Instance);
+            using Column column = Column.Create(GlobalMemoryManager.Instance);
 
             var structHeader = StructHeader.Create("column1", "column2");
             column.Add(new StructValue(structHeader, new Int64Value(123), new StringValue("world")));
@@ -318,6 +318,58 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             Assert.Equal(-3, high2);
             Assert.Equal(-1, low3);
             Assert.Equal(-1, high3);
+        }
+
+        [Fact]
+        public void TestAddToHashWithChild()
+        {
+            using Column column = new Column(GlobalMemoryManager.Instance)
+            {
+                new StructValue(StructHeader.Create("a", "b"), new Int64Value(1), new Int64Value(2)),
+                new StructValue(StructHeader.Create("a", "b"), new Int64Value(1), new Int64Value(3))
+            };
+            List<ReferenceSegment> children = new List<ReferenceSegment>()
+            {
+                new MapKeyReferenceSegment() { Key = "a" },
+                new MapKeyReferenceSegment() { Key = "c" },
+                new StructReferenceSegment() { Field = 1 },
+                new StructReferenceSegment() { Field = 2 }
+            };
+
+            var hash = new XxHash32();
+            foreach (var child in children)
+            {
+                for (int i = 0; i < 2; i++)
+                {
+                    column.AddToHash(i, child, hash);
+                    var columnHash = hash.GetHashAndReset();
+
+                    column.GetValueAt(i, child).AddToHash(hash);
+                    var valueHash = hash.GetHashAndReset();
+
+                    Assert.Equal(valueHash, columnHash);
+                }
+            }
+        }
+
+        [Fact]
+        public void TestAddToHashFromContainer()
+        {
+            using Column column = new Column(GlobalMemoryManager.Instance)
+            {
+                new StructValue(StructHeader.Create("a", "b"), new Int64Value(1), new Int64Value(2))
+            };
+
+            var hash = new XxHash32();
+            column.AddToHash(0, default, hash);
+            var columnHash = hash.GetHashAndReset();
+
+            DataValueContainer container = new DataValueContainer();
+            column.GetValueAt(0, container, default);
+            container.AddToHash(hash);
+            var containerHash = hash.GetHashAndReset();
+
+            Assert.Equal(columnHash, containerHash);
         }
     }
 }

@@ -19,6 +19,14 @@ namespace FlowtideDotNet.Storage.Tree
     public class PrimitiveListValueContainer<T> : IValueContainer<T>
         where T : unmanaged
     {
+        // Values of one size each: nothing stored changes
+        public bool TryGetSharedPageGrowth(in T added, out int storedGrowth, out int addedGrowth)
+        {
+            storedGrowth = 0;
+            addedGrowth = 0;
+            return true;
+        }
+
         private readonly PrimitiveList<T> _values;
 
         public Memory<byte> Memory => _values.SlicedMemory;
@@ -30,7 +38,7 @@ namespace FlowtideDotNet.Storage.Tree
             _values = new PrimitiveList<T>(memoryAllocator);
         }
 
-        public PrimitiveListValueContainer(IMemoryOwner<byte> memory, int count, IMemoryAllocator memoryAllocator)
+        public PrimitiveListValueContainer(FlowtideMemory memory, int count, IMemoryAllocator memoryAllocator)
         {
             _values = new PrimitiveList<T>(memory, count, memoryAllocator);
         }
@@ -39,6 +47,15 @@ namespace FlowtideDotNet.Storage.Tree
 
         public void AddRangeFrom(IValueContainer<T> container, int start, int count)
         {
+            if (count == 0)
+            {
+                return;
+            }
+            if (container is PrimitiveListValueContainer<T> primitiveContainer)
+            {
+                _values.AddRangeFrom(primitiveContainer._values, start, count);
+                return;
+            }
             for (int i = start; i < start + count; i++)
             {
                 _values.Add(container.Get(i));
@@ -52,7 +69,7 @@ namespace FlowtideDotNet.Storage.Tree
 
         public T Get(int index)
         {
-            return _values.Get(in index);
+            return _values.Get(index);
         }
 
         public ref T GetRef(int index)
@@ -93,6 +110,16 @@ namespace FlowtideDotNet.Storage.Tree
         public PrimitiveList<T> GetPrimitiveListCopy(IMemoryAllocator memoryAllocator)
         {
             return _values.Copy(memoryAllocator);
+        }
+
+        public void InsertFrom(T[] values, ReadOnlySpan<int> sortedLookup, ReadOnlySpan<int> targetPositions)
+        {
+            _values.InsertFrom(values, sortedLookup, targetPositions);
+        }
+
+        public void DeleteBatch(ReadOnlySpan<int> positions)
+        {
+            _values.DeleteBatch(positions);
         }
     }
 }

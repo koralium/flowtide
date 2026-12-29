@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -15,8 +15,10 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using FlowtideDotNet.Core.ColumnStore;
 using FlowtideDotNet.Core.ColumnStore.Comparers;
+using FlowtideDotNet.Core.ColumnStore.DataColumns;
 using FlowtideDotNet.Core.ColumnStore.DataValues;
 using FlowtideDotNet.Core.ColumnStore.Serialization;
+using FlowtideDotNet.Storage.DataStructures;
 using FlowtideDotNet.Storage.Memory;
 using System.Buffers;
 using System.Runtime.InteropServices;
@@ -191,10 +193,10 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
 
             var serializedBytes = bufferWriter.WrittenSpan.ToArray();
 
-            MemoryStream memoryStream = new MemoryStream(serializedBytes);
-            ArrowStreamReader reader = new ArrowStreamReader(memoryStream);
+            using MemoryStream memoryStream = new MemoryStream(serializedBytes);
+            using ArrowStreamReader reader = new ArrowStreamReader(memoryStream);
 
-            var recordBatch = reader.ReadNextRecordBatch();
+            using var recordBatch = reader.ReadNextRecordBatch();
 
             Assert.True(recordBatch.Schema.FieldsList[0].DataType is MapType);
 
@@ -232,8 +234,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
 
             var serializedBytes = bufferWriter.WrittenSpan.ToArray();
 
-            MemoryStream memoryStream = new MemoryStream(serializedBytes);
-            ArrowStreamReader reader = new ArrowStreamReader(memoryStream);
+            using MemoryStream memoryStream = new MemoryStream(serializedBytes);
+            using ArrowStreamReader reader = new ArrowStreamReader(memoryStream);
 
             var recordBatch = reader.ReadNextRecordBatch();
 
@@ -293,6 +295,29 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
         }
 
         [Fact]
+        public void DeserializeUnionIgnoresOuterNullCount()
+        {
+            var unionColumn = new UnionColumn(GlobalMemoryManager.Instance);
+            unionColumn.Add(new Int64Value(1), GlobalMemoryManager.Instance);
+            unionColumn.Add(new StringValue("a"), GlobalMemoryManager.Instance);
+            unionColumn.Add(NullValue.Instance, GlobalMemoryManager.Instance);
+            Column column = new Column(1, unionColumn, default(BitmapList), FlowtideDotNet.Core.ColumnStore.ArrowTypeId.Union, GlobalMemoryManager.Instance);
+
+            var batch = new EventBatchData([column]);
+            var serializer = new EventBatchSerializer();
+            var bufferWriter = new ArrayBufferWriter<byte>();
+            serializer.SerializeEventBatch(bufferWriter, batch, 3);
+
+            var reader = new SequenceReader<byte>(new ReadOnlySequence<byte>(bufferWriter.WrittenSpan.ToArray()));
+            EventBatchDeserializer batchDeserializer = new EventBatchDeserializer(GlobalMemoryManager.Instance);
+            var deserializedColumn = batchDeserializer.DeserializeBatch(ref reader).EventBatch.Columns[0];
+
+            Assert.Equal(1, deserializedColumn.GetValueAt(0, default).AsLong);
+            Assert.Equal("a", deserializedColumn.GetValueAt(1, default).AsString.ToString());
+            Assert.True(deserializedColumn.GetValueAt(2, default).IsNull);
+        }
+
+        [Fact]
         public void TestSerializeDeserializeEmptyUnionColumn()
         {
             Column column = Column.Create(GlobalMemoryManager.Instance);
@@ -339,10 +364,10 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
 
             var serializedBytes = bufferWriter.WrittenSpan.ToArray();
 
-            MemoryStream memoryStream = new MemoryStream(serializedBytes);
-            ArrowStreamReader reader = new ArrowStreamReader(memoryStream);
+            using MemoryStream memoryStream = new MemoryStream(serializedBytes);
+            using ArrowStreamReader reader = new ArrowStreamReader(memoryStream);
 
-            var recordBatch = reader.ReadNextRecordBatch();
+            using var recordBatch = reader.ReadNextRecordBatch();
 
             Assert.True(recordBatch.Schema.FieldsList[0].Metadata.TryGetValue("ARROW:extension:name", out var customExtensionName));
             Assert.Equal("flowtide.timestamptz", customExtensionName);
@@ -406,8 +431,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
 
             var serializedBytes = bufferWriter.WrittenSpan.ToArray();
 
-            MemoryStream memoryStream = new MemoryStream(serializedBytes);
-            ArrowStreamReader reader = new ArrowStreamReader(memoryStream);
+            using MemoryStream memoryStream = new MemoryStream(serializedBytes);
+            using ArrowStreamReader reader = new ArrowStreamReader(memoryStream);
 
             var recordBatch = reader.ReadNextRecordBatch();
             Assert.NotNull(recordBatch);
@@ -434,7 +459,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 column.Add(values[i]);
             }
 
-            var batch = new EventBatchData([column]);
+            using var batch = new EventBatchData([column]);
 
             var serializer = new EventBatchSerializer();
             var bufferWriter = new ArrayBufferWriter<byte>();
@@ -445,7 +470,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             var reader = new SequenceReader<byte>(new ReadOnlySequence<byte>(serializedBytes));
 
             EventBatchDeserializer batchDeserializer = new EventBatchDeserializer(GlobalMemoryManager.Instance);
-            var deserializedBatch = batchDeserializer.DeserializeBatch(ref reader).EventBatch;
+            using var deserializedBatch = batchDeserializer.DeserializeBatch(ref reader).EventBatch;
 
             Assert.Equal(batch, deserializedBatch, new EventBatchDataComparer());
         }
@@ -652,7 +677,7 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
 
         class BatchCompressor : IBatchCompressor
         {
-            Compressor compressor;
+            private readonly Compressor compressor;
             public BatchCompressor(Compressor compressor)
             {
                 this.compressor = compressor;
@@ -732,8 +757,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
 
             File.WriteAllBytes("compressed.arrow", serializedBytes);
 
-            MemoryStream memoryStream = new MemoryStream(serializedBytes);
-            ArrowStreamReader reader = new ArrowStreamReader(memoryStream, new CompressionCodecFactory());
+            using MemoryStream memoryStream = new MemoryStream(serializedBytes);
+            using ArrowStreamReader reader = new ArrowStreamReader(memoryStream, new CompressionCodecFactory());
             var recordBatch = reader.ReadNextRecordBatch();
 
             Assert.Equal(2000, recordBatch.Length);
@@ -818,8 +843,8 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
 
             for (int i = 0; i < 10; i++)
             {
-                listColumn.Add(new ListValue(new Int64Value(i)));
-                stringColumn.Add(new StringValue(i.ToString()));
+                listColumn.Add(new ListValue(new Int64Value(i)), GlobalMemoryManager.Instance);
+                stringColumn.Add(new StringValue(i.ToString()), GlobalMemoryManager.Instance);
             }
 
             var serializer = new EventBatchSerializer();
@@ -840,6 +865,10 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
                 Assert.Equal(i, deserializedColumn.GetValueAt(i, default).AsList.GetAt(0).AsLong);
                 Assert.Equal(i.ToString(), deserializedStringColumn.GetValueAt(i, default).AsString.ToString());
             }
+            listColumn.Dispose(GlobalMemoryManager.Instance);
+            stringColumn.Dispose(GlobalMemoryManager.Instance);
+            deserializedColumn.Dispose(GlobalMemoryManager.Instance);
+            deserializedStringColumn.Dispose(GlobalMemoryManager.Instance);
         }
 
         [Fact]
@@ -858,10 +887,10 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
 
             var serializedBytes = bufferWriter.WrittenSpan.ToArray();
 
-            MemoryStream memoryStream = new MemoryStream(serializedBytes);
-            ArrowStreamReader reader = new ArrowStreamReader(memoryStream);
+            using MemoryStream memoryStream = new MemoryStream(serializedBytes);
+            using ArrowStreamReader reader = new ArrowStreamReader(memoryStream);
 
-            var recordBatch = reader.ReadNextRecordBatch();
+            using var recordBatch = reader.ReadNextRecordBatch();
 
             Assert.True(recordBatch.Schema.FieldsList[0].DataType is StructType);
             var structType = (recordBatch.Schema.FieldsList[0].DataType as StructType)!;
@@ -898,6 +927,54 @@ namespace FlowtideDotNet.Core.Tests.ColumnStore
             new StructValue(header, new Int64Value(123), new StringValue("hello")),
             new StructValue(otherHeader, new Int64Value(321)),
             new StringValue("world"));
+        }
+        [Fact]
+        public void TestDeserializeWithIncludeColumns()
+        {
+            // Create column 0 (Int64)
+            Column col0 = Column.Create(GlobalMemoryManager.Instance);
+            col0.Add(new Int64Value(10));
+            col0.Add(new Int64Value(20));
+
+            // Create column 1 (String)
+            Column col1 = Column.Create(GlobalMemoryManager.Instance);
+            col1.Add(new StringValue("hello"));
+            col1.Add(new StringValue("world"));
+
+            // Create column 2 (Bool)
+            Column col2 = Column.Create(GlobalMemoryManager.Instance);
+            col2.Add(new BoolValue(true));
+            col2.Add(new BoolValue(false));
+
+            var batch = new EventBatchData(new IColumn[] { col0, col1, col2 });
+            var serializer = new EventBatchSerializer();
+            var bufferWriter = new ArrayBufferWriter<byte>();
+
+            serializer.SerializeEventBatch(bufferWriter, batch, 2);
+
+            var serializedBytes = bufferWriter.WrittenSpan.ToArray();
+
+            var reader = new SequenceReader<byte>(new ReadOnlySequence<byte>(serializedBytes));
+
+            EventBatchDeserializer batchDeserializer = new EventBatchDeserializer(GlobalMemoryManager.Instance);
+            
+            // Only include column 1
+            var deserializedBatch = batchDeserializer.DeserializeBatch(ref reader, new int[] { 1 }).EventBatch;
+            
+            Assert.Equal(3, deserializedBatch.Columns.Count);
+            
+            // Col 0 should be null dummy column (ArrowTypeId.Null)
+            Assert.Equal(FlowtideDotNet.Core.ColumnStore.ArrowTypeId.Null, ((Column)deserializedBatch.Columns[0]).Type);
+            Assert.Equal(2, deserializedBatch.Columns[0].Count);
+
+            // Col 1 should be the string column
+            Assert.Equal(FlowtideDotNet.Core.ColumnStore.ArrowTypeId.String, ((Column)deserializedBatch.Columns[1]).Type);
+            Assert.Equal("hello", deserializedBatch.Columns[1].GetValueAt(0, default).AsString.ToString());
+            Assert.Equal("world", deserializedBatch.Columns[1].GetValueAt(1, default).AsString.ToString());
+
+            // Col 2 should be null dummy column (ArrowTypeId.Null)
+            Assert.Equal(FlowtideDotNet.Core.ColumnStore.ArrowTypeId.Null, ((Column)deserializedBatch.Columns[2]).Type);
+            Assert.Equal(2, deserializedBatch.Columns[2].Count);
         }
     }
 }

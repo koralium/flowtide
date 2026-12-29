@@ -10,13 +10,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-using FASTER.core;
 using FlowtideDotNet.Storage.Comparers;
 using FlowtideDotNet.Storage.Memory;
-using FlowtideDotNet.Storage.Persistence.FasterStorage;
+using FlowtideDotNet.Storage.Persistence.Reservoir.Internal;
+using FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk;
 using FlowtideDotNet.Storage.Serializers;
 using FlowtideDotNet.Storage.StateManager;
+using FlowtideDotNet.Storage.StateManager.Internal.Sync;
 using FlowtideDotNet.Storage.Tree;
+using FlowtideDotNet.Storage.Tree.Internal;
+using FlowtideDotNet.Storage.AppendTree.Internal;
 using Microsoft.Extensions.Logging.Abstractions;
 using System.Diagnostics.Metrics;
 
@@ -24,6 +27,7 @@ namespace FlowtideDotNet.Storage.Tests.Append
 {
     public class AppendTreeTests : IDisposable
     {
+        private MemoryFileProvider _provider = new MemoryFileProvider();
         StateManager.StateManagerSync? stateManager;
 
         public void Dispose()
@@ -34,13 +38,16 @@ namespace FlowtideDotNet.Storage.Tests.Append
             }
         }
 
-        private async Task<IAppendTree<long, long, ListKeyContainer<long>, ListValueContainer<long>>> CreateTree(int bucketSize = 8, string path = "./data/temp", bool deleteOnClose = true, int cachePageCount = 1000000)
+        private async Task<IAppendTree<long, long, ListKeyContainer<long>, ListValueContainer<long>>> CreateTree(int bucketSize = 8, int cachePageCount = 1000000)
         {
             stateManager = new StateManager.StateManagerSync<object>(new StateManagerOptions()
             {
                 CachePageCount = cachePageCount,
-                PersistentStorage = new FasterKvPersistentStorage(meta => new FasterKVSettings<long, SpanByte>(path, deleteOnClose))
-            }, new NullLogger<StateManagerSync>(), new Meter($"storage"), "storage");
+                PersistentStorage = new ReservoirPersistentStorage(new Persistence.Reservoir.ReservoirStorageOptions()
+                {
+                    FileProvider = _provider,
+                })
+            }, NullLoggerFactory.Instance, new Meter($"storage"), "storage", GlobalMemoryManager.Instance);
             await stateManager.InitializeAsync();
 
             var nodeClient = stateManager.GetOrCreateClient("node1");
@@ -53,6 +60,142 @@ namespace FlowtideDotNet.Storage.Tests.Append
                 MemoryAllocator = GlobalMemoryManager.Instance
             });
             return tree;
+        }
+
+        [Fact]
+        public async Task DisposingAnAppendTreeEnumeratorTwicePreservesTheTreeAndCacheRents()
+        {
+            var (manager, storage) = await BackgroundCommitTests.CreateManager("repeated_enumerator_disposal");
+            using var storageLifetime = storage;
+            using var managerLifetime = manager;
+            var tree = await BackgroundCommitTests.CreateAppendTree(manager);
+            await tree.Append(1, 42);
+            var concrete = (AppendTree<long, long, ListKeyContainer<long>, ListValueContainer<long>>)tree;
+            Assert.True(manager.TryPeekCacheEntry(concrete.m_stateClient.Metadata!.Root, out var entry));
+            var originalRents = entry.Value.RentCount;
+            using var iterator = tree.CreateIterator();
+            await iterator.Seek(1);
+            await using (var enumerator = iterator.GetAsyncEnumerator())
+            {
+                Assert.True(await enumerator.MoveNextAsync());
+                Assert.Equal(new KeyValuePair<long, long>(1, 42), enumerator.Current);
+                await enumerator.DisposeAsync();
+            }
+
+            // Repeated disposal must preserve tree and cache ownership.
+            Assert.Equal(originalRents, entry.Value.RentCount);
+            await tree.Append(2, 43);
+            await iterator.Seek(1);
+            await using var remaining = iterator.GetAsyncEnumerator();
+            Assert.True(await remaining.MoveNextAsync());
+            Assert.Equal(new KeyValuePair<long, long>(1, 42), remaining.Current);
+            Assert.True(await remaining.MoveNextAsync());
+            Assert.Equal(new KeyValuePair<long, long>(2, 43), remaining.Current);
+            Assert.False(await remaining.MoveNextAsync());
+        }
+
+        [Fact]
+        public async Task FailedAppendTreeSeekDoesNotReturnThePreviousLeafTwice()
+        {
+            var timeout = TimeSpan.FromSeconds(30);
+            var (manager, storage) = await BackgroundCommitTests.CreateManager("review_failed_seek");
+            using var storageLifetime = storage;
+            using var managerLifetime = manager;
+            var tree = await BackgroundCommitTests.CreateAppendTree(manager);
+            for (long i = 0; i < 40; i++) await tree.Append(i, i);
+            var concrete = (AppendTree<long, long, ListKeyContainer<long>, ListValueContainer<long>>)tree;
+            var leafId = concrete.m_stateClient.Metadata!.Left;
+            Assert.True(manager.TryPeekCacheEntry(leafId, out var entry));
+            var cacheRent = entry.Value.RentCount;
+            var iterator = tree.CreateIterator();
+            await iterator.Seek(0);
+            var session = storage.Sessions.Single();
+            session.FaultingKeys[concrete.m_stateClient.Metadata.Root] = 1;
+            using var gate = new BackgroundCommitTests.WalkGate(manager);
+            try
+            {
+                await tree.Commit().AsTask().WaitAsync(timeout);
+                await gate.Blocked.WaitAsync(timeout);
+                // Failed seeks must return each leaf only once.
+                await Assert.ThrowsAsync<IOException>(() => iterator.Seek(0).AsTask());
+                iterator.Dispose();
+                Assert.Equal(cacheRent, entry.Value.RentCount);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }
+
+        [Fact]
+        public async Task FailedAppendTreePageAdvanceDoesNotReturnThePreviousLeafTwice()
+        {
+            var timeout = TimeSpan.FromSeconds(30);
+            var (manager, storage) = await BackgroundCommitTests.CreateManager("review_failed_advance");
+            using var storageLifetime = storage;
+            using var managerLifetime = manager;
+            var tree = await BackgroundCommitTests.CreateAppendTree(manager);
+            for (long i = 0; i < 40; i++) await tree.Append(i, i);
+            var concrete = (AppendTree<long, long, ListKeyContainer<long>, ListValueContainer<long>>)tree;
+            Assert.True(manager.TryPeekCacheEntry(concrete.m_stateClient.Metadata!.Left, out var entry));
+            var leaf = (Tree.Internal.LeafNode<long, long, ListKeyContainer<long>, ListValueContainer<long>>)entry.Value;
+            var cacheRent = leaf.RentCount;
+            using var iterator = tree.CreateIterator();
+            await iterator.Seek(0);
+            var enumerator = iterator.GetAsyncEnumerator();
+            var enumeratorDisposed = false;
+            using var gate = new BackgroundCommitTests.WalkGate(manager);
+            try
+            {
+                for (var i = 0; i < leaf.keys.Count; i++) Assert.True(await enumerator.MoveNextAsync());
+                var session = storage.Sessions.Single();
+                session.FaultingKeys[leaf.next] = 1;
+                await tree.Commit().AsTask().WaitAsync(timeout);
+                await gate.Blocked.WaitAsync(timeout);
+                // Failed advances preserve the cache's existing leaf rent.
+                await Assert.ThrowsAsync<IOException>(() => enumerator.MoveNextAsync().AsTask());
+                await enumerator.DisposeAsync();
+                enumeratorDisposed = true;
+                Assert.Equal(cacheRent, leaf.RentCount);
+            }
+            finally
+            {
+                if (!enumeratorDisposed) await enumerator.DisposeAsync();
+                gate.Release();
+            }
+        }
+
+        [Fact]
+        public async Task PruningToTheRightmostLeafReturnsTheFetchedLeafRent()
+        {
+            var tree = await CreateTree(bucketSize: 16);
+            for (long i = 0; i < 40; i++) await tree.Append(i, i);
+            var concrete = (AppendTree<long, long, ListKeyContainer<long>, ListValueContainer<long>>)tree;
+            var rightId = concrete.m_stateClient.Metadata!.Right;
+            Assert.NotEqual(rightId, concrete.m_stateClient.Metadata.Root);
+            Assert.True(stateManager!.TryPeekCacheEntry(rightId, out var entry));
+            var rentsBeforePrune = entry.Value.RentCount;
+
+            await tree.Prune(40);
+
+            Assert.Equal(rightId, concrete.m_stateClient.Metadata.Root);
+            // Root collapse must return its fetched leaf rent.
+            Assert.Equal(rentsBeforePrune, entry.Value.RentCount);
+        }
+
+        [Fact]
+        public async Task PrintingTheTreeReturnsTheFetchedRootRent()
+        {
+            var tree = await CreateTree();
+            await tree.Append(1, 1);
+            var concrete = (AppendTree<long, long, ListKeyContainer<long>, ListValueContainer<long>>)tree;
+            Assert.True(stateManager!.TryPeekCacheEntry(concrete.m_stateClient.Metadata!.Root, out var entry));
+            var rentsBeforePrinting = entry.Value.RentCount;
+
+            await tree.Print();
+
+            // Printing must return the fetched root rent.
+            Assert.Equal(rentsBeforePrinting, entry.Value.RentCount);
         }
 
         [Fact]
@@ -183,12 +326,7 @@ namespace FlowtideDotNet.Storage.Tests.Append
         [Fact]
         public async Task TestCommit()
         {
-            if (Directory.Exists("./data/temp/testcommit"))
-            {
-                Directory.Delete("./data/temp/testcommit", true);
-            }
-
-            var tree = await CreateTree(1, "./data/temp/testcommit", false);
+            var tree = await CreateTree(1);
 
             await tree.Append(1, 1);
             await tree.Append(2, 2);
@@ -196,9 +334,10 @@ namespace FlowtideDotNet.Storage.Tests.Append
             await tree.Commit();
             await stateManager!.CheckpointAsync();
             stateManager!.Dispose();
-            tree = await CreateTree(1, "./data/temp/testcommit", false);
+            tree = await CreateTree(1);
 
-            var graph = KrokiUrlBuilder.ToKrokiUrl(await tree.Print());
+            var printed = await tree.Print();
+            var graph = KrokiUrlBuilder.ToKrokiUrl(printed);
 
             // Check the graph
             Assert.Equal(
@@ -258,5 +397,333 @@ namespace FlowtideDotNet.Storage.Tests.Append
 
             Assert.Equal(0, counter);
         }
+
+        /// <summary>
+        /// Iterator dispose must return rented leaf node reference.
+        /// </summary>
+        [Fact]
+        public async Task IteratorDisposeReleasesRentedNodeWhenNotEnumerated()
+        {
+            var tree = await CreateTree(bucketSize: 2);
+            for (int i = 0; i < 10; i++)
+            {
+                await tree.Append(i, i);
+            }
+            var iterator = tree.CreateIterator();
+            await iterator.Seek(0);
+            iterator.Dispose();
+
+            // Iterator dispose must return rented leaf node reference.
+            var appendTree = (AppendTree<long, long, ListKeyContainer<long>, ListValueContainer<long>>)tree;
+            var node = await appendTree.FindLeafNode(0, new BPlusTreeListComparer<long>(new LongComparer()));
+            try
+            {
+                Assert.Equal(2, node.RentCount);
+            }
+            finally
+            {
+                node.Return();
+            }
+        }
+
+        /// <summary>
+        /// Multiple enumerations must not dispose active leaf node.
+        /// </summary>
+        [Fact]
+        public async Task IteratorMultipleEnumerationDoesNotDisposeCachedNode()
+        {
+            var tree = await CreateTree(bucketSize: 2);
+            for (int i = 0; i < 10; i++)
+            {
+                await tree.Append(i, i);
+            }
+            var iterator = tree.CreateIterator();
+            await iterator.Seek(0);
+
+            var e1 = iterator.GetAsyncEnumerator();
+            var e2 = iterator.GetAsyncEnumerator();
+            await e1.DisposeAsync();
+            await e2.DisposeAsync();
+
+            // Multiple enumerations must not dispose active leaf node.
+            var it2 = tree.CreateIterator();
+            await it2.Seek(0);
+            var count = 0;
+            await foreach (var _ in it2)
+            {
+                count++;
+            }
+            Assert.Equal(10, count);
+        }
+
+        [Fact]
+        public async Task IteratorRetainsTheSplitLeafUntilItsEnumeratorIsDisposed()
+        {
+            var timeout = TimeSpan.FromSeconds(30);
+            var (manager, storage) = await BackgroundCommitTests.CreateManager("iterator_split_ownership", cachePageCount: 0);
+            using var storageLifetime = storage;
+            using var managerLifetime = manager;
+            var tree = await BackgroundCommitTests.CreateAppendTree(manager);
+            for (long i = 0; i < 16; i++)
+            {
+                await tree.Append(i, i);
+            }
+
+            var concrete = (AppendTree<long, long, ListKeyContainer<long>, ListValueContainer<long>>)tree;
+            var leafId = concrete.m_stateClient.Metadata!.Right;
+            Assert.True(manager.TryPeekCacheEntry(leafId, out var entry));
+            var heldNode = entry.Value;
+            Assert.Equal(2, heldNode.RentCount);
+            using var iterator = tree.CreateIterator();
+            await iterator.Seek(0);
+            Assert.Equal(3, heldNode.RentCount);
+
+            await using (var enumerator = iterator.GetAsyncEnumerator())
+            {
+                Assert.Equal(3, heldNode.RentCount);
+                for (long i = 16; i < 48; i++)
+                {
+                    await tree.Append(i, i);
+                }
+
+                Assert.NotEqual(leafId, concrete.m_stateClient.Metadata.Right);
+                await manager.CacheTable.ForceCleanup().WaitAsync(timeout);
+                Assert.True(manager.TryPeekCacheEntry(leafId, out var retainedEntry));
+                Assert.Same(heldNode, retainedEntry.Value);
+                Assert.Equal(2, heldNode.RentCount);
+                for (long i = 0; i < 16; i++)
+                {
+                    Assert.True(await enumerator.MoveNextAsync());
+                    Assert.Equal(new KeyValuePair<long, long>(i, i), enumerator.Current);
+                }
+            }
+
+            Assert.Equal(1, heldNode.RentCount);
+            await manager.CacheTable.ForceCleanup().WaitAsync(timeout);
+            Assert.False(manager.TryPeekCacheEntry(leafId, out _));
+            Assert.Equal(0, heldNode.RentCount);
+        }
+
+        /// <summary>
+        /// Root split updates metadata across multiple checkpoints.
+        /// </summary>
+        [Fact]
+        public async Task AppendTreeRootSplitPersistsUpdatedMetadataOnSecondCommit()
+        {
+            var tree = await CreateTree(bucketSize: 2);
+            await tree.Append(1, 1);
+
+            // First commit persists initial single-leaf tree metadata.
+            await tree.Commit();
+            await stateManager!.CheckpointAsync();
+
+            // Insert enough elements to split leaf and create new root.
+            await tree.Append(2, 2);
+            await tree.Append(3, 3);
+            await tree.Append(4, 4);
+
+            // Second commit must persist updated root metadata.
+            await tree.Commit();
+            await stateManager.CheckpointAsync();
+
+            stateManager.Dispose();
+            stateManager = null;
+
+            // Reopen tree from storage to verify recovered root.
+            var recoveredTree = await CreateTree(bucketSize: 2);
+            var iterator = recoveredTree.CreateIterator();
+            await iterator.Seek(4);
+            var enumerator = iterator.GetAsyncEnumerator();
+            var hasValue = await enumerator.MoveNextAsync();
+            Assert.True(hasValue);
+            Assert.Equal(4, enumerator.Current.Key);
+        }
+
+        [Fact]
+        public async Task PruneWithCutoffBeforeFirstKeyDoesNotDirtyNodes()
+        {
+            var tree = await CreateTree(bucketSize: 2);
+            for (long i = 10; i <= 30; i++)
+            {
+                await tree.Append(i, i * 10);
+            }
+            await tree.Commit();
+            await stateManager!.CheckpointAsync();
+
+            var concrete = (AppendTree<long, long, ListKeyContainer<long>, ListValueContainer<long>>)tree;
+            var syncClient = (SyncStateClient<IBPlusTreeNode, AppendTreeMetadata>)concrete.m_stateClient;
+            Assert.Equal(0, syncClient.ModifiedCountForTests);
+
+            // Cutoff strictly before all keys must not mark any internal or leaf nodes modified.
+            await tree.Prune(5);
+            Assert.Equal(0, syncClient.ModifiedCountForTests);
+
+            // Pruning a real prefix deletes pruned leaves, dirties only mutated parents, and survives checkpoint/recovery.
+            long rootBefore = concrete.m_stateClient.Metadata!.Root;
+            await tree.Prune(15);
+            Assert.DoesNotContain(rootBefore, syncClient.ModifiedKeysForTests);
+
+            await tree.Commit();
+            await stateManager.CheckpointAsync();
+            stateManager.Dispose();
+            stateManager = null;
+
+            var recovered = await CreateTree(bucketSize: 2);
+            var remaining = new List<(long Key, long Value)>();
+            using var iter = recovered.CreateIterator();
+            await iter.Seek(long.MinValue);
+            await foreach (var kv in iter)
+            {
+                remaining.Add((kv.Key, kv.Value));
+            }
+            Assert.Equal(Enumerable.Range(16, 15).Select(static x => ((long)x, x * 10L)), remaining);
+        }
+
+        [Theory]
+        [InlineData(15L, 16)]
+        [InlineData(27L, 28)]
+        [InlineData(49L, 50)]
+        public async Task MultiLevelPrunePersistsAcrossRecovery(long cutoff, int firstRemaining)
+        {
+            var tree = await CreateTree(bucketSize: 2);
+            for (long i = 10; i <= 50; i++)
+            {
+                await tree.Append(i, i * 10);
+            }
+            await tree.Commit();
+            await stateManager!.CheckpointAsync();
+
+            await tree.Prune(cutoff);
+            await tree.Commit();
+            await stateManager.CheckpointAsync();
+            stateManager.Dispose();
+            stateManager = null;
+
+            var recovered = await CreateTree(bucketSize: 2);
+            var remaining = new List<(long Key, long Value)>();
+            using (var iter = recovered.CreateIterator())
+            {
+                await iter.Seek(long.MinValue);
+                await foreach (var kv in iter)
+                {
+                    remaining.Add((kv.Key, kv.Value));
+                }
+            }
+            Assert.Equal(
+                Enumerable.Range(firstRemaining, 50 - firstRemaining + 1).Select(static x => ((long)x, x * 10L)),
+                remaining);
+
+            // Confirm the recovered tree stays writable after pruning and root collapse.
+            await recovered.Append(51, 510);
+            await recovered.Commit();
+            await stateManager!.CheckpointAsync();
+            stateManager.Dispose();
+            stateManager = null;
+
+            var recoveredAfterAppend = await CreateTree(bucketSize: 2);
+            var afterAppend = new List<(long Key, long Value)>();
+            using (var iter = recoveredAfterAppend.CreateIterator())
+            {
+                await iter.Seek(long.MinValue);
+                await foreach (var kv in iter)
+                {
+                    afterAppend.Add((kv.Key, kv.Value));
+                }
+            }
+            Assert.Equal(
+                Enumerable.Range(firstRemaining, 51 - firstRemaining + 1).Select(static x => ((long)x, x * 10L)),
+                afterAppend);
+        }
+
+        [Fact]
+        public async Task SingleLeafPruneOnlyMarksRootModifiedWhenEntriesRemoved()
+        {
+            var tree = await CreateTree(bucketSize: 16);
+            await tree.Commit();
+            await stateManager!.CheckpointAsync();
+
+            var concrete = (AppendTree<long, long, ListKeyContainer<long>, ListValueContainer<long>>)tree;
+            var syncClient = (SyncStateClient<IBPlusTreeNode, AppendTreeMetadata>)concrete.m_stateClient;
+            Assert.Equal(0, syncClient.ModifiedCountForTests);
+
+            // Pruning an already-empty root leaf must not dirty it.
+            await tree.Prune(5);
+            Assert.Equal(0, syncClient.ModifiedCountForTests);
+
+            for (long i = 10; i <= 20; i++)
+            {
+                await tree.Append(i, i * 10);
+            }
+            await tree.Commit();
+            await stateManager.CheckpointAsync();
+            Assert.Equal(0, syncClient.ModifiedCountForTests);
+
+            // Cutoff before or equal to the first key removes zero entries and must not dirty the leaf.
+            await tree.Prune(5);
+            Assert.Equal(0, syncClient.ModifiedCountForTests);
+            await tree.Prune(10);
+            Assert.Equal(0, syncClient.ModifiedCountForTests);
+
+            // Partial single-leaf prune marks the root modified and persists across recovery.
+            await tree.Prune(15);
+            Assert.Equal(1, syncClient.ModifiedCountForTests);
+
+            await tree.Commit();
+            await stateManager.CheckpointAsync();
+            stateManager.Dispose();
+            stateManager = null;
+
+            var recovered = await CreateTree(bucketSize: 16);
+            var remaining = new List<(long Key, long Value)>();
+            using (var iter = recovered.CreateIterator())
+            {
+                await iter.Seek(long.MinValue);
+                await foreach (var kv in iter)
+                {
+                    remaining.Add((kv.Key, kv.Value));
+                }
+            }
+            Assert.Equal(Enumerable.Range(15, 6).Select(static x => ((long)x, x * 10L)), remaining);
+
+            // Full single-leaf prune removes all entries, persists across recovery, and allows subsequent appends.
+            var recoveredConcrete = (AppendTree<long, long, ListKeyContainer<long>, ListValueContainer<long>>)recovered;
+            var recoveredSync = (SyncStateClient<IBPlusTreeNode, AppendTreeMetadata>)recoveredConcrete.m_stateClient;
+            await recovered.Prune(25);
+            Assert.Equal(1, recoveredSync.ModifiedCountForTests);
+            await recovered.Commit();
+            await stateManager!.CheckpointAsync();
+            stateManager.Dispose();
+            stateManager = null;
+
+            var emptyRecovered = await CreateTree(bucketSize: 16);
+            using (var iter = emptyRecovered.CreateIterator())
+            {
+                await iter.Seek(long.MinValue);
+                await foreach (var _ in iter)
+                {
+                    Assert.Fail("Expected empty tree after pruning all single-leaf entries.");
+                }
+            }
+
+            await emptyRecovered.Append(30, 300);
+            await emptyRecovered.Commit();
+            await stateManager!.CheckpointAsync();
+            stateManager.Dispose();
+            stateManager = null;
+
+            var afterAppend = await CreateTree(bucketSize: 16);
+            var appended = new List<(long Key, long Value)>();
+            using (var iter = afterAppend.CreateIterator())
+            {
+                await iter.Seek(long.MinValue);
+                await foreach (var kv in iter)
+                {
+                    appended.Add((kv.Key, kv.Value));
+                }
+            }
+            Assert.Equal(new[] { (30L, 300L) }, appended);
+        }
     }
 }
+
+

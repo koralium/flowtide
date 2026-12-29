@@ -215,10 +215,11 @@ namespace FlowtideDotNet.AcceptanceTests
         public async Task ListFirstDifference()
         {
             GenerateData();
+            // Keys start at 1, so 0 never matches and the second element is always the difference
             await StartStream(@"
-                INSERT INTO output 
-                SELECT 
-                    list_first_difference(list(orderkey, userkey), list(orderkey, 5)) as val
+                INSERT INTO output
+                SELECT
+                    list_first_difference(list(orderkey, userkey), list(orderkey, 0)) as val
                 FROM orders
                 ");
 
@@ -230,6 +231,51 @@ namespace FlowtideDotNet.AcceptanceTests
             });
 
             AssertCurrentDataEqual(expectedList);
+        }
+
+        [Fact]
+        public async Task ListFirstDifferenceReturnsNullWhenListsAreEqual()
+        {
+            GenerateData();
+            await StartStream(@"
+                INSERT INTO output
+                SELECT
+                    list_first_difference(list(orderkey, userkey), list(orderkey, userkey)) as val
+                FROM orders
+                ");
+
+            await WaitForUpdate();
+
+            var expectedList = Orders.Select(x => new
+            {
+                val = (int?)null
+            });
+
+            AssertCurrentDataEqual(expectedList);
+        }
+
+        [Fact]
+        public async Task ListUnionDistinctAggWithFilter()
+        {
+            await StartStream(@"
+                CREATE VIEW testdata AS
+                SELECT 
+                list('a', 'b') as list, 1 as filter
+                UNION ALL
+                SELECT
+                list('b', 'c') as list, 2 as filter;
+
+                INSERT INTO output 
+                SELECT 
+                    list_union_distinct_agg(list) FILTER(WHERE filter = 2)
+                FROM testdata
+                ");
+            await WaitForUpdate();
+
+            AssertCurrentDataEqual(new[]
+            {
+                new {list = new List<string>(){ "b", "c" }}
+            });
         }
     }
 }

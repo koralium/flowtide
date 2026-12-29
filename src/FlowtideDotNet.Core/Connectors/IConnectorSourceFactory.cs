@@ -10,8 +10,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-using FlowtideDotNet.Base.Vertices.Ingress;
+using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.Compute;
+using FlowtideDotNet.Core.Lineage;
 using FlowtideDotNet.Substrait.Relations;
 using System.Threading.Tasks.Dataflow;
 
@@ -44,5 +45,27 @@ namespace FlowtideDotNet.Core.Connectors
         /// <param name="functionsRegister"></param>
         /// <returns></returns>
         IStreamIngressVertex CreateSource(ReadRelation readRelation, IFunctionsRegister functionsRegister, DataflowBlockOptions dataflowBlockOptions);
+
+        TableLineageMetadata GetLineageMetadata(ReadRelation readRelation, bool includeSchema);
+
+        /// <summary>
+        /// The names of the read's key columns, which are never stored.
+        /// Declared by a source that can keep columns in a row store.
+        /// Only a source built on <see cref="Operators.Read.ColumnBatchReadBaseOperator"/> can.
+        /// Every key column the source uses, named as in the schema.
+        /// The keys name one live row of the source.
+        /// A source that only adds rows and has no keys gives an empty list.
+        /// Null, the default, never gets a row store.
+        /// </summary>
+        IReadOnlyList<string>? GetRowStoreKeyColumns(ReadRelation readRelation) => null;
+
+        /// <summary>
+        /// Asked before several reads of one table become one read.
+        /// It has the places' columns, their filters joined with OR.
+        /// False when it would fetch more than the places did.
+        /// True, the default, fits a source that can use an OR.
+        /// The reads are copies, a change to them is not used.
+        /// </summary>
+        bool CanShareRead(ReadRelation shared, IReadOnlyList<ReadRelation> places) => true;
     }
 }

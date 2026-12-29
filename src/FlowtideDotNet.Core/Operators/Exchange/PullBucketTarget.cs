@@ -10,21 +10,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-using Apache.Arrow.Memory;
 using FlowtideDotNet.Base;
 using FlowtideDotNet.Core.ColumnStore;
 using FlowtideDotNet.Storage.Comparers;
 using FlowtideDotNet.Storage.DataStructures;
 using FlowtideDotNet.Storage.Memory;
-using FlowtideDotNet.Storage.Serializers;
 using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Storage.Tree;
-using System;
-using System.Collections.Generic;
 using System.Diagnostics;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
 
 namespace FlowtideDotNet.Core.Operators.Exchange
 {
@@ -33,7 +26,7 @@ namespace FlowtideDotNet.Core.Operators.Exchange
         private readonly DataValueContainer _dataValueContainer;
         private int _targetId;
         private long _eventCounter;
-        private IBPlusTree<long, IStreamEvent, PrimitiveListKeyContainer<long>, StreamEventValueContainer>? _events;
+        private IBPlusTree<long, IStreamEvent, FlowtideDotNet.Storage.Tree.PrimitiveListKeyContainer<long>, StreamEventValueContainer>? _events;
         private IMemoryAllocator? _memoryAllocator;
         private int _columnCount;
         private readonly SemaphoreSlim _lockSemaphore;
@@ -58,7 +51,7 @@ namespace FlowtideDotNet.Core.Operators.Exchange
             exchangeOperatorState.TargetsEventCounter[_targetId] = _eventCounter;
         }
 
-        public ValueTask AddEvent(EventBatchWeighted weightedBatch, int index)
+        public void AddEvent(EventBatchWeighted weightedBatch, int index)
         {
             Debug.Assert(_columns != null);
             Debug.Assert(_weights != null);
@@ -72,7 +65,6 @@ namespace FlowtideDotNet.Core.Operators.Exchange
                 weightedBatch.EventBatchData.Columns[i].GetValueAt(index, _dataValueContainer, default);
                 _columns[i].Add(_dataValueContainer);
             }
-            return ValueTask.CompletedTask;
         }
 
         public async ValueTask BatchComplete(long time)
@@ -111,7 +103,14 @@ namespace FlowtideDotNet.Core.Operators.Exchange
             _iterations = new PrimitiveList<uint>(_memoryAllocator);
         }
 
-        public async Task Initialize(int targetId, IStateManagerClient stateManagerClient, ExchangeOperatorState state, IMemoryAllocator memoryAllocator)
+        public async Task Initialize(
+            long restoreVersion,
+            int targetId,
+            IStateManagerClient stateManagerClient, 
+            ExchangeOperatorState state, 
+            IMemoryAllocator memoryAllocator,
+            Func<long?, Task> failAndRecoverFunc,
+            TimeSpan stopDrainTimeout)
         {
             _memoryAllocator = memoryAllocator;
             _targetId = targetId;
@@ -119,10 +118,10 @@ namespace FlowtideDotNet.Core.Operators.Exchange
             {
                 _eventCounter = eventCounter;
             }
-            _events = await stateManagerClient.GetOrCreateTree($"events_target_{targetId}", new BPlusTreeOptions<long, IStreamEvent, PrimitiveListKeyContainer<long>, StreamEventValueContainer>()
+            _events = await stateManagerClient.GetOrCreateTree($"events_target_{targetId}", new BPlusTreeOptions<long, IStreamEvent, FlowtideDotNet.Storage.Tree.PrimitiveListKeyContainer<long>, StreamEventValueContainer>()
             {
                 Comparer = new PrimitiveListComparer<long>(),
-                KeySerializer = new PrimitiveListKeyContainerSerializer<long>(memoryAllocator),
+                KeySerializer = new FlowtideDotNet.Storage.Serializers.PrimitiveListKeyContainerSerializer<long>(memoryAllocator),
                 ValueSerializer = new StreamEventValueSerializer(memoryAllocator),
                 MemoryAllocator = memoryAllocator,
                 UseByteBasedPageSizes = true
@@ -172,13 +171,27 @@ namespace FlowtideDotNet.Core.Operators.Exchange
             }
         }
 
+        public async Task OnInitialDataDone()
+        {
+            Debug.Assert(_events != null);
+            await _lockSemaphore.WaitAsync();
+            try
+            {
+                await _events.Upsert(_eventCounter++, new InitialDataDoneEvent());
+            }
+            finally
+            {
+                _lockSemaphore.Release();
+            }
+        }
+
         public async Task FetchData(ExchangeFetchDataMessage message)
         {
             Debug.Assert(_events != null);
             await _lockSemaphore.WaitAsync();
             try
             {
-                var iterator = _events.CreateIterator();
+                using var iterator = _events.CreateIterator();
                 await iterator.Seek(message.FromEventId);
 
                 List<IStreamEvent> outputData = new List<IStreamEvent>();
@@ -207,6 +220,16 @@ namespace FlowtideDotNet.Core.Operators.Exchange
 
         public void NewBatch(EventBatchWeighted weightedBatch)
         {
+        }
+
+        public Task OnFailure(long recoveryPoint)
+        {
+            return Task.CompletedTask;
+        }
+
+        public Task CheckpointDone(long checkpointVersion)
+        {
+            return Task.CompletedTask;
         }
     }
 }

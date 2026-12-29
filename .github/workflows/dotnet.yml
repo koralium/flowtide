@@ -9,34 +9,227 @@ on:
   pull_request:
     branches: [ "main" ]
 
+permissions:
+  contents: read
+
 jobs:
+  validate-substrait:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@v3
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v3
+      with:
+        dotnet-version: 10.0.x
+    - name: Check generated SQL reference
+      run: >
+        dotnet run --project ./tools/FlowtideDotNet.Substrait.DocGenerator
+        --configuration Release --framework net10.0 -- --check
+    - name: Validate Substrait dialect and extensions
+      run: >
+        dotnet test ./tests/FlowtideDotNet.Substrait.Dialect.Tests/FlowtideDotNet.Substrait.Dialect.Tests.csproj
+        --configuration Release
+        --framework net10.0
+        --verbosity normal
+    - name: Test Substrait planning and serialization
+      run: >
+        dotnet test ./tests/FlowtideDotNet.Substrait.Tests/FlowtideDotNet.Substrait.Tests.csproj
+        --configuration Release
+        --framework net10.0
+        --verbosity normal
+
+  validate-packaging:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: 10.0.x
+    - name: Setup Node
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+        cache: 'yarn'
+        cache-dependency-path: ./src/FlowtideDotNet.AspNetCore/ClientApp/yarn.lock
+    - name: Build AspNetCore UI
+      run: |
+        yarn install --frozen-lockfile
+        yarn build
+      working-directory: ./src/FlowtideDotNet.AspNetCore/ClientApp
+    - name: Restore dependencies
+      run: dotnet restore
+    - name: Build Release
+      run: dotnet build --configuration Release --no-restore -p:Version=0.0.1
+    - name: Pack and verify release NuGet packages
+      run: |
+        set -euo pipefail
+        mkdir -p ./artifacts/nupkgs
+        PROJECT_LIST=$(python3 ./tools/verify-nupkgs.py --list-projects)
+        while IFS= read -r proj; do
+          [ -n "$proj" ] || continue
+          OUT=$(dotnet pack "$proj" --configuration Release --no-build -p:Version=0.0.1 -o ./artifacts/nupkgs --nologo 2>&1) || { echo "$OUT"; exit 1; }
+          echo "$OUT"
+          if echo "$OUT" | grep -E "warning NU[0-9]+"; then
+            echo "NuGet pack warning detected for $proj" >&2
+            exit 1
+          fi
+        done <<< "$PROJECT_LIST"
+        python3 ./tools/verify-nupkgs.py ./artifacts/nupkgs 0.0.1
+
   build:
 
     runs-on: ubuntu-latest
+    # GitHub defaults to 6 hours, fail a wedged run faster
+    # Build, then acceptance 25, Delta Lake 10, Core 20 and connector plans 5 minutes
+    timeout-minutes: 60
 
     steps:
     - uses: actions/checkout@v3
     - name: Setup .NET
       uses: actions/setup-dotnet@v3
       with:
-        dotnet-version: 8.0.x
-    - uses: actions/cache@v3
-      with:
-        path: ~/.nuget/packages
-        # Look to see if there is a cache hit for the corresponding requirements file
-        key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
-        restore-keys: |
-          ${{ runner.os }}-nuget
+        dotnet-version: 10.0.x
+        
     - name: Restore dependencies
       run: dotnet restore
+      
     - name: Build
+      id: build
       run: dotnet build --no-restore -p:FeatureFlags=#DEBUG_WRITE
+      
     - name: Test
-      run: dotnet test ./tests/FlowtideDotNet.AcceptanceTests/FlowtideDotNet.AcceptanceTests.csproj --no-build --verbosity normal -p:ParallelizeTestCollections=false
+      # Trips before the job ceiling, pointing at the tests
+      timeout-minutes: 25
+      # 1. Inject the mimalloc environment variables here
+      env:
+        MIMALLOC_SHOW_ERRORS: 1
+        MIMALLOC_VERBOSE: 1
+        MIMALLOC_PURGE_DELAY: 0
+        MIMALLOC_PAGE_RESET: 1
+        MIMALLOC_PURGE_DECOMMITS: 1
+        MIMALLOC_ABANDONED_PAGE_PURGE: 1
+      # 2. Add --blame-crash, --blame-hang, --diag, and set a specific --results-directory
+      # -p:ParallelizeTestCollections=false was dropped, nothing read it
+      # Everything after the bare -- goes to VSTest as run settings
+      run: >
+        dotnet test ./tests/FlowtideDotNet.AcceptanceTests/FlowtideDotNet.AcceptanceTests.csproj
+        --no-build
+        --verbosity normal
+        --framework net10.0
+        --blame-crash
+        --blame-crash-dump-type full
+        --blame-hang
+        --blame-hang-timeout 10min
+        --blame-hang-dump-type mini
+        --diag:./CrashDiagnostics/test-diag.txt
+        --results-directory ./CrashDiagnostics
+        --
+        RunConfiguration.TestSessionTimeout=1200000
+
+    # Runs even when the acceptance tests fail, the suites are independent
+    - name: Test Delta Lake connector
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      timeout-minutes: 10
+      # A crash leaves its dump and crash report in the uploaded folder
+      env:
+        DOTNET_EnableCrashReport: 1
+        VSTEST_DUMP_PATH: ${{ github.workspace }}/CrashDiagnostics/DeltaLake
+      run: >
+        dotnet test ./tests/FlowtideDotNet.Connector.DeltaLake.Tests/FlowtideDotNet.Connector.DeltaLake.Tests.csproj
+        --no-build
+        --verbosity normal
+        --framework net10.0
+        --blame-crash
+        --blame-crash-dump-type mini
+        --blame-hang
+        --blame-hang-timeout 5min
+        --blame-hang-dump-type mini
+        --results-directory ./CrashDiagnostics/DeltaLake
+
+    # Core's column store and bulk insert tests
+    - name: Test Core
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      timeout-minutes: 20
+      run: >
+        dotnet test ./tests/FlowtideDotNet.Core.Tests/FlowtideDotNet.Core.Tests.csproj
+        --no-build
+        --verbosity normal
+        --framework net10.0
+        --blame-hang
+        --blame-hang-timeout 5min
+        --blame-hang-dump-type mini
+        --results-directory ./CrashDiagnostics/Core
+
+    # Plan checks of the wrapper sources, these need no containers
+    - name: Test connector source plans
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      timeout-minutes: 5
+      run: |
+        for name in Kafka OpenFGA Permify SpiceDB; do
+          dotnet test ./tests/FlowtideDotNet.Connector.$name.Tests/FlowtideDotNet.Connector.$name.Tests.csproj \
+            --no-build --framework net10.0 --filter "FullyQualifiedName~SourcePlanTests" \
+            -- RunConfiguration.TreatNoTestsAsError=true
+        done
+
+    # Key declarations for row stores, these need no containers
+    - name: Test connector row store keys
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      timeout-minutes: 5
+      run: |
+        for project in Kafka.Tests/FlowtideDotNet.Connector.Kafka.Tests ElasticSearch.Tests/FlowtideDotNet.Connector.ElasticSearch.Tests Qdrant.Tests/FlowtideDotNet.Connector.Qdrant.Tests Starrocks.Tests/FlowtideDotNet.Connector.StarRocks.Tests; do
+          dotnet test ./tests/FlowtideDotNet.Connector.$project.csproj \
+            --no-build --framework net10.0 --filter "FullyQualifiedName~RowStore" \
+            -- RunConfiguration.TreatNoTestsAsError=true
+        done
+
+    - name: Test SQL Server row store keys
+      if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      timeout-minutes: 5
+      run: |
+        dotnet test ./tests/FlowtideDotNet.SqlServer.Tests/FlowtideDotNet.SqlServer.Tests.csproj \
+          --no-build --framework net10.0 --filter "FullyQualifiedName~SqlServerRowStoreKey" \
+          -- RunConfiguration.TreatNoTestsAsError=true
+
+    # Every thread's frames, without downloading the dump
+    - name: Print crash reports
+      if: failure()
+      run: |
+        [ -d ./CrashDiagnostics ] || exit 0
+        find ./CrashDiagnostics -name "*.crashreport.json" -print -exec cat {} \;
+
+    # A wedged stream can write hundreds of megabytes per test
+    - name: Trim debug logs
+      if: always()
+      run: |
+        DIR=./tests/FlowtideDotNet.AcceptanceTests/bin/Debug/net10.0/debugwrite
+        [ -d "$DIR" ] || exit 0
+        echo "debugwrite size: $(du -sh "$DIR" | cut -f1)"
+        du -ah "$DIR" | sort -rh | head -20
+        find "$DIR" -type f -size +20M -print0 | while IFS= read -r -d '' f; do
+          sz=$(stat -c%s "$f")
+          { head -c 5M "$f"
+            printf '\n... TRUNCATED BY CI: original size %s bytes ...\n' "$sz"
+            tail -c 5M "$f"; } > "$f.trim"
+          mv "$f.trim" "$f"
+        done
+
+    # 3. Add a new step to upload the crash dumps and VSTest diagnostics
+    - name: Upload Crash Dumps and Diagnostics
+      if: failure() # Only upload the heavy dump files if the tests fail/crash
+      uses: actions/upload-artifact@v4
+      with:
+        name: test-crash-dumps
+        path: ./CrashDiagnostics/
+        retention-days: 7
+
     - name: Upload logs
       if: always()
       uses: actions/upload-artifact@v4
       with:
         name: debugwrites
-        path: ./tests/FlowtideDotNet.AcceptanceTests/bin/Debug/net8.0/debugwrite
-
+        path: ./tests/FlowtideDotNet.AcceptanceTests/bin/Debug/net10.0/debugwrite
+        retention-days: 7
+        compression-level: 9

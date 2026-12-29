@@ -1,10 +1,13 @@
-﻿### SUBSTRAIT_SCALAR_TEST: v1.0
-### SUBSTRAIT_INCLUDE: '/extensions/functions_boolean.yaml'
+### SUBSTRAIT_SCALAR_TEST: v1.0
+### SUBSTRAIT_INCLUDE: 'extension:io.substrait:functions_boolean'
 
 # basic: Basic examples without any special cases
 or(true::bool, true::bool) = true::bool
 or(true::bool, false::bool) = true::bool
 or(false::bool, false::bool) = false::bool
+or() = false::bool
+or(true::bool) = true::bool
+or(false::bool) = false::bool
 
 # null_input: Examples with null as input
 or(true::bool, null::bool) = true::bool

@@ -31,7 +31,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
         public long Id { get; }
 
-        public int RentCount => Thread.VolatileRead(ref _rentCount);
+        public int RentCount => Volatile.Read(ref _rentCount);
 
         public bool RemovedFromCache { get; set; }
 
@@ -51,7 +51,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
         public bool TryRent()
         {
-            var localRentCount = Thread.VolatileRead(ref _rentCount);
+            var localRentCount = Volatile.Read(ref _rentCount);
             if (localRentCount == 0)
             {
                 return false;
@@ -78,6 +78,18 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             {
                 Dispose();
             }
+        }
+
+        public bool TryReclaimForEviction()
+        {
+            // Claim the cache reference only if it is the last one.
+            // A concurrent rent makes the count 2 so the CAS fails and the page stays cached.
+            if (Interlocked.CompareExchange(ref _rentCount, 0, 1) == 1)
+            {
+                Dispose();
+                return true;
+            }
+            return false;
         }
 
         protected virtual void Dispose(bool disposing)

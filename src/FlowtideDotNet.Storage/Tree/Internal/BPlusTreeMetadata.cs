@@ -17,9 +17,17 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 {
     internal class BPlusTreeMetadata : IStorageMetadata
     {
-        public static BPlusTreeMetadata Create(int bucketLength, long root, long left, int pageSizeBytes, List<long> keyMetadataPages, List<long> valueMetadataPages)
+        public static BPlusTreeMetadata Create(
+            int bucketLength, 
+            long root, 
+            long left, 
+            int pageSizeBytes, 
+            List<long> keyMetadataPages, 
+            List<long> valueMetadataPages,
+            int depth,
+            string? separatorFingerprint = null)
         {
-            var newMetadata = new BPlusTreeMetadata(bucketLength, root, left, pageSizeBytes, keyMetadataPages, valueMetadataPages);
+            var newMetadata = new BPlusTreeMetadata(bucketLength, root, left, pageSizeBytes, keyMetadataPages, valueMetadataPages, depth, separatorFingerprint);
             newMetadata.Updated = true;
             return newMetadata;
         }
@@ -32,8 +40,17 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         /// <param name="left"></param>
         /// <param name="pageSizeBytes"></param>
         [JsonConstructor]
-        public BPlusTreeMetadata(int bucketLength, long root, long left, int pageSizeBytes, List<long> keyMetadataPages, List<long> valueMetadataPages)
+        public BPlusTreeMetadata(
+            int bucketLength, 
+            long root, 
+            long left, 
+            int pageSizeBytes, 
+            List<long> keyMetadataPages, 
+            List<long> valueMetadataPages,
+            int depth,
+            string? separatorFingerprint = null)
         {
+            SeparatorFingerprint = separatorFingerprint;
             BucketLength = bucketLength;
             Root = root;
             Left = left;
@@ -41,6 +58,7 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             Updated = false;
             KeyMetadataPages = keyMetadataPages;
             ValueMetadataPages = valueMetadataPages;
+            Depth = depth;
         }
 
         public int BucketLength { get; }
@@ -57,12 +75,27 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
         public List<long> ValueMetadataPages { get; }
 
+        public int Depth { get; }
+
+        /// <summary>
+        /// The layout of the separators; null when all are full keys.
+        /// </summary>
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? SeparatorFingerprint { get; }
+
         [JsonIgnore]
         public bool Updated { get; set; }
 
-        public BPlusTreeMetadata UpdateRoot(long newRoot)
+        public BPlusTreeMetadata UpdateRootAndDepth(long newRoot, int depth)
         {
-            var newMetadata = new BPlusTreeMetadata(BucketLength, newRoot, Left, PageSizeBytes, KeyMetadataPages, ValueMetadataPages);
+            var newMetadata = new BPlusTreeMetadata(BucketLength, newRoot, Left, PageSizeBytes, KeyMetadataPages, ValueMetadataPages, depth, SeparatorFingerprint);
+            newMetadata.Updated = true;
+            return newMetadata;
+        }
+
+        public BPlusTreeMetadata WithSeparatorFingerprint(string separatorFingerprint)
+        {
+            var newMetadata = new BPlusTreeMetadata(BucketLength, Root, Left, PageSizeBytes, KeyMetadataPages, ValueMetadataPages, Depth, separatorFingerprint);
             newMetadata.Updated = true;
             return newMetadata;
         }

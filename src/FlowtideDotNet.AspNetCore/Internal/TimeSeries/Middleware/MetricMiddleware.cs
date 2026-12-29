@@ -13,7 +13,8 @@
 using FlowtideDotNet.AspNetCore.TimeSeries;
 using Microsoft.AspNetCore.Http;
 using Superpower;
-using System.Text;
+using System.Globalization;
+using System.Text.Json;
 
 namespace FlowtideDotNet.AspNetCore.Internal.TimeSeries.Middleware
 {
@@ -66,9 +67,62 @@ namespace FlowtideDotNet.AspNetCore.Internal.TimeSeries.Middleware
         private Task WriteError(HttpContext httpContext, int statusCode, string message)
         {
             httpContext.Response.StatusCode = statusCode;
-            httpContext.Response.ContentType = "text/html";
-            byte[] outputBytes = Encoding.UTF8.GetBytes(message);
+            httpContext.Response.ContentType = "application/json";
+            byte[] outputBytes = JsonSerializer.SerializeToUtf8Bytes(new { status = "error", errorType = "bad_data", error = message });
             return httpContext.Response.Body.WriteAsync(outputBytes, 0, outputBytes.Length);
+        }
+
+        private async Task WriteBuffered(HttpContext httpContext, Func<Stream, Task> query)
+        {
+            // Slow clients must not hold the metrics lock.
+            using var buffer = new MemoryStream();
+            try
+            {
+                await query(buffer);
+            }
+            catch (PromQueryException e)
+            {
+                await WriteError(httpContext, 400, e.Message);
+                return;
+            }
+            buffer.Position = 0;
+            httpContext.Response.ContentType = "application/json";
+            await buffer.CopyToAsync(httpContext.Response.Body);
+        }
+
+        private static bool TryParseTime(string? value, out long timestamp)
+        {
+            if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds))
+            {
+                // Larger values are milliseconds, kept for existing callers.
+                var milliseconds = Math.Abs(seconds) < 100_000_000_000 ? seconds * 1000 : seconds;
+                timestamp = (long)milliseconds;
+                return Math.Abs(milliseconds) <= DateTimeOffset.MaxValue.ToUnixTimeMilliseconds();
+            }
+            if (DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var date))
+            {
+                timestamp = date.ToUnixTimeMilliseconds();
+                return true;
+            }
+            timestamp = 0;
+            return false;
+        }
+
+        private static bool TryParseStep(string? value, out int stepMs)
+        {
+            // Plain numbers are seconds, others are durations like 5s.
+            if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds))
+            {
+                var tokens = new PromQL.Parser.Tokenizer().TryTokenize(value ?? string.Empty);
+                if (tokens.HasValue)
+                {
+                    var duration = PromQL.Parser.Parser.Duration.TryParse(tokens.Value);
+                    seconds = duration.HasValue ? duration.Value.Value.TotalSeconds : 0;
+                }
+            }
+            var milliseconds = seconds * 1000;
+            stepMs = milliseconds >= 1 && milliseconds <= int.MaxValue ? (int)milliseconds : 0;
+            return stepMs > 0;
         }
 
         private async Task HandleQueryRange(HttpContext httpContext)
@@ -94,62 +148,34 @@ namespace FlowtideDotNet.AspNetCore.Internal.TimeSeries.Middleware
             }
             var end = endValue.First();
 
-            if (start!.Contains("."))
-            {
-                start = start.Remove(start.IndexOf('.'));
-                start += "000";
-            }
-            if (end!.Contains("."))
-            {
-                end = end.Remove(end.IndexOf('.'));
-                end += "000";
-            }
-
-            long startTimestamp;
-            if (DateTimeOffset.TryParse(start, out var startDate))
-            {
-                startTimestamp = startDate.ToUnixTimeMilliseconds();
-            }
-            else if (!long.TryParse(start, out startTimestamp))
+            if (!TryParseTime(start, out var startTimestamp))
             {
                 await WriteError(httpContext, 400, "Invalid start date");
                 return;
             }
-            long endTimestamp;
-            if (DateTimeOffset.TryParse(end, out var endDate))
-            {
-                endTimestamp = endDate.ToUnixTimeMilliseconds();
-            }
-            else if (!long.TryParse(end, out endTimestamp))
+            if (!TryParseTime(end, out var endTimestamp))
             {
                 await WriteError(httpContext, 400, "Invalid end date");
                 return;
             }
 
-            int stepDurationMs;
-            if (httpContext.Request.Query.TryGetValue("step", out var stepValue))
+            int stepDurationMs = (int)_series.Rate.TotalMilliseconds;
+            if (httpContext.Request.Query.TryGetValue("step", out var stepValue) && !TryParseStep(stepValue.First(), out stepDurationMs))
             {
-                var step = stepValue.First();
-                var tokenizer = new PromQL.Parser.Tokenizer();
-                var durationTokens = tokenizer.Tokenize(step!);
-                var stepDurationResult = PromQL.Parser.Parser.Duration.TryParse(durationTokens);
-                stepDurationMs = (int)stepDurationResult.Value.Value.TotalMilliseconds;
-            }
-            else
-            {
-                stepDurationMs = (int)_series.Rate.TotalMilliseconds;
+                await WriteError(httpContext, 400, "Invalid step");
+                return;
             }
 
             var promExecutor = new PromExecutor(_series);
 
-            await promExecutor.RangeQuery(httpContext.Response.Body, queryString!, startTimestamp, endTimestamp, stepDurationMs);
+            await WriteBuffered(httpContext, stream => promExecutor.RangeQuery(stream, queryString!, startTimestamp, endTimestamp, stepDurationMs));
         }
 
         private async Task HandleSeries(HttpContext httpContext)
         {
             var promExecutor = new PromExecutor(_series);
 
-            await promExecutor.Series(httpContext.Response.Body);
+            await WriteBuffered(httpContext, promExecutor.Series);
         }
 
         private async Task HandleQuery(HttpContext httpContext)
@@ -164,16 +190,17 @@ namespace FlowtideDotNet.AspNetCore.Internal.TimeSeries.Middleware
             long? timestamp = default;
             if (httpContext.Request.Query.TryGetValue("time", out var timeValue))
             {
-                var timeString = timeValue.FirstOrDefault();
-                if (DateTimeOffset.TryParse(timeString, out var startDate))
+                if (!TryParseTime(timeValue.FirstOrDefault(), out var parsedTime))
                 {
-                    timestamp = startDate.ToUnixTimeMilliseconds();
+                    await WriteError(httpContext, 400, "Invalid time");
+                    return;
                 }
+                timestamp = parsedTime;
             }
 
             var promExecutor = new PromExecutor(_series);
 
-            await promExecutor.InstantQuery(httpContext.Response.Body, queryString!, timestamp);
+            await WriteBuffered(httpContext, stream => promExecutor.InstantQuery(stream, queryString!, timestamp));
         }
     }
 }

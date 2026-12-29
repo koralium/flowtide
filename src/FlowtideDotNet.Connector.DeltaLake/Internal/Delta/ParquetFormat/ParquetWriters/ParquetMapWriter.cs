@@ -25,7 +25,6 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
         private readonly IParquetWriter _valueWriter;
         private ArrowBuffer.BitmapBuilder? _nullBitmap;
         private ArrowBuffer.Builder<int>? _offsetBuilder;
-        private int _nullCount;
 
         public ParquetMapWriter(IParquetWriter keyWriter, IParquetWriter valueWriter)
         {
@@ -33,13 +32,15 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
             _valueWriter = valueWriter;
         }
 
-        public void CopyArray(IArrowArray array, int globalOffset, IDeleteVector deleteVector, int index, int count)
+        public long CopyArray(IArrowArray array, long globalOffset, IDeleteVector deleteVector, int index, int count)
         {
             Debug.Assert(_nullBitmap != null);
             Debug.Assert(_offsetBuilder != null);
 
             if (array is MapArray arr)
             {
+                int addedCount = 0;
+                long addedBytes = 0;
                 for (int i = index; i < (index + count); i++)
                 {
                     if (deleteVector.Contains(globalOffset + i))
@@ -47,6 +48,7 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
                         continue;
                     }
 
+                    addedCount++;
                     if (arr.IsNull(i))
                     {
                         WriteNull();
@@ -56,13 +58,13 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
                         var offset = arr.ValueOffsets[i];
                         var length = arr.GetValueLength(i);
 
-                        _keyWriter.CopyArray(arr.Keys, 0, EmptyDeleteVector.Instance, offset, length);
-                        _valueWriter.CopyArray(arr.Values, 0, EmptyDeleteVector.Instance, offset, length);
+                        addedBytes += _keyWriter.CopyArray(arr.Keys, 0, EmptyDeleteVector.Instance, offset, length);
+                        addedBytes += _valueWriter.CopyArray(arr.Values, 0, EmptyDeleteVector.Instance, offset, length);
                         _nullBitmap.Append(true);
                         _offsetBuilder.Append(_offsetBuilder.Span[_offsetBuilder.Length - 1] + length);
                     }
                 }
-                return;
+                return addedBytes + (addedCount * 4);
             }
             throw new NotImplementedException();
         }
@@ -73,14 +75,9 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
             Debug.Assert(_offsetBuilder != null);
             var keyArray = _keyWriter.GetArray();
             var valueArray = _valueWriter.GetArray();
-            var mapType = new MapType(keyArray.Data.DataType, valueArray.Data.DataType, keySorted: true);
-            var structType = new StructType(new List<Field>()
-            {
-                new Field("key", keyArray.Data.DataType, true),
-                new Field("value", keyArray.Data.DataType, true)
-            });
-            var structArray = new StructArray(structType, keyArray.Length, [keyArray, valueArray], ArrowBuffer.Empty, 0, 0);
-            return new MapArray(mapType, _offsetBuilder.Length - 1, _offsetBuilder.Build(), structArray, _nullBitmap.Build(), _nullCount);
+            var mapType = new MapType(keyArray.Data.DataType, valueArray.Data.DataType, keySorted: false);
+            var structArray = new StructArray(mapType.KeyValueType, keyArray.Length, [keyArray, valueArray], ArrowBuffer.Empty, 0, 0);
+            return new MapArray(mapType, _offsetBuilder.Length - 1, _offsetBuilder.Build(), structArray, _nullBitmap.Build(), _nullBitmap.UnsetBitCount);
         }
 
         public IStatisticsComparer? GetStatisticsComparer()
@@ -92,42 +89,68 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
         {
             _keyWriter.NewBatch();
             _valueWriter.NewBatch();
+            NewOwnBuffers();
+        }
+
+        public void NewGroup()
+        {
+            _keyWriter.NewGroup();
+            _valueWriter.NewGroup();
+            NewOwnBuffers();
+        }
+
+        private void NewOwnBuffers()
+        {
             _nullBitmap = new ArrowBuffer.BitmapBuilder();
             _offsetBuilder = new ArrowBuffer.Builder<int>();
             _offsetBuilder.Append(0);
-            _nullCount = 0;
+        }
+
+        // The entries struct has no buffers of its own
+        public void Measure(BuilderSizes sizes)
+        {
+            Debug.Assert(_nullBitmap != null);
+            Debug.Assert(_offsetBuilder != null);
+            sizes.Add(_offsetBuilder);
+            sizes.Add(_nullBitmap);
+            sizes.Enter(_offsetBuilder, _nullBitmap.Length);
+            _keyWriter.Measure(sizes);
+            _valueWriter.Measure(sizes);
+            sizes.Exit(_nullBitmap.Length);
         }
 
         public void WriteNull()
         {
             Debug.Assert(_nullBitmap != null);
+            Debug.Assert(_offsetBuilder != null);
             _nullBitmap.Append(false);
-            _nullCount++;
+            _offsetBuilder.Append(_offsetBuilder.Span[_offsetBuilder.Length - 1]);
         }
 
-        public void WriteValue<T>(T value) where T : IDataValue
+        public long WriteValue<T>(T value) where T : IDataValue
         {
             Debug.Assert(_nullBitmap != null);
             Debug.Assert(_offsetBuilder != null);
             if (value.IsNull)
             {
                 WriteNull();
-                return;
+                return 4;
             }
 
             _nullBitmap.Append(true);
             var mapVal = value.AsMap;
             var length = mapVal.GetLength();
-
+            long writtenBytes = 0;
             for (int i = 0; i < length; i++)
             {
                 var key = mapVal.GetKeyAt(i);
-                _keyWriter.WriteValue(key);
+                writtenBytes += _keyWriter.WriteValue(key);
                 var val = mapVal.GetValueAt(i);
-                _valueWriter.WriteValue(val);
+                writtenBytes += _valueWriter.WriteValue(val);
             }
 
             _offsetBuilder.Append(_offsetBuilder.Span[_offsetBuilder.Length - 1] + length);
+            return 4 + writtenBytes;
         }
     }
 }

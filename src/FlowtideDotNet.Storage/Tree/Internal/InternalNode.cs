@@ -21,6 +21,25 @@ namespace FlowtideDotNet.Storage.Tree.Internal
     {
         public PrimitiveList<long> children;
 
+        // The right neighbour it is balanced with, as both were then
+        private (long RightId, int LeftSize, int LeftKeys, int RightSize, int RightKeys) _balancedWith;
+
+        internal void SetBalancedWith(InternalNode<K, V, TKeyContainer> right, int leftSize, int rightSize)
+        {
+            _balancedWith = (right.Id, leftSize, keys.Count, rightSize, right.keys.Count);
+        }
+
+        internal void ForgetBalance()
+        {
+            _balancedWith = default;
+        }
+
+        // Nothing changed size: another try changes nothing
+        internal bool IsBalancedWith(InternalNode<K, V, TKeyContainer> right, int leftSize, int rightSize)
+        {
+            return _balancedWith == (right.Id, leftSize, keys.Count, rightSize, right.keys.Count);
+        }
+
         public InternalNode(long id, TKeyContainer keyContainer, IMemoryAllocator memoryAllocator) : base(id, keyContainer)
         {
             children = new PrimitiveList<long>(memoryAllocator);
@@ -36,6 +55,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             stringBuilder.Append($"node{Id}");
             stringBuilder.Append($"[label = <");
 
+            // A container of separators prints what each holds
+            var printer = keys as IKeyContainerPrinter;
             stringBuilder.Append("<table border=\"0\" cellborder=\"1\" cellspacing=\"0\">");
             stringBuilder.Append("<tr>");
 
@@ -43,7 +64,14 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             {
                 stringBuilder.Append($"<td port=\"f{i}\"></td>");
                 stringBuilder.Append("<td>");
-                stringBuilder.Append(keys.Get(i));
+                if (printer != null)
+                {
+                    stringBuilder.Append(printer.PrintKey(i));
+                }
+                else
+                {
+                    stringBuilder.Append(keys.Get(i));
+                }
                 stringBuilder.Append("</td>");
             }
             stringBuilder.Append($"<td port=\"f{keys.Count}\"></td>");
@@ -55,7 +83,14 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             {
                 var childId = children[i];
                 var node = await lookupFunc(childId);
-                await node.Print(stringBuilder, lookupFunc);
+                try
+                {
+                    await node.Print(stringBuilder, lookupFunc);
+                }
+                finally
+                {
+                    node.Return();
+                }
                 stringBuilder.AppendLine($"\"node{Id}\":f{i} -> \"node{childId}\"");
             }
 
@@ -63,7 +98,14 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             {
                 var childId = children[i];
                 var node = await lookupFunc(childId);
-                await node.PrintNextPointers(stringBuilder);
+                try
+                {
+                    await node.PrintNextPointers(stringBuilder);
+                }
+                finally
+                {
+                    node.Return();
+                }
             }
         }
 

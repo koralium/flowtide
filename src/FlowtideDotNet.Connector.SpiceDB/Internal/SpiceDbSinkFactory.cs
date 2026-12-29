@@ -10,10 +10,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-using FlowtideDotNet.Base.Vertices.Egress;
+using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.Compute;
 using FlowtideDotNet.Core.Connectors;
+using FlowtideDotNet.Core.Lineage;
 using FlowtideDotNet.Substrait.Expressions;
+using FlowtideDotNet.Substrait.Expressions.Literals;
+using FlowtideDotNet.Substrait.FunctionExtensions;
 using FlowtideDotNet.Substrait.Relations;
 using FlowtideDotNet.Substrait.Type;
 using System.Threading.Tasks.Dataflow;
@@ -39,10 +42,11 @@ namespace FlowtideDotNet.Connector.SpiceDB.Internal
             List<Expression> expressions = new List<Expression>();
             List<int> emit = new List<int>();
             var emitStart = writeRelation.Input.OutputLength;
+            var subjectRelationIndex = writeRelation.TableSchema.Names.FindIndex(x => x.Equals("subject_relation", StringComparison.OrdinalIgnoreCase));
             for (int i = 0; i < writeRelation.TableSchema.Names.Count; i++)
             {
                 emit.Add(emitStart + i);
-                expressions.Add(new CastExpression()
+                Expression expression = new CastExpression()
                 {
                     Expression = new DirectFieldReference()
                     {
@@ -52,7 +56,22 @@ namespace FlowtideDotNet.Connector.SpiceDB.Internal
                         }
                     },
                     Type = new StringType()
-                });
+                };
+                if (i == subjectRelationIndex)
+                {
+                    // Key column, null means direct subject
+                    expression = new ScalarFunction()
+                    {
+                        ExtensionUrn = FunctionsComparison.Urn,
+                        ExtensionName = FunctionsComparison.Coalesce,
+                        Arguments = new List<Expression>()
+                        {
+                            expression,
+                            new StringLiteral() { Value = "" }
+                        }
+                    };
+                }
+                expressions.Add(expression);
             }
 
             writeRelation.Input = new ProjectRelation()
@@ -66,7 +85,31 @@ namespace FlowtideDotNet.Connector.SpiceDB.Internal
 
         public override IStreamEgressVertex CreateSink(WriteRelation writeRelation, IFunctionsRegister functionsRegister, ExecutionDataflowBlockOptions dataflowBlockOptions)
         {
+            if (writeRelation.Overwrite)
+            {
+                throw new NotSupportedException("SpiceDB sink does not support overwrite.");
+            }
             return new ColumnSpiceDbSink(spiceDbSinkOptions, spiceDbSinkOptions.ExecutionMode, writeRelation, dataflowBlockOptions);
+        }
+
+        public override TableLineageMetadata GetLineageMetadata(WriteRelation writeRelation, bool includeSchema)
+        {
+            return new TableLineageMetadata("spicedb", "relationships", new NamedStruct()
+            {
+                Names = ["subject_type", "subject_id", "subject_relation", "relation", "resource_type", "resource_id"],
+                Struct = new Struct()
+                {
+                    Types = new List<Substrait.Type.SubstraitBaseType>()
+                    {
+                        new StringType(),
+                        new StringType(),
+                        new StringType(),
+                        new StringType(),
+                        new StringType(),
+                        new StringType()
+                    }
+                }
+            });
         }
     }
 }

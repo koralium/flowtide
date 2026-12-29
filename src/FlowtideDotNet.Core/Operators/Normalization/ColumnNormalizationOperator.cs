@@ -11,12 +11,13 @@
 // limitations under the License.
 
 using FlowtideDotNet.Base.Metrics;
-using FlowtideDotNet.Base.Vertices.Unary;
+using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.ColumnStore;
 using FlowtideDotNet.Core.ColumnStore.Comparers;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
 using FlowtideDotNet.Core.Compute;
 using FlowtideDotNet.Core.Compute.Columnar;
+using FlowtideDotNet.Core.Operators.LateMaterialization;
 using FlowtideDotNet.Core.Utils;
 using FlowtideDotNet.Storage.DataStructures;
 using FlowtideDotNet.Storage.StateManager;
@@ -27,10 +28,13 @@ using System.Threading.Tasks.Dataflow;
 
 namespace FlowtideDotNet.Core.Operators.Normalization
 {
-    internal class ColumnNormalizationOperator : UnaryVertex<StreamEventBatch>
+    internal class ColumnNormalizationOperator : UnaryVertex<StreamEventBatch>, IRowStoreHostVertex
     {
+        private RowStoreHandle? _rowStoreHandle;
+
 #if DEBUG_WRITE
         private StreamWriter? allOutput;
+        private bool _debugFileOpened;
 #endif
 
         private readonly NormalizationRelation _normalizationRelation;
@@ -43,6 +47,8 @@ namespace FlowtideDotNet.Core.Operators.Normalization
         private ICounter<long>? _eventsProcessed;
 
         private List<int> _emitList;
+        private readonly RowStoreHostLayout? _hostLayout;
+        private RowStoreHost? _host;
 
         public ColumnNormalizationOperator(
             NormalizationRelation normalizationRelation,
@@ -72,7 +78,7 @@ namespace FlowtideDotNet.Core.Operators.Normalization
             else
             {
                 _emitList = new List<int>();
-                for (int i = 0; i < normalizationRelation.OutputLength; i++)
+                for (int i = 0; i < normalizationRelation.OutputLengthWithoutRowStore; i++)
                 {
                     _emitList.Add(i);
                     if (!_keyColumns.Contains(i))
@@ -81,6 +87,7 @@ namespace FlowtideDotNet.Core.Operators.Normalization
                     }
                 }
             }
+            _hostLayout = RowStoreHost.ReadLayout(normalizationRelation.RowStore, normalizationRelation.Input.OutputLength, _keyColumns, _emitList);
         }
 
         public override string DisplayName => "Normalize";
@@ -102,10 +109,111 @@ namespace FlowtideDotNet.Core.Operators.Normalization
             await allOutput!.FlushAsync();
 #endif
 
+            if (_host != null)
+            {
+                await _host.BeginCheckpointAsync();
+                return;
+            }
             await _tree!.Commit();
         }
 
-        public override async IAsyncEnumerable<StreamEventBatch> OnRecieve(StreamEventBatch msg, long time)
+        public override Task BeforeSaveCheckpoint()
+        {
+            // The sinks are done, retired rows go with this checkpoint
+            if (_host != null)
+            {
+                return _host.CheckpointAsync();
+            }
+            return Task.CompletedTask;
+        }
+
+        public override async ValueTask DisposeAsync()
+        {
+            if (_rowStoreHandle != null)
+            {
+                await _rowStoreHandle.CloseAsync();
+            }
+            _host?.Dispose();
+            _host = null;
+            await base.DisposeAsync();
+#if DEBUG_WRITE
+            allOutput?.Dispose();
+            allOutput = null;
+#endif
+        }
+
+        // Set by tests, the row store's page size and queue
+        internal RowHeapOptions? RowHeapOptions { get; set; }
+
+        public void AttachRowStoreHandle(RowStoreHandle handle)
+        {
+            _rowStoreHandle = handle;
+        }
+
+        private async IAsyncEnumerable<StreamEventBatch> ReceiveHosted(StreamEventBatch msg)
+        {
+            Debug.Assert(_host != null);
+            Debug.Assert(_eventsProcessed != null);
+            Debug.Assert(_eventsCounter != null);
+
+            _eventsProcessed.Add(msg.Data.Weights.Count);
+            var result = await _host.ApplyAsync(msg.Data.EventBatchData, msg.Data.Weights, _filter);
+            EventBatchWeighted? inserts;
+            EventBatchWeighted? deletes;
+            try
+            {
+                (inserts, deletes) = _host.CreateBatches(msg.Data.EventBatchData, result, _emitList);
+            }
+            catch
+            {
+                // Stored and not sent, the checkpoint must not keep it
+                _host.MarkFailed();
+                throw;
+            }
+            try
+            {
+                if (inserts != null)
+                {
+                    var batch = inserts;
+                    inserts = null;
+                    yield return new StreamEventBatch(batch);
+                }
+                if (deletes != null)
+                {
+                    var batch = deletes;
+                    deletes = null;
+                    yield return new StreamEventBatch(batch);
+                }
+            }
+            finally
+            {
+                if (inserts != null || deletes != null)
+                {
+                    // Stored and never read, no checkpoint keeps it
+                    _host.MarkFailed();
+                }
+                Release(inserts);
+                Release(deletes);
+            }
+            _eventsCounter.Add(msg.Data.Weights.Count);
+        }
+
+        private static void Release(EventBatchWeighted? batch)
+        {
+            if (batch != null)
+            {
+                batch.Rent(1);
+                batch.Return();
+            }
+        }
+
+        public override IAsyncEnumerable<StreamEventBatch> OnRecieve(StreamEventBatch msg, long time)
+        {
+            // Chosen at initialization, one branch per batch
+            return _host != null ? ReceiveHosted(msg) : ReceivePlain(msg);
+        }
+
+        private async IAsyncEnumerable<StreamEventBatch> ReceivePlain(StreamEventBatch msg)
         {
             Debug.Assert(_eventsProcessed != null);
             Debug.Assert(_eventsCounter != null);
@@ -164,13 +272,30 @@ namespace FlowtideDotNet.Core.Operators.Normalization
             if (weights.Count > 0)
             {
                 IColumn[] columns = new IColumn[_emitList.Count];
-
+                bool shouldDisposeOffsets = true;
                 for (int i = 0; i < _emitList.Count; i++)
                 {
-                    columns[i] = new ColumnWithOffset(msg.Data.EventBatchData.Columns[_emitList[i]], toEmitOffsets, false);
+                    columns[i] = ColumnWithOffset.CreateFlattened(msg.Data.EventBatchData.Columns[_emitList[i]], toEmitOffsets, MemoryAllocator, out var offsetUsed);
+                    if (offsetUsed)
+                    {
+                        shouldDisposeOffsets = false;
+                    }
+                }
+                if (shouldDisposeOffsets)
+                {
+                    toEmitOffsets.Dispose();
                 }
 
-                yield return new StreamEventBatch(new EventBatchWeighted(weights, iterations, new EventBatchData(columns)));
+                var outputBatch = new StreamEventBatch(new EventBatchWeighted(weights, iterations, new EventBatchData(columns)));
+#if DEBUG_WRITE
+                foreach (var o in outputBatch.Events)
+                {
+                    allOutput!.WriteLine($"{o.Weight} {o.ToJson()}");
+                }
+                await allOutput!.FlushAsync();
+#endif
+
+                yield return outputBatch;
             }
 
 
@@ -184,15 +309,23 @@ namespace FlowtideDotNet.Core.Operators.Normalization
                     deleteWeights.Add(-1);
                     deleteIterations.Add(0);
                 }
-
-                IColumn[] deleteColumns = new IColumn[_normalizationRelation.OutputLength];
+                bool shouldDisposeOffsets = true;
+                IColumn[] deleteColumns = new IColumn[_emitList.Count];
                 for (int i = 0; i < _keyColumns.Count; i++)
                 {
                     var emitIndex = _emitList.IndexOf(_keyColumns[i]);
                     if (emitIndex >= 0)
                     {
-                        deleteColumns[emitIndex] = new ColumnWithOffset(msg.Data.EventBatchData.Columns[_keyColumns[i]], deleteBatchKeyOffsets, false);
+                        deleteColumns[emitIndex] = ColumnWithOffset.CreateFlattened(msg.Data.EventBatchData.Columns[_keyColumns[i]], deleteBatchKeyOffsets, MemoryAllocator, out var offsetUsed);
+                        if (offsetUsed)
+                        {
+                            shouldDisposeOffsets = false;
+                        }
                     }
+                }
+                if (shouldDisposeOffsets)
+                {
+                    deleteBatchKeyOffsets.Dispose();
                 }
                 for (int i = 0; i < _otherColumns.Count; i++)
                 {
@@ -297,7 +430,14 @@ namespace FlowtideDotNet.Core.Operators.Normalization
                 }
             if (allOutput == null)
             {
-                allOutput = File.CreateText($"debugwrite/{StreamName}_{Name}.alloutput.txt");
+                // Closed on dispose, a recovering stream appends
+                allOutput = new StreamWriter($"debugwrite/{StreamName}_{Name}.alloutput.txt", append: _debugFileOpened);
+                if (_debugFileOpened)
+                {
+                    allOutput.WriteLine("Restart");
+                    allOutput.Flush();
+                }
+                _debugFileOpened = true;
             }
             else
             {
@@ -315,6 +455,22 @@ namespace FlowtideDotNet.Core.Operators.Normalization
                 _eventsProcessed = Metrics.CreateCounter<long>("events_processed");
             }
 
+            if (_hostLayout != null)
+            {
+                // Rows are stored behind references, by key
+                if (_rowStoreHandle != null)
+                {
+                    // A fetch that is reading the store ends first
+                    await _rowStoreHandle.CloseAsync();
+                }
+                _host?.Dispose();
+                _host = null;
+                // A row that is not added leaves, also at weight zero
+                _host = await RowStoreHost.CreateAsync(stateManagerClient, "input_keyed", "rows", _hostLayout, new RowStoreOptions() { Mode = RowStoreMode.Keyed, Heap = RowHeapOptions ?? new RowHeapOptions() { WriteQueueCapacity = _rowStoreHandle?.WriteQueuePages ?? 16 } }, MemoryAllocator, zeroWeightDeletes: true);
+                // Fetches may read the store from here on
+                _rowStoreHandle?.Open(_host);
+                return;
+            }
             _tree = await stateManagerClient.GetOrCreateTree("input",
                 new BPlusTreeOptions<ColumnRowReference, ColumnRowReference, NormalizeKeyStorage, NormalizeValueStorage>()
                 {

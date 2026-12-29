@@ -13,14 +13,29 @@
 using System.Diagnostics;
 using System.Threading.Tasks.Dataflow;
 
-namespace FlowtideDotNet.Base.Vertices.Ingress
+namespace FlowtideDotNet.Base.Vertices
 {
+    /// <summary>
+    /// Provides an output for an <see cref="IngressVertex{TData}"/> to push data and watermarks into the stream.
+    /// </summary>
+    /// <typeparam name="T">The type of the underlying data payload emitted by this output.</typeparam>
+    /// <remarks>
+    /// This class acts as a synchronized channel to the downstream <see cref="ITargetBlock{IStreamEvent}"/>. 
+    /// It ensures that data and watermarks are safely emitted while respecting the operator's checkpoint locking 
+    /// mechanisms and any paused execution states within the ingress lifecycle.
+    /// </remarks>
     public class IngressOutput<T> : IDisposable
     {
         private readonly IngressState<T> _ingressState;
         private readonly ITargetBlock<IStreamEvent> _targetBlock;
         private bool _inLock;
-        private TaskCompletionSource? _stopEvents;
+        private readonly object _gateLock = new object();
+        // The two gates are separate on purpose. The stop gate is set at the stop
+        // checkpoint and must survive until the run is torn down, the pause gate is
+        // released by a resume. With a single shared gate a resume during a stopping
+        // stream would release the stop freeze and deliver data after the stop barrier.
+        private volatile TaskCompletionSource? _stopGate;
+        private volatile TaskCompletionSource? _pauseGate;
 
         internal IngressOutput(IngressState<T> ingressState, ITargetBlock<IStreamEvent> targetBlock)
         {
@@ -29,13 +44,27 @@ namespace FlowtideDotNet.Base.Vertices.Ingress
             _inLock = true;
         }
 
+        /// <summary>
+        /// Gets the <see cref="System.Threading.CancellationToken"/> associated with the overarching ingress vertex's lifecycle.
+        /// </summary>
         public CancellationToken CancellationToken => _ingressState._tokenSource?.Token ?? throw new NotSupportedException("Token source not set before getting cancellation token");
 
+        /// <summary>
+        /// Asynchronously sends a data payload into the dataflow stream.
+        /// </summary>
+        /// <remarks>
+        /// If this throws, the payload is left at the reference count it had on entry and the
+        /// caller still owns it. A cancelled send must give back the rent taken here, otherwise
+        /// the payload never reaches zero and its buffers are only reclaimed by the finalizer.
+        /// </remarks>
+        /// <param name="data">The structured data element to be emitted.</param>
+        /// <returns>A <see cref="Task"/> that represents the asynchronous send operation.</returns>
         public Task SendAsync(T data)
         {
-            if (_stopEvents != null)
+            if (_stopGate != null || _pauseGate != null)
             {
-                return _stopEvents.Task;
+                // Throws before renting, so there is nothing to give back here.
+                return SendAsync_WaitForResume(data);
             }
             if (data is IRentable rentable)
             {
@@ -43,18 +72,105 @@ namespace FlowtideDotNet.Base.Vertices.Ingress
             }
             if (_inLock)
             {
-                return _targetBlock.SendAsync(new StreamMessage<T>(data, _ingressState._currentTime), CancellationToken);
+                return SendToTarget(data);
             }
             return SendAsync_Slow(data);
         }
 
-        private async Task SendAsync_Slow(T data)
+        private async Task SendToTarget(T data)
         {
-            await EnterCheckpointLock();
-            await _targetBlock.SendAsync(new StreamMessage<T>(data, _ingressState._currentTime), CancellationToken);
-            ExitCheckpointLock();
+            try
+            {
+                await _targetBlock.SendAsync(new StreamMessage<T>(data, _ingressState._currentTime), CancellationToken);
+            }
+            catch
+            {
+                ReleaseRent(data);
+                throw;
+            }
         }
 
+        /// <summary>
+        /// Undoes the rent taken in <see cref="SendAsync"/>. Return decrements by one, so a rent
+        /// of the link count needs that many returns.
+        /// </summary>
+        private void ReleaseRent(T data)
+        {
+            if (data is IRentable rentable)
+            {
+                for (int i = 0; i < _ingressState._linkCount; i++)
+                {
+                    rentable.Return();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Waits until both gates are open. The wait observes the cancellation, a sender
+        /// parked across a stream failure must throw instead of delivering a stale batch,
+        /// the rollback replays the data.
+        /// </summary>
+        private async Task WaitForGatesAsync()
+        {
+            while (true)
+            {
+                var gate = _stopGate ?? _pauseGate;
+                if (gate == null)
+                {
+                    break;
+                }
+                await gate.Task.WaitAsync(CancellationToken);
+            }
+            CancellationToken.ThrowIfCancellationRequested();
+        }
+
+        private async Task SendAsync_WaitForResume(T data)
+        {
+            // The output is stopped, for example because the stream is paused. The data is
+            // held back and sent after the resume, dropping it would look like a successful
+            // send to the caller which then commits its position past the lost data.
+            await WaitForGatesAsync();
+            await SendAsync(data);
+        }
+
+        private async Task SendAsync_Slow(T data)
+        {
+            // Every await below can throw on cancellation after the caller already rented,
+            // so all of them have to give the rent back.
+            try
+            {
+                await EnterCheckpointLock();
+                while (_stopGate != null || _pauseGate != null)
+                {
+                    // A gate was set while this sender waited for the lock, for example the
+                    // stop barrier that was injected under it. Sending now would deliver the
+                    // data after the barrier, so the lock is released and the send parks. The
+                    // data was already rented at the entry check, the send happens here once
+                    // the gates open instead of re-dispatching.
+                    ExitCheckpointLock();
+                    await WaitForGatesAsync();
+                    await EnterCheckpointLock();
+                }
+                await _targetBlock.SendAsync(new StreamMessage<T>(data, _ingressState._currentTime), CancellationToken);
+            }
+            catch
+            {
+                ReleaseRent(data);
+                throw;
+            }
+            finally
+            {
+                if (_inLock)
+                {
+                    ExitCheckpointLock();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Asynchronously acquires the checkpoint lock.
+        /// </summary>
+        /// <returns>A <see cref="Task"/> representing the asynchronous lock acquisition.</returns>
         public async Task EnterCheckpointLock()
         {
             Debug.Assert(_ingressState._checkpointLock != null, nameof(_ingressState._checkpointLock));
@@ -62,6 +178,9 @@ namespace FlowtideDotNet.Base.Vertices.Ingress
             _inLock = true;
         }
 
+        /// <summary>
+        /// Releases the previously acquired checkpoint lock.
+        /// </summary>
         public void ExitCheckpointLock()
         {
             Debug.Assert(_ingressState._checkpointLock != null, nameof(_ingressState._checkpointLock));
@@ -72,19 +191,29 @@ namespace FlowtideDotNet.Base.Vertices.Ingress
 
         internal void Stop()
         {
-            if (_stopEvents == null)
+            lock (_gateLock)
             {
-                _stopEvents = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _stopGate ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+        }
+
+        internal void Pause()
+        {
+            lock (_gateLock)
+            {
+                _pauseGate ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             }
         }
 
         internal void Resume()
         {
-            if (_stopEvents != null)
+            TaskCompletionSource? gate;
+            lock (_gateLock)
             {
-                _stopEvents.SetResult();
-                _stopEvents = null;
+                gate = _pauseGate;
+                _pauseGate = null;
             }
+            gate?.TrySetResult();
         }
 
         internal void Fault(Exception exception)
@@ -107,11 +236,16 @@ namespace FlowtideDotNet.Base.Vertices.Ingress
             return _targetBlock.SendAsync(streamEvent, CancellationToken);
         }
 
+        /// <summary>
+        /// Asynchronously emits a <see cref="Watermark"/> interval into the stream to advance the downstream logical time.
+        /// </summary>
+        /// <param name="watermark">The structured watermark to propagate.</param>
+        /// <returns>A <see cref="Task"/> that represents the asynchronous send operation.</returns>
         public Task SendWatermark(Watermark watermark)
         {
-            if (_stopEvents != null)
+            if (_stopGate != null || _pauseGate != null)
             {
-                return _stopEvents.Task;
+                return SendWatermark_WaitForResume(watermark);
             }
             Debug.Assert(_ingressState._vertexHandler != null, nameof(_ingressState._vertexHandler));
             watermark.SourceOperatorId = _ingressState._vertexHandler.OperatorId;
@@ -122,20 +256,47 @@ namespace FlowtideDotNet.Base.Vertices.Ingress
             return SendWatermark_Slow(watermark);
         }
 
+        private async Task SendWatermark_WaitForResume(Watermark watermark)
+        {
+            // See SendAsync_WaitForResume, a dropped watermark makes downstream consumers
+            // believe the data before it never completed.
+            await WaitForGatesAsync();
+            await SendWatermark(watermark);
+        }
+
         private async Task SendWatermark_Slow(Watermark watermark)
         {
             await EnterCheckpointLock();
+            while (_stopGate != null || _pauseGate != null)
+            {
+                // See SendAsync_Slow, a gate set while waiting for the lock must park the
+                // watermark instead of delivering it after the barrier.
+                ExitCheckpointLock();
+                await WaitForGatesAsync();
+                await EnterCheckpointLock();
+            }
             await _targetBlock.SendAsync(watermark, CancellationToken);
             ExitCheckpointLock();
         }
 
+        /// <summary>
+        /// Disposes the <see cref="IngressOutput{T}"/>.
+        /// </summary>
         public void Dispose()
         {
-            if (_stopEvents != null)
+            TaskCompletionSource? stopGate;
+            TaskCompletionSource? pauseGate;
+            lock (_gateLock)
             {
-                _stopEvents.SetResult();
-                _stopEvents = null;
+                stopGate = _stopGate;
+                _stopGate = null;
+                pauseGate = _pauseGate;
+                _pauseGate = null;
             }
+            // Parked senders wake up and observe the cancellation, every teardown path
+            // cancels the token before the outputs are disposed.
+            stopGate?.TrySetResult();
+            pauseGate?.TrySetResult();
         }
     }
 }

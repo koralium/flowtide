@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -12,23 +12,39 @@
 
 using FlowtideDotNet.Storage.StateManager.Internal;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace FlowtideDotNet.Storage.Tree.Internal
 {
-    internal partial class BPlusTree<K, V, TKeyContainer, TValueContainer> : IBPlusTree<K, V, TKeyContainer, TValueContainer>
+    internal partial class BPlusTree<K, V, TKeyContainer, TValueContainer>
+        : IBPlusTree<K, V, TKeyContainer, TValueContainer>,
+          IBPlusTreeKeyRouter<K>,
+          IBPlusTreeStaging<K, V, TKeyContainer, TValueContainer>,
+          IBPlusTreeUpperLevelGuardHost
         where TKeyContainer : IKeyContainer<K>
         where TValueContainer : IValueContainer<V>
     {
         internal readonly IStateClient<IBPlusTreeNode, BPlusTreeMetadata> m_stateClient;
-        private readonly BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> m_options;
+        internal readonly BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> m_options;
         internal IBplusTreeComparer<K, TKeyContainer> m_keyComparer;
-        private int minSize;
+        // The key serializer the state's pages are read with
+        internal readonly IBPlusTreeKeySerializer<K, TKeyContainer> m_pageKeySerializer;
+        // Null: the serializer has no internal operations to tell
+        private readonly IBPlusTreeInternalKeySerializer<K, TKeyContainer>? m_internalKeySerializer;
+        // Makes internal pages' keys; the page serializer itself without them
+        private IBPlusTreeKeySerializer<K, TKeyContainer> m_internalKeyFactory;
+        // The state's page serializer; null without a state manager
+        private readonly BPlusTreeSerializer<K, V, TKeyContainer, TValueContainer>? m_pageSerializer;
+        internal int minSize;
         private bool m_isByteBased;
-        private int byteMinSize;
-        private bool m_usePreviousPointer;
+        internal int byteMinSize;
+        internal readonly bool m_usePreviousPointer;
+        // The tree's own: options are the caller's and may be shared
+        internal readonly bool m_inOrderSplits;
+        private IBPlusTreeUpperLevelGuard? _upperLevelGuard;
 
-        public BPlusTree(IStateClient<IBPlusTreeNode, BPlusTreeMetadata> stateClient, BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options)
+        public BPlusTree(IStateClient<IBPlusTreeNode, BPlusTreeMetadata> stateClient, BPlusTreeOptions<K, V, TKeyContainer, TValueContainer> options, SeparatorMode? managerSeparatorMode = null, IBPlusTreeKeySerializer<K, TKeyContainer>? pageKeySerializer = null, BPlusTreeSerializer<K, V, TKeyContainer, TValueContainer>? pageSerializer = null, bool managerInOrderSplits = true)
         {
             Debug.Assert(options.BucketSize.HasValue);
             Debug.Assert(options.PageSizeBytes.HasValue);
@@ -36,12 +52,69 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             this.m_options = options;
             minSize = options.BucketSize.Value / 3;
             this.m_keyComparer = options.Comparer;
+            m_pageKeySerializer = pageKeySerializer ?? options.KeySerializer;
+            m_internalKeySerializer = m_pageKeySerializer as IBPlusTreeInternalKeySerializer<K, TKeyContainer>;
+            m_internalKeyFactory = m_pageKeySerializer;
+            m_pageSerializer = pageSerializer;
+            m_requestedSeparatorMode = SeparatorModes.Requested(options, managerSeparatorMode, SeparatorModes.ProcessDefault);
+            m_separatorsUnsupported = SeparatorModes.Unsupported(options);
             m_isByteBased = options.UseByteBasedPageSizes;
             byteMinSize = (options.PageSizeBytes.Value) / 3;
             m_usePreviousPointer = options.UsePreviousPointers;
+            m_inOrderSplits = options.InOrderSplits && managerInOrderSplits;
         }
 
         public long CacheMisses => m_stateClient.CacheMisses;
+
+        public IBPlusTreeUpperLevelGuard? UpperLevelGuard
+        {
+            get => Volatile.Read(ref _upperLevelGuard);
+            set => Volatile.Write(ref _upperLevelGuard, value);
+        }
+
+        public int RoutingDepth
+        {
+            get
+            {
+                var metadata = m_stateClient.Metadata;
+                if (Volatile.Read(ref _upperLevelGuard) != null)
+                {
+                    Interlocked.MemoryBarrier();
+                }
+                return metadata?.Depth ?? 0;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void PublishMetadata(BPlusTreeMetadata next)
+        {
+            if (Volatile.Read(ref _upperLevelGuard) != null)
+            {
+                Interlocked.MemoryBarrier();
+            }
+            m_stateClient.Metadata = next;
+        }
+
+        // An empty key container for an internal page
+        internal TKeyContainer NewInternalKeys()
+        {
+            return m_internalKeyFactory.CreateEmpty();
+        }
+
+        public bool SupportsConcurrentRouting =>
+            m_keyComparer is IBatchKeyBoundaryComparer<K, TKeyContainer> comparer && comparer.SupportsConcurrentRouting;
+
+        private void ApplySizeLimits(BPlusTreeMetadata metadata)
+        {
+            if (metadata.BucketLength > 0)
+            {
+                minSize = metadata.BucketLength / 3;
+            }
+            if (metadata.PageSizeBytes > 0)
+            {
+                byteMinSize = metadata.PageSizeBytes / 3;
+            }
+        }
 
         public Task InitializeAsync()
         {
@@ -49,13 +122,24 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             Debug.Assert(m_options.PageSizeBytes.HasValue);
             if (m_stateClient.Metadata == null)
             {
+                // A refused open takes no page and builds no root
+                ResolveSeparators(null);
                 var rootId = m_stateClient.GetNewPageId();
 
                 var emptyKeyContainer = m_options.KeySerializer.CreateEmpty();
                 var emptyValueContainer = m_options.ValueSerializer.CreateEmpty();
                 var root = new LeafNode<K, V, TKeyContainer, TValueContainer>(rootId, emptyKeyContainer, emptyValueContainer);
-                m_stateClient.Metadata = BPlusTreeMetadata.Create(m_options.BucketSize.Value, rootId, rootId, m_options.PageSizeBytes.Value, new List<long>(), new List<long>());
+                var newMetadata = BPlusTreeMetadata.Create(m_options.BucketSize.Value, rootId, rootId, m_options.PageSizeBytes.Value, new List<long>(), new List<long>(), 0, m_separatorFingerprint);
+                m_stateClient.Metadata = newMetadata;
+                ApplySizeLimits(newMetadata);
                 m_stateClient.AddOrUpdate(rootId, root);
+            }
+            else
+            {
+                ApplySizeLimits(m_stateClient.Metadata);
+                ResolveSeparators(m_stateClient.Metadata.SeparatorFingerprint);
+                // Full keys stay valid under a mode asked later
+                RecordSeparatorLayout();
             }
             return Task.CompletedTask;
         }
@@ -64,14 +148,20 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         {
             Debug.Assert(m_stateClient.Metadata != null);
             var root = (BaseNode<K, TKeyContainer>)(await m_stateClient.GetValue(m_stateClient.Metadata.Root))!;
-
-            var builder = new StringBuilder();
-            builder.AppendLine("digraph g {");
-            builder.AppendLine("splines=line");
-            builder.AppendLine("node [shape = none,height=.1];");
-            await root.Print(builder, async (id) => (BaseNode<K, TKeyContainer>)(await m_stateClient.GetValue(id))!);
-            builder.AppendLine("}");
-            return builder.ToString();
+            try
+            {
+                var builder = new StringBuilder();
+                builder.AppendLine("digraph g {");
+                builder.AppendLine("splines=line");
+                builder.AppendLine("node [shape = none,height=.1];");
+                await root.Print(builder, async (id) => (BaseNode<K, TKeyContainer>)(await m_stateClient.GetValue(id))!);
+                builder.AppendLine("}");
+                return builder.ToString();
+            }
+            finally
+            {
+                root.Return();
+            }
         }
 
         public ValueTask Upsert(in K key, in V value)
@@ -95,6 +185,8 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
         public ValueTask Commit()
         {
+            // Pages written since a restore need the layout recorded
+            RecordSeparatorLayout();
             return m_stateClient.Commit();
         }
 
@@ -121,36 +213,104 @@ namespace FlowtideDotNet.Storage.Tree.Internal
             await writeOperation;
         }
 
-        public ValueTask<(bool found, V? value)> GetValue(in K key)
+        public ValueTask<TResult> ReadValue<TState, TResult>(in K key, TState state, Func<TState, bool, V?, TResult> reader)
         {
-            return GetValue_Internal(key);
-        }
-
-        private async ValueTask<(bool found, V? value)> GetValue_Internal(K key)
-        {
-            var leaf = await SearchRoot(key, m_keyComparer);
-            var index = m_keyComparer.FindIndex(key, leaf.keys);
-            if (index < 0)
+            var leafTask = SearchRoot(key, m_keyComparer);
+            if (leafTask.IsCompletedSuccessfully)
             {
-                return (false, default);
+                var leaf = leafTask.Result;
+                try
+                {
+                    var index = m_keyComparer.FindIndex(in key, in leaf.keys);
+                    if (index < 0)
+                    {
+                        return ValueTask.FromResult(reader(state, false, default));
+                    }
+                    return ValueTask.FromResult(reader(state, true, leaf.values.Get(index)));
+                }
+                finally
+                {
+                    leaf.Return();
+                }
             }
-            return (true, leaf.values.Get(index));
+            return ReadValue_Slow(leafTask, key, state, reader);
         }
 
-        public ValueTask<(bool found, K? key)> GetKey(in K key)
+        private async ValueTask<TResult> ReadValue_Slow<TState, TResult>(
+            ValueTask<LeafNode<K, V, TKeyContainer, TValueContainer>> leafTask,
+            K key,
+            TState state,
+            Func<TState, bool, V?, TResult> reader)
         {
-            return GetKey_Internal(key);
-        }
-
-        private async ValueTask<(bool found, K? key)> GetKey_Internal(K key)
-        {
-            var leaf = await SearchRoot(key, m_keyComparer);
-            var index = m_keyComparer.FindIndex(key, leaf.keys);
-            if (index < 0)
+            var leaf = await leafTask;
+            try
             {
-                return (false, default);
+                var index = m_keyComparer.FindIndex(in key, in leaf.keys);
+                if (index < 0)
+                {
+                    return reader(state, false, default);
+                }
+                return reader(state, true, leaf.values.Get(index));
             }
-            return (true, leaf.keys.Get(index));
+            finally
+            {
+                leaf.Return();
+            }
+        }
+
+        public ValueTask<TResult> ReadValue<TResult>(in K key, Func<bool, V?, TResult> reader)
+        {
+            return ReadValue(in key, reader, static (r, found, value) => r(found, value));
+        }
+
+        public ValueTask<TResult> ReadKey<TState, TResult>(in K key, TState state, Func<TState, bool, K?, TResult> reader)
+        {
+            var leafTask = SearchRoot(key, m_keyComparer);
+            if (leafTask.IsCompletedSuccessfully)
+            {
+                var leaf = leafTask.Result;
+                try
+                {
+                    var index = m_keyComparer.FindIndex(in key, in leaf.keys);
+                    if (index < 0)
+                    {
+                        return ValueTask.FromResult(reader(state, false, default));
+                    }
+                    return ValueTask.FromResult(reader(state, true, leaf.keys.Get(index)));
+                }
+                finally
+                {
+                    leaf.Return();
+                }
+            }
+            return ReadKey_Slow(leafTask, key, state, reader);
+        }
+
+        private async ValueTask<TResult> ReadKey_Slow<TState, TResult>(
+            ValueTask<LeafNode<K, V, TKeyContainer, TValueContainer>> leafTask,
+            K key,
+            TState state,
+            Func<TState, bool, K?, TResult> reader)
+        {
+            var leaf = await leafTask;
+            try
+            {
+                var index = m_keyComparer.FindIndex(in key, in leaf.keys);
+                if (index < 0)
+                {
+                    return reader(state, false, default);
+                }
+                return reader(state, true, leaf.keys.Get(index));
+            }
+            finally
+            {
+                leaf.Return();
+            }
+        }
+
+        public ValueTask<TResult> ReadKey<TResult>(in K key, Func<bool, K?, TResult> reader)
+        {
+            return ReadKey(in key, reader, static (r, found, k) => r(found, k));
         }
 
         public IBPlusTreeIterator<K, V, TKeyContainer, TValueContainer> CreateIterator()
@@ -160,6 +320,11 @@ namespace FlowtideDotNet.Storage.Tree.Internal
 
         public IBPlusTreeIterator<K, V, TKeyContainer, TValueContainer> CreateBackwardIterator()
         {
+            if (!m_usePreviousPointer)
+            {
+                // Without them it would stop at its first leaf
+                throw new InvalidOperationException("A backward iterator needs a tree made with UsePreviousPointers.");
+            }
             return new BPlusTreeBackwardIterator<K, V, TKeyContainer, TValueContainer>(this);
         }
 
@@ -196,16 +361,137 @@ namespace FlowtideDotNet.Storage.Tree.Internal
         {
             Debug.Assert(m_options.BucketSize.HasValue);
             Debug.Assert(m_options.PageSizeBytes.HasValue);
-            // Clear the current state from the state storage
-            await m_stateClient.Reset(true);
+            var guard = Volatile.Read(ref _upperLevelGuard);
+            if (guard != null)
+            {
+                await guard.EnterUpperWriteAsync().ConfigureAwait(false);
+            }
+            try
+            {
+                // A failed commit throws here, before the tree changes
+                var hasStoredPages = await m_stateClient.PrepareClearAsync();
+                var metadata = m_stateClient.Metadata;
+                List<long>? storedPages = null;
+                if (hasStoredPages && metadata != null)
+                {
+                    storedPages = new List<long>();
+                    await StoredPageWalk.CollectAsync<K, V, TKeyContainer, BPlusTreeMetadata>(m_stateClient, metadata.Root, metadata.Depth, storedPages);
+                }
+                // Clear the current state from the state storage
+                await m_stateClient.ClearAsync(storedPages);
 
-            // Create a new root leaf
-            var rootId = m_stateClient.GetNewPageId();
-            var emptyKeys = m_options.KeySerializer.CreateEmpty();
-            var emptyValues = m_options.ValueSerializer.CreateEmpty();
-            var root = new LeafNode<K, V, TKeyContainer, TValueContainer>(rootId, emptyKeys, emptyValues);
-            m_stateClient.Metadata = BPlusTreeMetadata.Create(m_options.BucketSize.Value, rootId, rootId, m_options.PageSizeBytes.Value, new List<long>(), new List<long>());
-            m_stateClient.AddOrUpdate(rootId, root);
+                // Create a new root leaf
+                var rootId = m_stateClient.GetNewPageId();
+                var emptyKeys = m_options.KeySerializer.CreateEmpty();
+                var emptyValues = m_options.ValueSerializer.CreateEmpty();
+                var root = new LeafNode<K, V, TKeyContainer, TValueContainer>(rootId, emptyKeys, emptyValues);
+                // The serializers live on, and so do their pages
+                var keyMetadataPages = metadata?.KeyMetadataPages ?? new List<long>();
+                var valueMetadataPages = metadata?.ValueMetadataPages ?? new List<long>();
+                var nextMetadata = BPlusTreeMetadata.Create(m_options.BucketSize.Value, rootId, rootId, m_options.PageSizeBytes.Value, keyMetadataPages, valueMetadataPages, 0, m_separatorFingerprint);
+                PublishMetadata(nextMetadata);
+                ApplySizeLimits(nextMetadata);
+                m_stateClient.AddOrUpdate(rootId, root);
+            }
+            finally
+            {
+                guard?.ExitUpperWrite();
+            }
+        }
+
+        public async ValueTask<TKeyContainer> GetLastKeyAsync()
+        {
+            Debug.Assert(m_stateClient.Metadata != null);
+            // Not passed on, a struct container would be copied
+            var lastKey = m_options.KeySerializer.CreateEmpty();
+            LeafNode<K, V, TKeyContainer, TValueContainer>? leaf = null;
+            try
+            {
+                leaf = await RentLastLeafWithRows(m_stateClient.Metadata.Root);
+                if (leaf != null)
+                {
+                    lastKey.AddRangeFrom(leaf.keys, leaf.keys.Count - 1, 1);
+                }
+                return lastKey;
+            }
+            catch
+            {
+                lastKey.Dispose();
+                throw;
+            }
+            finally
+            {
+                leaf?.Return();
+            }
+        }
+
+        // Null when there is no row at or below the page
+        private async ValueTask<LeafNode<K, V, TKeyContainer, TValueContainer>?> RentLastLeafWithRows(long pageId)
+        {
+            var node = (await m_stateClient.GetValue(pageId))!;
+            if (node is LeafNode<K, V, TKeyContainer, TValueContainer> leaf && leaf.keys.Count > 0)
+            {
+                return leaf;
+            }
+            try
+            {
+                if (node is InternalNode<K, V, TKeyContainer> internalNode)
+                {
+                    for (int i = internalNode.children.Count - 1; i >= 0; i--)
+                    {
+                        var lastLeaf = await RentLastLeafWithRows(internalNode.children[i]);
+                        if (lastLeaf != null)
+                        {
+                            return lastLeaf;
+                        }
+                    }
+                }
+                return null;
+            }
+            finally
+            {
+                node.Return();
+            }
+        }
+
+        public IBplusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer> CreateBulkSearcher<TComparer>(TComparer comparer)
+            where TComparer : IBplusTreeComparer<K, TKeyContainer>
+        {
+            ArgumentNullException.ThrowIfNull(comparer);
+            if (m_separatorMode != SeparatorMode.FullKeys)
+            {
+                ValidateSeparatorSearch(comparer, SeparatorSearchPath.BulkBoundary);
+            }
+            if (StopsAtSeparator(comparer))
+            {
+                return new BPlusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer, AllMatchesToSeparator>(this, comparer);
+            }
+            return new BPlusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer, AllMatches>(this, comparer);
+        }
+
+        public IBplusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer> CreateFirstMatchBulkSearcher<TComparer>(TComparer comparer)
+            where TComparer : IBplusTreeComparer<K, TKeyContainer>
+        {
+            ArgumentNullException.ThrowIfNull(comparer);
+            if (!comparer.SeekNextPageForValue || comparer.SeekPreviousPageForValue)
+            {
+                // A first row may start the next leaf, never the previous
+                throw new ArgumentException("A first-match search needs a comparer that seeks the next page and not the previous.", nameof(comparer));
+            }
+            if (m_separatorMode != SeparatorMode.FullKeys)
+            {
+                ValidateSeparatorSearch(comparer, SeparatorSearchPath.BulkBoundary);
+            }
+            if (StopsAtSeparator(comparer))
+            {
+                return new BPlusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer, FirstMatchToSeparator>(this, comparer);
+            }
+            return new BPlusTreeBulkSearch<K, V, TKeyContainer, TValueContainer, TComparer, FirstMatch>(this, comparer);
+        }
+
+        public IBPlusTreeBulkInserter<K, V, TKeyContainer, TValueContainer> CreateBulkInserter()
+        {
+            return new BPlusTreeBulkInserter<K, V, TKeyContainer, TValueContainer>(this);
         }
     }
 }

@@ -12,9 +12,6 @@
 
 using FlowtideDotNet.Base.Metrics;
 using FlowtideDotNet.Base.Utils;
-using FlowtideDotNet.Base.Vertices.FixedPoint;
-using FlowtideDotNet.Base.Vertices.Ingress;
-using FlowtideDotNet.Base.Vertices.MultipleInput;
 using FlowtideDotNet.Storage;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.StateManager;
@@ -24,9 +21,18 @@ using System.Diagnostics.Metrics;
 using System.Text;
 using System.Threading.Tasks.Dataflow;
 
-namespace FlowtideDotNet.Base.Vertices.PartitionVertices
+namespace FlowtideDotNet.Base.Vertices
 {
-    public abstract class PartitionVertex<T> : ITargetBlock<IStreamEvent>, IStreamVertex
+    /// <summary>
+    /// Vertex responsible for partitioning an input stream into multiple target streams.
+    /// </summary>
+    /// <typeparam name="T">The type of the underlying data payload processed by this vertex.</typeparam>
+    /// <remarks>
+    /// This vertex acts as a router. It accepts a single stream of events and distributes them to multiple linked 
+    /// target blocks based on predefined logic. It ensures that control events (watermarks, checkpoints) are multiplexed 
+    /// accurately to all downstream targets keeping the pipeline synchronized.
+    /// </remarks>
+    public abstract class PartitionVertex<T> : ITargetBlock<IStreamEvent>, IStreamVertex, IStreamVertexCancellation
     {
         private TransformManyBlock<IStreamEvent, KeyValuePair<int, IStreamEvent>>? _inputBlock;
         private FixedPointSource[] _sources;
@@ -35,25 +41,45 @@ namespace FlowtideDotNet.Base.Vertices.PartitionVertices
         private readonly ExecutionDataflowBlockOptions _executionDataflowBlockOptions;
         private string? _name;
         private string? _streamName;
-        private long _currentTime;
         private ILogger? _logger;
         private IMeter? _metrics;
         private bool _isHealthy = true;
         private IVertexHandler? _vertexHandler;
         private IMemoryAllocator? _memoryAllocator;
-        private TaskCompletionSource? _pauseSource;
+        private CancellationTokenSource _cancelToken = new CancellationTokenSource();
+
+        /// <summary>
+        /// The streams stop drain timeout.
+        /// </summary>
+        protected TimeSpan StopDrainTimeout => _vertexHandler?.StopDrainTimeout ?? TimeSpan.FromSeconds(30);
+
+        private readonly PauseGate _pauseGate = new PauseGate();
         private StreamVersionInformation? _streamVersion;
 
+        /// <summary>
+        /// Gets the logger instance associated with this vertex.
+        /// </summary>
         public ILogger Logger => _logger ?? throw new InvalidOperationException("Logger can only be fetched after or during initialize");
 
+        /// <summary>
+        /// Gets the overall version information of the running stream, if applicable.
+        /// </summary>
         public StreamVersionInformation? StreamVersion => _streamVersion;
 
         protected IMeter Metrics => _metrics ?? throw new InvalidOperationException("Metrics can only be fetched after or during initialize");
 
+        /// <summary>
+        /// Gets the array of source blocks representing the output partitions maintained by this vertex.
+        /// </summary>
         public ISourceBlock<IStreamEvent>[] Sources => _sources;
 
         protected IMemoryAllocator MemoryAllocator => _memoryAllocator ?? throw new InvalidOperationException("Memory allocator can only be fetched after initialization.");
 
+        /// <summary>
+        /// Initializes a new instance of the <see cref="PartitionVertex{T}"/> class.
+        /// </summary>
+        /// <param name="targetNumber">The number of outgoing target partitions.</param>
+        /// <param name="executionDataflowBlockOptions">The execution options covering bounded capacity and parallelism.</param>
         public PartitionVertex(int targetNumber, ExecutionDataflowBlockOptions executionDataflowBlockOptions)
         {
             this.targetNumber = targetNumber;
@@ -64,17 +90,33 @@ namespace FlowtideDotNet.Base.Vertices.PartitionVertices
                 _sources[i] = new FixedPointSource(executionDataflowBlockOptions);
             }
         }
+
+        /// <summary>
+        /// Gets a task that represents the completion of the vertex processing block.
+        /// </summary>
         public Task Completion => _inputBlock?.Completion ?? throw new InvalidOperationException("Completion can only be fetched after create blocks method.");
 
+        /// <summary>
+        /// Gets the configured explicit identifier name of the vertex.
+        /// </summary>
         public string Name => _name ?? throw new InvalidOperationException("Name can only be fetched after initialize or setup method calls");
 
+        /// <summary>
+        /// Gets the display name for the specific partitioning logic type, largely used for logging and metrics visualization.
+        /// </summary>
         public abstract string DisplayName { get; }
 
+        /// <summary>
+        /// Signals the vertex to compress or compact any underlying persistent state.
+        /// </summary>
         public Task Compact()
         {
             return Task.CompletedTask;
         }
 
+        /// <summary>
+        /// Signals to the initial input block that it should not receive any more inputs natively triggering sequence completion.
+        /// </summary>
         public void Complete()
         {
             Debug.Assert(_inputBlock != null);
@@ -83,10 +125,13 @@ namespace FlowtideDotNet.Base.Vertices.PartitionVertices
 
         protected abstract IAsyncEnumerable<KeyValuePair<int, StreamMessage<T>>> PartitionData(T data, long time);
 
-
+        /// <summary>
+        /// Instantiates underlying processing pipeline dataflow blocks to route and branch messages to target components.
+        /// </summary>
         public void CreateBlock()
         {
-            _inputBlock = new TransformManyBlock<IStreamEvent, KeyValuePair<int, IStreamEvent>>(x =>
+            _cancelToken = new CancellationTokenSource();
+            _inputBlock = new TransformManyBlock<IStreamEvent, KeyValuePair<int, IStreamEvent>>(CancellationFault.Wrap<IStreamEvent, KeyValuePair<int, IStreamEvent>>(this, _cancelToken.Token, x =>
             {
                 if (x is ILockingEvent ev)
                 {
@@ -100,7 +145,7 @@ namespace FlowtideDotNet.Base.Vertices.PartitionVertices
                 {
                     var enumerator = PartitionData(message.Data, message.Time);
 
-                    if (_pauseSource != null)
+                    if (_pauseGate.IsPaused)
                     {
                         enumerator = WaitForPause(enumerator);
                     }
@@ -140,10 +185,10 @@ namespace FlowtideDotNet.Base.Vertices.PartitionVertices
                 }
                 if (x is InitialDataDoneEvent initialDataDoneEvent)
                 {
-                    return Broadcast(initialDataDoneEvent);
+                    return HandleInitialDataDone(initialDataDoneEvent);
                 }
                 throw new NotSupportedException();
-            }, _executionDataflowBlockOptions);
+            }), _executionDataflowBlockOptions);
             _inputTargetBlock = _inputBlock;
 
             for (int i = 0; i < _sources.Length; i++)
@@ -201,7 +246,7 @@ namespace FlowtideDotNet.Base.Vertices.PartitionVertices
 
         private async IAsyncEnumerable<KeyValuePair<int, StreamMessage<T>>> WaitForPause(IAsyncEnumerable<KeyValuePair<int, StreamMessage<T>>> input)
         {
-            var task = _pauseSource?.Task;
+            var task = _pauseGate.PauseTask;
             if (task != null)
             {
                 await task;
@@ -222,39 +267,84 @@ namespace FlowtideDotNet.Base.Vertices.PartitionVertices
             }
         }
 
+        private async IAsyncEnumerable<KeyValuePair<int, IStreamEvent>> HandleInitialDataDone(InitialDataDoneEvent initialDataDoneEvent)
+        {
+            await OnInitialDataDone();
+            for (int i = 0; i < targetNumber; i++)
+            {
+                yield return new KeyValuePair<int, IStreamEvent>(i, initialDataDoneEvent);
+            }
+        }
+
+        /// <summary>
+        /// Called when the initial data done event passes through, before it is broadcast to
+        /// the local outputs. Lets the exchange forward the marker to the other substreams in
+        /// stream order, so their downstream watermark alignment releases only after all of
+        /// this substream's initial data has been received.
+        /// </summary>
+        protected virtual Task OnInitialDataDone()
+        {
+            return Task.CompletedTask;
+        }
+
+        /// <summary>
+        /// Explicitly deletes any persistent resources corresponding to this partitioning operator's internal tracking configuration.
+        /// </summary>
         public Task DeleteAsync()
         {
             return Task.CompletedTask;
         }
 
+        /// <summary>
+        /// Releases all underlying data structures inherently attached.
+        /// </summary>
         public ValueTask DisposeAsync()
         {
             return ValueTask.CompletedTask;
         }
 
+        /// <summary>
+        /// Attempts to dispatch a generic dataflow message to this operator. Exposes the TPL pipeline interface.
+        /// </summary>
         public DataflowMessageStatus OfferMessage(DataflowMessageHeader messageHeader, IStreamEvent messageValue, ISourceBlock<IStreamEvent>? source, bool consumeToAccept)
         {
             Debug.Assert(_inputTargetBlock != null);
             return _inputTargetBlock.OfferMessage(messageHeader, messageValue, source, consumeToAccept);
         }
 
+        /// <summary>
+        /// Manually trips the processing block into a permanently faulted state based on a registered exception.
+        /// </summary>
         public void Fault(Exception exception)
         {
-            Debug.Assert(_inputTargetBlock != null);
+            if (_inputTargetBlock == null)
+            {
+                // The block is created first at start, a failure before that (for example
+                // storage initialization) has nothing to fault.
+                return;
+            }
+            _cancelToken.Cancel();
             _inputTargetBlock.Fault(exception);
         }
 
+        Task IStreamVertexCancellation.CancelPendingOperations() => _cancelToken.CancelAsync();
+
+        /// <summary>
+        /// Connects operator identity properties dynamically ahead of structural linking sequences.
+        /// </summary>
         public void Setup(string streamName, string operatorName)
         {
             _streamName = streamName;
             _name = operatorName;
         }
 
+        /// <summary>
+        /// Initializes logical resources metrics and states for routing context prior to start execution.
+        /// </summary>
         public Task Initialize(string name, long restoreTime, long newTime, IVertexHandler vertexHandler, StreamVersionInformation? streamVersionInformation)
         {
             _memoryAllocator = vertexHandler.MemoryManager;
             _name = name;
-            _currentTime = newTime;
             _logger = vertexHandler.LoggerFactory.CreateLogger(DisplayName);
             _metrics = vertexHandler.Metrics;
             _vertexHandler = vertexHandler;
@@ -328,11 +418,14 @@ namespace FlowtideDotNet.Base.Vertices.PartitionVertices
                 return measurements;
             });
 
-            return InitializeOrRestore(vertexHandler.StateClient);
+            return InitializeOrRestore(restoreTime, vertexHandler.StateClient);
         }
 
-        protected abstract Task InitializeOrRestore(IStateManagerClient stateManagerClient);
+        protected abstract Task InitializeOrRestore(long restoreVersion, IStateManagerClient stateManagerClient);
 
+        /// <summary>
+        /// Links internal mapping routines dynamically to downstream destinations configured on sources representation.
+        /// </summary>
         public void Link()
         {
             for (int i = 0; i < _sources.Length; i++)
@@ -350,20 +443,28 @@ namespace FlowtideDotNet.Base.Vertices.PartitionVertices
             return _vertexHandler.RegisterTrigger(name, scheduleInterval);
         }
 
+        /// <summary>
+        /// Enqueues an execution trigger.
+        /// Triggers are not supported in this vertex implementation as it is designed to operate purely as a data router without any internal stateful
+        /// processing logic that would require time-based or event-based triggers.
+        /// </summary>
         public virtual Task QueueTrigger(TriggerEvent triggerEvent)
         {
             throw new NotSupportedException("Triggers are not supported in partition vertices");
         }
 
-        protected void ScheduleCheckpoint(TimeSpan inTime)
+        protected void ScheduleCheckpoint(TimeSpan inTime, long? providedCheckpointToken = default)
         {
             if (_vertexHandler == null)
             {
                 throw new NotSupportedException("Cannot schedule checkpoint before initialize");
             }
-            _vertexHandler.ScheduleCheckpoint(inTime);
+            _vertexHandler.ScheduleCheckpoint(inTime, providedCheckpointToken);
         }
 
+        /// <summary>
+        /// Emits a collection composed uniquely to list downstream pipeline targets attached resolving flow branches.
+        /// </summary>
         public IEnumerable<ITargetBlock<IStreamEvent>> GetLinks()
         {
             List<ITargetBlock<IStreamEvent>> output = new List<ITargetBlock<IStreamEvent>>();
@@ -374,23 +475,25 @@ namespace FlowtideDotNet.Base.Vertices.PartitionVertices
             return output;
         }
 
+        /// <summary>
+        /// Halts current processing. Used during debug or suspension states.
+        /// </summary>
         public void Pause()
         {
-            if (_pauseSource == null)
-            {
-                _pauseSource = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            }
+            _pauseGate.Pause();
         }
 
+        /// <summary>
+        /// Resumes processing of events queued while suspended.
+        /// </summary>
         public void Resume()
         {
-            if (_pauseSource != null)
-            {
-                _pauseSource.SetResult();
-                _pauseSource = null;
-            }
+            _pauseGate.Resume();
         }
 
+        /// <summary>
+        /// A notification hook invoked prior to finalizing changes in persistent stores for a checkpoint.
+        /// </summary>
         public virtual Task BeforeSaveCheckpoint()
         {
             return Task.CompletedTask;
@@ -407,6 +510,10 @@ namespace FlowtideDotNet.Base.Vertices.PartitionVertices
             return _vertexHandler.FailAndRollback(exception, restoreVersion);
         }
 
+        /// <summary>
+        /// Indicates a rollback behavior hook whenever a previous version is targeted for restoring due to errors.
+        /// </summary>
+        /// <param name="rollbackVersion">The version that the stream will be rolled back to.</param>
         public virtual Task OnFailure(long rollbackVersion)
         {
             return Task.CompletedTask;

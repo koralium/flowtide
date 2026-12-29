@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -121,16 +121,6 @@ namespace FlowtideDotNet.Core.Compute.Internal.StatefulAggregations
             IComparer<RowEvent> comparer,
             string treeName)
         {
-            List<int> insertPrimaryKeys = new List<int>();
-            for (int i = 0; i < groupingLength + 1; i++)
-            {
-                insertPrimaryKeys.Add(i);
-            }
-            List<int> searchPrimaryKeys = new List<int>();
-            for (int i = 0; i < groupingLength; i++)
-            {
-                searchPrimaryKeys.Add(i);
-            }
             var tree = await stateManagerClient.GetOrCreateTree(treeName,
                 new FlowtideDotNet.Storage.Tree.BPlusTreeOptions<RowEvent, int, ListKeyContainer<RowEvent>, ListValueContainer<int>>()
                 {
@@ -195,7 +185,7 @@ namespace FlowtideDotNet.Core.Compute.Internal.StatefulAggregations
                 v.AddNull();
             });
             var row = new RowEvent(0, 0, new CompactRowData(vector, FlxValue.FromMemory(vector).AsVector));
-            var iterator = singleton.Tree.CreateIterator();
+            using var iterator = singleton.Tree.CreateIterator();
             await iterator.Seek(row);
 
             await foreach (var page in iterator)
@@ -261,7 +251,7 @@ namespace FlowtideDotNet.Core.Compute.Internal.StatefulAggregations
         public static void RegisterMax(IFunctionsRegister functionsRegister)
         {
             functionsRegister.RegisterStatefulAggregateFunction<MinMaxAggregationSingleton>(
-                FunctionsArithmetic.Uri,
+                FunctionsArithmetic.FlowtideUrn,
                 FunctionsArithmetic.Max,
                 InitializeMax,
                 (singleton) => { },
@@ -274,7 +264,7 @@ namespace FlowtideDotNet.Core.Compute.Internal.StatefulAggregations
         public static void RegisterMin(IFunctionsRegister functionsRegister)
         {
             functionsRegister.RegisterStatefulAggregateFunction<MinMaxAggregationSingleton>(
-                FunctionsArithmetic.Uri,
+                FunctionsArithmetic.FlowtideUrn,
                 FunctionsArithmetic.Min,
                 InitializeMin,
                 (singleton) => { },

@@ -6,7 +6,7 @@
   <p align="center">
     Streaming integration engine
   <br />
-    <a href="https://koralium.github.io/flowtide/docs/intro"><strong>Explore the docs »</strong></a>
+    <a href="https://koralium.github.io/flowtide/"><strong>Explore the docs »</strong></a>
   </p>
 </p>
 
@@ -14,6 +14,8 @@
 ![NuGet Version](https://img.shields.io/nuget/v/FlowtideDotNet.DependencyInjection?label=FlowtideDotNet.DependencyInjection&link=https%3A%2F%2Fwww.nuget.org%2Fpackages%2FFlowtideDotNet.DependencyInjection)
 
 **Flowtide** is a high-performance streaming SQL query engine designed for real-time data processing. Flowtide enables operations on live data streams such as joins, aggregations, windowing, and recursive queries. Use cases include event-driven architectures, ETL pipelines, and modern data-intensive applications. 
+
+For AI assistants and coding agents, start with [llms.txt](llms.txt).
 
 ![Flowtide](./images/flowtide_streaming_integration.png)
 
@@ -26,6 +28,7 @@
 - **Larger than RAM Support**: Writes data to temporary storage on disk to manage data streams larger than the system's memory.
 - **Materialize Data**: Easily materialize data from one or multiple sources into a destination, enabling architectures such as CQRS.
 - **Vector Clock Watermark System**: Notifies when rows from the source system have been processed by the stream, informing users when the data has been transferred.
+- **OpenLineage Support**: Built-in support for reporting data lineage to [OpenLineage](https://openlineage.io/)-compatible endpoints, enabling visibility into data flow across your pipelines. [Learn more](https://koralium.github.io/flowtide/docs/monitoring/openlineage.html).
 
 ## UI for easy monitoring
 
@@ -66,7 +69,7 @@ Replace all values with that are between \{ \} with your own table names in your
 Next we will add a Flowtide stream to the service collection and add our SQL text as a execution plan:
 
 ```csharp
-builder.Services.AddFlowtideStream("myStream)
+builder.Services.AddFlowtideStream("myStream")
   .AddSqlTextAsPlan(sqlText)
 ```
 
@@ -85,7 +88,7 @@ Some examples of sinks and sources are:
 This is done by using the *AddConnectors* method:
 
 ```csharp
-builder.Services.AddFlowtideStream("myStream)
+builder.Services.AddFlowtideStream("myStream")
   ...
   .AddConnectors(connectorManager => {
     // Add a SQL Server database as an available source
@@ -102,7 +105,7 @@ A Flowtide stream requires state storage to function. This can be stored on a fi
 In this tutorial we will use a local development storage. This storage gets cleared between each test run which make it good for development.
 
 ```csharp
-builder.Services.AddFlowtideStream("myStream)
+builder.Services.AddFlowtideStream("myStream")
   ...
   .AddStorage(storage => {
     storage.AddTemporaryDevelopmentStorage();
@@ -113,9 +116,11 @@ If you want to use persistent storage on the local file system, you can instead 
 
 ```csharp
 .AddStorage(storage => {
-  storage.AddFasterKVFileSystemStorage("./stateData");
+  storage.AddFileStorage("./stateData");
 });
 ```
+
+For production cloud deployments, see [State Persistence](https://koralium.github.io/flowtide/docs/statepersistence.html) to configure Azure Blob Storage (`FlowtideDotNet.Storage.AzureBlobs`).
 
 ## Adding the UI
 
@@ -140,7 +145,7 @@ ON t.val = o.val
 WHERE t.val = 123;
 ";
 
-builder.Services.AddFlowtideStream("myStream)
+builder.Services.AddFlowtideStream("myStream")
   .AddSqlTextAsPlan(sqlText)
   .AddConnectors(connectorManager => {
     // Add a SQL Server database as an available source

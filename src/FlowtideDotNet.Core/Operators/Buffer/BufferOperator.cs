@@ -12,7 +12,7 @@
 
 using FlowtideDotNet.Base;
 using FlowtideDotNet.Base.Metrics;
-using FlowtideDotNet.Base.Vertices.Unary;
+using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.ColumnStore;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
 using FlowtideDotNet.Storage.DataStructures;
@@ -30,11 +30,13 @@ namespace FlowtideDotNet.Core.Operators.Buffer
         private ICounter<long>? _eventsCounter;
         private ICounter<long>? _eventsProcessed;
         private readonly BufferRelation _bufferRelation;
+        private readonly int _outputLength;
         private IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>? _tree;
 
         public BufferOperator(BufferRelation bufferRelation, ExecutionDataflowBlockOptions executionDataflowBlockOptions) : base(executionDataflowBlockOptions)
         {
             this._bufferRelation = bufferRelation;
+            _outputLength = bufferRelation.OutputLength;
         }
 
         public override string DisplayName => "Buffer";
@@ -59,12 +61,12 @@ namespace FlowtideDotNet.Core.Operators.Buffer
             Debug.Assert(_tree != null);
             Debug.Assert(_eventsCounter != null);
 
-            var it = _tree.CreateIterator();
+            using var it = _tree.CreateIterator();
             await it.SeekFirst();
 
             await foreach (var page in it)
             {
-                IColumn[] columns = new IColumn[_bufferRelation.OutputLength];
+                IColumn[] columns = new IColumn[_outputLength];
                 PrimitiveList<int> weights = page.Values.GetPrimitiveListCopy(MemoryAllocator);
                 PrimitiveList<uint> iterations = new PrimitiveList<uint>(MemoryAllocator);
 
@@ -91,7 +93,7 @@ namespace FlowtideDotNet.Core.Operators.Buffer
 
             if (_bufferRelation.EmitSet)
             {
-                var columns = new IColumn[_bufferRelation.OutputLength];
+                var columns = new IColumn[_outputLength];
 
                 for (int i = 0; i < _bufferRelation.Emit.Count; i++)
                 {

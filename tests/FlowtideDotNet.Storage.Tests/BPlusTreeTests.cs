@@ -10,10 +10,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-using FASTER.core;
 using FlowtideDotNet.Storage.Comparers;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Persistence.CacheStorage;
+using FlowtideDotNet.Storage.Persistence.Reservoir;
+using FlowtideDotNet.Storage.Persistence.Reservoir.Internal;
+using FlowtideDotNet.Storage.Persistence.Reservoir.MemoryDisk;
 using FlowtideDotNet.Storage.Serializers;
 using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Storage.Tree;
@@ -33,13 +35,11 @@ namespace FlowtideDotNet.Storage.Tests
 
         private async Task<IBPlusTree<long, string, ListKeyContainer<long>, ListValueContainer<string>>> Init()
         {
-            var localStorage = new LocalStorageNamedDeviceFactory(deleteOnClose: true);
-            localStorage.Initialize("./data/temp");
             stateManager = new StateManager.StateManagerSync<object>(new StateManagerOptions()
             {
                 CachePageCount = 1000000,
                 PersistentStorage = new FileCachePersistentStorage(new FileCacheOptions())
-            }, new NullLogger<StateManagerSync>(), new Meter($"storage"), "storage");
+            }, NullLoggerFactory.Instance, new Meter($"storage"), "storage", GlobalMemoryManager.Instance);
             await stateManager.InitializeAsync();
 
             var nodeClient = stateManager.GetOrCreateClient("node1");
@@ -55,6 +55,22 @@ namespace FlowtideDotNet.Storage.Tests
             return tree;
         }
 
+        [Theory]
+        [InlineData(1)]
+        [InlineData(40)]
+        public async Task PrintingTheTreeReturnsTheFetchedRootRent(int itemCount)
+        {
+            for (long i = 0; i < itemCount; i++) await _tree.Upsert(i, i.ToString());
+            var concrete = (Tree.Internal.BPlusTree<long, string, ListKeyContainer<long>, ListValueContainer<string>>)_tree;
+            Assert.True(stateManager!.TryPeekCacheEntry(concrete.m_stateClient.Metadata!.Root, out var entry));
+            var rentsBeforePrinting = entry.Value.RentCount;
+
+            await _tree.Print();
+
+            // Printing must return the fetched root rent.
+            Assert.Equal(rentsBeforePrinting, entry.Value.RentCount);
+        }
+
         [Fact]
         public async Task TestInsert()
         {
@@ -62,7 +78,7 @@ namespace FlowtideDotNet.Storage.Tests
             {
                 await _tree.Upsert(i, $"{i}");
             }
-            var it = _tree.CreateIterator();
+            using var it = _tree.CreateIterator();
             await it.SeekFirst();
 
             int count = 0;
@@ -89,7 +105,7 @@ namespace FlowtideDotNet.Storage.Tests
             await _tree.Delete(9);
 
             var graph = KrokiUrlBuilder.ToKrokiUrl(await _tree.Print());
-            var it = _tree.CreateIterator();
+            using var it = _tree.CreateIterator();
             await it.SeekFirst();
 
             List<long> expected = new List<long>();
@@ -122,7 +138,7 @@ namespace FlowtideDotNet.Storage.Tests
                 await _tree.Upsert(i, $"{i}");
             }
 
-            var it = _tree.CreateIterator();
+            using var it = _tree.CreateIterator();
             await it.SeekFirst();
 
             int count = 0;
@@ -152,7 +168,7 @@ namespace FlowtideDotNet.Storage.Tests
                 await _tree.Delete(i);
             }
 
-            var it = _tree.CreateIterator();
+            using var it = _tree.CreateIterator();
             await it.SeekFirst();
 
             int count = 800;
@@ -182,7 +198,7 @@ namespace FlowtideDotNet.Storage.Tests
                 await _tree.Delete(i);
             }
 
-            var it = _tree.CreateIterator();
+            using var it = _tree.CreateIterator();
             await it.SeekFirst();
 
             int count = 0;
@@ -236,12 +252,10 @@ namespace FlowtideDotNet.Storage.Tests
                 }
             }
 
-            var printedTree = await _tree.Print();
-
             var sortedOrder = values.OrderBy(x => x).ToList();
 
             int count = 0;
-            var it = _tree.CreateIterator();
+            using var it = _tree.CreateIterator();
             await it.SeekFirst();
             await foreach (var page in it)
             {
@@ -285,12 +299,10 @@ namespace FlowtideDotNet.Storage.Tests
                 }
             }
 
-            var printedTree = await _tree.Print();
-
             var sortedOrder = values.OrderBy(x => x).ToList();
 
             int count = 0;
-            var it = _tree.CreateIterator();
+            using var it = _tree.CreateIterator();
             await it.SeekFirst();
             await foreach (var page in it)
             {
@@ -338,12 +350,10 @@ namespace FlowtideDotNet.Storage.Tests
                 }
             }
 
-            var printedTree = await _tree.Print();
-
             var sortedOrder = values.OrderBy(x => x).ToList();
 
             int count = 0;
-            var it = _tree.CreateIterator();
+            using var it = _tree.CreateIterator();
             await it.SeekFirst();
             await foreach (var page in it)
             {
@@ -355,7 +365,7 @@ namespace FlowtideDotNet.Storage.Tests
                     var ex = sortedOrder[count];
                     if (ex != kv.Key)
                     {
-                        v = await _tree.GetValue(sortedOrder[count]);
+                        await _tree.GetValue(sortedOrder[count]);
                     }
                     Assert.Equal(ex, kv.Key);
                     count++;
@@ -382,7 +392,6 @@ namespace FlowtideDotNet.Storage.Tests
                         var e = values.ElementAt(r.Next(values.Count));
                         await _tree.Delete(e);
                         values.Remove(e);
-                        var v = await _tree.GetValue(746493011);
                     }
                 }
                 else
@@ -390,9 +399,8 @@ namespace FlowtideDotNet.Storage.Tests
                     await _tree.Upsert(val, val.ToString());
                     values.Add(val);
                 }
-                var printedTree = await _tree.Print();
                 var sortedOrder = values.OrderBy(x => x).ToList();
-                var it = _tree.CreateIterator();
+                using var it = _tree.CreateIterator();
                 await it.SeekFirst();
                 int count = 0;
                 await foreach (var page in it)
@@ -405,12 +413,60 @@ namespace FlowtideDotNet.Storage.Tests
                         var ex = sortedOrder[count];
                         if (ex != kv.Key)
                         {
-                            v = await _tree.GetValue(sortedOrder[count]);
+                            await _tree.GetValue(sortedOrder[count]);
                         }
                         Assert.Equal(ex, kv.Key);
                         count++;
                     }
                 }
+            }
+        }
+
+        /// <summary>
+        /// A tree cleared after a checkpoint and recovered before its next commit comes back with the checkpointed values.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ClearedTreeRecoversToItsCheckpoint(bool backgroundCommit)
+        {
+            using var manager = new StateManager.StateManagerSync<object>(new StateManagerOptions()
+            {
+                CachePageCount = 1000000,
+                BackgroundCommit = backgroundCommit,
+                PersistentStorage = new ReservoirPersistentStorage(new ReservoirStorageOptions() { FileProvider = new MemoryFileProvider() })
+            }, NullLoggerFactory.Instance, new Meter("storage"), "storage", GlobalMemoryManager.Instance);
+            await manager.InitializeAsync();
+
+            Task<IBPlusTree<long, string, ListKeyContainer<long>, ListValueContainer<string>>> CreateTree()
+            {
+                return manager.GetOrCreateClient("node1").GetOrCreateTree<long, string, ListKeyContainer<long>, ListValueContainer<string>>("tree",
+                    new Tree.BPlusTreeOptions<long, string, ListKeyContainer<long>, ListValueContainer<string>>()
+                    {
+                        BucketSize = 8,
+                        Comparer = new BPlusTreeListComparer<long>(new LongComparer()),
+                        KeySerializer = new KeyListSerializer<long>(new LongSerializer()),
+                        ValueSerializer = new ValueListSerializer<string>(new StringSerializer()),
+                        MemoryAllocator = GlobalMemoryManager.Instance
+                    }).AsTask();
+            }
+
+            var tree = await CreateTree();
+            for (long i = 0; i < 40; i++)
+            {
+                await tree.Upsert(i, i.ToString());
+            }
+            await tree.Commit();
+            await manager.CheckpointAsync();
+
+            await tree.Clear();
+            await manager.InitializeAsync();
+            var recovered = await CreateTree();
+            for (long i = 0; i < 40; i++)
+            {
+                var (found, value) = await recovered.GetValue(i);
+                Assert.True(found, $"Key {i} was lost, the cleared tree did not recover to its checkpoint.");
+                Assert.Equal(i.ToString(), value);
             }
         }
     }

@@ -12,6 +12,7 @@
 
 using Apache.Arrow;
 using FlowtideDotNet.Connector.DeltaLake.Internal.Delta.DeletionVectors;
+using FlowtideDotNet.Connector.DeltaLake.Internal.Delta.Stats;
 using FlowtideDotNet.Connector.DeltaLake.Internal.Delta.Stats.Comparers;
 using FlowtideDotNet.Core.ColumnStore;
 using System;
@@ -25,21 +26,24 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
 {
     internal class ParquetFloat32Writer : IParquetWriter
     {
-        private FloatArray.Builder? _builder;
+        private SizedFloatBuilder? _builder;
         private double? _minValue;
         private double? _maxValue;
         private int _nullCount;
+        private bool _hasNonFinite;
 
-        public void CopyArray(IArrowArray array, int globalOffset, IDeleteVector deleteVector, int index, int count)
+        public long CopyArray(IArrowArray array, long globalOffset, IDeleteVector deleteVector, int index, int count)
         {
             if (array is FloatArray arr)
             {
+                int added = 0;
                 for (int i = index; i < (index + count); i++)
                 {
                     if (deleteVector.Contains(globalOffset + i))
                     {
                         continue;
                     }
+                    added++;
 
                     var val = arr.GetValue(i);
                     if (!val.HasValue)
@@ -51,7 +55,7 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
                         WriteValue(val.Value);
                     }
                 }
-                return;
+                return added * 4;
             }
             throw new NotImplementedException();
         }
@@ -64,15 +68,32 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
 
         public IStatisticsComparer GetStatisticsComparer()
         {
-            return new FloatStatisticsComparer(_minValue, _maxValue, _nullCount);
+            // JSON cannot hold NaN or infinity, such a file has no bounds
+            if (_hasNonFinite)
+            {
+                return new FloatStatisticsComparer(null, null, _nullCount, isFloat32: true);
+            }
+            return new FloatStatisticsComparer(_minValue, _maxValue, _nullCount, isFloat32: true);
         }
 
         public void NewBatch()
         {
-            _builder = new FloatArray.Builder();
+            NewGroup();
             _minValue = null;
             _maxValue = null;
             _nullCount = 0;
+            _hasNonFinite = false;
+        }
+
+        public void NewGroup()
+        {
+            _builder = new SizedFloatBuilder();
+        }
+
+        public void Measure(BuilderSizes sizes)
+        {
+            Debug.Assert(_builder != null);
+            _builder.Measure(sizes);
         }
 
         public void WriteNull()
@@ -85,31 +106,41 @@ namespace FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.Parque
         private void WriteValue(double val)
         {
             Debug.Assert(_builder != null);
-            if (_minValue == null || val < _minValue)
+            // Statistics describe the stored float, not the incoming double
+            val = StoredValue.Float32(val);
+            if (!double.IsFinite(val))
             {
-                _minValue = val;
+                _hasNonFinite = true;
             }
-
-            if (_maxValue == null || val > _maxValue)
+            else
             {
-                _maxValue = val;
+                if (_minValue == null || val < _minValue)
+                {
+                    _minValue = val;
+                }
+                if (_maxValue == null || val > _maxValue)
+                {
+                    _maxValue = val;
+                }
             }
 
             _builder.Append((float)val);
         }
 
-        public void WriteValue<T>(T value) where T : IDataValue
+        public long WriteValue<T>(T value) where T : IDataValue
         {
             Debug.Assert(_builder != null);
             if (value.IsNull)
             {
                 _nullCount++;
                 _builder.AppendNull();
-                return;
+                return 4;
             }
 
-            var val = value.AsDouble;
+            // An integer query value arrives as Int64
+            var val = value.Type == ArrowTypeId.Int64 ? Convert.ToDouble(value.AsLong) : value.AsDouble;
             WriteValue(val);
+            return 4;
         }
     }
 }

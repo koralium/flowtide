@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -24,14 +24,21 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
     {
         private readonly SqlFunctionRegister sqlFunctionRegister;
         private HashSet<Expression.Function> _windowFunctions;
+        private readonly HashSet<string> _identifiers;
 
         public ContainsWindowFunctionVisitor(SqlFunctionRegister sqlFunctionRegister)
         {
             this.sqlFunctionRegister = sqlFunctionRegister;
             _windowFunctions = new HashSet<Expression.Function>();
+            _identifiers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
 
         public IReadOnlySet<Expression.Function> WindowFunctions => _windowFunctions;
+
+        /// <summary>
+        /// Unqualified column names seen while visiting, used to find select list alias usage.
+        /// </summary>
+        public IReadOnlySet<string> Identifiers => _identifiers;
 
         public bool VisitSelectItem(SelectItem selectItem)
         {
@@ -111,6 +118,10 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
 
         protected override bool VisitCompoundIdentifier(Expression.CompoundIdentifier compoundIdentifier, object? state)
         {
+            if (compoundIdentifier.Idents.Count == 1)
+            {
+                _identifiers.Add(compoundIdentifier.Idents[0].Value);
+            }
             return false;
         }
 
@@ -204,6 +215,16 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
             containsAggregate |= Visit(isNotDistinctFrom.Expression1, state);
             containsAggregate |= Visit(isNotDistinctFrom.Expression2, state);
             return containsAggregate;
+        }
+
+        protected override bool VisitExists(Expression.Exists exists, object? state)
+        {
+            return false;
+        }
+
+        protected override bool VisitInSubquery(Expression.InSubquery inSubquery, object? state)
+        {
+            return false;
         }
     }
 }

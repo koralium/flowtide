@@ -1,9 +1,9 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
 //     http://www.apache.org/licenses/LICENSE-2.0
-//  
+//
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -14,721 +14,197 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using FlowtideDotNet.Core.ColumnStore.Comparers;
 using FlowtideDotNet.Core.ColumnStore.DataValues;
+using FlowtideDotNet.Core.ColumnStore.Hash;
 using FlowtideDotNet.Core.ColumnStore.Serialization;
 using FlowtideDotNet.Core.ColumnStore.Serialization.Serializer;
+using FlowtideDotNet.Core.ColumnStore.Sort;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
 using FlowtideDotNet.Core.ColumnStore.Utils;
 using FlowtideDotNet.Storage.DataStructures;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Substrait.Expressions;
-using System.Buffers;
 using System.Buffers.Binary;
-using System.Collections.Generic;
 using System.Diagnostics;
-using System.Diagnostics.CodeAnalysis;
 using System.IO.Hashing;
-using System.Linq;
-using System.Text;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 
 namespace FlowtideDotNet.Core.ColumnStore.DataColumns
 {
     internal class IntegerColumn : IDataColumn
     {
-        private interface IIntData : IDisposable
-        {
-            long MaxSize { get; }
-            long MinSize { get; }
-
-            int BitWidth { get; }
-
-            int Count { get; }
-
-            int Add(in long value);
-
-            int Update(in int index, in long value);
-
-            void InsertAt(in int index, in long value);
-
-            long Get(in int index);
-
-            void RemoveAt(in int index);
-
-            void Clear();
-
-            void RemoveRange(int start, int count);
-
-            void InsertNullRange(int index, int count);
-
-            (int, int) SearchBoundries(in long dataValue, in int start, in int end, in ReferenceSegment? child, bool desc);
-
-            int GetByteSize(int start, int end);
-
-            Memory<byte> SlicedMemory { get; }
-
-            IIntData Copy(IMemoryAllocator memoryAllocator);
-
-            void MoveRangeAt(int index, int count);
-
-            void InsertRangeFrom(int index, IIntData other, int start, int count);
-
-            (IArrowArray, IArrowType) ToArrowArray(ArrowBuffer nullBuffer, int nullCount);
-        }
-
-        private sealed class Int8Data : IIntData
-        {
-            private PrimitiveList<sbyte> _list;
-
-            public Int8Data(IMemoryAllocator memoryAllocator)
-            {
-                _list = new PrimitiveList<sbyte>(memoryAllocator);
-            }
-
-            public Int8Data(PrimitiveList<sbyte> list)
-            {
-                _list = list;
-            }
-
-            public long MaxSize => sbyte.MaxValue;
-
-            public long MinSize => sbyte.MinValue;
-
-            public int Count => _list.Count;
-
-            public int BitWidth => 8;
-
-            public Memory<byte> SlicedMemory => _list.SlicedMemory;
-
-            public int Add(in long value)
-            {
-                var index = _list.Count;
-                _list.Add((sbyte)value);
-                return index;
-            }
-
-            public void Clear()
-            {
-                _list.Clear();
-            }
-
-            public IIntData Copy(IMemoryAllocator memoryAllocator)
-            {
-                return new Int8Data(_list.Copy(memoryAllocator));
-            }
-
-            public void Dispose()
-            {
-                _list.Dispose();
-            }
-
-            public long Get(in int index)
-            {
-                return _list[index];
-            }
-
-            public int GetByteSize(int start, int end)
-            {
-                return (end - start + 1);
-            }
-
-            public void InsertAt(in int index, in long value)
-            {
-                _list.InsertAt(index, (sbyte)value);
-            }
-
-            public void InsertNullRange(int index, int count)
-            {
-                _list.InsertStaticRange(index, 0, count);
-            }
-
-            public void InsertRangeFrom(int index, IIntData other, int start, int count)
-            {
-                if (other is Int8Data int8data)
-                {
-                    _list.InsertRangeFrom(index, int8data._list, start, count);
-                    return;
-                }
-                throw new NotImplementedException();
-            }
-
-            public void MoveRangeAt(int index, int count)
-            {
-                _list.MoveAtIndex(index, count);
-            }
-
-            public void RemoveAt(in int index)
-            {
-                _list.RemoveAt(index);
-            }
-
-            public void RemoveRange(int start, int count)
-            {
-                _list.RemoveRange(start, count);
-            }
-
-            public (int, int) SearchBoundries(in long dataValue, in int start, in int end, in ReferenceSegment? child, bool desc)
-            {
-                if (desc)
-                {
-                    if (dataValue < sbyte.MinValue)
-                    {
-                        var index = ~(end + 1);
-                        return (index, index);
-                    }
-                    if (dataValue > sbyte.MaxValue)
-                    {
-                        return (~start, ~start);
-                    }
-                    return BoundarySearch.SearchBoundries(_list, (sbyte)dataValue, start, end, Int8ComparerDesc.Instance);
-                }
-                else
-                {
-                    if (dataValue < sbyte.MinValue)
-                    {
-                        return (~start, ~start);
-                    }
-                    if (dataValue > sbyte.MaxValue)
-                    {
-                        var index = ~(end + 1);
-                        return (index, index);
-                    }
-                    return BoundarySearch.SearchBoundries(_list, (sbyte)dataValue, start, end, Int8Comparer.Instance);
-                }
-            }
-
-            public (IArrowArray, IArrowType) ToArrowArray(ArrowBuffer nullBuffer, int nullCount)
-            {
-                var valueBuffer = new ArrowBuffer(_list.SlicedMemory);
-                return (new Int8Array(valueBuffer, nullBuffer, _list.Count, nullCount, 0), Int8Type.Default);
-            }
-
-            public int Update(in int index, in long value)
-            {
-                _list[index] = (sbyte)value;
-                return index;
-            }
-        }
-
-        private sealed class Int16Data : IIntData
-        {
-            private PrimitiveList<short> _list;
-
-            public Int16Data(IMemoryAllocator memoryAllocator)
-            {
-                _list = new PrimitiveList<short>(memoryAllocator);
-            }
-
-            public Int16Data(PrimitiveList<short> list)
-            {
-                _list = list;
-            }
-
-            public long MaxSize => short.MaxValue;
-
-            public long MinSize => short.MinValue;
-
-            public int Count => _list.Count;
-
-            public int BitWidth => 16;
-
-            public Memory<byte> SlicedMemory => _list.SlicedMemory;
-
-            public int Add(in long value)
-            {
-                var index = _list.Count;
-                _list.Add((short)value);
-                return index;
-            }
-
-            public void InsertAt(in int index, in long value)
-            {
-                _list.InsertAt(index, (short)value);
-            }
-
-            public int Update(in int index, in long value)
-            {
-                _list[index] = (short)value;
-                return index;
-            }
-
-            public long Get(in int index)
-            {
-                return _list[index];
-            }
-
-            public void Dispose()
-            {
-                _list.Dispose();
-            }
-
-            public void RemoveAt(in int index)
-            {
-                _list.RemoveAt(index);
-            }
-
-            public void Clear()
-            {
-                _list.Clear();
-            }
-
-            public void RemoveRange(int start, int count)
-            {
-                _list.RemoveRange(start, count);
-            }
-
-            public void InsertNullRange(int index, int count)
-            {
-                _list.InsertStaticRange(index, 0, count);
-            }
-
-            public (int, int) SearchBoundries(in long dataValue, in int start, in int end, in ReferenceSegment? child, bool desc)
-            {
-                if (desc)
-                {
-                    if (dataValue < short.MinValue)
-                    {
-                        var index = ~(end + 1);
-                        return (index, index);
-                    }
-                    if (dataValue > short.MaxValue)
-                    {
-                        return (~start, ~start);
-                    }
-                    return BoundarySearch.SearchBoundries(_list, (short)dataValue, start, end, Int16ComparerDesc.Instance);
-                }
-                else
-                {
-                    if (dataValue < short.MinValue)
-                    {
-                        return (~start, ~start);
-                    }
-                    if (dataValue > short.MaxValue)
-                    {
-                        var index = ~(end + 1);
-                        return (index, index);
-                    }
-                    return BoundarySearch.SearchBoundries(_list, (short)dataValue, start, end, Int16Comparer.Instance);
-                }
-            }
-
-            public int GetByteSize(int start, int end)
-            {
-                return (end - start + 1) * sizeof(short);
-            }
-
-            public IIntData Copy(IMemoryAllocator memoryAllocator)
-            {
-                return new Int16Data(_list.Copy(memoryAllocator));
-            }
-
-            public void MoveRangeAt(int index, int count)
-            {
-                _list.MoveAtIndex(index, count);
-            }
-
-            public void InsertRangeFrom(int index, IIntData other, int start, int count)
-            {
-                if (other is Int16Data int16Data)
-                {
-                    _list.InsertRangeFrom(index, int16Data._list, start, count);
-                    return;
-                }
-                throw new NotImplementedException();
-            }
-
-            public (IArrowArray, IArrowType) ToArrowArray(ArrowBuffer nullBuffer, int nullCount)
-            {
-                var valueBuffer = new ArrowBuffer(_list.SlicedMemory);
-                return (new Int16Array(valueBuffer, nullBuffer, _list.Count, nullCount, 0), Int16Type.Default);
-            }
-        }
-
-        private sealed class Int32Data : IIntData
-        {
-            private PrimitiveList<int> _list;
-
-
-            public Int32Data(IMemoryAllocator memoryAllocator)
-            {
-                _list = new PrimitiveList<int>(memoryAllocator);
-            }
-
-            public Int32Data(PrimitiveList<int> list)
-            {
-                _list = list;
-            }
-
-            public long MaxSize => int.MaxValue;
-
-            public long MinSize => int.MinValue;
-
-            public int Count => _list.Count;
-
-            public int BitWidth => 32;
-
-            public Memory<byte> SlicedMemory => _list.SlicedMemory;
-
-            public int Add(in long value)
-            {
-                var index = _list.Count;
-                _list.Add((int)value);
-                return index;
-            }
-
-            public void InsertAt(in int index, in long value)
-            {
-                _list.InsertAt(index, (int)value);
-            }
-
-            public int Update(in int index, in long value)
-            {
-                _list[index] = (int)value;
-                return index;
-            }
-
-            public long Get(in int index)
-            {
-                return _list[index];
-            }
-
-            public void Dispose()
-            {
-                _list.Dispose();
-            }
-
-            public void RemoveAt(in int index)
-            {
-                _list.RemoveAt(index);
-            }
-
-            public void Clear()
-            {
-                _list.Clear();
-            }
-
-            public void RemoveRange(int start, int count)
-            {
-                _list.RemoveRange(start, count);
-            }
-
-            public void InsertNullRange(int index, int count)
-            {
-                _list.InsertStaticRange(index, 0, count);
-            }
-
-            public (int, int) SearchBoundries(in long dataValue, in int start, in int end, in ReferenceSegment? child, bool desc)
-            {
-                if (desc)
-                {
-                    if (dataValue < int.MinValue)
-                    {
-                        var index = ~(end + 1);
-                        return (index, index);
-                    }
-                    if (dataValue > int.MaxValue)
-                    {
-                        return (~start, ~start);
-                    }
-                    return BoundarySearch.SearchBoundries(_list, (int)dataValue, start, end, Int32ComparerDesc.Instance);
-                }
-                else
-                {
-                    if (dataValue < int.MinValue)
-                    {
-                        return (~start, ~start);
-                    }
-                    if (dataValue > int.MaxValue)
-                    {
-                        var index = ~(end + 1);
-                        return (index, index);
-                    }
-                    return BoundarySearch.SearchBoundries(_list, (int)dataValue, start, end, Int32Comparer.Instance);
-                }
-            }
-
-            public int GetByteSize(int start, int end)
-            {
-                return (end - start + 1) * sizeof(int);
-            }
-
-            public IIntData Copy(IMemoryAllocator memoryAllocator)
-            {
-                return new Int32Data(_list.Copy(memoryAllocator));
-            }
-
-            public void MoveRangeAt(int index, int count)
-            {
-                _list.MoveAtIndex(index, count);
-            }
-
-            public void InsertRangeFrom(int index, IIntData other, int start, int count)
-            {
-                if (other is Int32Data int32Data)
-                {
-                    _list.InsertRangeFrom(index, int32Data._list, start, count);
-                    return;
-                }
-                throw new NotImplementedException();
-            }
-
-            public (IArrowArray, IArrowType) ToArrowArray(ArrowBuffer nullBuffer, int nullCount)
-            {
-                var valueBuffer = new ArrowBuffer(_list.SlicedMemory);
-                return (new Int32Array(valueBuffer, nullBuffer, _list.Count, nullCount, 0), Int32Type.Default);
-            }
-        }
-
-        private sealed class Int64Data : IIntData
-        {
-            private PrimitiveList<long> _list;
-
-            public Int64Data(IMemoryAllocator memoryAllocator)
-            {
-                _list = new PrimitiveList<long>(memoryAllocator);
-            }
-
-            public Int64Data(PrimitiveList<long> list)
-            {
-                _list = list;
-            }
-
-            public long MaxSize => long.MaxValue;
-
-            public long MinSize => long.MinValue;
-
-            public int Count => _list.Count;
-
-            public int BitWidth => 64;
-
-            public Memory<byte> SlicedMemory => _list.SlicedMemory;
-
-            public int Add(in long value)
-            {
-                var index = _list.Count;
-                _list.Add(value);
-                return index;
-            }
-
-            public void InsertAt(in int index, in long value)
-            {
-                _list.InsertAt(index, value);
-            }
-
-            public int Update(in int index, in long value)
-            {
-                _list[index] = value;
-                return index;
-            }
-
-            public long Get(in int index)
-            {
-                return _list[index];
-            }
-
-            public void Dispose()
-            {
-                _list.Dispose();
-            }
-
-            public void RemoveAt(in int index)
-            {
-                _list.RemoveAt(index);
-            }
-
-            public void Clear()
-            {
-                _list.Clear();
-            }
-
-            public void RemoveRange(int start, int count)
-            {
-                _list.RemoveRange(start, count);
-            }
-
-            public void InsertNullRange(int index, int count)
-            {
-                _list.InsertStaticRange(index, 0, count);
-            }
-
-            public (int, int) SearchBoundries(in long dataValue, in int start, in int end, in ReferenceSegment? child, bool desc)
-            {
-                if (desc)
-                {
-                    if (dataValue < long.MinValue)
-                    {
-                        var index = ~(end + 1);
-                        return (index, index);
-                    }
-                    if (dataValue > long.MaxValue)
-                    {
-                        return (~start, ~start);
-                    }
-                    return BoundarySearch.SearchBoundries(_list, dataValue, start, end, Int64ComparerDesc.Instance);
-                }
-                else
-                {
-                    if (dataValue < long.MinValue)
-                    {
-                        return (~start, ~start);
-                    }
-                    if (dataValue > long.MaxValue)
-                    {
-                        var index = ~(end + 1);
-                        return (index, index);
-                    }
-                    return BoundarySearch.SearchBoundries(_list, dataValue, start, end, Int64Comparer.Instance);
-                }
-            }
-
-            public int GetByteSize(int start, int end)
-            {
-                return (end - start + 1) * sizeof(long);
-            }
-
-            public IIntData Copy(IMemoryAllocator memoryAllocator)
-            {
-                return new Int64Data(_list.Copy(memoryAllocator));
-            }
-
-            public void MoveRangeAt(int index, int count)
-            {
-                _list.MoveAtIndex(index, count);
-            }
-
-            public void InsertRangeFrom(int index, IIntData other, int start, int count)
-            {
-                if (other is Int64Data int64Data)
-                {
-                    _list.InsertRangeFrom(index, int64Data._list, start, count);
-                    return;
-                }
-                throw new NotImplementedException();
-            }
-
-            public (IArrowArray, IArrowType) ToArrowArray(ArrowBuffer nullBuffer, int nullCount)
-            {
-                var valueBuffer = new ArrowBuffer(_list.SlicedMemory);
-                return (new Int64Array(valueBuffer, nullBuffer, _list.Count, nullCount, 0), Int64Type.Default);
-            }
-        }
-
-        private IIntData? _data;
-        private readonly IMemoryAllocator _memoryAllocator;
+        // Not readonly, mutations would run on a copy.
+        private IntegerList _list;
 
         public IntegerColumn(IMemoryAllocator memoryAllocator)
         {
-            this._memoryAllocator = memoryAllocator;
         }
 
-        public IntegerColumn(IMemoryAllocator memoryAllocator, IMemoryOwner<byte> memory, int length, int bitWidth)
+        public IntegerColumn(IMemoryAllocator memoryAllocator, ColumnSizeInfo columnSizeInfo)
         {
-            this._memoryAllocator = memoryAllocator;
-
-            switch (bitWidth)
+            switch (columnSizeInfo.BitWidth)
             {
                 case 8:
-                    _data = new Int8Data(new PrimitiveList<sbyte>(memory, length, memoryAllocator));
+                    _list = new IntegerList(1);
                     break;
                 case 16:
-                    _data = new Int16Data(new PrimitiveList<short>(memory, length, memoryAllocator));
+                    _list = new IntegerList(2);
                     break;
                 case 32:
-                    _data = new Int32Data(new PrimitiveList<int>(memory, length, memoryAllocator));
+                    _list = new IntegerList(4);
                     break;
                 case 64:
-                    _data = new Int64Data(new PrimitiveList<long>(memory, length, memoryAllocator));
+                    _list = new IntegerList(8);
                     break;
                 default:
                     throw new NotImplementedException();
             }
+            _list.EnsureCapacity(columnSizeInfo.TotalRows, memoryAllocator);
         }
 
-        public int Count => _data?.Count ?? 0;
+        public IntegerColumn(IMemoryAllocator memoryAllocator, FlowtideMemory memory, int length, int bitWidth)
+        {
+            switch (bitWidth)
+            {
+                case 8:
+                    _list = new IntegerList(memory, length, 1);
+                    break;
+                case 16:
+                    _list = new IntegerList(memory, length, 2);
+                    break;
+                case 32:
+                    _list = new IntegerList(memory, length, 4);
+                    break;
+                case 64:
+                    _list = new IntegerList(memory, length, 8);
+                    break;
+                default:
+                    // Nothing owns the memory yet so we free it here.
+                    memoryAllocator.Free(ref memory);
+                    throw new NotImplementedException();
+            }
+        }
+
+        internal void Reset(IMemoryAllocator memoryAllocator, FlowtideMemory memory, int length, int bitWidth)
+        {
+            switch (bitWidth)
+            {
+                case 8:
+                    _list = new IntegerList(memory, length, 1);
+                    break;
+                case 16:
+                    _list = new IntegerList(memory, length, 2);
+                    break;
+                case 32:
+                    _list = new IntegerList(memory, length, 4);
+                    break;
+                case 64:
+                    _list = new IntegerList(memory, length, 8);
+                    break;
+                default:
+                    memoryAllocator.Free(ref memory);
+                    throw new NotImplementedException();
+            }
+        }
+
+        internal void ResetEmpty()
+        {
+            _list = default;
+        }
+
+        // Bits per stored value
+        internal int BitWidth => _list.BitWidth;
+
+        public int Count => _list.Count;
 
         public ArrowTypeId Type => ArrowTypeId.Int64;
 
         public StructHeader StructHeader => throw new NotImplementedException();
 
-        [MemberNotNull(nameof(_data))]
-        private void IncreaseSize(in long value)
+        private static byte ElementSizeFor(in long value)
         {
-            IIntData? newData;
-            if (value < sbyte.MaxValue && value > sbyte.MinValue)
+            if (value <= sbyte.MaxValue && value >= sbyte.MinValue)
             {
-                newData = new Int8Data(_memoryAllocator);
+                return 1;
             }
-            else if (value < short.MaxValue && value > short.MinValue)
+            else if (value <= short.MaxValue && value >= short.MinValue)
             {
-                newData = new Int16Data(_memoryAllocator);
+                return 2;
             }
-            else if (value < int.MaxValue && value > int.MinValue)
+            else if (value <= int.MaxValue && value >= int.MinValue)
             {
-                newData = new Int32Data(_memoryAllocator);
+                return 4;
             }
-            else
-            {
-                newData = new Int64Data(_memoryAllocator);
-            }
-
-            if (_data != null)
-            {
-                for (int i = 0; i < _data.Count; i++)
-                {
-                    newData.Add(_data.Get(i));
-                }
-                _data.Dispose();
-            }
-            _data = newData;
+            return 8;
         }
 
-        [MemberNotNull(nameof(_data))]
-        private void CheckSize(in long value)
+        private void WidenToBitWidth(int targetBitWidth, IMemoryAllocator memoryAllocator)
         {
-            if (_data == null)
+            if (_list.ElementSize != 0 && targetBitWidth < _list.BitWidth)
             {
-                IncreaseSize(in value);
+                throw new ArgumentOutOfRangeException(nameof(targetBitWidth), $"Cannot narrow integer column from {_list.BitWidth} bits to {targetBitWidth} bits.");
             }
-            else
+
+            switch (targetBitWidth)
             {
-                if (value < _data.MinSize || value > _data.MaxSize)
-                {
-                    IncreaseSize(in value);
-                }
+                case 8:
+                    _list.Widen(1, memoryAllocator);
+                    break;
+                case 16:
+                    _list.Widen(2, memoryAllocator);
+                    break;
+                case 32:
+                    _list.Widen(4, memoryAllocator);
+                    break;
+                case 64:
+                    _list.Widen(8, memoryAllocator);
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(targetBitWidth), targetBitWidth, $"Unsupported bit width: {targetBitWidth}");
             }
         }
 
-        public int Add<T>(in T value) where T : IDataValue
+        private void CheckSize(in long value, IMemoryAllocator memoryAllocator)
+        {
+            if (_list.ElementSize == 0)
+            {
+                _list.Widen(ElementSizeFor(in value), memoryAllocator);
+            }
+            else if (value < _list.MinValue || value > _list.MaxValue)
+            {
+                _list.Widen(ElementSizeFor(in value), memoryAllocator);
+            }
+        }
+
+        public int Add<T>(in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             if (value.IsNull)
             {
-                CheckSize(0);
-                return _data.Add(0);
+                CheckSize(0, memoryAllocator);
+                return _list.Add(0, memoryAllocator);
             }
 
             var val = value.AsLong;
 
-            CheckSize(in val);
+            CheckSize(in val, memoryAllocator);
 
-            return _data.Add(in val);
+            return _list.Add(val, memoryAllocator);
         }
 
-        public void AddToNewList<T>(in T value) where T : IDataValue
+        public void AddToNewList<T>(in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             throw new NotImplementedException();
         }
 
-        public void Clear()
+        public void Clear(IMemoryAllocator memoryAllocator)
         {
-            if (_data != null)
-            {
-                _data.Clear();
-            }
+            _list.Clear();
         }
 
-        public int CompareTo<T>(in int index, in T value, in ReferenceSegment? child, in BitmapList? validityList) where T : IDataValue
+        public int CompareTo<T>(in int index, in T value, in ReferenceSegment? child, in BitmapList validityList) where T : IDataValue
         {
-            Debug.Assert(_data != null);
-            if (validityList != null &&
+            if (!validityList.IsNull &&
                 !validityList.Get(index))
             {
                 if (value.Type == ArrowTypeId.Null)
@@ -742,52 +218,45 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
                 return 1;
             }
             var longValue = value.AsLong;
-            return _data.Get(index).CompareTo(longValue);
+            return _list.Get(index).CompareTo(longValue);
         }
 
         public int CompareTo(in IDataColumn otherColumn, in int thisIndex, in int otherIndex)
         {
-            Debug.Assert(_data != null);
-
             if (otherColumn is IntegerColumn integerColumn)
             {
-                Debug.Assert(integerColumn._data != null);
-                return _data.Get(thisIndex).CompareTo(integerColumn._data.Get(otherIndex));
+                return _list.Get(thisIndex).CompareTo(integerColumn._list.Get(otherIndex));
             }
             throw new NotImplementedException();
         }
 
         public IDataColumn Copy(IMemoryAllocator memoryAllocator)
         {
-            if (_data == null)
+            if (_list.ElementSize == 0)
             {
                 return new IntegerColumn(memoryAllocator);
             }
-            return new IntegerColumn(memoryAllocator) { _data = _data.Copy(memoryAllocator) };
+            return new IntegerColumn(memoryAllocator) { _list = _list.Copy(memoryAllocator) };
         }
 
-        public void Dispose()
+        public void Dispose(IMemoryAllocator memoryAllocator)
         {
-            if (_data != null)
-            {
-                _data.Dispose();
-                _data = null;
-            }
+            _list.Dispose(memoryAllocator);
         }
 
-        public int EndNewList()
+        public int EndNewList(IMemoryAllocator memoryAllocator)
         {
             throw new NotImplementedException();
         }
 
         public int GetByteSize(int start, int end)
         {
-            return _data?.GetByteSize(start, end) ?? 0;
+            return (end - start + 1) * _list.ElementSize;
         }
 
         public int GetByteSize()
         {
-            return _data?.GetByteSize(0, Count - 1) ?? 0;
+            return Count * _list.ElementSize;
         }
 
         public SerializationEstimation GetSerializationEstimate()
@@ -802,64 +271,61 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
 
         public IDataValue GetValueAt(in int index, in ReferenceSegment? child)
         {
-            Debug.Assert(_data != null);
-            return new Int64Value(_data.Get(index));
+            return new Int64Value(_list.Get(index));
         }
 
         public void GetValueAt(in int index, in DataValueContainer dataValueContainer, in ReferenceSegment? child)
         {
-            Debug.Assert(_data != null);
-
             dataValueContainer._type = ArrowTypeId.Int64;
-            dataValueContainer._int64Value = new Int64Value(_data.Get(index));
+            dataValueContainer._int64Value = new Int64Value(_list.Get(index));
         }
 
-        public void InsertAt<T>(in int index, in T value) where T : IDataValue
+        public void InsertAt<T>(in int index, in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             if (value.IsNull)
             {
-                CheckSize(0);
-                _data.InsertAt(index, 0);
+                CheckSize(0, memoryAllocator);
+                _list.InsertAt(index, 0, memoryAllocator);
                 return;
             }
 
             var val = value.AsLong;
 
-            CheckSize(val);
-            _data.InsertAt(index, val);
+            CheckSize(val, memoryAllocator);
+            _list.InsertAt(index, val, memoryAllocator);
         }
 
-        public void InsertNullRange(int index, int count)
+        public void InsertNullRange(int index, int count, IMemoryAllocator memoryAllocator)
         {
-            CheckSize(0);
-            _data.InsertNullRange(index, count);
+            CheckSize(0, memoryAllocator);
+            _list.InsertNullRange(index, count, memoryAllocator);
         }
 
-        public void InsertRangeFrom(int index, IDataColumn other, int start, int count, BitmapList? validityList)
+        public void InsertRangeFrom(int index, IDataColumn other, int start, int count, in BitmapList validityList, IMemoryAllocator memoryAllocator)
         {
             if (other is IntegerColumn integerColumn)
             {
-                // Check if we need to resize, this also creates an int8 data if it is null
-                CheckSize(0);
-                Debug.Assert(integerColumn._data != null);
-                if (_data.BitWidth == integerColumn._data.BitWidth)
+                Debug.Assert(integerColumn._list.ElementSize != 0 || count == 0);
+                // Check if we need to resize, this also sets a width if there is none
+                CheckSize(0, memoryAllocator);
+                if (_list.ElementSize == integerColumn._list.ElementSize)
                 {
-                    _data.InsertRangeFrom(index, integerColumn._data, start, count);
+                    _list.InsertRangeFrom(index, in integerColumn._list, start, count, memoryAllocator);
                     return;
                 }
                 else
                 {
                     // Create space for the new values, this increases the count as well
-                    _data.MoveRangeAt(index, count);
+                    _list.MoveRangeAt(index, count, memoryAllocator);
 
                     // Missmatch in bitwidth insert one by one to check if there is any size change
                     for (int i = 0; i < count; i++)
                     {
-                        var val = integerColumn._data.Get(start + i);
+                        var val = integerColumn._list.Get(start + i);
                         // Check if we need to resize
-                        CheckSize(val);
+                        CheckSize(val, memoryAllocator);
                         // Update the value
-                        _data.Update(index + i, val);
+                        _list.Update(index + i, val);
                     }
                 }
                 return;
@@ -867,21 +333,19 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             throw new NotImplementedException();
         }
 
-        public void RemoveAt(in int index)
+        public void RemoveAt(in int index, IMemoryAllocator memoryAllocator)
         {
-            Debug.Assert(_data != null);
-            _data.RemoveAt(index);
+            _list.RemoveAt(index, memoryAllocator);
         }
 
-        public void RemoveRange(int start, int count)
+        public void RemoveRange(int start, int count, IMemoryAllocator memoryAllocator)
         {
-            Debug.Assert(_data != null);
-            _data.RemoveRange(start, count);
+            _list.RemoveRange(start, count, memoryAllocator);
         }
 
         public (int, int) SearchBoundries<T>(in T dataValue, in int start, in int end, in ReferenceSegment? child, bool desc) where T : IDataValue
         {
-            if (_data == null)
+            if (_list.ElementSize == 0)
             {
                 if (!desc)
                 {
@@ -893,43 +357,43 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
                     return (index, index);
                 }
             }
-            return _data.SearchBoundries(dataValue.AsLong, start, end, child, desc);
+            return _list.SearchBoundries(dataValue.AsLong, start, end, desc);
         }
 
         public (IArrowArray, IArrowType) ToArrowArray(ArrowBuffer nullBuffer, int nullCount)
         {
-            if (_data == null)
+            if (_list.ElementSize == 0)
             {
                 return (new Int8Array(new ArrowBuffer(), nullBuffer, 0, nullCount, 0), Int8Type.Default);
             }
-            return _data.ToArrowArray(nullBuffer, nullCount);
+            return _list.ToArrowArray(nullBuffer, nullCount);
         }
 
-        public int Update<T>(in int index, in T value) where T : IDataValue
+        public int Update<T>(in int index, in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             if (value.IsNull)
             {
-                CheckSize(0);
-                return _data.Update(index, 0);
+                CheckSize(0, memoryAllocator);
+                _list.Update(index, 0);
+                return index;
             }
 
             var val = value.AsLong;
 
-            CheckSize(val);
+            CheckSize(val, memoryAllocator);
 
-            return _data.Update(index, val);
+            _list.Update(index, val);
+            return index;
         }
 
         public void WriteToJson(ref readonly Utf8JsonWriter writer, in int index)
         {
-            Debug.Assert(_data != null);
-            writer.WriteNumberValue(_data.Get(index));
+            writer.WriteNumberValue(_list.Get(index));
         }
 
         void IDataColumn.AddBuffers(ref ArrowSerializer arrowSerializer)
         {
-            var memoryLength = _data?.SlicedMemory.Length ?? 0;
-            arrowSerializer.AddBufferForward(memoryLength);
+            arrowSerializer.AddBufferForward(_list.SlicedSpan.Length);
         }
 
         void IDataColumn.AddFieldNodes(ref ArrowSerializer arrowSerializer, in int nullCount)
@@ -939,37 +403,250 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
 
         int IDataColumn.CreateSchemaField(ref ArrowSerializer arrowSerializer, int emptyStringPointer, Span<int> pointerStack)
         {
-            int bitWidth = 8;
-
-            if (_data != null)
-            {
-                bitWidth = _data.BitWidth;
-            }
-
-            var typePointer = arrowSerializer.AddIntType(bitWidth);
+            var typePointer = arrowSerializer.AddIntType(_list.BitWidth);
             return arrowSerializer.CreateField(emptyStringPointer, true, Serialization.ArrowType.Int, typePointer);
         }
 
         void IDataColumn.WriteDataToBuffer(ref ArrowDataWriter dataWriter)
         {
-            if (_data != null)
-            {
-                dataWriter.WriteArrowBuffer(_data.SlicedMemory.Span);
-            }
-            else
-            {
-                dataWriter.WriteArrowBuffer(Span<byte>.Empty);
-            }
+            dataWriter.WriteArrowBuffer(_list.SlicedSpan);
         }
 
         public void AddToHash(in int index, ReferenceSegment? child, NonCryptographicHashAlgorithm hashAlgorithm)
         {
-            Debug.Assert(_data != null);
-
             // Always use 8 bytes for the hash to produce same hash for say value 3 even if it is 1,2,4 or 8 bytes.
             Span<byte> buffer = stackalloc byte[8];
-            BinaryPrimitives.WriteInt64LittleEndian(buffer, _data.Get(index));
+            BinaryPrimitives.WriteInt64LittleEndian(buffer, _list.Get(index));
             hashAlgorithm.Append(buffer);
+        }
+
+        // One loop for each width the integers are stored in
+        bool IDataColumn.AddToIdentityHash(int start, Span<ulong> hashes)
+        {
+            var bytes = _list.SlicedSpan;
+            switch (_list.ElementSize)
+            {
+                case 1:
+                    var int8 = MemoryMarshal.Cast<byte, sbyte>(bytes).Slice(start, hashes.Length);
+                    for (int i = 0; i < hashes.Length; i++)
+                    {
+                        hashes[i] = RowIdentityHash.AddInt64(hashes[i], int8[i]);
+                    }
+                    return true;
+                case 2:
+                    var int16 = MemoryMarshal.Cast<byte, short>(bytes).Slice(start, hashes.Length);
+                    for (int i = 0; i < hashes.Length; i++)
+                    {
+                        hashes[i] = RowIdentityHash.AddInt64(hashes[i], int16[i]);
+                    }
+                    return true;
+                case 4:
+                    var int32 = MemoryMarshal.Cast<byte, int>(bytes).Slice(start, hashes.Length);
+                    for (int i = 0; i < hashes.Length; i++)
+                    {
+                        hashes[i] = RowIdentityHash.AddInt64(hashes[i], int32[i]);
+                    }
+                    return true;
+                case 8:
+                    var int64 = MemoryMarshal.Cast<byte, long>(bytes).Slice(start, hashes.Length);
+                    for (int i = 0; i < hashes.Length; i++)
+                    {
+                        hashes[i] = RowIdentityHash.AddInt64(hashes[i], int64[i]);
+                    }
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        ulong IDataColumn.AddToIdentityHash(int index, ulong hash)
+        {
+            return RowIdentityHash.AddInt64(hash, _list.Get(index));
+        }
+
+        public void AppendToXxHash32(ReadOnlySpan<int> indices, ReferenceSegment? child, Span<Xxh32RowState> states)
+        {
+            for (int i = 0; i < indices.Length; i++)
+            {
+                var index = indices[i];
+                if (index == -1)
+                {
+                    continue;
+                }
+                ref var state = ref states[i];
+                var val = _list.Get(index);
+                if (!BitConverter.IsLittleEndian)
+                {
+                    val = BinaryPrimitives.ReverseEndianness(val);
+                }
+                XxHash32Implementation.AppendLong(val, ref state);
+            }
+        }
+
+        public void AppendXxHash32Single(int index, ReferenceSegment? child, ref Xxh32RowState state)
+        {
+            var val = _list.Get(index);
+            if (!BitConverter.IsLittleEndian)
+            {
+                val = BinaryPrimitives.ReverseEndianness(val);
+            }
+            XxHash32Implementation.AppendLong(val, ref state);
+        }
+
+        public void ToXxHash32(ReadOnlySpan<int> indices, ReferenceSegment? child, Span<uint> destination)
+        {
+            for (int i = 0; i < indices.Length; i++)
+            {
+                var index = indices[i];
+                if (index == -1)
+                {
+                    continue;
+                }
+                var val = _list.Get(index);
+                if (!BitConverter.IsLittleEndian)
+                {
+                    val = BinaryPrimitives.ReverseEndianness(val);
+                }
+                destination[i] = XxHash32Implementation.HashSingleLong(val);
+            }
+        }
+
+        public void InsertFrom(in IDataColumn other, ref readonly ReadOnlySpan<int> sortedLookup, ref readonly ReadOnlySpan<int> insertPositions, in int lookupNullIndex, IMemoryAllocator memoryAllocator)
+        {
+            if (other is IntegerColumn integerColumn)
+            {
+                Debug.Assert(integerColumn._list.ElementSize != 0);
+                // Check if we need to resize, this also sets a width if there is none
+                if (_list.ElementSize == 0 || _list.ElementSize != integerColumn._list.ElementSize)
+                {
+                    if (integerColumn._list.ElementSize > _list.ElementSize)
+                    {
+                        // Other is wider
+                        WidenToBitWidth(integerColumn._list.BitWidth, memoryAllocator);
+                    }
+                    else
+                    {
+                        CheckSize(0, memoryAllocator);
+                        // This is wider, for now to just inserts
+                        for (int i = sortedLookup.Length - 1; i >= 0; i--)
+                        {
+                            // A null row gets a placeholder value
+                            var lookup = sortedLookup[i];
+                            _list.InsertAt(insertPositions[i], lookup == lookupNullIndex ? 0 : integerColumn._list.Get(lookup), memoryAllocator);
+                        }
+                        return;
+                    }
+                }
+                _list.InsertFrom(in integerColumn._list, in sortedLookup, in insertPositions, lookupNullIndex, memoryAllocator);
+                return;
+            }
+            throw new NotImplementedException();
+        }
+
+        public void DeleteBatch(ReadOnlySpan<int> targets, IMemoryAllocator memoryAllocator)
+        {
+            if (_list.ElementSize != 0)
+            {
+                _list.DeleteBatch(targets, memoryAllocator);
+            }
+        }
+
+        public ColumnSizeInfo GetColumnSizeInfo()
+        {
+            return new ColumnSizeInfo()
+            {
+                DataType = ArrowTypeId.Int64,
+                TotalRows = Count,
+                BitWidth = _list.BitWidth
+            };
+        }
+
+        void IDataColumn.SetSelfComparePointers(ref SelfComparePointers selfComparePointers)
+        {
+            if (_list.ElementSize != 0)
+            {
+                _list.SetSelfComparePointers(ref selfComparePointers);
+            }
+        }
+
+        System.Linq.Expressions.Expression IDataColumn.CreateSelfCompareExpression(
+            System.Linq.Expressions.Expression selfComparePointerExpression,
+            System.Linq.Expressions.Expression xExpression,
+            System.Linq.Expressions.Expression yExpression)
+        {
+            if (_list.ElementSize != 0)
+            {
+                return _list.CreateSelfCompareExpression(selfComparePointerExpression, xExpression, yExpression);
+            }
+            return System.Linq.Expressions.Expression.Constant(0); // No elements
+        }
+
+        bool IDataColumn.SupportSelfCompareExpression => true;
+
+        public CompareColumnState GetColumnState()
+        {
+            return _list.GetColumnState();
+        }
+
+        public void GetPrefixSumByteSizes(ReadOnlySpan<int> indices, Span<int> sizes)
+        {
+            if (_list.ElementSize != 0)
+            {
+                int length = indices.Length;
+                var elementSize = _list.ElementSize;
+                ref int sizesHead = ref MemoryMarshal.GetReference(sizes);
+
+                int cumulativeMass = elementSize;
+
+                for (int i = 0; i < length; i++)
+                {
+                    Unsafe.Add(ref sizesHead, i) += cumulativeMass;
+                    cumulativeMass += elementSize;
+                }
+            }
+        }
+
+        RadixCapability IDataColumn.SupportsRadixSort(int bytesLeft)
+        {
+            switch (_list.ElementSize)
+            {
+                case 1:
+                    return bytesLeft >= 1 ? RadixCapability.Full(1) : RadixCapability.None();
+                case 2:
+                    return bytesLeft >= 2 ? RadixCapability.Full(2) : RadixCapability.None();
+                case 4:
+                    return bytesLeft >= 4 ? RadixCapability.Full(4) : RadixCapability.None();
+                case 8:
+                    return bytesLeft >= 8 ? RadixCapability.Full(8) : RadixCapability.None();
+                default:
+                    return RadixCapability.None();
+            }
+        }
+
+        int IDataColumn.SetRadixPrefix(Span<RadixItem> items, int insertBytePosition, ReadOnlySpan<int> selectionVector)
+        {
+            if (_list.ElementSize != 0)
+            {
+                return _list.SetRadixPrefix(items, insertBytePosition, selectionVector);
+            }
+            return 0;
+        }
+
+        internal unsafe void GetRawPointer_Unsafe(out void* dataPtr, out byte elementSize)
+        {
+            dataPtr = _list.GetPointer_Unsafe();
+            elementSize = _list.ElementSize;
+        }
+
+        internal void AppendGathered(
+            ReadOnlySpan<nint> srcPtrs,
+            ReadOnlySpan<byte> srcWidths,
+            byte maxWidth,
+            ReadOnlySpan<int> batchIds,
+            ReadOnlySpan<int> rowIndices,
+            IMemoryAllocator memoryAllocator)
+        {
+            _list.AppendGathered(srcPtrs, srcWidths, maxWidth, batchIds, rowIndices, memoryAllocator);
         }
     }
 }

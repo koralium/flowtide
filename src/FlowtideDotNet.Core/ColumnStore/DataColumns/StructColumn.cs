@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -13,19 +13,17 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using FlowtideDotNet.Core.ColumnStore.DataValues;
+using FlowtideDotNet.Core.ColumnStore.Hash;
 using FlowtideDotNet.Core.ColumnStore.Serialization;
 using FlowtideDotNet.Core.ColumnStore.Serialization.Serializer;
+using FlowtideDotNet.Core.ColumnStore.Sort;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
 using FlowtideDotNet.Core.ColumnStore.Utils;
+using FlowtideDotNet.Storage.DataStructures;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Substrait.Expressions;
-using System;
-using System.Collections.Generic;
 using System.IO.Hashing;
-using System.Linq;
-using System.Text;
 using System.Text.Json;
-using System.Threading.Tasks;
 
 namespace FlowtideDotNet.Core.ColumnStore.DataColumns
 {
@@ -33,7 +31,6 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
     {
         internal readonly StructHeader _header;
         internal readonly Column[] _columns;
-        private bool disposedValue;
         private int _count;
 
         public StructColumn(StructHeader structHeader, IMemoryAllocator memoryAllocator)
@@ -43,6 +40,22 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             for (int i = 0; i < _columns.Length; i++)
             {
                 _columns[i] = Column.Create(memoryAllocator);
+            }
+            _count = 0;
+        }
+
+        public StructColumn(StructHeader structHeader, IMemoryAllocator memoryAllocator, ColumnSizeInfo columnSizeInfo)
+        {
+            if (columnSizeInfo.Children == null || columnSizeInfo.Children.Count != structHeader.Count)
+            {
+                throw new ArgumentException("Column size info does not match struct header.");
+            }
+            _header = structHeader;
+            _columns = new Column[structHeader.Count];
+            for (int i = 0; i < _columns.Length; i++)
+            {
+                var childSizeInfo = columnSizeInfo.Children[i];
+                _columns[i] = new Column(memoryAllocator, childSizeInfo);
             }
             _count = 0;
         }
@@ -58,9 +71,24 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
 
         public ArrowTypeId Type => ArrowTypeId.Struct;
 
+        bool IDataColumn.HoldsRowReferences
+        {
+            get
+            {
+                for (int i = 0; i < _columns.Length; i++)
+                {
+                    if (_columns[i].HoldsRowReferences)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+
         public StructHeader StructHeader => _header;
 
-        public int Add<T>(in T value) where T : IDataValue
+        public int Add<T>(in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             if (value.IsNull)
             {
@@ -87,12 +115,12 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             return Count - 1;
         }
 
-        public void AddToNewList<T>(in T value) where T : IDataValue
+        public void AddToNewList<T>(in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             throw new NotSupportedException("Add to new list is not supported in struct column");
         }
 
-        public void Clear()
+        public void Clear(IMemoryAllocator memoryAllocator)
         {
             _count = 0;
             for (int i = 0; i < _columns.Length; i++)
@@ -101,9 +129,9 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             }
         }
 
-        public int CompareTo<T>(in int index, in T value, in ReferenceSegment? child, in BitmapList? validityList) where T : IDataValue
+        public int CompareTo<T>(in int index, in T value, in ReferenceSegment? child, in BitmapList validityList) where T : IDataValue
         {
-            if (validityList != null &&
+            if (!validityList.IsNull &&
                 !validityList.Get(index))
             {
                 if (value.Type == ArrowTypeId.Null)
@@ -111,10 +139,6 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
                     return 0;
                 }
                 return -1;
-            }
-            else if (value.Type == ArrowTypeId.Null)
-            {
-                return 1;
             }
             if (child != null)
             {
@@ -143,6 +167,10 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             }
             else
             {
+                if (value.Type == ArrowTypeId.Null)
+                {
+                    return 1;
+                }
                 var structValue = value.AsStruct;
                 var headerCompare = _header.CompareTo(structValue.Header);
 
@@ -215,7 +243,7 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             return new StructColumn(_header, copiedColumns, _count);
         }
 
-        public int EndNewList()
+        public int EndNewList(IMemoryAllocator memoryAllocator)
         {
             throw new NotSupportedException("End new list is not supported in struct column");
         }
@@ -240,12 +268,24 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             return size;
         }
 
+        public void GetPrefixSumByteSizes(ReadOnlySpan<int> indices, Span<int> sizes)
+        {
+            for (int i = 0; i < _columns.Length; i++)
+            {
+                _columns[i].GetPrefixSumByteSizes(indices, sizes);
+            }
+        }
+
         public SerializationEstimation GetSerializationEstimate()
         {
             var estimate = new SerializationEstimation();
+            // The struct has a field node of its own
+            estimate.fieldNodeCount = 1;
             for (int i = 0; i < _columns.Length; i++)
             {
                 var columnEstimate = _columns[i].GetSerializationEstimate();
+                // Field names are written into the schema, with length and padding
+                estimate.bodyLength += _header.GetColumnNameUtf8(i).Length + 16;
                 estimate.bodyLength += columnEstimate.bodyLength;
                 estimate.bufferCount += columnEstimate.bufferCount;
                 estimate.fieldNodeCount += columnEstimate.fieldNodeCount;
@@ -317,7 +357,7 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             dataValueContainer._type = ArrowTypeId.Struct;
         }
 
-        public void InsertAt<T>(in int index, in T value) where T : IDataValue
+        public void InsertAt<T>(in int index, in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             if (value.IsNull)
             {
@@ -343,7 +383,7 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             }
         }
 
-        public void InsertNullRange(int index, int count)
+        public void InsertNullRange(int index, int count, IMemoryAllocator memoryAllocator)
         {
             _count += count;
             for (int i = 0; i < _columns.Length; i++)
@@ -352,7 +392,7 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             }
         }
 
-        public void InsertRangeFrom(int index, IDataColumn other, int start, int count, BitmapList? validityList)
+        public void InsertRangeFrom(int index, IDataColumn other, int start, int count, in BitmapList validityList, IMemoryAllocator memoryAllocator)
         {
             if (other is StructColumn otherStructColumn)
             {
@@ -369,7 +409,7 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             }
         }
 
-        public void RemoveAt(in int index)
+        public void RemoveAt(in int index, IMemoryAllocator memoryAllocator)
         {
             _count--;
             for (int i = 0; i < _columns.Length; i++)
@@ -378,7 +418,7 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             }
         }
 
-        public void RemoveRange(int start, int count)
+        public void RemoveRange(int start, int count, IMemoryAllocator memoryAllocator)
         {
             _count -= count;
             for (int i = 0; i < _columns.Length; i++)
@@ -493,7 +533,7 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             return (structArr, structType);
         }
 
-        public int Update<T>(in int index, in T value) where T : IDataValue
+        public int Update<T>(in int index, in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             if (value.Type == ArrowTypeId.Struct)
             {
@@ -558,43 +598,244 @@ namespace FlowtideDotNet.Core.ColumnStore.DataColumns
             }
         }
 
-        protected virtual void Dispose(bool disposing)
+        public void Dispose(IMemoryAllocator memoryAllocator)
         {
-            if (!disposedValue)
+            foreach (var column in _columns)
             {
-                if (disposing)
-                {
-                    foreach(var column in _columns)
-                    {
-                        column.Dispose();
-                    }
-                }
-
-                // TODO: free unmanaged resources (unmanaged objects) and override finalizer
-                // TODO: set large fields to null
-                disposedValue = true;
+                column.Dispose();
             }
         }
 
-        ~StructColumn()
+        // Column index for a child, -1 if the field is missing
+        private int GetChildColumnIndex(ReferenceSegment child)
         {
-            // Do not change this code. Put cleanup code in 'Dispose(bool disposing)' method
-            Dispose(disposing: false);
-        }
-
-        public void Dispose()
-        {
-            // Do not change this code. Put cleanup code in 'Dispose(bool disposing)' method
-            Dispose(disposing: true);
-            GC.SuppressFinalize(this);
+            if (child is MapKeyReferenceSegment mapKeyReferenceSegment)
+            {
+                return _header.FindIndex(mapKeyReferenceSegment.Key);
+            }
+            else if (child is StructReferenceSegment structReferenceSegment)
+            {
+                if (structReferenceSegment.Field >= _columns.Length)
+                {
+                    return -1;
+                }
+                return structReferenceSegment.Field;
+            }
+            throw new NotImplementedException($"{child.GetType()} is not yet implemented as a reference segment in struct.");
         }
 
         public void AddToHash(in int index, ReferenceSegment? child, NonCryptographicHashAlgorithm hashAlgorithm)
         {
+            if (child != null)
+            {
+                var columnIndex = GetChildColumnIndex(child);
+                if (columnIndex < 0)
+                {
+                    // Missing field hashes as null, same as GetValueAt
+                    hashAlgorithm.Append(ByteArrayUtils.nullBytes);
+                    return;
+                }
+                _columns[columnIndex].AddToHash(index, child.Child, hashAlgorithm);
+                return;
+            }
             for (int i = 0; i < _columns.Length; i++)
             {
-                _columns[i].AddToHash(index, child, hashAlgorithm);
+                _columns[i].AddToHash(index, default, hashAlgorithm);
             }
+        }
+
+        // The children hash themselves, no value is made
+        private ulong IdentityHashOf(int index, ulong hash)
+        {
+            hash = RowIdentityHash.AddStructStart(hash, _header);
+            for (int i = 0; i < _columns.Length; i++)
+            {
+                hash = _columns[i].AddToIdentityHash(index, hash);
+            }
+            return hash;
+        }
+
+        ulong IDataColumn.AddToIdentityHash(int index, ulong hash)
+        {
+            return IdentityHashOf(index, hash);
+        }
+
+        bool IDataColumn.AddToIdentityHash(int start, Span<ulong> hashes)
+        {
+            for (int i = 0; i < hashes.Length; i++)
+            {
+                hashes[i] = IdentityHashOf(start + i, hashes[i]);
+            }
+            return true;
+        }
+
+        public void AppendToXxHash32(ReadOnlySpan<int> indices, ReferenceSegment? child, Span<Xxh32RowState> states)
+        {
+            if (child != null)
+            {
+                var columnIndex = GetChildColumnIndex(child);
+                if (columnIndex < 0)
+                {
+                    // Missing field hashes as null, same as GetValueAt
+                    for (int i = 0; i < indices.Length; i++)
+                    {
+                        if (indices[i] == -1)
+                        {
+                            continue;
+                        }
+                        XxHash32Implementation.AppendByte(0, ref states[i]);
+                    }
+                    return;
+                }
+                var col = _columns[columnIndex];
+                for (int i = 0; i < indices.Length; i++)
+                {
+                    var index = indices[i];
+                    if (index == -1)
+                    {
+                        continue;
+                    }
+                    col.AppendXxHash32Single(index, child.Child, ref states[i]);
+                }
+            }
+            else
+            {
+                for (int c = 0; c < _columns.Length; c++)
+                {
+                    var col = _columns[c];
+                    for (int i = 0; i < indices.Length; i++)
+                    {
+                        var index = indices[i];
+                        if (index == -1)
+                        {
+                            continue;
+                        }
+                        col.AppendXxHash32Single(index, default, ref states[i]);
+                    }
+                }
+            }
+        }
+
+        public void AppendXxHash32Single(int index, ReferenceSegment? child, ref Xxh32RowState state)
+        {
+            if (child != null)
+            {
+                var columnIndex = GetChildColumnIndex(child);
+                if (columnIndex < 0)
+                {
+                    // Missing field hashes as null, same as GetValueAt
+                    XxHash32Implementation.AppendByte(0, ref state);
+                    return;
+                }
+                _columns[columnIndex].AppendXxHash32Single(index, child.Child, ref state);
+            }
+            else
+            {
+                for (int i = 0; i < _columns.Length; i++)
+                {
+                    _columns[i].AppendXxHash32Single(index, default, ref state);
+                }
+            }
+        }
+
+        public void ToXxHash32(ReadOnlySpan<int> indices, ReferenceSegment? child, Span<uint> destination)
+        {
+            Xxh32RowState state = new Xxh32RowState();
+            if (child != null)
+            {
+                var columnIndex = GetChildColumnIndex(child);
+                if (columnIndex < 0)
+                {
+                    // Missing field hashes as null, same as GetValueAt
+                    for (int i = 0; i < indices.Length; i++)
+                    {
+                        if (indices[i] == -1)
+                        {
+                            continue;
+                        }
+                        destination[i] = XxHash32Implementation.HashNullByte();
+                    }
+                    return;
+                }
+                var col = _columns[columnIndex];
+                for (int i = 0; i < indices.Length; i++)
+                {
+                    var index = indices[i];
+                    if (index == -1)
+                    {
+                        continue;
+                    }
+                    state.Init();
+                    col.AppendXxHash32Single(index, child.Child, ref state);
+                    destination[i] = XxHash32Implementation.GetCurrentHashAsUInt32(ref state);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < indices.Length; i++)
+                {
+                    var index = indices[i];
+                    if (index == -1)
+                    {
+                        continue;
+                    }
+                    state.Init();
+                    for (int c = 0; c < _columns.Length; c++)
+                    {
+                        _columns[c].AppendXxHash32Single(index, default, ref state);
+                    }
+                    destination[i] = XxHash32Implementation.GetCurrentHashAsUInt32(ref state);
+                }
+            }
+        }
+
+        public void InsertFrom(in IDataColumn other, ref readonly ReadOnlySpan<int> sortedLookup, ref readonly ReadOnlySpan<int> insertPositions, in int lookupNullIndex, IMemoryAllocator memoryAllocator)
+        {
+            if (other is StructColumn otherStruct)
+            {
+                for (int i = 0; i < _columns.Length; i++)
+                {
+                    _columns[i].InsertFrom(otherStruct._columns[i], in sortedLookup, in insertPositions, lookupNullIndex);
+                }
+                _count += sortedLookup.Length;
+                return;
+            }
+            throw new NotImplementedException();
+        }
+
+        public void DeleteBatch(ReadOnlySpan<int> targets, IMemoryAllocator memoryAllocator)
+        {
+            for (int i = 0; i < _columns.Length; i++)
+            {
+                _columns[i].DeleteBatch(targets);
+            }
+            _count -= targets.Length;
+        }
+
+        public ColumnSizeInfo GetColumnSizeInfo()
+        {
+            List<ColumnSizeInfo> childrenSizeInfo = new List<ColumnSizeInfo>();
+
+            for (int i = 0; i < _columns.Length; i++)
+            {
+                var childSizeInfo = _columns[i].GetColumnSizeInfo();
+                childrenSizeInfo.Add(childSizeInfo);
+            }
+
+            return new ColumnSizeInfo()
+            {
+                DataType = ArrowTypeId.Struct,
+                StructHeader = _header,
+                Children = childrenSizeInfo,
+                TotalRows = Count,
+            };
+        }
+
+        public CompareColumnState GetColumnState()
+        {
+            return CompareColumnStateBuilder.Create(ArrowTypeId.Struct);
         }
     }
 }
+
+

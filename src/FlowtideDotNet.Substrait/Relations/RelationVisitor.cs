@@ -94,6 +94,16 @@ namespace FlowtideDotNet.Substrait.Relations
             throw new NotImplementedException("Iteration reference read relation is not implemented");
         }
 
+        public virtual TReturn VisitFetchRequiredColumnsRelation(FetchRequiredColumnsRelation fetchRequiredColumnsRelation, TState state)
+        {
+            throw new NotImplementedException("Fetch required columns relation is not implemented");
+        }
+
+        public virtual TReturn VisitStoreDataColumnsRelation(StoreDataColumnsRelation storeDataColumnsRelation, TState state)
+        {
+            throw new NotImplementedException("Store data columns relation is not implemented");
+        }
+
         public virtual TReturn VisitBufferRelation(BufferRelation bufferRelation, TState state)
         {
             throw new NotImplementedException("Buffer relation is not implemented");
@@ -142,6 +152,16 @@ namespace FlowtideDotNet.Substrait.Relations
         public virtual TReturn VisitConsistentPartitionWindowRelation(ConsistentPartitionWindowRelation consistentPartitionWindowRelation, TState state)
         {
             throw new NotImplementedException("ConsistentPartitionWindowRelation is not implemented");
+        }
+
+        public virtual TReturn VisitSubstreamExchangeReferenceRelation(SubstreamExchangeReferenceRelation substreamExchangeReferenceRelation, TState state)
+        {
+            throw new NotImplementedException("SubstreamExchangeReferenceRelation is not implemented");
+        }
+
+        public virtual TReturn VisitCheckRelation(CheckRelation checkRelation, TState state)
+        {
+            throw new NotImplementedException("Check relation is not implemented");
         }
     }
 }

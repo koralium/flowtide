@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -26,7 +26,7 @@ namespace FlowtideDotNet.Core.Optimizer.FilterPushdown
         private static void TestPushdownNotNull(JoinRelation joinRelation, Expression expression, List<Expression> leftPushdowns, List<Expression> rightPushdowns)
         {
             if ((joinRelation.Type == JoinType.Inner || joinRelation.Type == JoinType.Left || joinRelation.Type == JoinType.Right) &&
-                MergeJoinFindVisitor.Check(joinRelation, expression, out var leftKey, out var rightKey))
+                MergeJoinFindVisitor.Check(joinRelation, expression, out var leftKey, out var rightKey, out _))
             {
                 if (joinRelation.Type == JoinType.Inner || joinRelation.Type == JoinType.Right)
                 {
@@ -45,7 +45,7 @@ namespace FlowtideDotNet.Core.Optimizer.FilterPushdown
                                 }
                             }
                         },
-                            ExtensionUri = FunctionsComparison.Uri,
+                            ExtensionUrn = FunctionsComparison.Urn,
                             ExtensionName = FunctionsComparison.IsNotNull
                         });
                     }
@@ -68,7 +68,7 @@ namespace FlowtideDotNet.Core.Optimizer.FilterPushdown
                                 }
                             }
                         },
-                            ExtensionUri = FunctionsComparison.Uri,
+                            ExtensionUrn = FunctionsComparison.Urn,
                             ExtensionName = FunctionsComparison.IsNotNull
                         });
                     }
@@ -90,7 +90,7 @@ namespace FlowtideDotNet.Core.Optimizer.FilterPushdown
                 TestPushdownNotNull(joinRelation, joinRelation.Expression, leftPushdowns, rightPushdowns);
 
                 if (joinRelation.Expression is ScalarFunction scalarFunc &&
-                    scalarFunc.ExtensionUri == FunctionsBoolean.Uri && scalarFunc.ExtensionName == FunctionsBoolean.And)
+                    scalarFunc.ExtensionUrn == FunctionsBoolean.Urn && scalarFunc.ExtensionName == FunctionsBoolean.And)
                 {
                     for (int i = 0; i < scalarFunc.Arguments.Count; i++)
                     {
@@ -114,7 +114,7 @@ namespace FlowtideDotNet.Core.Optimizer.FilterPushdown
             }
 
             if (joinRelation.Expression is ScalarFunction andFunctionScalar &&
-                andFunctionScalar.ExtensionUri == FunctionsBoolean.Uri &&
+                andFunctionScalar.ExtensionUrn == FunctionsBoolean.Urn &&
                 andFunctionScalar.ExtensionName == FunctionsBoolean.And)
             {
                 for (int i = 0; i < andFunctionScalar.Arguments.Count; i++)
@@ -161,7 +161,7 @@ namespace FlowtideDotNet.Core.Optimizer.FilterPushdown
                 {
                     joinRelation.Left = new FilterRelation()
                     {
-                        Condition = new ScalarFunction() { ExtensionUri = FunctionsBoolean.Uri, ExtensionName = FunctionsBoolean.And, Arguments = leftPushdowns },
+                        Condition = new ScalarFunction() { ExtensionUrn = FunctionsBoolean.Urn, ExtensionName = FunctionsBoolean.And, Arguments = leftPushdowns },
                         Input = joinRelation.Left
                     };
                 }
@@ -200,7 +200,7 @@ namespace FlowtideDotNet.Core.Optimizer.FilterPushdown
                 {
                     joinRelation.Right = new FilterRelation()
                     {
-                        Condition = new ScalarFunction() { ExtensionUri = FunctionsBoolean.Uri, ExtensionName = FunctionsBoolean.And, Arguments = rightPushdowns },
+                        Condition = new ScalarFunction() { ExtensionUrn = FunctionsBoolean.Urn, ExtensionName = FunctionsBoolean.And, Arguments = rightPushdowns },
                         Input = joinRelation.Right
                     };
                 }
@@ -231,12 +231,12 @@ namespace FlowtideDotNet.Core.Optimizer.FilterPushdown
         {
             // Check if the input relation has an and condition
             if (inputRelation.Condition is ScalarFunction innerAndScalar &&
-                innerAndScalar.ExtensionUri == FunctionsBoolean.Uri &&
+                innerAndScalar.ExtensionUrn == FunctionsBoolean.Urn &&
                 innerAndScalar.ExtensionName == FunctionsBoolean.And)
             {
                 // If the filter is also an and condition
                 if (filter.Condition is ScalarFunction andScalar &&
-                    andScalar.ExtensionUri == FunctionsBoolean.Uri &&
+                    andScalar.ExtensionUrn == FunctionsBoolean.Urn &&
                     andScalar.ExtensionName == FunctionsBoolean.And)
                 {
                     // Merge them together
@@ -258,7 +258,7 @@ namespace FlowtideDotNet.Core.Optimizer.FilterPushdown
             else
             {
                 if (filter.Condition is ScalarFunction andScalar &&
-                    andScalar.ExtensionUri == FunctionsBoolean.Uri &&
+                    andScalar.ExtensionUrn == FunctionsBoolean.Urn &&
                     andScalar.ExtensionName == FunctionsBoolean.And)
                 {
                     RemapCondition(andScalar, inputRelation, inputRelation.Input.OutputLength);
@@ -271,7 +271,7 @@ namespace FlowtideDotNet.Core.Optimizer.FilterPushdown
                 {
                     var newAndScalar = new ScalarFunction()
                     {
-                        ExtensionUri = FunctionsBoolean.Uri,
+                        ExtensionUrn = FunctionsBoolean.Urn,
                         ExtensionName = FunctionsBoolean.And,
                         Arguments = new List<Expression>()
                         {
@@ -332,8 +332,100 @@ namespace FlowtideDotNet.Core.Optimizer.FilterPushdown
             }
         }
 
+        private static void AddToJoinExpression(JoinRelation joinRelation, Expression condition)
+        {
+            if (joinRelation.Expression == null || (joinRelation.Expression is BoolLiteral boolLit && boolLit.Value))
+            {
+                joinRelation.Expression = condition;
+            }
+            else if (joinRelation.Expression is ScalarFunction existingAnd &&
+                     existingAnd.ExtensionUrn == FunctionsBoolean.Urn &&
+                     existingAnd.ExtensionName == FunctionsBoolean.And)
+            {
+                existingAnd.Arguments.Add(condition);
+            }
+            else
+            {
+                joinRelation.Expression = new ScalarFunction()
+                {
+                    ExtensionUrn = FunctionsBoolean.Urn,
+                    ExtensionName = FunctionsBoolean.And,
+                    Arguments = new List<Expression> { joinRelation.Expression, condition }
+                };
+            }
+        }
+
+        /// <summary>
+        /// Remaps field indices in a condition from the join's emitted output indices to the raw (pre-emit) indices,
+        /// without subtracting leftSize (so right-side fields retain their absolute position for use in join expressions).
+        /// </summary>
+        private Expression RemapConditionForJoinExpression(Expression condition, JoinRelation joinRelation)
+        {
+            if (!joinRelation.EmitSet)
+                return condition;
+
+            Dictionary<int, int> mapping = new Dictionary<int, int>();
+            for (int i = 0; i < joinRelation.Emit.Count; i++)
+            {
+                mapping.Add(i, joinRelation.Emit[i]);
+            }
+            var replacer = new ExpressionFieldReplaceVisitor(mapping);
+            replacer.Visit(condition, null);
+            return condition;
+        }
+
         private Relation TryPushThroughJoin(FilterRelation filterRelation, JoinRelation joinRelation, object state)
         {
+            // Check if it is an AND condition and if it can be split up
+            if (filterRelation.Condition is ScalarFunction scalarFunction &&
+                scalarFunction.ExtensionUrn == FunctionsBoolean.Urn &&
+                scalarFunction.ExtensionName == FunctionsBoolean.And)
+            {
+                for (int i = 0; i < scalarFunction.Arguments.Count; i++)
+                {
+                    var expr = scalarFunction.Arguments[i];
+                    var andVisitor = new JoinExpressionVisitor(joinRelation.Left.OutputLength, joinRelation.Emit);
+                    andVisitor.Visit(expr, state);
+                    if (!andVisitor.unknownCase && andVisitor.fieldInLeft && !andVisitor.fieldInRight && (joinRelation.Type == JoinType.Inner || joinRelation.Type == JoinType.Left))
+                    {
+                        joinRelation.Left = new FilterRelation()
+                        {
+                            Condition = RemapCondition(expr, joinRelation, joinRelation.Left.OutputLength),
+                            Input = joinRelation.Left
+                        };
+                        scalarFunction.Arguments.RemoveAt(i);
+                        i--;
+                    }
+                    // Only field in right is used
+                    else if (!andVisitor.unknownCase && !andVisitor.fieldInLeft && andVisitor.fieldInRight && (joinRelation.Type == JoinType.Inner || joinRelation.Type == JoinType.Right))
+                    {
+                        joinRelation.Right = new FilterRelation()
+                        {
+                            Condition = RemapCondition(expr, joinRelation, joinRelation.Left.OutputLength),
+                            Input = joinRelation.Right
+                        };
+                        scalarFunction.Arguments.RemoveAt(i);
+                        i--;
+                    }
+                    // Fields from both sides: push into the join expression
+                    else if (!andVisitor.unknownCase && andVisitor.fieldInLeft && andVisitor.fieldInRight && joinRelation.Type == JoinType.Inner)
+                    {
+                        AddToJoinExpression(joinRelation, RemapConditionForJoinExpression(expr, joinRelation));
+                        scalarFunction.Arguments.RemoveAt(i);
+                        i--;
+                    }
+                }
+                if (scalarFunction.Arguments.Count == 1)
+                {
+                    filterRelation.Condition = scalarFunction.Arguments[0];
+                }
+                else if (scalarFunction.Arguments.Count == 0)
+                {
+                    SwitchEmit(filterRelation, joinRelation);
+                    return Visit(joinRelation, state);
+                }
+            }
+
             // Check if the filter can be pushed down through the join
             var visitor = new JoinExpressionVisitor(joinRelation.Left.OutputLength, joinRelation.Emit);
             visitor.Visit(filterRelation.Condition, state);
@@ -361,48 +453,12 @@ namespace FlowtideDotNet.Core.Optimizer.FilterPushdown
                     SwitchEmit(filterRelation, joinRelation);
                     return Visit(joinRelation, state);
                 }
-            }
-
-            // TODO: Check if it is an AND condition and if it can be split up
-            if (filterRelation.Condition is ScalarFunction scalarFunction &&
-                scalarFunction.ExtensionUri == FunctionsBoolean.Uri &&
-                scalarFunction.ExtensionName == FunctionsBoolean.And)
-            {
-                for (int i = 0; i < scalarFunction.Arguments.Count; i++)
+                // Fields from both sides: push into the join expression so it can be used as a join condition
+                else if (visitor.fieldInLeft && visitor.fieldInRight && joinRelation.Type == JoinType.Inner)
                 {
-                    var expr = scalarFunction.Arguments[i];
-                    var andVisitor = new JoinExpressionVisitor(joinRelation.Left.OutputLength, joinRelation.Emit);
-                    andVisitor.Visit(expr, state);
-                    if (andVisitor.fieldInLeft && !andVisitor.fieldInRight && (joinRelation.Type == JoinType.Inner || joinRelation.Type == JoinType.Left))
-                    {
-                        joinRelation.Left = new FilterRelation()
-                        {
-                            Condition = RemapCondition(expr, joinRelation, joinRelation.Left.OutputLength),
-                            Input = joinRelation.Left
-                        };
-                        scalarFunction.Arguments.RemoveAt(i);
-                        i--;
-                    }
-                    // Only field in right is used
-                    else if (!andVisitor.fieldInLeft && andVisitor.fieldInRight && (joinRelation.Type == JoinType.Inner || joinRelation.Type == JoinType.Right))
-                    {
-                        joinRelation.Right = new FilterRelation()
-                        {
-                            Condition = RemapCondition(expr, joinRelation, joinRelation.Left.OutputLength),
-                            Input = joinRelation.Right
-                        };
-                        scalarFunction.Arguments.RemoveAt(i);
-                        i--;
-                    }
-                    if (scalarFunction.Arguments.Count == 1)
-                    {
-                        filterRelation.Condition = scalarFunction.Arguments[0];
-                    }
-                    else if (scalarFunction.Arguments.Count == 0)
-                    {
-                        SwitchEmit(filterRelation, joinRelation);
-                        return Visit(joinRelation, state);
-                    }
+                    AddToJoinExpression(joinRelation, RemapConditionForJoinExpression(filterRelation.Condition, joinRelation));
+                    SwitchEmit(filterRelation, joinRelation);
+                    return Visit(joinRelation, state);
                 }
             }
 

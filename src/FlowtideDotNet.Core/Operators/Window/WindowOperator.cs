@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -11,7 +11,7 @@
 // limitations under the License.
 
 using FlowtideDotNet.Base;
-using FlowtideDotNet.Base.Vertices.Unary;
+using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.ColumnStore.Comparers;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
 using FlowtideDotNet.Core.Compute.Columnar;
@@ -54,7 +54,7 @@ namespace FlowtideDotNet.Core.Operators.Window
 
         private readonly IWindowFunction[] _windowFunctions;
         private WindowOutputBuilder? _outputBuilder;
-        private List<int> _emitList;
+        private readonly List<int> _emitList;
         private WriterPartitionIterator? _partitionIterator;
 
         private ICounter<long>? _eventsOutCounter;
@@ -98,7 +98,7 @@ namespace FlowtideDotNet.Core.Operators.Window
                 }
                 else
                 {
-                    throw new InvalidOperationException($"The function {relation.WindowFunctions[i].ExtensionUri}:{relation.WindowFunctions[i].ExtensionName} is not defined.");
+                    throw new InvalidOperationException($"The function {relation.WindowFunctions[i].ExtensionUrn}:{relation.WindowFunctions[i].ExtensionName} is not defined.");
                 }
             }
         }
@@ -158,7 +158,17 @@ namespace FlowtideDotNet.Core.Operators.Window
             }
         }
 
-        protected override async IAsyncEnumerable<StreamEventBatch> OnWatermark(Watermark watermark)
+        protected override IAsyncEnumerable<StreamEventBatch> OnLockingEventPrepare()
+        {
+            return SendData();
+        }
+
+        protected override IAsyncEnumerable<StreamEventBatch> OnWatermark(Watermark watermark)
+        {
+            return SendData();
+        }
+
+        private async IAsyncEnumerable<StreamEventBatch> SendData()
         {
             Debug.Assert(_eventsOutCounter != null);
             Debug.Assert(_outputBuilder != null);
@@ -182,7 +192,7 @@ namespace FlowtideDotNet.Core.Operators.Window
                         await _windowFunctions[w].NewPartition(partitionKv.Key);
                     }
 
-                    await foreach(var row in _partitionIterator)
+                    await foreach (var row in _partitionIterator)
                     {
                         for (int w = 0; w < _windowFunctions.Length; w++)
                         {
@@ -328,6 +338,17 @@ namespace FlowtideDotNet.Core.Operators.Window
                 _eventsInCounter = Metrics.CreateCounter<long>("events_processed");
             }
 
+            // The bulk window operator stores its state under "persistent_v1" with an incompatible
+            // layout. Restoring such state silently as an empty tree would produce permanently wrong
+            // output, so fail loudly instead.
+            if (stateManagerClient.StateExists("persistent_v1"))
+            {
+                throw new InvalidOperationException(
+                    "Found existing window operator state written by the bulk window operator. " +
+                    "The non bulk window operator stores its state differently and cannot restore it. " +
+                    "Reset the stream state, or run in column store mode which uses the bulk window operator.");
+            }
+
             _persistentTree = await stateManagerClient.GetOrCreateTree("persistent",
             new FlowtideDotNet.Storage.Tree.BPlusTreeOptions<ColumnRowReference, WindowValue, ColumnKeyStorageContainer, WindowValueContainer>()
             {
@@ -335,7 +356,9 @@ namespace FlowtideDotNet.Core.Operators.Window
                 KeySerializer = new ColumnStoreSerializer(_relation.Input.OutputLength + _partitionCalculateExpressions.Count, MemoryAllocator),
                 MemoryAllocator = MemoryAllocator,
                 ValueSerializer = new WindowValueContainerSerializer(_relation.WindowFunctions.Count, MemoryAllocator),
-                UseByteBasedPageSizes = true
+                UseByteBasedPageSizes = true,
+                // Results are written into stored rows later: leaves need the room
+                InOrderSplits = false
             });
 
             _temporaryTree = await stateManagerClient.GetOrCreateTree("temporary",

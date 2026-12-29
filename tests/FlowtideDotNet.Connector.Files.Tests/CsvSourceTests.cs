@@ -49,5 +49,23 @@ namespace FlowtideDotNet.Connector.Files.Tests
                 new { c1 = "world", c2 = "hello", c3 = "321" },
             });
         }
+
+        [Fact]
+        public async Task AFilterOnAColumnThatIsNotSelectedKeepsTheSelection()
+        {
+            var testStream = new CsvTestStream("Csv" + nameof(AFilterOnAColumnThatIsNotSelectedKeepsTheSelection), new CsvFileOptions
+            {
+                CsvColumns = new List<string> { "c1", "c2", "c3" },
+                FileStorage = Stowage.Files.Of.LocalDisk("./"),
+                GetInitialFiles = () => Task.FromResult<IEnumerable<string>>(new List<string>() { "test.csv" })
+            });
+
+            await testStream.StartStream(@"
+                INSERT INTO output
+                SELECT c3, c1 FROM test WHERE c2 = 'hello'");
+            await testStream.WaitForUpdate();
+
+            testStream.AssertCurrentDataEqual(new[] { new { c3 = "321", c1 = "world" } });
+        }
     }
 }

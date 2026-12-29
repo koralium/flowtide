@@ -112,6 +112,18 @@ namespace FlowtideDotNet.Substrait.Modifier
             return virtualTableReadRelation;
         }
 
+        public override Relation VisitFetchRequiredColumnsRelation(FetchRequiredColumnsRelation fetchRequiredColumnsRelation, object? state)
+        {
+            fetchRequiredColumnsRelation.Input = Visit(fetchRequiredColumnsRelation.Input, state);
+            return fetchRequiredColumnsRelation;
+        }
+
+        public override Relation VisitStoreDataColumnsRelation(StoreDataColumnsRelation storeDataColumnsRelation, object? state)
+        {
+            storeDataColumnsRelation.Input = Visit(storeDataColumnsRelation.Input, state);
+            return storeDataColumnsRelation;
+        }
+
         public override Relation VisitBufferRelation(BufferRelation bufferRelation, object? state)
         {
             bufferRelation.Input = Visit(bufferRelation.Input, state);
@@ -172,6 +184,17 @@ namespace FlowtideDotNet.Substrait.Modifier
         {
             consistentPartitionWindowRelation.Input = Visit(consistentPartitionWindowRelation.Input, state);
             return consistentPartitionWindowRelation;
+        }
+
+        public override Relation VisitSubstreamExchangeReferenceRelation(SubstreamExchangeReferenceRelation substreamExchangeReferenceRelation, object? state)
+        {
+            return substreamExchangeReferenceRelation;
+        }
+
+        public override Relation VisitCheckRelation(CheckRelation checkRelation, object? state)
+        {
+            checkRelation.Input = Visit(checkRelation.Input, state);
+            return checkRelation;
         }
     }
 }

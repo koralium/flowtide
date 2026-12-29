@@ -10,6 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using Superpower;
 using System.Globalization;
 
 namespace FlowtideDotNet.AspNetCore.TimeSeries
@@ -25,10 +26,24 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
 
         public async Task<string> ExecuteToString(string query, long startTimestamp, long endTimestamp, int stepWidth)
         {
-            MemoryStream stream = new MemoryStream();
+            using MemoryStream stream = new MemoryStream();
             await RangeQuery(stream, query, startTimestamp, endTimestamp, stepWidth);
             stream.Position = 0;
             return new StreamReader(stream).ReadToEnd();
+        }
+
+        private IEnumerable<IMetricExecutor> Evaluate(string query)
+        {
+            try
+            {
+                var visitor = new PromQLVisitor(metricSeries);
+                PromQL.Parser.Parser.ParseExpression(query).Accept(visitor);
+                return visitor.GetResult();
+            }
+            catch (ParseException e)
+            {
+                throw new PromQueryException(e.Message, e);
+            }
         }
 
         public async Task Series(Stream stream)
@@ -73,30 +88,10 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
             await metricSeries.Lock();
             try
             {
-                long endTime;
-                if (!time.HasValue)
-                {
-                    time = metricSeries.LastIngestedTime;
-                    endTime = metricSeries.LastIngestedTime;
-                }
-                else
-                {
-                    if (time.Value > metricSeries.LastIngestedTime)
-                    {
-                        time = metricSeries.LastIngestedTime;
-                    }
-                    // Set end time to half the capture rate to only get one value
-                }
+                // Every serie in one capture shares the same timestamp.
+                var captureTime = metricSeries.GetCaptureTime(time ?? long.MaxValue) ?? 0;
 
-                time = time.Value - (long)(metricSeries.Rate.TotalMilliseconds / 2);
-                endTime = time.Value + (long)(metricSeries.Rate.TotalMilliseconds / 2);
-
-
-                var ast = PromQL.Parser.Parser.ParseExpression(query);
-                var visitor = new PromQLVisitor(metricSeries);
-
-                ast.Accept(visitor);
-                var result = visitor.GetResult();
+                var result = Evaluate(query);
 
                 var writer = new System.Text.Json.Utf8JsonWriter(stream, new System.Text.Json.JsonWriterOptions()
                 {
@@ -114,7 +109,7 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
                 var valueIndention = "          ";
                 foreach (var series in result)
                 {
-                    var iterator = series.GetValues(time.Value, endTime, (int)metricSeries.Rate.TotalMilliseconds).GetAsyncEnumerator();
+                    await using var iterator = series.GetValues(captureTime, captureTime, (int)metricSeries.Rate.TotalMilliseconds).GetAsyncEnumerator();
 
                     if (await iterator.MoveNextAsync())
                     {
@@ -133,7 +128,6 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
                         var value = iterator.Current;
                         writer.WriteRawValue($"{newLine}{valueIndention}{(value.timestamp / 1000m).ToString("F3", CultureInfo.InvariantCulture)}");
                         writer.WriteRawValue($"{newLine}{valueIndention}\"{value.value.ToString("0.###", CultureInfo.InvariantCulture)}\"");
-                        await iterator.DisposeAsync();
                         writer.WriteEndArray();
 
                         writer.WriteEndObject();
@@ -158,11 +152,7 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
 
             try
             {
-                var ast = PromQL.Parser.Parser.ParseExpression(query);
-                var visitor = new PromQLVisitor(metricSeries);
-
-                ast.Accept(visitor);
-                var result = visitor.GetResult();
+                var result = Evaluate(query);
 
                 var writer = new System.Text.Json.Utf8JsonWriter(stream, new System.Text.Json.JsonWriterOptions()
                 {

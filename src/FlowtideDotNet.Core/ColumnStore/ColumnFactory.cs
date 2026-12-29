@@ -10,7 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-using FlowtideDotNet.Core.ColumnStore.Utils;
+using FlowtideDotNet.Storage.DataStructures;
 using FlowtideDotNet.Storage.Memory;
 using Microsoft.Extensions.ObjectPool;
 
@@ -37,10 +37,10 @@ namespace FlowtideDotNet.Core.ColumnStore
 
         public static Column Get(int nullCounter, IDataColumn? dataColumn, BitmapList validityList, ArrowTypeId type, IMemoryAllocator memoryAllocator)
         {
+            // The list moves into the column and is not used again.
+#pragma warning disable RS0042
             return new Column(nullCounter, dataColumn, validityList, type, memoryAllocator);
-            //var list = _pool.Get();
-            //list.Assign(nullCounter, dataColumn, validityList, type, memoryAllocator);
-            //return list;
+#pragma warning restore RS0042
         }
 
         public static void Return(Column list)

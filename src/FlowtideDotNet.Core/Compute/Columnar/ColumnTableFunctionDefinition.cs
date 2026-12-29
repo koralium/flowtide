@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -12,11 +12,16 @@
 
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Substrait.Expressions;
+using System.Linq.Expressions;
 
 namespace FlowtideDotNet.Core.Compute.Columnar
 {
     public class TableFunctionResult
     {
+        /// <summary>
+        /// A void-returning expression that appends the produced rows for a single input
+        /// row into the <see cref="ITableFunctionOutput"/> passed to the compiled function.
+        /// </summary>
         public System.Linq.Expressions.Expression Expression { get; }
         public TableFunctionResult(System.Linq.Expressions.Expression expression)
         {
@@ -28,19 +33,24 @@ namespace FlowtideDotNet.Core.Compute.Columnar
     public class ColumnTableFunctionDefinition
     {
         public ColumnTableFunctionDefinition(
-            string uri,
+            string urn,
             string name,
-            Func<TableFunction, ColumnParameterInfo, ColumnarExpressionVisitor, IMemoryAllocator, TableFunctionResult> mapFunc)
+            Func<TableFunction, ColumnParameterInfo, ColumnarExpressionVisitor, IMemoryAllocator, ParameterExpression, TableFunctionResult> mapFunc)
         {
-            Uri = uri;
+            Urn = urn;
             Name = name;
             MapFunc = mapFunc;
         }
 
-        public string Uri { get; }
+        public string Urn { get; }
 
         public string Name { get; }
 
-        public Func<TableFunction, ColumnParameterInfo, ColumnarExpressionVisitor, IMemoryAllocator, TableFunctionResult> MapFunc { get; }
+        /// <summary>
+        /// Builds the append expression for the function. The last parameter is the
+        /// <see cref="ITableFunctionOutput"/> parameter expression that the produced rows
+        /// should be written into.
+        /// </summary>
+        public Func<TableFunction, ColumnParameterInfo, ColumnarExpressionVisitor, IMemoryAllocator, ParameterExpression, TableFunctionResult> MapFunc { get; }
     }
 }

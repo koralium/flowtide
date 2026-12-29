@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -14,6 +14,7 @@ using FlowtideDotNet.Core.Optimizer;
 using FlowtideDotNet.Substrait;
 using FlowtideDotNet.Substrait.Expressions;
 using FlowtideDotNet.Substrait.FunctionExtensions;
+using FlowtideDotNet.Substrait.Relations;
 using FlowtideDotNet.Substrait.Sql;
 using System;
 using System.Collections.Generic;
@@ -28,7 +29,7 @@ namespace FlowtideDotNet.Core.Compute.Columnar.Functions.CheckFunctions
         public bool FoundCheckUsage { get; private set; } = false;
         public override bool VisitScalarFunction(ScalarFunction scalarFunction, object state)
         {
-            if (scalarFunction.ExtensionUri == FunctionsCheck.Uri)
+            if (scalarFunction.ExtensionUrn == FunctionsCheck.Urn)
             {
                 FoundCheckUsage = true;
             }
@@ -39,13 +40,21 @@ namespace FlowtideDotNet.Core.Compute.Columnar.Functions.CheckFunctions
     internal class CheckFunctionFinderVisitor : BaseRelationExpressionVisitor<bool>
     {
         private CheckFunctionFinderExpressionVisitor _visitor;
+        private bool _foundCheckRelation;
         public CheckFunctionFinderVisitor()
         {
             _visitor = new CheckFunctionFinderExpressionVisitor();
         }
         public override ExpressionVisitor<bool, object> Visitor => _visitor;
 
-        public bool ContainsCheckFunctions => _visitor.FoundCheckUsage;
+        public bool ContainsCheckFunctions => _foundCheckRelation || _visitor.FoundCheckUsage;
+
+        public override Relation VisitCheckRelation(CheckRelation checkRelation, object state)
+        {
+            // Extracted checks count as check usage.
+            _foundCheckRelation = true;
+            return checkRelation;
+        }
     }
 
     internal static class CheckFunctionFinder

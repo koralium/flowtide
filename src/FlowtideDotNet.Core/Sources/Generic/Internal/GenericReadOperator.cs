@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -23,6 +23,7 @@ using FlowtideDotNet.Substrait.Relations;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks.Dataflow;
+using System.Threading.Channels;
 
 namespace FlowtideDotNet.Core.Sources.Generic.Internal
 {
@@ -31,8 +32,8 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
     {
         private readonly GenericDataSourceAsync<T> _genericDataSource;
         private readonly ReadRelation _readRelation;
-        private BatchConverter _batchConverter;
-        private BatchConverter _lookupBatchConverter;
+        private readonly BatchConverter _batchConverter;
+        private readonly BatchConverter _lookupBatchConverter;
         private string _watermarkName;
         private IObjectState<long>? _lastWatermark;
         private List<int> _primaryKeyIndices;
@@ -40,6 +41,7 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
 
         private IColumn[]? _keyLookupColumns;
         private EventBatchData? _keyLookupBatch;
+        private readonly object _keyLookupLock = new object();
         /// <summary>
         /// Dictionary used for temporary object lookup before the objects
         /// have been passed to the underlying storage.
@@ -73,7 +75,7 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
                 for (int i = 0; i < readRelation.Emit.Count; i++)
                 {
                     var columnName = readRelation.BaseSchema.Names[readRelation.Emit[i]];
-                    if (!columnName.Equals("__key", StringComparison.OrdinalIgnoreCase))
+                    if (columnName != "__key")
                     {
                         columnNames.Add(columnName);
                     }
@@ -141,90 +143,248 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
                 return ValueTask.FromResult(val);
             }
 
-            _keyLookupColumns[_keyIndex].UpdateAt(0, new StringValue(key));
-            var lookupValueTask = LookupRowValue(new ColumnStore.TreeStorage.ColumnRowReference()
-            {
-                referenceBatch = _keyLookupBatch,
-                RowIndex = 0
-            });
-            if (lookupValueTask.IsCompletedSuccessfully)
-            {
-                var value = lookupValueTask.Result;
-                if (value.found)
-                {
-                    return ValueTask.FromResult((T?)_lookupBatchConverter.ConvertToDotNetObject(value.value.referenceBatch.Columns, value.value.RowIndex));
-                }
-                return ValueTask.FromResult<T?>(default);
-            }
-            return LookupStoredObject_Slow(lookupValueTask);
+            return LookupRowIsHosted ? LookupHostedKey(key) : LookupSharedKey(key);
         }
 
-        /// <summary>
-        /// Slow method when looking up stored objects, something required async waiting
-        /// </summary>
-        /// <param name="task"></param>
-        /// <returns></returns>
-        private async ValueTask<T?> LookupStoredObject_Slow(ValueTask<(bool found, ColumnRowReference value)> task)
+        private ValueTask<T?> LookupSharedKey(string key)
         {
-            var value = await task;
-            if (!value.found)
+            Debug.Assert(_keyLookupColumns != null);
+            Debug.Assert(_keyLookupBatch != null);
+
+            _keyLookupColumns[_keyIndex].UpdateAt(0, new StringValue(key));
+            return ReadRowValue(
+                new ColumnRowReference()
+                {
+                    referenceBatch = _keyLookupBatch,
+                    RowIndex = 0
+                },
+                _lookupBatchConverter,
+                static (converter, found, value) => found
+                    ? (T?)converter.ConvertToDotNetObject(value.referenceBatch.Columns, value.RowIndex)
+                    : default);
+        }
+
+        // The row store copies the key before the call returns
+        private ValueTask<T?> LookupHostedKey(string key)
+        {
+            Debug.Assert(_keyLookupColumns != null);
+
+            if (Monitor.TryEnter(_keyLookupLock))
             {
-                return default;
+                try
+                {
+                    return LookupSharedKey(key);
+                }
+                finally
+                {
+                    Monitor.Exit(_keyLookupLock);
+                }
             }
-            return (T)_lookupBatchConverter.ConvertToDotNetObject(value.value.referenceBatch.Columns, value.value.RowIndex);
+            // Another lookup has the shared key, this one brings its own
+            var columns = new IColumn[_keyLookupColumns.Length];
+            for (int i = 0; i < columns.Length; i++)
+            {
+                columns[i] = _keyLookupColumns[i];
+            }
+            using var keyColumn = Column.Create(MemoryAllocator);
+            keyColumn.Add(new StringValue(key));
+            columns[_keyIndex] = keyColumn;
+            return ReadRowValue(
+                new ColumnRowReference()
+                {
+                    referenceBatch = new EventBatchData(columns),
+                    RowIndex = 0
+                },
+                _lookupBatchConverter,
+                static (converter, found, value) => found
+                    ? (T?)converter.ConvertToDotNetObject(value.referenceBatch.Columns, value.RowIndex)
+                    : default);
         }
 
         protected override async IAsyncEnumerable<DeltaReadEvent> DeltaLoad(Func<Task> EnterCheckpointLock, Action ExitCheckpointLock, CancellationToken cancellationToken, [EnumeratorCancellation] CancellationToken enumeratorCancellationToken = default)
         {
             Debug.Assert(_lastWatermark != null);
-            IColumn[] columns = new Column[_readRelation.BaseSchema.Names.Count];
 
-            for (int i = 0; i < columns.Length; i++)
+            if (_genericDataSource.IsPushBased)
             {
-                columns[i] = new Column(MemoryAllocator);
-            }
+                var channel = Channel.CreateUnbounded<DeltaLoadCommand>();
+                var context = new DeltaLoadContext(channel);
 
-            PrimitiveList<int> weights = new PrimitiveList<int>(MemoryAllocator);
-            PrimitiveList<uint> iterations = new PrimitiveList<uint>(MemoryAllocator);
+                // Run the background loop
+                using var deltaLoadCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, enumeratorCancellationToken);
 
-            await EnterCheckpointLock();
-
-            await foreach (var ev in _genericDataSource.DeltaLoadAsync(_lastWatermark.Value))
-            {
-                AppendToColumns(columns, weights, iterations, ev);
-                _tempLookup[ev.Key] = ev.Value;
-                _lastWatermark.Value = ev.Watermark;
-
-                if (weights.Count >= 100)
+                // Run the background loop
+                var runTask = Task.Run(async () =>
                 {
-                    yield return new DeltaReadEvent(new EventBatchWeighted(weights, iterations, new EventBatchData(columns)), new Base.Watermark(_watermarkName, LongWatermarkValue.Create(_lastWatermark.Value)));
-                    columns = new Column[_readRelation.BaseSchema.Names.Count];
+                    try
+                    {
+                        await _genericDataSource.RunDeltaLoad(context, deltaLoadCts.Token);
+                        channel.Writer.TryComplete();
+                    }
+                    catch (Exception ex)
+                    {
+                        channel.Writer.TryComplete(ex);
+                    }
+                }, deltaLoadCts.Token);
+
+                IColumn[] columns = new Column[_readRelation.BaseSchema.Names.Count];
+                for (int i = 0; i < columns.Length; i++)
+                {
+                    columns[i] = new Column(MemoryAllocator);
+                }
+                PrimitiveList<int> weights = new PrimitiveList<int>(MemoryAllocator);
+                PrimitiveList<uint> iterations = new PrimitiveList<uint>(MemoryAllocator);
+                bool checkpointLockHeld = false;
+
+                try
+                {
+                    await foreach (var cmd in channel.Reader.ReadAllAsync(deltaLoadCts.Token))
+                    {
+                        if (cmd.Type == DeltaLoadCommandType.BeginTransaction)
+                        {
+                            if (cmd.CompletionSource.Task.IsCanceled)
+                            {
+                                continue;
+                            }
+                            await EnterCheckpointLock();
+                            checkpointLockHeld = true;
+                            if (!cmd.CompletionSource.TrySetResult())
+                            {
+                                ExitCheckpointLock();
+                                checkpointLockHeld = false;
+                            }
+                        }
+                        else if (cmd.Type == DeltaLoadCommandType.SubmitItem)
+                        {
+                            if (cmd.CompletionSource.Task.IsCanceled)
+                            {
+                                continue;
+                            }
+                            var ev = cmd.Item!;
+                            AppendToColumns(columns, weights, iterations, ev);
+                            _tempLookup[ev.Key] = ev.Value;
+                            _lastWatermark.Value = ev.Watermark;
+
+                            if (weights.Count >= 100)
+                            {
+                                yield return new DeltaReadEvent(new EventBatchWeighted(weights, iterations, new EventBatchData(columns)), new Base.Watermark(_watermarkName, LongWatermarkValue.Create(_lastWatermark.Value)));
+                                columns = new Column[_readRelation.BaseSchema.Names.Count];
+                                for (int i = 0; i < columns.Length; i++)
+                                {
+                                    columns[i] = new Column(MemoryAllocator);
+                                }
+                                weights = new PrimitiveList<int>(MemoryAllocator);
+                                iterations = new PrimitiveList<uint>(MemoryAllocator);
+                                _tempLookup.Clear();
+                            }
+                            cmd.CompletionSource.TrySetResult();
+                        }
+                        else if (cmd.Type == DeltaLoadCommandType.DisposeTransaction)
+                        {
+                            if (weights.Count > 0)
+                            {
+                                yield return new DeltaReadEvent(new EventBatchWeighted(weights, iterations, new EventBatchData(columns)), new Base.Watermark(_watermarkName, LongWatermarkValue.Create(_lastWatermark.Value)));
+                                columns = new Column[_readRelation.BaseSchema.Names.Count];
+                                for (int i = 0; i < columns.Length; i++)
+                                {
+                                    columns[i] = new Column(MemoryAllocator);
+                                }
+                                weights = new PrimitiveList<int>(MemoryAllocator);
+                                iterations = new PrimitiveList<uint>(MemoryAllocator);
+                                _tempLookup.Clear();
+                            }
+                            ExitCheckpointLock();
+                            checkpointLockHeld = false;
+                            cmd.CompletionSource!.TrySetResult();
+                        }
+                    }
+                }
+                finally
+                {
+                    if (checkpointLockHeld)
+                    {
+                        ExitCheckpointLock();
+                    }
+
+                    // Complete the channel to prevent new writes, then drain any
+                    // unprocessed commands and cancel their TCSes. For an unbounded
+                    // channel, WriteAsync completes synchronously, so the writer is
+                    // stuck on 'await tcs.Task' — closing the channel alone won't
+                    // unblock it. We must explicitly cancel remaining TCSes.
+                    channel.Writer.TryComplete();
+                    while (channel.Reader.TryRead(out var remainingCmd))
+                    {
+                        remainingCmd.CompletionSource.TrySetCanceled();
+                    }
+
+                    weights.Dispose();
+                    iterations.Dispose();
                     for (int i = 0; i < columns.Length; i++)
                     {
-                        columns[i] = new Column(MemoryAllocator);
+                        columns[i].Dispose();
                     }
-                    weights = new PrimitiveList<int>(MemoryAllocator);
-                    iterations = new PrimitiveList<uint>(MemoryAllocator);
-                    _tempLookup.Clear();
-                }
-            }
 
-            if (weights.Count > 0)
-            {
-                yield return new DeltaReadEvent(new EventBatchWeighted(weights, iterations, new EventBatchData(columns)), new Base.Watermark(_watermarkName, LongWatermarkValue.Create(_lastWatermark.Value)));
-                _tempLookup.Clear();
+                    try
+                    {
+                        await runTask;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Expected during shutdown
+                    }
+                }
             }
             else
             {
-                weights.Dispose();
-                iterations.Dispose();
+                IColumn[] columns = new Column[_readRelation.BaseSchema.Names.Count];
+
                 for (int i = 0; i < columns.Length; i++)
                 {
-                    columns[i].Dispose();
+                    columns[i] = new Column(MemoryAllocator);
                 }
-            }
 
-            ExitCheckpointLock();
+                PrimitiveList<int> weights = new PrimitiveList<int>(MemoryAllocator);
+                PrimitiveList<uint> iterations = new PrimitiveList<uint>(MemoryAllocator);
+
+                await EnterCheckpointLock();
+
+                await foreach (var ev in _genericDataSource.DeltaLoadAsync(_lastWatermark.Value))
+                {
+                    AppendToColumns(columns, weights, iterations, ev);
+                    _tempLookup[ev.Key] = ev.Value;
+                    _lastWatermark.Value = ev.Watermark;
+
+                    if (weights.Count >= 100)
+                    {
+                        yield return new DeltaReadEvent(new EventBatchWeighted(weights, iterations, new EventBatchData(columns)), new Base.Watermark(_watermarkName, LongWatermarkValue.Create(_lastWatermark.Value)));
+                        columns = new Column[_readRelation.BaseSchema.Names.Count];
+                        for (int i = 0; i < columns.Length; i++)
+                        {
+                            columns[i] = new Column(MemoryAllocator);
+                        }
+                        weights = new PrimitiveList<int>(MemoryAllocator);
+                        iterations = new PrimitiveList<uint>(MemoryAllocator);
+                        _tempLookup.Clear();
+                    }
+                }
+
+                if (weights.Count > 0)
+                {
+                    yield return new DeltaReadEvent(new EventBatchWeighted(weights, iterations, new EventBatchData(columns)), new Base.Watermark(_watermarkName, LongWatermarkValue.Create(_lastWatermark.Value)));
+                    _tempLookup.Clear();
+                }
+                else
+                {
+                    weights.Dispose();
+                    iterations.Dispose();
+                    for (int i = 0; i < columns.Length; i++)
+                    {
+                        columns[i].Dispose();
+                    }
+                }
+
+                ExitCheckpointLock();
+            }
         }
 
         private void AppendToColumns(IColumn[] columnsWithKeyLast, PrimitiveList<int> weights, PrimitiveList<uint> iterations, FlowtideGenericObject<T> obj)
@@ -241,6 +401,14 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
             }
             else
             {
+                // A delete has only its key, the rest is null
+                for (int i = 0; i < columnsWithKeyLast.Length; i++)
+                {
+                    if (i != _keyIndex)
+                    {
+                        columnsWithKeyLast[i].Add(NullValue.Instance);
+                    }
+                }
                 weights.Add(-1);
             }
             iterations.Add(0);
@@ -303,6 +471,115 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
         protected override Task<IReadOnlySet<string>> GetWatermarkNames()
         {
             return Task.FromResult<IReadOnlySet<string>>(new HashSet<string>() { _watermarkName });
+        }
+
+        private enum DeltaLoadCommandType
+        {
+            BeginTransaction,
+            SubmitItem,
+            DisposeTransaction
+        }
+
+        private class DeltaLoadCommand
+        {
+            public DeltaLoadCommand(DeltaLoadCommandType type, FlowtideGenericObject<T>? item, TaskCompletionSource completionSource)
+            {
+                Type = type;
+                Item = item;
+                CompletionSource = completionSource;
+            }
+
+            public DeltaLoadCommandType Type { get; }
+            public FlowtideGenericObject<T>? Item { get; }
+            public TaskCompletionSource CompletionSource { get; }
+        }
+
+        private class DeltaLoadContext : IDeltaLoadContext<T>
+        {
+            private readonly Channel<DeltaLoadCommand> _channel;
+            internal bool _transactionActive;
+
+            public DeltaLoadContext(Channel<DeltaLoadCommand> channel)
+            {
+                _channel = channel;
+            }
+
+            public async ValueTask<IDeltaLoadTransaction<T>> BeginTransactionAsync(CancellationToken cancellationToken = default)
+            {
+                if (_transactionActive)
+                {
+                    throw new InvalidOperationException("A transaction is already active. Dispose the current transaction before beginning a new one.");
+                }
+                var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                await _channel.Writer.WriteAsync(new DeltaLoadCommand(DeltaLoadCommandType.BeginTransaction, null, tcs), cancellationToken);
+                using var registration = cancellationToken.Register(() => tcs.TrySetCanceled(cancellationToken));
+                await tcs.Task;
+                _transactionActive = true;
+                return new DeltaLoadTransaction(_channel, cancellationToken, this);
+            }
+
+            public async ValueTask SubmitBatchAsync(IEnumerable<FlowtideGenericObject<T>> batch, CancellationToken cancellationToken = default)
+            {
+                await using var tx = await BeginTransactionAsync(cancellationToken);
+                foreach (var item in batch)
+                {
+                    await tx.SubmitAsync(item, cancellationToken);
+                }
+            }
+        }
+
+        private class DeltaLoadTransaction : IDeltaLoadTransaction<T>
+        {
+            private readonly Channel<DeltaLoadCommand> _channel;
+            private readonly CancellationToken _cancellationToken;
+            private readonly DeltaLoadContext _context;
+            private bool _disposed;
+
+            public DeltaLoadTransaction(Channel<DeltaLoadCommand> channel, CancellationToken cancellationToken, DeltaLoadContext context)
+            {
+                _channel = channel;
+                _cancellationToken = cancellationToken;
+                _context = context;
+            }
+
+            public async ValueTask SubmitAsync(FlowtideGenericObject<T> obj, CancellationToken cancellationToken = default)
+            {
+                if (_disposed)
+                {
+                    throw new ObjectDisposedException(nameof(DeltaLoadTransaction));
+                }
+                var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                await _channel.Writer.WriteAsync(new DeltaLoadCommand(DeltaLoadCommandType.SubmitItem, obj, tcs), cancellationToken);
+                using var registration = cancellationToken.Register(() => tcs.TrySetCanceled(cancellationToken));
+                await tcs.Task;
+            }
+
+            public async ValueTask DisposeAsync()
+            {
+                if (!_disposed)
+                {
+                    _disposed = true;
+                    try
+                    {
+                        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        await _channel.Writer.WriteAsync(new DeltaLoadCommand(DeltaLoadCommandType.DisposeTransaction, null, tcs), _cancellationToken);
+                        using var registration = _cancellationToken.Register(() => tcs.TrySetCanceled(_cancellationToken));
+                        await tcs.Task;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Cancellation during shutdown; reader's finally block handles lock cleanup.
+                    }
+                    catch (ChannelClosedException)
+                    {
+                        // Channel already closed; reader's finally block handles lock cleanup.
+                    }
+                    finally
+                    {
+                        _context._transactionActive = false;
+                    }
+                }
+            }
         }
     }
 }

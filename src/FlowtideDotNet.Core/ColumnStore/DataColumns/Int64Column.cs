@@ -1,4 +1,4 @@
-﻿// Licensed under the Apache License, Version 2.0 (the "License")
+// Licensed under the Apache License, Version 2.0 (the "License")
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -14,10 +14,13 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using FlowtideDotNet.Core.ColumnStore.DataColumns;
 using FlowtideDotNet.Core.ColumnStore.DataValues;
+using FlowtideDotNet.Core.ColumnStore.Hash;
 using FlowtideDotNet.Core.ColumnStore.Serialization;
 using FlowtideDotNet.Core.ColumnStore.Serialization.Serializer;
+using FlowtideDotNet.Core.ColumnStore.Sort;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
 using FlowtideDotNet.Core.ColumnStore.Utils;
+using FlowtideDotNet.Storage.DataStructures;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Substrait.Expressions;
 using System.Buffers;
@@ -25,9 +28,6 @@ using System.Buffers.Binary;
 using System.Collections;
 using System.Diagnostics;
 using System.IO.Hashing;
-using System.Linq;
-using System.Runtime.InteropServices;
-using System.Text;
 using System.Text.Json;
 
 namespace FlowtideDotNet.Core.ColumnStore
@@ -36,7 +36,6 @@ namespace FlowtideDotNet.Core.ColumnStore
     {
         //private List<long> _data;
         private NativeLongList? _data;
-        private bool disposedValue;
 
         public int Count => _data!.Count;
 
@@ -52,13 +51,11 @@ namespace FlowtideDotNet.Core.ColumnStore
         public void Assign(IMemoryAllocator memoryAllocator)
         {
             _data = NativeLongListFactory.Get(memoryAllocator);
-            disposedValue = false;
         }
 
         public void Assign(IMemoryOwner<byte> memory, int length, IMemoryAllocator memoryAllocator)
         {
             _data = NativeLongListFactory.Get(memory, length, memoryAllocator);
-            disposedValue = false;
         }
 
         public Int64Column(IMemoryAllocator memoryAllocator)
@@ -71,7 +68,7 @@ namespace FlowtideDotNet.Core.ColumnStore
             _data = NativeLongListFactory.Get(memory, length, memoryAllocator);
         }
 
-        public int Add<T>(in T value) where T : IDataValue
+        public int Add<T>(in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             Debug.Assert(_data != null);
             var index = _data.Count;
@@ -96,10 +93,10 @@ namespace FlowtideDotNet.Core.ColumnStore
             throw new NotImplementedException();
         }
 
-        public int CompareTo<T>(in int index, in T value, in ReferenceSegment? child, in BitmapList? validityList) where T : IDataValue
+        public int CompareTo<T>(in int index, in T value, in ReferenceSegment? child, in BitmapList validityList) where T : IDataValue
         {
             Debug.Assert(_data != null);
-            if (validityList != null &&
+            if (!validityList.IsNull &&
                 !validityList.Get(index))
             {
                 if (value.Type == ArrowTypeId.Null)
@@ -148,7 +145,7 @@ namespace FlowtideDotNet.Core.ColumnStore
             return index;
         }
 
-        public int Update<T>(in int index, in T value) where T : IDataValue
+        public int Update<T>(in int index, in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             Debug.Assert(_data != null);
             if (value.Type == ArrowTypeId.Null)
@@ -160,13 +157,13 @@ namespace FlowtideDotNet.Core.ColumnStore
             return index;
         }
 
-        public void RemoveAt(in int index)
+        public void RemoveAt(in int index, IMemoryAllocator memoryAllocator)
         {
             Debug.Assert(_data != null);
             _data.RemoveAt(index);
         }
 
-        public void InsertAt<T>(in int index, in T value) where T : IDataValue
+        public void InsertAt<T>(in int index, in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             Debug.Assert(_data != null);
             if (value.Type == ArrowTypeId.Null)
@@ -186,28 +183,14 @@ namespace FlowtideDotNet.Core.ColumnStore
             return (new Int64Array(valueBuffer, nullBuffer, _data.Count, nullCount, 0), Int64Type.Default);
         }
 
-        protected virtual void Dispose(bool disposing)
+        public void Dispose(IMemoryAllocator memoryAllocator)
         {
-            if (!disposedValue)
+            if (_data != null)
             {
-                disposedValue = true;
-                if (disposing)
-                {
-                    if (_data != null)
-                    {
-                        _data.Dispose();
-                        _data = null;
-                    }
-                    Int64ColumnFactory.Return(this);
-                }
+                _data.Dispose();
+                _data = null;
             }
-        }
-
-        public void Dispose()
-        {
-            // Do not change this code. Put cleanup code in 'Dispose(bool disposing)' method
-            Dispose(disposing: true);
-            GC.SuppressFinalize(this);
+            Int64ColumnFactory.Return(this);
         }
 
         public ArrowTypeId GetTypeAt(in int index, in ReferenceSegment? child)
@@ -215,18 +198,18 @@ namespace FlowtideDotNet.Core.ColumnStore
             return ArrowTypeId.Int64;
         }
 
-        public void Clear()
+        public void Clear(IMemoryAllocator memoryAllocator)
         {
             Debug.Assert(_data != null);
             _data.Clear();
         }
 
-        public void AddToNewList<T>(in T value) where T : IDataValue
+        public void AddToNewList<T>(in T value, IMemoryAllocator memoryAllocator) where T : IDataValue
         {
             throw new NotImplementedException();
         }
 
-        public int EndNewList()
+        public int EndNewList(IMemoryAllocator memoryAllocator)
         {
             throw new NotImplementedException();
         }
@@ -251,7 +234,7 @@ namespace FlowtideDotNet.Core.ColumnStore
             return GetEnumerable().GetEnumerator();
         }
 
-        public void RemoveRange(int start, int count)
+        public void RemoveRange(int start, int count, IMemoryAllocator memoryAllocator)
         {
             Debug.Assert(_data != null);
             _data.RemoveRange(start, count);
@@ -267,7 +250,7 @@ namespace FlowtideDotNet.Core.ColumnStore
             return Count * sizeof(long);
         }
 
-        public void InsertRangeFrom(int index, IDataColumn other, int start, int count, BitmapList? validityList)
+        public void InsertRangeFrom(int index, IDataColumn other, int start, int count, in BitmapList validityList, IMemoryAllocator memoryAllocator)
         {
             Debug.Assert(_data != null);
             if (other is Int64Column int64Column)
@@ -281,7 +264,7 @@ namespace FlowtideDotNet.Core.ColumnStore
             }
         }
 
-        public void InsertNullRange(int index, int count)
+        public void InsertNullRange(int index, int count, IMemoryAllocator memoryAllocator)
         {
             Debug.Assert(_data != null);
             _data.InsertStaticRange(index, 0, count);
@@ -338,5 +321,52 @@ namespace FlowtideDotNet.Core.ColumnStore
             Debug.Assert(_data != null);
             dataWriter.WriteArrowBuffer(_data.SlicedMemory.Span);
         }
+
+        public void InsertFrom(in IDataColumn other, ref readonly ReadOnlySpan<int> sortedLookup, ref readonly ReadOnlySpan<int> insertPositions, in int lookupNullIndex, IMemoryAllocator memoryAllocator)
+        {
+            // Int64 column is not in use right now
+            throw new NotImplementedException();
+        }
+
+        public void DeleteBatch(ReadOnlySpan<int> targets, IMemoryAllocator memoryAllocator)
+        {
+            // Int64 column is not in use right now
+            throw new NotImplementedException();
+        }
+
+        public ColumnSizeInfo GetColumnSizeInfo()
+        {
+            return new ColumnSizeInfo()
+            {
+                DataType = ArrowTypeId.Int64,
+                TotalRows = Count
+            };
+        }
+
+        public CompareColumnState GetColumnState()
+        {
+            return CompareColumnStateBuilder.Create(ArrowTypeId.Int64);
+        }
+
+        public void GetPrefixSumByteSizes(ReadOnlySpan<int> indices, Span<int> sizes)
+        {
+            throw new NotSupportedException("Int64Column is no longer in use");
+        }
+
+        public void AppendToXxHash32(ReadOnlySpan<int> indices, ReferenceSegment? child, Span<Xxh32RowState> states)
+        {
+            throw new NotImplementedException();
+        }
+
+        public void ToXxHash32(ReadOnlySpan<int> indices, ReferenceSegment? child, Span<uint> destination)
+        {
+            throw new NotImplementedException();
+        }
+
+        public void AppendXxHash32Single(int index, ReferenceSegment? child, ref Xxh32RowState state)
+        {
+            throw new NotImplementedException();
+        }
     }
 }
+
