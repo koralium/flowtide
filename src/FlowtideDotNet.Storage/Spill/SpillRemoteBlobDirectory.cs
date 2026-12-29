@@ -945,6 +945,42 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
+        public bool ShouldTriggerIdleCompaction()
+        {
+            lock (_lock)
+            {
+                if (_disposed || _activeBlobCount == 0 || _totalSlots == 0)
+                {
+                    return false;
+                }
+                long liveAllocated = _allocatedBytes - _deletingBytes;
+                if (liveAllocated <= 0 || liveAllocated <= (2L * _liveBytes))
+                {
+                    return false;
+                }
+
+                int sparseUnpinnedCount = 0;
+                long sparseDeadBytes = 0;
+                for (int i = 0; i < _totalSlots; i++)
+                {
+                    ref var slot = ref GetSlotRef_Locked((uint)i);
+                    if (slot.State == RemoteBlobSlotState.Live &&
+                        slot.PinCount == 0 &&
+                        slot.LiveRecords > 0 &&
+                        slot.LiveBytes <= slot.TotalBytes / 2)
+                    {
+                        sparseUnpinnedCount++;
+                        sparseDeadBytes += slot.TotalBytes - slot.LiveBytes;
+                        if (sparseUnpinnedCount >= 2 || sparseDeadBytes >= SpillLayout.TileSizeBytes)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+
         public void SnapshotTrackedBlobsForDispose(List<(uint SlotId, uint Generation, ulong FileId)> output)
         {
             output.Clear();

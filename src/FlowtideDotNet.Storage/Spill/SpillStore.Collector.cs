@@ -11,6 +11,7 @@
 // limitations under the License.
 
 using Microsoft.Extensions.Logging;
+using System.Buffers;
 using System.Diagnostics;
 
 namespace FlowtideDotNet.Storage.Spill
@@ -103,6 +104,10 @@ namespace FlowtideDotNet.Storage.Spill
             int threshold = (SpillTileAllocator.MaxPackedTileUsableBytes * maxLivePercent) / 100;
             RunCollectorPass(threshold, maxCandidates: 16, tryLockOnly: true, maxExtentsToScan: BackgroundCollectMaxExtentsPerPass);
         }
+
+        private const int MaxIdleCollectPasses = 2;
+        private const int MaxIdleTailEvacuationPasses = 4;
+        private const int MaxIdleTailCopyTilesPerTick = 64; // 16 MiB destination write cap per idle tick
 
         /// <summary>
         /// Runs one deterministic local packed-tile collector pass. Selects up to <paramref name="maxCandidates"/>
@@ -280,6 +285,132 @@ namespace FlowtideDotNet.Storage.Spill
             public int OffsetInBin;
         }
 
+        private int ScanPackedTileSurvivors(
+            IRawFileTransport transport,
+            uint tileIndex,
+            int victimIndex,
+            Span<byte> readTileSpan,
+            ref TreeLeaseCache leases,
+            List<PlannedSurvivor> planned,
+            out int liveBytesForVictim)
+        {
+            RawTransferHelper.ReadExact(transport, SpillLayout.TileOffset(tileIndex), readTileSpan.Slice(0, SpillLayout.TileSizeBytes));
+            var tileHdr = SpillTileHeader.ReadFrom(readTileSpan);
+            if (tileHdr.Kind != SpillTileKind.Packed || tileHdr.UsedBytes < SpillLayout.TileHeaderSize || tileHdr.UsedBytes > SpillLayout.TileSizeBytes)
+            {
+                throw new InvalidDataException($"Corrupt packed tile header on collector-pinned tile {tileIndex}: kind={tileHdr.Kind}, usedBytes={tileHdr.UsedBytes}.");
+            }
+
+            int survivorsAdded = 0;
+            int liveBytes = 0;
+            int offsetInTile = SpillLayout.TileHeaderSize;
+            int tileUsed = tileHdr.UsedBytes;
+            while (offsetInTile + SpillLayout.RecordHeaderSize <= tileUsed)
+            {
+                var recHdr = SpillRecordHeader.ReadFrom(readTileSpan.Slice(offsetInTile, SpillLayout.RecordHeaderSize));
+                int frameBytes = SpillLayout.ComputeRecordFrameBytes(recHdr.PayloadLength);
+                if (frameBytes <= 0 || offsetInTile + frameBytes > tileUsed)
+                {
+                    break;
+                }
+
+                if (recHdr.HandleId >= 0)
+                {
+                    var lease = leases.GetOrAcquire(_treeRegistry, recHdr.HandleId, recHdr.Incarnation);
+                    if (lease != null &&
+                        lease.Table.TryGet(recHdr.PageId, out var curEntry) &&
+                        curEntry.SpillVersion == recHdr.SpillVersion &&
+                        curEntry.LocationKind == SpillLocationKind.LocalTile &&
+                        curEntry.Location == tileIndex &&
+                        curEntry.Offset == (uint)offsetInTile)
+                    {
+                        planned.Add(new PlannedSurvivor
+                        {
+                            VictimIndex = victimIndex,
+                            HandleId = recHdr.HandleId,
+                            Incarnation = recHdr.Incarnation,
+                            PageId = recHdr.PageId,
+                            SpillVersion = recHdr.SpillVersion,
+                            OldTileIndex = tileIndex,
+                            OldOffsetInTile = (uint)offsetInTile,
+                            PayloadLength = recHdr.PayloadLength,
+                            FrameBytes = frameBytes,
+                            AssignedBin = -1
+                        });
+                        survivorsAdded++;
+                        liveBytes += frameBytes;
+                    }
+                }
+
+                offsetInTile += frameBytes;
+            }
+
+            OnAfterCollectReadBeforeMoveForTests?.Invoke(tileIndex);
+            liveBytesForVictim = liveBytes;
+            return survivorsAdded;
+        }
+
+        private static void MaterializeSurvivorBatch(
+            IRawFileTransport transport,
+            List<PlannedSurvivor> planned,
+            int stepStart,
+            int batchLen,
+            SpillPlacementClass placementClass,
+            Span<byte> readTileSpan,
+            Span<byte> survivorSpan,
+            List<PlannedSurvivor> batchItems,
+            List<SurvivorRecordRef> batchSurvivors)
+        {
+            int stepEnd = stepStart + batchLen;
+            batchItems.Clear();
+            for (int i = 0; i < planned.Count; i++)
+            {
+                int b = planned[i].AssignedBin;
+                if (b >= stepStart && b < stepEnd)
+                {
+                    batchItems.Add(planned[i]);
+                }
+            }
+
+            // Group batch records by VictimIndex so each referenced victim tile is read at most once per batch.
+            batchItems.Sort(static (a, b) =>
+            {
+                int cmp = a.VictimIndex.CompareTo(b.VictimIndex);
+                return cmp != 0 ? cmp : a.OldOffsetInTile.CompareTo(b.OldOffsetInTile);
+            });
+
+            batchSurvivors.Clear();
+            int loadedVictim = -1;
+            for (int i = 0; i < batchItems.Count; i++)
+            {
+                var item = batchItems[i];
+                if (item.VictimIndex != loadedVictim)
+                {
+                    RawTransferHelper.ReadExact(
+                        transport,
+                        SpillLayout.TileOffset(item.OldTileIndex),
+                        readTileSpan.Slice(0, SpillLayout.TileSizeBytes));
+                    loadedVictim = item.VictimIndex;
+                }
+                int destSlot = item.AssignedBin - stepStart;
+                int destOffsetInBuf = destSlot * SpillLayout.TileSizeBytes + item.OffsetInBin;
+                readTileSpan.Slice((int)item.OldOffsetInTile, item.FrameBytes)
+                    .CopyTo(survivorSpan.Slice(destOffsetInBuf, item.FrameBytes));
+                batchSurvivors.Add(new SurvivorRecordRef(
+                    item.HandleId,
+                    item.Incarnation,
+                    item.PageId,
+                    item.SpillVersion,
+                    item.OldTileIndex,
+                    item.OldOffsetInTile,
+                    destSlot,
+                    item.OffsetInBin,
+                    item.PayloadLength,
+                    item.FrameBytes,
+                    placementClass));
+            }
+        }
+
         private void CollectClassVictims(
             List<(uint TileIndex, uint Generation, int LiveBytes, SpillPlacementClass PlacementClass)> victims,
             SpillPlacementClass placementClass,
@@ -310,58 +441,14 @@ namespace FlowtideDotNet.Storage.Spill
                         continue;
                     }
 
-                    RawTransferHelper.ReadExact(transport, SpillLayout.TileOffset(victim.TileIndex), readTileSpan.Slice(0, SpillLayout.TileSizeBytes));
-                    var tileHdr = SpillTileHeader.ReadFrom(readTileSpan);
-                    if (tileHdr.Kind != SpillTileKind.Packed || tileHdr.UsedBytes < SpillLayout.TileHeaderSize || tileHdr.UsedBytes > SpillLayout.TileSizeBytes)
-                    {
-                        throw new InvalidDataException($"Corrupt packed tile header on collector-pinned tile {victim.TileIndex}: kind={tileHdr.Kind}, usedBytes={tileHdr.UsedBytes}.");
-                    }
-
-                    int survivorsAddedForVictim = 0;
-                    int liveBytesForVictim = 0;
-                    int offsetInTile = SpillLayout.TileHeaderSize;
-                    int tileUsed = tileHdr.UsedBytes;
-                    while (offsetInTile + SpillLayout.RecordHeaderSize <= tileUsed)
-                    {
-                        var recHdr = SpillRecordHeader.ReadFrom(readTileSpan.Slice(offsetInTile, SpillLayout.RecordHeaderSize));
-                        int frameBytes = SpillLayout.ComputeRecordFrameBytes(recHdr.PayloadLength);
-                        if (frameBytes <= 0 || offsetInTile + frameBytes > tileUsed)
-                        {
-                            break;
-                        }
-
-                        if (recHdr.HandleId >= 0)
-                        {
-                            var lease = leases.GetOrAcquire(_treeRegistry, recHdr.HandleId, recHdr.Incarnation);
-                            if (lease != null &&
-                                lease.Table.TryGet(recHdr.PageId, out var curEntry) &&
-                                curEntry.SpillVersion == recHdr.SpillVersion &&
-                                curEntry.LocationKind == SpillLocationKind.LocalTile &&
-                                curEntry.Location == victim.TileIndex &&
-                                curEntry.Offset == (uint)offsetInTile)
-                            {
-                                planned.Add(new PlannedSurvivor
-                                {
-                                    VictimIndex = v,
-                                    HandleId = recHdr.HandleId,
-                                    Incarnation = recHdr.Incarnation,
-                                    PageId = recHdr.PageId,
-                                    SpillVersion = recHdr.SpillVersion,
-                                    OldTileIndex = victim.TileIndex,
-                                    OldOffsetInTile = (uint)offsetInTile,
-                                    PayloadLength = recHdr.PayloadLength,
-                                    FrameBytes = frameBytes,
-                                    AssignedBin = -1
-                                });
-                                survivorsAddedForVictim++;
-                                liveBytesForVictim += frameBytes;
-                            }
-                        }
-
-                        offsetInTile += frameBytes;
-                    }
-
-                    OnAfterCollectReadBeforeMoveForTests?.Invoke(victim.TileIndex);
+                    int survivorsAddedForVictim = ScanPackedTileSurvivors(
+                        transport,
+                        victim.TileIndex,
+                        v,
+                        readTileSpan,
+                        ref leases,
+                        planned,
+                        out int liveBytesForVictim);
 
                     victimRecCount[v] = survivorsAddedForVictim;
                     victimLiveBytes[v] = liveBytesForVictim;
@@ -732,54 +819,16 @@ namespace FlowtideDotNet.Storage.Spill
                 bool ownershipTransferredToFlush = false;
                 try
                 {
-                    int stepEnd = stepStart + batchLen;
-                    batchItems.Clear();
-                    for (int i = 0; i < planned.Count; i++)
-                    {
-                        int b = planned[i].AssignedBin;
-                        if (b >= stepStart && b < stepEnd)
-                        {
-                            batchItems.Add(planned[i]);
-                        }
-                    }
-
-                    // Group batch records by VictimIndex so each referenced victim tile is read at most once per batch.
-                    batchItems.Sort(static (a, b) =>
-                    {
-                        int cmp = a.VictimIndex.CompareTo(b.VictimIndex);
-                        return cmp != 0 ? cmp : a.OldOffsetInTile.CompareTo(b.OldOffsetInTile);
-                    });
-
-                    batchSurvivors.Clear();
-                    int loadedVictim = -1;
-                    for (int i = 0; i < batchItems.Count; i++)
-                    {
-                        var item = batchItems[i];
-                        if (item.VictimIndex != loadedVictim)
-                        {
-                            RawTransferHelper.ReadExact(
-                                transport,
-                                SpillLayout.TileOffset(item.OldTileIndex),
-                                readTileSpan.Slice(0, SpillLayout.TileSizeBytes));
-                            loadedVictim = item.VictimIndex;
-                        }
-                        int destSlot = item.AssignedBin - stepStart;
-                        int destOffsetInBuf = destSlot * SpillLayout.TileSizeBytes + item.OffsetInBin;
-                        readTileSpan.Slice((int)item.OldOffsetInTile, item.FrameBytes)
-                            .CopyTo(survivorSpan.Slice(destOffsetInBuf, item.FrameBytes));
-                        batchSurvivors.Add(new SurvivorRecordRef(
-                            item.HandleId,
-                            item.Incarnation,
-                            item.PageId,
-                            item.SpillVersion,
-                            item.OldTileIndex,
-                            item.OldOffsetInTile,
-                            destSlot,
-                            item.OffsetInBin,
-                            item.PayloadLength,
-                            item.FrameBytes,
-                            placementClass));
-                    }
+                    MaterializeSurvivorBatch(
+                        transport,
+                        planned,
+                        stepStart,
+                        batchLen,
+                        placementClass,
+                        readTileSpan,
+                        survivorSpan,
+                        batchItems,
+                        batchSurvivors);
 
                     for (int t = 0; t < batchLen; t++)
                     {
@@ -978,11 +1027,1094 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
-        /// <summary>
-        /// Invoked during stream idle periods (from <c>S3FifoTableSync</c> IdleDeepClean):
-        /// trims idle pooled native buffers, runs a non-blocking collector pass if fragmented,
-        /// and truncates trailing completely free 64 MiB extents back to the OS.
-        /// </summary>
+        private int RunTailEvacuationPass(int maxCandidates, bool tryLockOnly, ref int remainingCopyTiles, out int evacuatedExtent)
+        {
+            evacuatedExtent = -1;
+            if (remainingCopyTiles <= 0 || Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _terminalFailure) != null || Volatile.Read(ref _recovering) != 0)
+            {
+                return 0;
+            }
+
+            long collectEpoch = Volatile.Read(ref _recoveryEpoch);
+            Exception? terminalIoError = null;
+            bool lockTaken = false;
+            try
+            {
+                if (tryLockOnly)
+                {
+                    Monitor.TryEnter(_collectorLock, ref lockTaken);
+                    if (!lockTaken)
+                    {
+                        return 0;
+                    }
+                }
+                else
+                {
+                    Monitor.Enter(_collectorLock, ref lockTaken);
+                }
+
+                collectEpoch = Volatile.Read(ref _recoveryEpoch);
+                Interlocked.MemoryBarrier();
+                if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _terminalFailure) != null || Volatile.Read(ref _recovering) != 0)
+                {
+                    return 0;
+                }
+
+                return RunTailEvacuationPass_Locked(maxCandidates, collectEpoch, ref remainingCopyTiles, out evacuatedExtent);
+            }
+            catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException)
+            {
+                terminalIoError = ex;
+                throw;
+            }
+            finally
+            {
+                if (lockTaken)
+                {
+                    Monitor.Exit(_collectorLock);
+                }
+                if (terminalIoError != null)
+                {
+                    TriggerTerminalFailure(terminalIoError, collectEpoch);
+                }
+            }
+        }
+
+        private int RunTailEvacuationPass_Locked(int maxCandidates, long collectEpoch, ref int remainingCopyTiles, out int evacuatedExtent)
+        {
+            evacuatedExtent = -1;
+            var victims = new List<SpillOffloadVictim>(maxCandidates);
+            int victimCount = _tileAllocator.TryBeginEvacuateTailExtentTiles(maxCandidates, out int sourceExtent, victims);
+            if (victimCount == 0)
+            {
+                return 0;
+            }
+
+            Span<bool> victimPinned = victimCount <= 64 ? stackalloc bool[victimCount] : new bool[victimCount];
+            victimPinned.Fill(true);
+            int evacuatedTiles = 0;
+
+            SpillPooledBuffer readBuf = default;
+            SpillPooledBuffer survivorBuf = default;
+            try
+            {
+                if (sourceExtent <= 0 || !_scratchPool.TryRent(SpillLayout.TileSizeBytes, allowOutOfBudget: true, out readBuf))
+                {
+                    return 0;
+                }
+
+                evacuatedExtent = sourceExtent;
+                bool hasPacked = false;
+                for (int i = 0; i < victimCount; i++)
+                {
+                    if (victims[i].Kind == SpillTileKind.Packed)
+                    {
+                        hasPacked = true;
+                        break;
+                    }
+                }
+
+                if (hasPacked && remainingCopyTiles > 0)
+                {
+                    if (_scratchPool.TryRent(SpillLayout.ChunkSizeBytes, allowOutOfBudget: true, out survivorBuf))
+                    {
+                        for (int cls = 0; cls < PlacementClassCount; cls++)
+                        {
+                            if (!CanPublishForEpoch(collectEpoch) || remainingCopyTiles <= 0)
+                            {
+                                break;
+                            }
+                            EvacuatePackedTailVictims(
+                                victims,
+                                sourceExtent,
+                                (SpillPlacementClass)cls,
+                                collectEpoch,
+                                readBuf.Span,
+                                survivorBuf.Span,
+                                victimPinned,
+                                ref evacuatedTiles,
+                                ref remainingCopyTiles);
+                        }
+                    }
+                }
+
+                for (int i = 0; i < victimCount; i++)
+                {
+                    if (remainingCopyTiles <= 0 || !CanPublishForEpoch(collectEpoch))
+                    {
+                        break;
+                    }
+                    if (!victimPinned[i])
+                    {
+                        continue;
+                    }
+
+                    var kind = victims[i].Kind;
+                    if (kind == SpillTileKind.RunStart || kind == SpillTileKind.Continuation)
+                    {
+                        EvacuateRunTailVictim(victims, i, sourceExtent, collectEpoch, readBuf.Span, victimPinned, ref evacuatedTiles, ref remainingCopyTiles);
+                    }
+                    else if (kind == SpillTileKind.ScatterPart)
+                    {
+                        EvacuateScatterTailVictim(victims, i, sourceExtent, collectEpoch, readBuf.Span, victimPinned, ref evacuatedTiles, ref remainingCopyTiles);
+                    }
+                }
+            }
+            finally
+            {
+                for (int i = 0; i < victimCount; i++)
+                {
+                    if (!victimPinned[i])
+                    {
+                        continue;
+                    }
+                    victimPinned[i] = false;
+                    if (victims[i].Kind == SpillTileKind.Packed)
+                    {
+                        if (_tileAllocator.EndCollectAndCheckEmptied(victims[i].TileIndex, victims[i].Generation))
+                        {
+                            evacuatedTiles++;
+                        }
+                    }
+                    else
+                    {
+                        _tileAllocator.UnpinTile(victims[i].TileIndex, victims[i].Generation);
+                    }
+                }
+                if (survivorBuf.IsValid) survivorBuf.Dispose();
+                if (readBuf.IsValid) readBuf.Dispose();
+                if (evacuatedTiles > 0)
+                {
+                    Interlocked.Add(ref _collectedTilesTotal, evacuatedTiles);
+                }
+            }
+
+            return evacuatedTiles;
+        }
+
+        private void EvacuatePackedTailVictims(
+            List<SpillOffloadVictim> victims,
+            int sourceExtent,
+            SpillPlacementClass placementClass,
+            long collectEpoch,
+            Span<byte> readTileSpan,
+            Span<byte> survivorSpan,
+            Span<bool> victimPinned,
+            ref int evacuatedTiles,
+            ref int remainingCopyTiles)
+        {
+            int victimCount = victims.Count;
+            var planned = new List<PlannedSurvivor>(64);
+            Span<int> remainingSurvivorsPerVictim = victimCount <= 64 ? stackalloc int[victimCount] : new int[victimCount];
+            int activePackedVictims = 0;
+
+            var transport = Volatile.Read(ref _transport);
+            var leases = new TreeLeaseCache();
+            try
+            {
+                for (int v = 0; v < victimCount; v++)
+                {
+                    var victim = victims[v];
+                    if (!victimPinned[v] || victim.Kind != SpillTileKind.Packed || victim.PlacementClass != placementClass)
+                    {
+                        continue;
+                    }
+
+                    int survivorsAddedForVictim = ScanPackedTileSurvivors(
+                        transport,
+                        victim.TileIndex,
+                        v,
+                        readTileSpan,
+                        ref leases,
+                        planned,
+                        out _);
+
+                    if (survivorsAddedForVictim == 0)
+                    {
+                        victimPinned[v] = false;
+                        if (_tileAllocator.EndCollectAndCheckEmptied(victim.TileIndex, victim.Generation))
+                        {
+                            evacuatedTiles++;
+                        }
+                    }
+                    else
+                    {
+                        remainingSurvivorsPerVictim[v] = survivorsAddedForVictim;
+                        activePackedVictims++;
+                    }
+                }
+            }
+            finally
+            {
+                leases.Dispose();
+            }
+
+            if (planned.Count == 0 || activePackedVictims == 0)
+            {
+                return;
+            }
+
+            planned.Sort(static (a, b) =>
+            {
+                int cmp = b.FrameBytes.CompareTo(a.FrameBytes);
+                if (cmp != 0) return cmp;
+                cmp = a.VictimIndex.CompareTo(b.VictimIndex);
+                if (cmp != 0) return cmp;
+                return a.OldOffsetInTile.CompareTo(b.OldOffsetInTile);
+            });
+
+            var binUsed = new List<int>(activePackedVictims);
+            var binRecs = new List<ushort>(activePackedVictims);
+            for (int i = 0; i < planned.Count; i++)
+            {
+                var item = planned[i];
+                int placedBin = -1;
+                for (int b = 0; b < binUsed.Count; b++)
+                {
+                    if (binUsed[b] + item.FrameBytes <= SpillLayout.TileSizeBytes && binRecs[b] < ushort.MaxValue)
+                    {
+                        placedBin = b;
+                        break;
+                    }
+                }
+                if (placedBin < 0)
+                {
+                    placedBin = binUsed.Count;
+                    binUsed.Add(SpillLayout.TileHeaderSize);
+                    binRecs.Add(0);
+                }
+                item.AssignedBin = placedBin;
+                item.OffsetInBin = binUsed[placedBin];
+                binUsed[placedBin] += item.FrameBytes;
+                binRecs[placedBin]++;
+                planned[i] = item;
+            }
+
+            // Never allow FFD repacking to increase tile count and block reserve-boundary truncation.
+            if (binUsed.Count > activePackedVictims)
+            {
+                binUsed.Clear();
+                binRecs.Clear();
+                Span<int> victimToBin = victimCount <= 64 ? stackalloc int[victimCount] : new int[victimCount];
+                victimToBin.Fill(-1);
+                planned.Sort(static (a, b) =>
+                {
+                    int cmp = a.VictimIndex.CompareTo(b.VictimIndex);
+                    return cmp != 0 ? cmp : a.OldOffsetInTile.CompareTo(b.OldOffsetInTile);
+                });
+                for (int i = 0; i < planned.Count; i++)
+                {
+                    var item = planned[i];
+                    int b = victimToBin[item.VictimIndex];
+                    if (b < 0)
+                    {
+                        b = binUsed.Count;
+                        victimToBin[item.VictimIndex] = b;
+                        binUsed.Add(SpillLayout.TileHeaderSize);
+                        binRecs.Add(0);
+                    }
+                    item.AssignedBin = b;
+                    item.OffsetInBin = binUsed[b];
+                    binUsed[b] += item.FrameBytes;
+                    binRecs[b]++;
+                    planned[i] = item;
+                }
+            }
+
+            var batchItems = new List<PlannedSurvivor>(64);
+            var batchSurvivors = new List<SurvivorRecordRef>(64);
+            Span<int> destTileUsed = stackalloc int[SpillLayout.TilesPerChunk];
+            Span<ushort> destTileRecs = stackalloc ushort[SpillLayout.TilesPerChunk];
+            Span<uint> destTileIds = stackalloc uint[SpillLayout.TilesPerChunk];
+            Span<uint> destTileGens = stackalloc uint[SpillLayout.TilesPerChunk];
+
+            int totalBins = binUsed.Count;
+            int stepStart = 0;
+            while (stepStart < totalBins && remainingCopyTiles > 0)
+            {
+                if (!CanPublishForEpoch(collectEpoch))
+                {
+                    return;
+                }
+                int maxBatch = Math.Min(Math.Min(SpillLayout.TilesPerChunk, totalBins - stepStart), remainingCopyTiles);
+                int batchLen = maxBatch;
+                bool allocated = false;
+                while (batchLen >= 1)
+                {
+                    if (_tileAllocator.TryReserveAndAllocateLowestExtentTiles(
+                        batchLen,
+                        maxExclusiveExtent: sourceExtent,
+                        destTileIds.Slice(0, batchLen),
+                        destTileGens.Slice(0, batchLen),
+                        requireContiguous: false,
+                        preferredPlacementClass: (int)placementClass))
+                    {
+                        allocated = true;
+                        break;
+                    }
+                    batchLen--;
+                }
+                if (!allocated)
+                {
+                    return;
+                }
+
+                var ids = destTileIds.Slice(0, batchLen);
+                var gens = destTileGens.Slice(0, batchLen);
+                bool ownershipTransferredToFlush = false;
+                try
+                {
+                    MaterializeSurvivorBatch(
+                        transport,
+                        planned,
+                        stepStart,
+                        batchLen,
+                        placementClass,
+                        readTileSpan,
+                        survivorSpan,
+                        batchItems,
+                        batchSurvivors);
+
+                    for (int t = 0; t < batchLen; t++)
+                    {
+                        destTileUsed[t] = binUsed[stepStart + t];
+                        destTileRecs[t] = binRecs[stepStart + t];
+                    }
+
+                    if (!CanPublishForEpoch(collectEpoch))
+                    {
+                        return;
+                    }
+
+                    ownershipTransferredToFlush = true;
+                    WritePreAllocatedSurvivorBatch(
+                        survivorSpan,
+                        batchLen,
+                        ids,
+                        gens,
+                        destTileUsed,
+                        destTileRecs,
+                        batchSurvivors,
+                        placementClass);
+
+                    remainingCopyTiles = Math.Max(0, remainingCopyTiles - batchLen);
+                    for (int i = 0; i < batchItems.Count; i++)
+                    {
+                        int vi = batchItems[i].VictimIndex;
+                        if (--remainingSurvivorsPerVictim[vi] == 0 && victimPinned[vi])
+                        {
+                            victimPinned[vi] = false;
+                            if (_tileAllocator.EndCollectAndCheckEmptied(victims[vi].TileIndex, victims[vi].Generation))
+                            {
+                                evacuatedTiles++;
+                            }
+                        }
+                    }
+
+                    stepStart += batchLen;
+                }
+                finally
+                {
+                    try
+                    {
+                        if (!ownershipTransferredToFlush)
+                        {
+                            for (int t = 0; t < batchLen; t++)
+                            {
+                                _tileAllocator.AbortReservedTile(ids[t], gens[t]);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        _tileAllocator.EndCollectorBatchReservation(batchLen);
+                    }
+                }
+            }
+        }
+
+        private void EvacuateRunTailVictim(
+            List<SpillOffloadVictim> victims,
+            int victimIndex,
+            int sourceExtent,
+            long collectEpoch,
+            Span<byte> readTileSpan,
+            Span<bool> victimPinned,
+            ref int evacuatedTiles,
+            ref int remainingCopyTiles)
+        {
+            var victim = victims[victimIndex];
+            var transport = Volatile.Read(ref _transport);
+            int headReadLen = Math.Min(SpillLayout.TileSizeBytes, Math.Max(4096, transport.RequiresAlignedTransfers ? transport.Alignment : 4096));
+            var headSpan = readTileSpan.Slice(0, headReadLen);
+            RawTransferHelper.ReadExact(transport, SpillLayout.TileOffset(victim.TileIndex), headSpan);
+            var tileHdr = SpillTileHeader.ReadFrom(headSpan);
+
+            int handleId;
+            int incarnation;
+            long pageId;
+            long spillVersion;
+            int expectedTileCount;
+            uint oldStartTile;
+
+            if (victim.Kind == SpillTileKind.RunStart)
+            {
+                if (tileHdr.Kind != SpillTileKind.RunStart)
+                {
+                    return;
+                }
+                var recHdr = SpillRecordHeader.ReadFrom(headSpan.Slice(SpillLayout.TileHeaderSize, SpillLayout.RecordHeaderSize));
+                if (recHdr.HandleId < 0 || recHdr.TileCount < 2)
+                {
+                    return;
+                }
+                handleId = recHdr.HandleId;
+                incarnation = recHdr.Incarnation;
+                pageId = recHdr.PageId;
+                spillVersion = recHdr.SpillVersion;
+                expectedTileCount = recHdr.TileCount;
+                oldStartTile = victim.TileIndex;
+            }
+            else
+            {
+                if (tileHdr.Kind != SpillTileKind.Continuation)
+                {
+                    return;
+                }
+                var partHdr = SpillPartHeader.ReadFrom(headSpan.Slice(SpillLayout.TileHeaderSize, SpillLayout.RecordHeaderSize));
+                if (partHdr.HandleId < 0 || partHdr.PartIndex < 1 || partHdr.PartCount < 2 || partHdr.PartIndex >= partHdr.PartCount)
+                {
+                    return;
+                }
+                long startLong = (long)victim.TileIndex - partHdr.PartIndex;
+                if (startLong < 0)
+                {
+                    return;
+                }
+                handleId = partHdr.HandleId;
+                incarnation = partHdr.Incarnation;
+                pageId = partHdr.PageId;
+                spillVersion = partHdr.SpillVersion;
+                expectedTileCount = partHdr.PartCount;
+                oldStartTile = (uint)startLong;
+            }
+
+            if (expectedTileCount > remainingCopyTiles)
+            {
+                return;
+            }
+
+            if (!_treeRegistry.TryAcquireLease(handleId, incarnation, out var lease) || lease == null)
+            {
+                return;
+            }
+
+            uint[]? runGens = null;
+            int pinnedCount = 0;
+            uint[]? destIds = null;
+            uint[]? destGens = null;
+            bool reserved = false;
+            bool convertToScatter = false;
+            bool scatterCreated = false;
+            uint newScatterId = 0;
+            uint newScatterGen = 0;
+            int publishedCount = 0;
+            bool moved = false;
+            int tileCount = 0;
+            try
+            {
+                SpillTableEntry cur;
+                lock (lease.Table.SyncRoot)
+                {
+                    if (!lease.Table.TryGet_Locked(pageId, out cur) ||
+                        cur.SpillVersion != spillVersion ||
+                        cur.LocationKind != SpillLocationKind.LocalTile ||
+                        cur.RecordClass != SpillRecordClass.Run ||
+                        cur.Location != oldStartTile)
+                    {
+                        return;
+                    }
+
+                    tileCount = SpillLayout.ComputeTileCount((int)cur.Length);
+                    if (tileCount != expectedTileCount || tileCount < 2 || tileCount > remainingCopyTiles)
+                    {
+                        return;
+                    }
+
+                    runGens = ArrayPool<uint>.Shared.Rent(tileCount);
+                    for (int t = 0; t < tileCount; t++)
+                    {
+                        if (!_tileAllocator.TryPinLiveTilePreservingClock(oldStartTile + (uint)t, out runGens[t]))
+                        {
+                            return;
+                        }
+                        pinnedCount++;
+                    }
+                }
+
+                destIds = ArrayPool<uint>.Shared.Rent(tileCount);
+                destGens = ArrayPool<uint>.Shared.Rent(tileCount);
+                if (_tileAllocator.TryReserveAndAllocateLowestExtentTiles(
+                    tileCount,
+                    maxExclusiveExtent: sourceExtent,
+                    destIds.AsSpan(0, tileCount),
+                    destGens.AsSpan(0, tileCount),
+                    requireContiguous: true,
+                    preferredPlacementClass: (int)cur.PlacementClass))
+                {
+                    reserved = true;
+                }
+                else if (_tileAllocator.TryReserveAndAllocateLowestExtentTiles(
+                    tileCount,
+                    maxExclusiveExtent: sourceExtent,
+                    destIds.AsSpan(0, tileCount),
+                    destGens.AsSpan(0, tileCount),
+                    requireContiguous: false,
+                    preferredPlacementClass: (int)cur.PlacementClass))
+                {
+                    // Fall back to Scatter when lower free space is fragmented without a contiguous run.
+                    reserved = true;
+                    convertToScatter = true;
+                    try
+                    {
+                        if (!_scatterRegistry.TryCreate(destIds.AsSpan(0, tileCount), out newScatterId, out newScatterGen, pageId))
+                        {
+                            return;
+                        }
+                        scatterCreated = true;
+                    }
+                    catch (SpillCapacityException)
+                    {
+                        return;
+                    }
+                }
+                else
+                {
+                    return;
+                }
+
+                uint maxDestTile = destIds[0];
+                for (int t = 1; t < tileCount; t++)
+                {
+                    if (destIds[t] > maxDestTile) maxDestTile = destIds[t];
+                }
+                EnsureFileLengthForTile(maxDestTile);
+
+                int remainingForCopy = (int)cur.Length;
+                for (int t = 0; t < tileCount; t++)
+                {
+                    if (!CanPublishForEpoch(collectEpoch))
+                    {
+                        return;
+                    }
+                    RawTransferHelper.ReadExact(transport, SpillLayout.TileOffset(oldStartTile + (uint)t), readTileSpan.Slice(0, SpillLayout.TileSizeBytes));
+                    var copiedHdr = SpillTileHeader.ReadFrom(readTileSpan);
+                    var expectedKind = t == 0 ? SpillTileKind.RunStart : SpillTileKind.Continuation;
+                    if (copiedHdr.Kind != expectedKind)
+                    {
+                        throw new InvalidDataException($"Corrupt Run tile {oldStartTile + (uint)t}: expected {expectedKind}, got {copiedHdr.Kind}.");
+                    }
+                    int partLen = Math.Min(SpillLayout.MaxPackedPayloadBytes, remainingForCopy);
+                    remainingForCopy -= partLen;
+                    if (convertToScatter)
+                    {
+                        if (t == 0)
+                        {
+                            var oldRecHdr = SpillRecordHeader.ReadFrom(readTileSpan.Slice(SpillLayout.TileHeaderSize, SpillLayout.RecordHeaderSize));
+                            if (oldRecHdr.HandleId != handleId || oldRecHdr.Incarnation != incarnation ||
+                                oldRecHdr.PageId != pageId || oldRecHdr.SpillVersion != spillVersion ||
+                                oldRecHdr.PayloadLength != (int)cur.Length || oldRecHdr.TileCount != tileCount)
+                            {
+                                throw new InvalidDataException($"Corrupt Run start header on tile {oldStartTile}: page={oldRecHdr.PageId}, expected={pageId}.");
+                            }
+                        }
+                        else
+                        {
+                            var oldPartHdr = SpillPartHeader.ReadFrom(readTileSpan.Slice(SpillLayout.TileHeaderSize, SpillLayout.RecordHeaderSize));
+                            if (oldPartHdr.HandleId != handleId || oldPartHdr.Incarnation != incarnation ||
+                                oldPartHdr.PageId != pageId || oldPartHdr.SpillVersion != spillVersion ||
+                                oldPartHdr.PartIndex != t || oldPartHdr.PartCount != tileCount ||
+                                oldPartHdr.PartPayloadLength != partLen)
+                            {
+                                throw new InvalidDataException($"Corrupt Run continuation header on tile {oldStartTile + (uint)t}: part={oldPartHdr.PartIndex}, expected={t}.");
+                            }
+                        }
+                        int usedBytes = SpillLayout.TileHeaderSize + SpillLayout.RecordHeaderSize + partLen;
+                        new SpillTileHeader(SpillTileKind.ScatterPart, cur.PlacementClass, 1, usedBytes).WriteTo(readTileSpan);
+                        new SpillPartHeader(handleId, incarnation, pageId, spillVersion, partLen, (ushort)t, (ushort)tileCount)
+                            .WriteTo(readTileSpan.Slice(SpillLayout.TileHeaderSize));
+                        if (usedBytes < SpillLayout.TileSizeBytes)
+                        {
+                            readTileSpan.Slice(usedBytes).Clear();
+                        }
+                    }
+                    RawTransferHelper.WriteExact(transport, SpillLayout.TileOffset(destIds[t]), readTileSpan.Slice(0, SpillLayout.TileSizeBytes));
+                    remainingCopyTiles = Math.Max(0, remainingCopyTiles - 1);
+                }
+
+                if (!CanPublishForEpoch(collectEpoch))
+                {
+                    return;
+                }
+
+                int remaining = (int)cur.Length;
+                for (int t = 0; t < tileCount; t++)
+                {
+                    int partLen = Math.Min(SpillLayout.MaxPackedPayloadBytes, remaining);
+                    int liveBytes = SpillLayout.ComputeRecordFrameBytes(partLen);
+                    if (convertToScatter)
+                    {
+                        _tileAllocator.PublishTile(destIds[t], SpillTileKind.ScatterPart, cur.PlacementClass, liveBytes, destGens[t], 1, isScatterHead: t == 0);
+                    }
+                    else
+                    {
+                        var kind = t == 0 ? SpillTileKind.RunStart : SpillTileKind.Continuation;
+                        _tileAllocator.PublishTile(destIds[t], kind, cur.PlacementClass, liveBytes, destGens[t], 1);
+                    }
+                    publishedCount++;
+                    remaining -= partLen;
+                }
+                _tileAllocator.CopyTileClock(oldStartTile, destIds[0]);
+
+                SpillTableEntry newEntry = convertToScatter
+                    ? SpillTableEntry.Create(
+                        pageId,
+                        spillVersion,
+                        SpillLocationKind.Scatter,
+                        newScatterId,
+                        newScatterGen,
+                        cur.Length,
+                        SpillRecordClass.Scatter,
+                        cur.PlacementClass)
+                    : SpillTableEntry.Create(
+                        pageId,
+                        spillVersion,
+                        SpillLocationKind.LocalTile,
+                        destIds[0],
+                        offset: 0,
+                        cur.Length,
+                        SpillRecordClass.Run,
+                        cur.PlacementClass);
+
+                moved = lease.Table.TryConditionalMove(
+                    pageId,
+                    spillVersion,
+                    SpillLocationKind.LocalTile,
+                    oldStartTile,
+                    expectedOffset: 0,
+                    in newEntry,
+                    expectedChunkGeneration: 0);
+
+                if (moved)
+                {
+                    if (convertToScatter)
+                    {
+                        Interlocked.Increment(ref _scatterFallbackRunsTotal);
+                    }
+                    for (int t = 0; t < tileCount; t++)
+                    {
+                        _tileAllocator.ReleaseExclusiveTile(oldStartTile + (uint)t, runGens![t]);
+                    }
+                    for (int t = 0; t < pinnedCount; t++)
+                    {
+                        _tileAllocator.UnpinTile(oldStartTile + (uint)t, runGens![t]);
+                    }
+                    pinnedCount = 0;
+
+                    uint oldEndExclusive = oldStartTile + (uint)tileCount;
+                    for (int j = 0; j < victims.Count; j++)
+                    {
+                        if (victimPinned[j] && victims[j].TileIndex >= oldStartTile && victims[j].TileIndex < oldEndExclusive)
+                        {
+                            victimPinned[j] = false;
+                            _tileAllocator.UnpinTile(victims[j].TileIndex, victims[j].Generation);
+                            evacuatedTiles++;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                try
+                {
+                    if (reserved && !moved)
+                    {
+                        if (convertToScatter)
+                        {
+                            CleanupUnpublishedScatter(
+                                destIds.AsSpan(0, tileCount),
+                                destGens.AsSpan(0, tileCount),
+                                scatterCreated,
+                                newScatterId,
+                                newScatterGen,
+                                publishedCount,
+                                moved: false);
+                        }
+                        else
+                        {
+                            for (int t = 0; t < publishedCount; t++)
+                            {
+                                _tileAllocator.ReleaseExclusiveTile(destIds![t], destGens![t]);
+                            }
+                            for (int t = publishedCount; t < tileCount; t++)
+                            {
+                                AbortReservedTileWithHook(destIds![t], destGens![t]);
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    if (reserved)
+                    {
+                        _tileAllocator.EndCollectorBatchReservation(tileCount);
+                    }
+                    for (int t = 0; t < pinnedCount; t++)
+                    {
+                        _tileAllocator.UnpinTile(oldStartTile + (uint)t, runGens![t]);
+                    }
+                    if (runGens != null) ArrayPool<uint>.Shared.Return(runGens);
+                    if (destIds != null) ArrayPool<uint>.Shared.Return(destIds);
+                    if (destGens != null) ArrayPool<uint>.Shared.Return(destGens);
+                    lease.Dispose();
+                }
+            }
+        }
+
+        private void EvacuateScatterTailVictim(
+            List<SpillOffloadVictim> victims,
+            int victimIndex,
+            int sourceExtent,
+            long collectEpoch,
+            Span<byte> readTileSpan,
+            Span<bool> victimPinned,
+            ref int evacuatedTiles,
+            ref int remainingCopyTiles)
+        {
+            var victim = victims[victimIndex];
+            var transport = Volatile.Read(ref _transport);
+            int headReadLen = Math.Min(SpillLayout.TileSizeBytes, Math.Max(4096, transport.RequiresAlignedTransfers ? transport.Alignment : 4096));
+            var headSpan = readTileSpan.Slice(0, headReadLen);
+            RawTransferHelper.ReadExact(transport, SpillLayout.TileOffset(victim.TileIndex), headSpan);
+            var tileHdr = SpillTileHeader.ReadFrom(headSpan);
+            if (tileHdr.Kind != SpillTileKind.ScatterPart)
+            {
+                return;
+            }
+            var partHdr = SpillPartHeader.ReadFrom(headSpan.Slice(SpillLayout.TileHeaderSize, SpillLayout.RecordHeaderSize));
+            if (partHdr.HandleId < 0 || partHdr.PartCount < 2)
+            {
+                return;
+            }
+
+            if (!_treeRegistry.TryAcquireLease(partHdr.HandleId, partHdr.Incarnation, out var lease) || lease == null)
+            {
+                return;
+            }
+
+            SpillScatterPin? oldPin = null;
+            uint[]? destIds = null;
+            uint[]? destGens = null;
+            uint[]? newFullTiles = null;
+            int[]? relocatePartIndices = null;
+            uint[]? retainedTiles = null;
+            uint[]? retainedGens = null;
+            int retainedPinnedCount = 0;
+            bool retainedPinsOwnedLocally = true;
+            bool reserved = false;
+            bool scatterCreated = false;
+            uint newScatterId = 0;
+            uint newScatterGen = 0;
+            int publishedCount = 0;
+            bool moved = false;
+            int batchHighCount = 0;
+            int retainedCount = 0;
+            try
+            {
+                SpillTableEntry cur;
+                lock (lease.Table.SyncRoot)
+                {
+                    if (!lease.Table.TryGet_Locked(partHdr.PageId, out cur) ||
+                        cur.SpillVersion != partHdr.SpillVersion ||
+                        cur.LocationKind != SpillLocationKind.Scatter)
+                    {
+                        return;
+                    }
+
+                    if (!_scatterRegistry.TryPin(cur.Location, cur.Offset, out oldPin) || oldPin == null)
+                    {
+                        return;
+                    }
+                }
+
+                var oldTiles = oldPin.Tiles;
+                int tileCount = oldTiles.Length;
+                if (tileCount < 2)
+                {
+                    return;
+                }
+
+                uint sourceMinTile = (uint)(sourceExtent * SpillLayout.TilesPerExtent);
+                int totalHighParts = 0;
+                bool containsVictim = false;
+                for (int t = 0; t < tileCount; t++)
+                {
+                    uint tid = oldTiles[t];
+                    if (tid == victim.TileIndex)
+                    {
+                        containsVictim = true;
+                    }
+                    if (tid >= sourceMinTile)
+                    {
+                        totalHighParts++;
+                    }
+                }
+                if (!containsVictim || totalHighParts == 0 || remainingCopyTiles <= 0)
+                {
+                    return;
+                }
+
+                // Relocate only high-extent parts (bounded by per-tick copy budget) so spanning scatters fit and stay bounded.
+                batchHighCount = Math.Min(totalHighParts, remainingCopyTiles);
+                retainedCount = tileCount - batchHighCount;
+
+                relocatePartIndices = ArrayPool<int>.Shared.Rent(batchHighCount);
+                if (retainedCount > 0)
+                {
+                    retainedTiles = new uint[retainedCount];
+                    retainedGens = new uint[retainedCount];
+                }
+
+                int hiIdx = 0;
+                int retIdx = 0;
+                for (int t = 0; t < tileCount; t++)
+                {
+                    uint tid = oldTiles[t];
+                    if (tid >= sourceMinTile && hiIdx < batchHighCount)
+                    {
+                        relocatePartIndices[hiIdx++] = t;
+                    }
+                    else if (retainedTiles != null)
+                    {
+                        retainedTiles[retIdx++] = tid;
+                    }
+                }
+
+                destIds = ArrayPool<uint>.Shared.Rent(batchHighCount);
+                destGens = ArrayPool<uint>.Shared.Rent(batchHighCount);
+                if (!_tileAllocator.TryReserveAndAllocateLowestExtentTiles(
+                    batchHighCount,
+                    maxExclusiveExtent: sourceExtent,
+                    destIds.AsSpan(0, batchHighCount),
+                    destGens.AsSpan(0, batchHighCount),
+                    requireContiguous: false,
+                    preferredPlacementClass: (int)cur.PlacementClass))
+                {
+                    return;
+                }
+                reserved = true;
+
+                // Protect shared retained tiles across both descriptor lifetimes if the replacement descriptor is freed early.
+                if (retainedCount > 0)
+                {
+                    for (int r = 0; r < retainedCount; r++)
+                    {
+                        if (!_tileAllocator.TryPinLiveTilePreservingClock(retainedTiles![r], out retainedGens![r]))
+                        {
+                            return;
+                        }
+                        retainedPinnedCount++;
+                    }
+                }
+
+                newFullTiles = ArrayPool<uint>.Shared.Rent(tileCount);
+                oldTiles.CopyTo(newFullTiles.AsSpan(0, tileCount));
+                for (int h = 0; h < batchHighCount; h++)
+                {
+                    newFullTiles[relocatePartIndices[h]] = destIds[h];
+                }
+
+                try
+                {
+                    if (!_scatterRegistry.TryCreate(newFullTiles.AsSpan(0, tileCount), out newScatterId, out newScatterGen, cur.PageId))
+                    {
+                        return;
+                    }
+                    scatterCreated = true;
+                }
+                catch (SpillCapacityException)
+                {
+                    return;
+                }
+
+                uint maxDestTile = destIds[0];
+                for (int h = 1; h < batchHighCount; h++)
+                {
+                    if (destIds[h] > maxDestTile) maxDestTile = destIds[h];
+                }
+                EnsureFileLengthForTile(maxDestTile);
+
+                for (int h = 0; h < batchHighCount; h++)
+                {
+                    if (!CanPublishForEpoch(collectEpoch))
+                    {
+                        return;
+                    }
+                    uint srcTile = oldTiles[relocatePartIndices[h]];
+                    RawTransferHelper.ReadExact(transport, SpillLayout.TileOffset(srcTile), readTileSpan.Slice(0, SpillLayout.TileSizeBytes));
+                    var copiedHdr = SpillTileHeader.ReadFrom(readTileSpan);
+                    if (copiedHdr.Kind != SpillTileKind.ScatterPart)
+                    {
+                        throw new InvalidDataException($"Corrupt Scatter tile {srcTile}: got {copiedHdr.Kind}.");
+                    }
+                    RawTransferHelper.WriteExact(transport, SpillLayout.TileOffset(destIds[h]), readTileSpan.Slice(0, SpillLayout.TileSizeBytes));
+                    remainingCopyTiles = Math.Max(0, remainingCopyTiles - 1);
+                }
+
+                if (!CanPublishForEpoch(collectEpoch))
+                {
+                    return;
+                }
+
+                for (int h = 0; h < batchHighCount; h++)
+                {
+                    int partIdx = relocatePartIndices[h];
+                    long partOffset = (long)partIdx * SpillLayout.MaxPackedPayloadBytes;
+                    int partLen = (int)Math.Min(SpillLayout.MaxPackedPayloadBytes, (long)cur.Length - partOffset);
+                    if (partLen <= 0)
+                    {
+                        throw new InvalidDataException($"Invalid Scatter part length {partLen} for part {partIdx} of length {cur.Length}.");
+                    }
+                    int liveBytes = SpillLayout.ComputeRecordFrameBytes(partLen);
+                    _tileAllocator.PublishTile(destIds[h], SpillTileKind.ScatterPart, cur.PlacementClass, liveBytes, destGens[h], 1, isScatterHead: partIdx == 0);
+                    publishedCount++;
+                    if (partIdx == 0)
+                    {
+                        _tileAllocator.CopyTileClock(oldTiles[0], destIds[h]);
+                    }
+                }
+
+                var newEntry = SpillTableEntry.Create(
+                    cur.PageId,
+                    cur.SpillVersion,
+                    SpillLocationKind.Scatter,
+                    newScatterId,
+                    newScatterGen,
+                    cur.Length,
+                    SpillRecordClass.Scatter,
+                    cur.PlacementClass);
+
+                moved = lease.Table.TryConditionalMove(
+                    cur.PageId,
+                    cur.SpillVersion,
+                    SpillLocationKind.Scatter,
+                    cur.Location,
+                    cur.Offset,
+                    in newEntry,
+                    expectedChunkGeneration: 0);
+
+                if (moved)
+                {
+                    evacuatedTiles += batchHighCount;
+                    Span<bool> coveredVictims = victims.Count <= 64 ? stackalloc bool[victims.Count] : new bool[victims.Count];
+                    for (int j = 0; j < victims.Count; j++)
+                    {
+                        if (!victimPinned[j] || victims[j].Kind != SpillTileKind.ScatterPart)
+                        {
+                            continue;
+                        }
+                        uint vTid = victims[j].TileIndex;
+                        for (int h = 0; h < batchHighCount; h++)
+                        {
+                            if (oldTiles[relocatePartIndices[h]] == vTid)
+                            {
+                                coveredVictims[j] = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (retainedCount == 0)
+                    {
+                        _scatterRegistry.Release(cur.Location, cur.Offset, tid => _tileAllocator.ReleaseExclusiveTile(tid));
+                    }
+                    else
+                    {
+                        uint[] cbRetainedTiles = retainedTiles!;
+                        uint[] cbRetainedGens = retainedGens!;
+                        if (retainedCount > 1)
+                        {
+                            Array.Sort(cbRetainedTiles, cbRetainedGens);
+                        }
+                        var allocator = _tileAllocator;
+                        retainedPinsOwnedLocally = false;
+                        _scatterRegistry.Release(cur.Location, cur.Offset, tid =>
+                        {
+                            int idx = Array.BinarySearch(cbRetainedTiles, tid);
+                            if (idx >= 0)
+                            {
+                                allocator.UnpinTile(tid, cbRetainedGens[idx]);
+                            }
+                            else
+                            {
+                                allocator.ReleaseExclusiveTile(tid);
+                            }
+                        });
+                    }
+                    oldPin.Dispose();
+                    oldPin = null;
+
+                    for (int j = 0; j < victims.Count; j++)
+                    {
+                        if (coveredVictims[j] && victimPinned[j])
+                        {
+                            victimPinned[j] = false;
+                            _tileAllocator.UnpinTile(victims[j].TileIndex, victims[j].Generation);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                try
+                {
+                    if (reserved && !moved)
+                    {
+                        CleanupUnpublishedScatter(
+                            destIds.AsSpan(0, batchHighCount),
+                            destGens.AsSpan(0, batchHighCount),
+                            scatterCreated,
+                            newScatterId,
+                            newScatterGen,
+                            publishedCount,
+                            moved: false,
+                            releaseTilesViaScatterRegistry: retainedCount == 0);
+                    }
+                }
+                finally
+                {
+                    if (retainedPinsOwnedLocally && retainedPinnedCount > 0)
+                    {
+                        for (int r = 0; r < retainedPinnedCount; r++)
+                        {
+                            _tileAllocator.UnpinTile(retainedTiles![r], retainedGens![r]);
+                        }
+                    }
+                    if (reserved)
+                    {
+                        _tileAllocator.EndCollectorBatchReservation(batchHighCount);
+                    }
+                    oldPin?.Dispose();
+                    if (newFullTiles != null) ArrayPool<uint>.Shared.Return(newFullTiles);
+                    if (relocatePartIndices != null) ArrayPool<int>.Shared.Return(relocatePartIndices);
+                    if (destIds != null) ArrayPool<uint>.Shared.Return(destIds);
+                    if (destGens != null) ArrayPool<uint>.Shared.Return(destGens);
+                    lease.Dispose();
+                }
+            }
+        }
+
+        /// <summary>Trims idle native buffers, runs bounded collector and tail-evacuation passes, truncates trailing free extents, and signals idle remote compaction.</summary>
         internal void IdleDeepClean()
         {
             if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _terminalFailure) != null || Volatile.Read(ref _recovering) != 0)
@@ -997,15 +2129,38 @@ namespace FlowtideDotNet.Storage.Spill
                 _chunkPool.TrimAllIdle();
                 _scratchPool.TrimAllIdle();
 
-                // Run collector directly during idle periods whenever packed tiles are fragmented (F25).
-                long livePackedTiles = _tileAllocator.LivePackedTiles;
-                if (livePackedTiles >= 2)
+                int threshold = (SpillTileAllocator.MaxPackedTileUsableBytes * DefaultCollectMaxLivePercent) / 100;
+                for (int pass = 0; pass < MaxIdleCollectPasses; pass++)
                 {
-                    long capacityBytes = livePackedTiles * SpillTileAllocator.MaxPackedTileUsableBytes;
-                    if (_tileAllocator.LivePackedBytes * 100 < capacityBytes * DefaultCollectMaxLivePercent)
+                    long livePackedTiles = _tileAllocator.LivePackedTiles;
+                    if (livePackedTiles < 2)
                     {
-                        int threshold = (SpillTileAllocator.MaxPackedTileUsableBytes * DefaultCollectMaxLivePercent) / 100;
-                        RunCollectorPass(threshold, maxCandidates: 32, tryLockOnly: true, maxExtentsToScan: 0);
+                        break;
+                    }
+                    long capacityBytes = livePackedTiles * SpillTileAllocator.MaxPackedTileUsableBytes;
+                    if (_tileAllocator.LivePackedBytes * 100 >= capacityBytes * DefaultCollectMaxLivePercent)
+                    {
+                        break;
+                    }
+                    int freed = RunCollectorPass(threshold, maxCandidates: 32, out bool hadMore, tryLockOnly: true, maxExtentsToScan: 0);
+                    if (freed <= 0 || !hadMore)
+                    {
+                        break;
+                    }
+                }
+
+                // Evacuate high-extent live tiles down into lower extents within a bounded copy budget.
+                int remainingTailCopyTiles = MaxIdleTailCopyTilesPerTick;
+                for (int pass = 0; pass < MaxIdleTailEvacuationPasses && remainingTailCopyTiles > 0; pass++)
+                {
+                    int moved = RunTailEvacuationPass(maxCandidates: 32, tryLockOnly: true, ref remainingTailCopyTiles, out int evacuatedExtent);
+                    if (evacuatedExtent > 0)
+                    {
+                        _tileAllocator.ResetAllocationCursorsBelowExtent(evacuatedExtent);
+                    }
+                    if (moved <= 0)
+                    {
+                        break;
                     }
                 }
 
@@ -1060,6 +2215,8 @@ namespace FlowtideDotNet.Storage.Spill
                         _logger?.LogWarning(truncateError, "SpillStore IdleDeepClean truncation failed.");
                     }
                 }
+
+                _remoteTier?.OnIdleDeepClean();
             }
             catch (ObjectDisposedException)
             {

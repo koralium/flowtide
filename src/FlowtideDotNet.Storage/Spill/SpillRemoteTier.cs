@@ -300,6 +300,27 @@ namespace FlowtideDotNet.Storage.Spill
         private int _workerSignalPending;
         private Task? _workerTask;
         private bool _proactiveDraining;
+        private long _idleCompactionRequestSeq;
+        private long _idleCompactionHandledSeq;
+
+        internal bool HasPendingIdleCompactionForTests =>
+            Volatile.Read(ref _idleCompactionRequestSeq) > Volatile.Read(ref _idleCompactionHandledSeq);
+
+        private void AdvanceIdleCompactionHandledSeq(long targetSeq)
+        {
+            while (true)
+            {
+                long current = Volatile.Read(ref _idleCompactionHandledSeq);
+                if (targetSeq <= current)
+                {
+                    return;
+                }
+                if (Interlocked.CompareExchange(ref _idleCompactionHandledSeq, targetSeq, current) == current)
+                {
+                    return;
+                }
+            }
+        }
         private readonly long[] _offloadCursorByClass = new long[3];
 
         // Non-throwing delete queue (OOM fallback sets _deleteScanNeeded).
@@ -848,6 +869,19 @@ namespace FlowtideDotNet.Storage.Spill
             long effectiveTarget = ComputeEffectiveLocalOffloadTargetBytes();
             if (effectiveTarget > 0 && _store.LocalInUseBytes > effectiveTarget)
             {
+                SignalWorker();
+            }
+        }
+
+        public void OnIdleDeepClean()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+            if (_directory.ShouldTriggerIdleCompaction())
+            {
+                Interlocked.Increment(ref _idleCompactionRequestSeq);
                 SignalWorker();
             }
         }
@@ -1435,26 +1469,61 @@ namespace FlowtideDotNet.Storage.Spill
                         }
                     }
 
-                    // Priority 4: Proactive remote compaction.
-                    if (!didWork && _initialized && _uploadAdmissionOpen && !emergencyActive &&
-                        deletesHealthy && _directory.ShouldTriggerProactiveCompaction())
+                    // Priority 4: Proactive and idle remote compaction.
+                    long observedIdleSeq = Volatile.Read(ref _idleCompactionRequestSeq);
+                    bool idleRequested = observedIdleSeq > Volatile.Read(ref _idleCompactionHandledSeq);
+                    if (idleRequested && (!_initialized || !_uploadAdmissionOpen || emergencyActive || !deletesHealthy))
                     {
-                        int compDelayMs = RemainingDelayMs(Volatile.Read(ref _nextCompactionAttemptTickMs));
-                        if (compDelayMs > 0)
+                        // Discard stale idle requests whenever blocked (including progressing emergency iterations) so idle work never leaks into active load.
+                        AdvanceIdleCompactionHandledSeq(observedIdleSeq);
+                        idleRequested = false;
+                    }
+                    if (!didWork && _initialized && _uploadAdmissionOpen && !emergencyActive && deletesHealthy)
+                    {
+                        bool shouldCompactProactive = _directory.ShouldTriggerProactiveCompaction();
+                        bool shouldCompactIdle = idleRequested && _directory.ShouldTriggerIdleCompaction();
+                        if (idleRequested && !shouldCompactIdle)
                         {
-                            sleepMs = MergeSleepMs(sleepMs, compDelayMs);
+                            AdvanceIdleCompactionHandledSeq(observedIdleSeq);
                         }
-                        else
+                        if (shouldCompactProactive || shouldCompactIdle)
                         {
-                            var cmp = await _store.RunRemoteCompactionPassAsync(this, emergency: false, deletesHealthy, workerCt).ConfigureAwait(false);
-                            if (cmp == RemoteWorkPassOutcome.Progressed)
+                            int compDelayMs = RemainingDelayMs(Volatile.Read(ref _nextCompactionAttemptTickMs));
+                            if (compDelayMs > 0)
                             {
-                                didWork = true;
+                                sleepMs = MergeSleepMs(sleepMs, compDelayMs);
                             }
-                            else if (cmp == RemoteWorkPassOutcome.Failed)
+                            else
                             {
-                                int rem = RemainingDelayMs(Volatile.Read(ref _nextCompactionAttemptTickMs));
-                                sleepMs = MergeSleepMs(sleepMs, rem > 0 ? rem : 25);
+                                var cmp = await _store.RunRemoteCompactionPassAsync(this, emergency: false, deletesHealthy, workerCt).ConfigureAwait(false);
+                                if (cmp == RemoteWorkPassOutcome.Progressed)
+                                {
+                                    didWork = true;
+                                    if (shouldCompactIdle && !_directory.ShouldTriggerIdleCompaction())
+                                    {
+                                        AdvanceIdleCompactionHandledSeq(observedIdleSeq);
+                                    }
+                                }
+                                else if (cmp == RemoteWorkPassOutcome.Failed)
+                                {
+                                    if (shouldCompactIdle && !shouldCompactProactive)
+                                    {
+                                        AdvanceIdleCompactionHandledSeq(observedIdleSeq);
+                                    }
+                                    else
+                                    {
+                                        int rem = RemainingDelayMs(Volatile.Read(ref _nextCompactionAttemptTickMs));
+                                        sleepMs = MergeSleepMs(sleepMs, rem > 0 ? rem : 25);
+                                    }
+                                }
+                                else if (shouldCompactIdle)
+                                {
+                                    // Keep idle request while pending deletes free capped compaction headroom.
+                                    if (!(cmp == RemoteWorkPassOutcome.NoWork && HasPendingDeletesOrScan()))
+                                    {
+                                        AdvanceIdleCompactionHandledSeq(observedIdleSeq);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2324,6 +2393,7 @@ namespace FlowtideDotNet.Storage.Spill
             Volatile.Write(ref _nextSweepAttemptTickMs, 0);
             Volatile.Write(ref _nextUploadAttemptTickMs, 0);
             Volatile.Write(ref _nextCompactionAttemptTickMs, 0);
+            AdvanceIdleCompactionHandledSeq(Volatile.Read(ref _idleCompactionRequestSeq));
             Interlocked.Increment(ref _pinWakeSequence);
             Volatile.Write(ref _pinBlockedAtSeq, -1);
             for (int c = 0; c < _offloadCursorByClass.Length; c++)
@@ -2350,6 +2420,7 @@ namespace FlowtideDotNet.Storage.Spill
             {
                 return;
             }
+            AdvanceIdleCompactionHandledSeq(Volatile.Read(ref _idleCompactionRequestSeq));
 
             CancellationTokenSource ctsToCancel;
             lock (_opGateLock)
