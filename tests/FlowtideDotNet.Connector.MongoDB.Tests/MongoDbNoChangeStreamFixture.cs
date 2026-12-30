@@ -15,7 +15,7 @@ namespace FlowtideDotNet.Connector.MongoDB.Tests
     public class MongoDbNoChangeStreamFixture : MongoDBFixture
     {
         public MongoDbNoChangeStreamFixture()
-            : base(true)
+            : base(true, 27018)
         {
 
         }

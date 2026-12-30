@@ -20,6 +20,7 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
         internal Exception? _exception;
         internal bool _error;
         internal int _failureNotifications;
+        internal Func<Exception, bool>? ExpectedFailure;
 
         public NotificationReciever(Action onCheckpointComplete)
         {
@@ -50,7 +51,8 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
 
         public void OnFailure(StreamFailureNotification notification)
         {
-            if (!IsCrashException(notification.Exception))
+            var expected = notification.Exception != null && ExpectedFailure?.Invoke(notification.Exception) == true;
+            if (!expected && !IsCrashException(notification.Exception))
             {
                 // Set before the count; a null failure keeps the last exception
                 if (notification.Exception != null)

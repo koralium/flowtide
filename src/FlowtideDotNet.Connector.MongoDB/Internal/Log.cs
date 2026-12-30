@@ -27,5 +27,11 @@ namespace FlowtideDotNet.Connector.MongoDB.Internal
            Level = LogLevel.Warning,
            Message = "Failed to start change stream for MongoDB, using full load on interval to detect changes., stream `{stream}`, operator `{operatorId}`")]
         public static partial void ChangeStreamDisabledUsingFullLoad(this ILogger logger, Exception? e, string stream, string operatorId);
+
+        [LoggerMessage(
+           EventId = 3,
+           Level = LogLevel.Warning,
+           Message = "Failed to resume the change stream for MongoDB from the last position, doing a full load, stream `{stream}`, operator `{operatorId}`")]
+        public static partial void ChangeStreamCouldNotResume(this ILogger logger, Exception? e, string stream, string operatorId);
     }
 }

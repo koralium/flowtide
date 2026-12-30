@@ -433,7 +433,10 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
 #endif
 
             _persistentStorage = CreatePersistentStorage(testName, ignoreSameDataCheck);
-            _notificationReciever = new NotificationReciever(CheckpointComplete);
+            _notificationReciever = new NotificationReciever(CheckpointComplete)
+            {
+                ExpectedFailure = e => ExpectedFailure?.Invoke(e) == true
+            };
 
             // A stream says how many inputs a multi join may take, or the environment does for the whole suite
             int? multiJoinMaxInputs = MultiJoinMaxInputs;
@@ -795,6 +798,11 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
         /// where substreams recover to a common checkpoint version.
         /// </summary>
         public bool AllowFailureAndRecover { get; set; }
+
+        /// <summary>
+        /// When set, stream failures with an exception it returns true for do not fail the test.
+        /// </summary>
+        public Func<Exception, bool>? ExpectedFailure { get; set; }
 
         private void CheckForErrors()
         {

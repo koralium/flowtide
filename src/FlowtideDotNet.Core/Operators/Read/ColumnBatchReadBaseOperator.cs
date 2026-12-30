@@ -1514,6 +1514,11 @@ namespace FlowtideDotNet.Core.Operators.Read
             }
         }
 
+        /// <summary>
+        /// True when the first full load is in the restored state, it is then not done again.
+        /// </summary>
+        protected bool InitialSent => _initialSent != null && _initialSent.Value;
+
         protected override async Task SendInitial(IngressOutput<StreamEventBatch> output)
         {
             Debug.Assert(_initialSent != null);
