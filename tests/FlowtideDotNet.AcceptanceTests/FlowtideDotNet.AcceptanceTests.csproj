@@ -35,6 +35,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="FlowtideDotNet.Benchmarks" />
     <InternalsVisibleTo Include="FlowtideDotNet.Connector.DeltaLake.Tests" />
+    <InternalsVisibleTo Include="FlowtideDotNet.Connector.MongoDB.Tests" />
   </ItemGroup>
 
 </Project>

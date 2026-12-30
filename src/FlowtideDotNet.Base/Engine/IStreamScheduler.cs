@@ -78,6 +78,8 @@ namespace FlowtideDotNet.Base.Engine
         /// Called by <c>StreamContext.ClearTriggers</c> before each stream restart to reset all
         /// active schedules. Vertices re-register their triggers on every startup, so implementations
         /// must honour this removal and stop dispatching the given trigger after this call returns.
+        /// A trigger that is scheduled again with the same interval should keep the time it was due, otherwise
+        /// a stream that restarts more often than the interval never runs it.
         /// </remarks>
         /// <param name="triggerName">The name of the trigger to remove.</param>
         /// <param name="operatorName">The name of the operator that owns the trigger.</param>

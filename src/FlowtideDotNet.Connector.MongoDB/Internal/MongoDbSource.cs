@@ -52,7 +52,8 @@ namespace FlowtideDotNet.Connector.MongoDB.Internal
         private IChangeStreamCursor<ChangeStreamDocument<BsonDocument>>? _cursor;
         private IObjectState<MongoDbSourceState>? _state;
         private bool _watchDisabled = false;
-        private DateTimeOffset? _lastFullLoad;
+        // Set when the delta load trigger runs at the interval for change streams
+        private bool _changeStreamTrigger = false;
 
         // These variables are in use if the mongodb does not return ClusterTime
         private int _lastWallTime;
@@ -101,6 +102,10 @@ namespace FlowtideDotNet.Connector.MongoDB.Internal
                 _cursor.Dispose();
                 _cursor = null;
             }
+            // The same operator is started again after a stop or a failure
+            _watchDisabled = false;
+            _changeStreamTrigger = false;
+            DeltaLoadInterval = TimeSpan.FromMilliseconds(1);
             var urlBuilder = new MongoUrlBuilder(_options.ConnectionString);
             var connection = urlBuilder.ToMongoUrl();
             _client = new MongoClient(connection);
@@ -115,62 +120,130 @@ namespace FlowtideDotNet.Connector.MongoDB.Internal
             await _state.Commit();
         }
 
+        protected override async Task SendInitial(IngressOutput<StreamEventBatch> output)
+        {
+            if (InitialSent)
+            {
+                // Done before the trigger is registered, its interval depends on if there are change streams
+                _cursor = await WatchFromLastPosition(output.CancellationToken);
+                if (_cursor == null)
+                {
+                    await Reload(output);
+                }
+            }
+            await base.SendInitial(output);
+        }
+
         protected override async Task DeltaLoadTrigger(IngressOutput<StreamEventBatch> output, object? state)
         {
-            Debug.Assert(_state?.Value != null);
-            if (_watchDisabled && _options.EnableFullReloadForNonReplicaSets)
+            if (_watchDisabled)
             {
-                if (_lastFullLoad == null || (DateTimeOffset.UtcNow - _lastFullLoad) > _options.FullReloadIntervalForNonReplicaSets)
+                if (_options.EnableFullReloadForNonReplicaSets)
                 {
                     await DoFullLoad(output);
                 }
                 return;
             }
+            _changeStreamTrigger = true;
+            _cursor ??= await WatchFromLastPosition(output.CancellationToken);
             if (_cursor != null)
-            {
-                await DoDeltaLoad(output);
-            }
-            else
             {
                 try
                 {
-                    if (_state.Value.ResumeToken != null)
-                    {
-                        // If there is a resume token that can be used to continue listening
-                        _cursor = await collection.WatchAsync(new ChangeStreamOptions()
-                        {
-                            ResumeAfter = BsonDocument.Parse(_state.Value.ResumeToken)
-                        });
-                        await DoDeltaLoad(output);
-                    }
-                    else if (_state.Value.OperationTime != null && !_options.DisableOperationTime)
-                    {
-                        // If there is an operation time that can be used to continue listening
-                        using JsonReader jsonReader = new JsonReader(_state.Value.OperationTime);
-                        var context = BsonDeserializationContext.CreateRoot(jsonReader);
-                        var parsedTimestamp = BsonTimestampSerializer.Instance.Deserialize(context);
-                        _cursor = await collection.WatchAsync(new ChangeStreamOptions()
-                        {
-                            StartAtOperationTime = parsedTimestamp
-                        });
-                        await DoDeltaLoad(output);
-                    }
-                    else
-                    {
-                        // no resume token, must do a full load
-                        await DoFullLoad(output);
-                    }
+                    await DoDeltaLoad(output);
+                    return;
                 }
-                catch (MongoCommandException e)
+                // Other errors fail the stream, a new change stream could get them again at once
+                catch (MongoCommandException e) when (IsPositionLost(e))
                 {
-                    Logger.ChangeStreamDisabledUsingFullLoad(e, StreamName, Name);
-                    _watchDisabled = true;
-                    if ((_lastFullLoad == null || (DateTimeOffset.UtcNow - _lastFullLoad) > _options.FullReloadIntervalForNonReplicaSets) && _options.EnableFullReloadForNonReplicaSets)
-                    {
-                        await DoFullLoad(output);
-                    }
+                    Logger.ChangeStreamCouldNotResume(e, StreamName, Name);
+                    _cursor.Dispose();
+                    _cursor = null;
                 }
             }
+            await Reload(output);
+        }
+
+        // For example an election, the position is still good after it
+        private static bool IsTemporary(MongoCommandException e)
+        {
+            return e is MongoNotPrimaryException || e is MongoNodeIsRecoveringException || e.HasErrorLabel("ResumableChangeStreamError") ||
+                // The same errors from servers that send no label
+                e.Code is 6 or 7 or 63 or 89 or 133 or 134 or 150 or 234 or 262 or 9001 or 13388;
+        }
+
+        // History lost, fatal change stream error, invalid resume token, capped position lost and an event larger than 16 MB.
+        // A new change stream that starts at a full load doesn't get them.
+        private static bool IsPositionLost(MongoCommandException e)
+        {
+            return e.Code is 286 or 280 or 260 or 136 or 10334;
+        }
+
+        private static ChangeStreamOptions CreateChangeStreamOptions()
+        {
+            // Without it an update has only the changed fields
+            return new ChangeStreamOptions() { FullDocument = ChangeStreamFullDocumentOption.UpdateLookup };
+        }
+
+        // Null when there is no position or when it can't be used, all data must then be loaded
+        private async Task<IChangeStreamCursor<ChangeStreamDocument<BsonDocument>>?> WatchFromLastPosition(CancellationToken cancellationToken)
+        {
+            Debug.Assert(_state?.Value != null);
+            var options = CreateChangeStreamOptions();
+            if (_state.Value.ResumeToken != null)
+            {
+                options.ResumeAfter = BsonDocument.Parse(_state.Value.ResumeToken);
+            }
+            else if (_state.Value.OperationTime != null && !_options.DisableOperationTime)
+            {
+                using JsonReader jsonReader = new JsonReader(_state.Value.OperationTime);
+                options.StartAtOperationTime = BsonTimestampSerializer.Instance.Deserialize(BsonDeserializationContext.CreateRoot(jsonReader));
+            }
+            else
+            {
+                return null;
+            }
+            try
+            {
+                return await collection.WatchAsync(options, cancellationToken);
+            }
+            catch (MongoCommandException e) when (!IsTemporary(e))
+            {
+                Logger.ChangeStreamCouldNotResume(e, StreamName, Name);
+                return null;
+            }
+        }
+
+        private async Task Reload(IngressOutput<StreamEventBatch> output)
+        {
+            await DoFullLoad(output);
+            // The new position is saved even if no data had changed
+            ScheduleCheckpoint(TimeSpan.FromMilliseconds(1));
+        }
+
+        // On a sharded collection an update that changes the shard key has no document, since it is looked up by the old key
+        private async Task<Dictionary<BsonValue, BsonDocument>?> FindMovedDocuments(IEnumerable<ChangeStreamDocument<BsonDocument>> changes, CancellationToken cancellationToken)
+        {
+            HashSet<BsonValue>? ids = null;
+            foreach (var change in changes)
+            {
+                // Only a sharded collection has more than the id in the key
+                if (change.OperationType == ChangeStreamOperationType.Update && change.FullDocument == null && change.DocumentKey.ElementCount > 1)
+                {
+                    ids ??= new HashSet<BsonValue>();
+                    ids.Add(change.DocumentKey["_id"]);
+                }
+            }
+            if (ids == null)
+            {
+                return null;
+            }
+            var documents = new Dictionary<BsonValue, BsonDocument>();
+            // Never older than the change, and can't be rolled back
+            var committed = collection.WithReadPreference(ReadPreference.Primary).WithReadConcern(ReadConcern.Majority);
+            using var cursor = await committed.FindAsync(Builders<BsonDocument>.Filter.In("_id", ids), cancellationToken: cancellationToken);
+            await cursor.ForEachAsync(document => documents[document["_id"]] = document, cancellationToken);
+            return documents;
         }
 
         protected override async IAsyncEnumerable<DeltaReadEvent> DeltaLoad(Func<Task> EnterCheckpointLock, Action ExitCheckpointLock, CancellationToken cancellationToken, [EnumeratorCancellation] CancellationToken enumeratorCancellationToken)
@@ -187,6 +260,7 @@ namespace FlowtideDotNet.Connector.MongoDB.Internal
             while (await _cursor.MoveNextAsync(cancelTokenSource.Token))
             {
                 cancelTokenSource.Token.ThrowIfCancellationRequested();
+                var movedDocuments = await FindMovedDocuments(_cursor.Current, cancelTokenSource.Token);
                 await EnterCheckpointLock();
                 if (weights == null)
                 {
@@ -241,15 +315,22 @@ namespace FlowtideDotNet.Connector.MongoDB.Internal
                         timestamp = doc.ClusterTime;
                     }
 
-                    if (doc.OperationType == ChangeStreamOperationType.Insert || doc.OperationType == ChangeStreamOperationType.Update)
+                    if (doc.OperationType == ChangeStreamOperationType.Insert ||
+                        doc.OperationType == ChangeStreamOperationType.Update ||
+                        doc.OperationType == ChangeStreamOperationType.Replace)
                     {
-                        weights.Add(1);
-                        iterations!.Add(0);
-                        BsonDocumentToColumns(columns!, doc.FullDocument);
+                        var document = doc.FullDocument ?? movedDocuments?.GetValueOrDefault(doc.DocumentKey["_id"]);
+                        // Null when the document was deleted after its update, the delete comes later
+                        if (document != null)
+                        {
+                            weights.Add(1);
+                            iterations!.Add(0);
+                            BsonDocumentToColumns(columns!, document);
+                        }
                     }
                     else if (doc.OperationType == ChangeStreamOperationType.Delete)
                     {
-                        if (!doc.DocumentKey.TryGetValue("_id", out var id))
+                        if (!doc.DocumentKey.Contains("_id"))
                         {
                             throw new InvalidOperationException("Document key does not contain _id field.");
                         }
@@ -260,7 +341,7 @@ namespace FlowtideDotNet.Connector.MongoDB.Internal
                         {
                             if (i == _idFieldIndex)
                             {
-                                columns[i].Add(new StringValue(id.AsObjectId.ToString()));
+                                _bsonDocToColumns[i].AddToColumn(columns[i], doc.DocumentKey);
                             }
                             else
                             {
@@ -302,54 +383,36 @@ namespace FlowtideDotNet.Connector.MongoDB.Internal
             Debug.Assert(collection != null);
             Debug.Assert(_state?.Value != null);
 
-            _lastFullLoad = DateTimeOffset.UtcNow;
-
             var cancelTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, enumeratorCancellationToken);
 
             var isMasterCommand = new BsonDocument { { "hello", 1 } };
-            var res = await collection.Database.RunCommandAsync(new BsonDocumentCommand<BsonDocument>(isMasterCommand));
+            var res = await collection.Database.RunCommandAsync(new BsonDocumentCommand<BsonDocument>(isMasterCommand), cancellationToken: cancelTokenSource.Token);
 
 
             if (_cursor == null && !_watchDisabled)
             {
+                // All data is read after this, so an earlier position is not needed
+                _state.Value.ResumeToken = null;
+                _state.Value.OperationTime = null;
                 try
                 {
-                    if (_state.Value.ResumeToken != null)
+                    var changeStreamOptions = CreateChangeStreamOptions();
+                    if (res.TryGetValue("operationTime", out var operationTime) && operationTime is BsonTimestamp operationTimestamp && !_options.DisableOperationTime)
                     {
-                        _cursor = await collection.WatchAsync(new ChangeStreamOptions()
-                        {
-                            ResumeAfter = BsonDocument.Parse(_state.Value.ResumeToken)
-                        });
+                        // Add 1 to increment since otherwise it will look at the last operation which is already handled when loading the full data
+                        changeStreamOptions.StartAtOperationTime = new BsonTimestamp(operationTimestamp.Timestamp, operationTimestamp.Increment + 1);
                     }
-                    else if (res.TryGetValue("operationTime", out var operationTime) && operationTime is BsonTimestamp operationTimestamp && !_options.DisableOperationTime)
-                    {
-                        var startOperationTime = new BsonTimestamp(operationTimestamp.Timestamp, operationTimestamp.Increment + 1);
-                        _state.Value.OperationTime = startOperationTime.ToJson();
-                        _cursor = await collection.WatchAsync(new ChangeStreamOptions()
-                        {
-                            // Add 1 to increment since otherwise it will look at the last operation which is already handled when loading the full data
-                            StartAtOperationTime = startOperationTime
-                        });
-                    }
-                    else
-                    {
-                        _cursor = await collection.WatchAsync(new ChangeStreamOptions()
-                        {
-                        }, cancellationToken);
-                    }
-
-                    this.DeltaLoadInterval = TimeSpan.FromMilliseconds(1);
+                    _cursor = await collection.WatchAsync(changeStreamOptions, cancelTokenSource.Token);
+                    _state.Value.OperationTime = changeStreamOptions.StartAtOperationTime?.ToJson();
                 }
-                catch (MongoCommandException e)
+                // A running trigger can't change its interval, the stream then restarts to find out again.
+                // A server that loses the position has change streams, so that restarts too.
+                catch (MongoCommandException e) when (!IsTemporary(e) && !IsPositionLost(e) && !_changeStreamTrigger)
                 {
                     Logger.ChangeStreamDisabledUsingFullLoad(e, StreamName, Name);
                     _watchDisabled = true;
+                    this.DeltaLoadInterval = _options.EnableFullReloadForNonReplicaSets ? _options.FullReloadIntervalForNonReplicaSets : null;
                 }
-            }
-
-            if (!this.DeltaLoadInterval.HasValue)
-            {
-                this.DeltaLoadInterval = _options.FullReloadIntervalForNonReplicaSets;
             }
 
             if (!res.TryGetValue("localTime", out var timestamp))
@@ -371,7 +434,7 @@ namespace FlowtideDotNet.Connector.MongoDB.Internal
                 throw new NotSupportedException("MongoDB source requires localTime to be either int64 or datetime.");
             }
 
-            var cursor = await collection.FindAsync(Builders<BsonDocument>.Filter.Empty);
+            var cursor = await collection.FindAsync(Builders<BsonDocument>.Filter.Empty, cancellationToken: cancelTokenSource.Token);
 
             while (await cursor.MoveNextAsync(cancelTokenSource.Token))
             {

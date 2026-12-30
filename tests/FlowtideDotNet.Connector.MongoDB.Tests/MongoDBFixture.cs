@@ -12,50 +12,53 @@
 
 using DotNet.Testcontainers.Builders;
 using DotNet.Testcontainers.Containers;
+using MongoDB.Bson;
+using MongoDB.Driver;
 
 namespace FlowtideDotNet.Connector.MongoDB.Tests
 {
     public class MongoDBFixture : IAsyncLifetime
     {
         private readonly IContainer _mongoDbContainer;
-        private readonly bool disableChangeStream;
+        private readonly int port;
+        private readonly string? setupScript;
 
         public MongoDBFixture()
-            : this(false)
+            : this(false, 27017)
         {
 
         }
 
-        protected MongoDBFixture(bool disableChangeStream)
+        // Each fixture has its own port since there was some issues when running multiple containers on the same port
+        protected MongoDBFixture(bool disableChangeStream, int port, params string[] arguments)
+            : this(port,
+                  [.. disableChangeStream ? Array.Empty<string>() : ["--replSet", "rs0"], "--bind_ip_all", "--port", port.ToString(), .. arguments],
+                  disableChangeStream ? null : $"echo \"rs.initiate({{_id:'rs0',members:[{{_id:0,host:'127.0.0.1:{port}'}}]}})\" | mongosh --port {port} --quiet")
         {
-            if (disableChangeStream)
-            {
-                _mongoDbContainer = new ContainerBuilder("mongo:7.0")
-                    // Use a different port since there was some issues when running multiple containers on the same port
-                    .WithPortBinding(27018, false)
-                    .WithCommand("--bind_ip_all", "--port", "27018")
-                    .WithWaitStrategy(Wait.ForUnixContainer().UntilMessageIsLogged("Waiting for connections"))
-                    .Build();
-            }
-            else
-            {
-                _mongoDbContainer = new ContainerBuilder("mongo:7.0")
-                    .WithPortBinding(27017, false)
-                    .WithCommand("--replSet", "rs0", "--bind_ip_all", "--port", "27017")
-                    .WithWaitStrategy(Wait.ForUnixContainer().UntilMessageIsLogged("Waiting for connections"))
-                    .Build();
-            }
 
-            this.disableChangeStream = disableChangeStream;
+        }
+
+        protected MongoDBFixture(int port, string[] command, string? setupScript)
+        {
+            _mongoDbContainer = new ContainerBuilder("mongo:7.0")
+                .WithPortBinding(port, false)
+                .WithCommand(command)
+                .WithWaitStrategy(Wait.ForUnixContainer().UntilMessageIsLogged("Waiting for connections"))
+                .Build();
+
+            this.port = port;
+            this.setupScript = setupScript;
         }
 
         public string GetConnectionString()
         {
-            if (disableChangeStream)
-            {
-                return $"mongodb://localhost:{_mongoDbContainer.GetMappedPublicPort(27018)}";
-            }
-            return $"mongodb://localhost:{_mongoDbContainer.GetMappedPublicPort(27017)}";
+            return $"mongodb://localhost:{_mongoDbContainer.GetMappedPublicPort(port)}";
+        }
+
+        public static async Task<long> CountFinds(MongoClient client, string collectionName)
+        {
+            var top = await client.GetDatabase("admin").RunCommandAsync<BsonDocument>(new BsonDocument("top", 1));
+            return top["totals"][$"test.{collectionName}"]["queries"]["count"].ToInt64();
         }
 
         public async Task DisposeAsync()
@@ -67,9 +70,13 @@ namespace FlowtideDotNet.Connector.MongoDB.Tests
         {
             await _mongoDbContainer.StartAsync();
 
-            if (!disableChangeStream)
+            if (setupScript != null)
             {
-                var execResult = await _mongoDbContainer.ExecAsync(new List<string>() { "/bin/bash", "-c", "echo \"rs.initiate({_id:'rs0',members:[{_id:0,host:'127.0.0.1:27017'}]})\" | mongosh --port 27017 --quiet" });
+                var execResult = await _mongoDbContainer.ExecAsync(new List<string>() { "/bin/bash", "-c", setupScript });
+                if (execResult.ExitCode != 0)
+                {
+                    throw new InvalidOperationException($"Setup of MongoDB failed: {execResult.Stdout} {execResult.Stderr}");
+                }
             }
         }
 

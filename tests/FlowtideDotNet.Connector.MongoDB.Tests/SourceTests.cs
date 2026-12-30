@@ -11,6 +11,7 @@
 // limitations under the License.
 
 using FlowtideDotNet.AcceptanceTests.Entities;
+using FlowtideDotNet.AcceptanceTests.Internal;
 using MongoDB.Bson;
 using MongoDB.Driver;
 
@@ -192,6 +193,58 @@ namespace FlowtideDotNet.Connector.MongoDB.Tests
 
             stream.AssertCurrentDataEqual(stream.Users.Select(x => new { x.UserKey, x.FirstName, x.LastName }));
 
+        }
+
+        [Theory]
+        [InlineData("restored", false)]
+        [InlineData("restored_no_operation_time", true)]
+        public async Task ChangesAreReadAfterARestoreInANewStream(string collectionName, bool disableOperationTime)
+        {
+            using var mongoClient = new MongoClient(mongoDBFixture.GetConnectionString());
+            var collection = mongoClient.GetDatabase("test").GetCollection<User>(collectionName);
+            var stateFiles = new KeepAliveMemoryFileProvider();
+            MongoDBTestStream CreateStream() => new MongoDBTestStream(mongoDBFixture, "test", collectionName, new List<string> { "id" }, $"{nameof(ChangesAreReadAfterARestoreInANewStream)}_{collectionName}", addSource: true, disableOperationTime: disableOperationTime, stateFiles: stateFiles);
+            var sql = $@"
+            CREATE TABLE test.{collectionName} (
+                id,
+                UserKey,
+                FirstName,
+                LastName
+            );
+
+            INSERT INTO output
+            SELECT UserKey, FirstName, LastName
+            FROM test.{collectionName}
+            ";
+
+            await using var first = CreateStream();
+            first.Generate(100);
+            await collection.InsertManyAsync(first.Users);
+            await first.StartStream(sql);
+            await first.WaitForUpdate().WaitAsync(TimeSpan.FromSeconds(30));
+            await first.StopStream().WaitAsync(TimeSpan.FromSeconds(30));
+            await first.DisposeAsync();
+
+            // The first restore has no resume token, the second one has
+            for (int i = 0; i < 2; i++)
+            {
+                await using var restored = CreateStream();
+
+                first.GenerateUsers(1);
+                await collection.InsertOneAsync(first.Users[^1]);
+                await restored.StartStream(sql);
+                await restored.WaitForUpdate().WaitAsync(TimeSpan.FromSeconds(30));
+                restored.AssertCurrentDataEqual(first.Users.Select(x => new { x.UserKey, x.FirstName, x.LastName }));
+
+                first.GenerateUsers(1);
+                await collection.InsertOneAsync(first.Users[^1]);
+                await restored.WaitForUpdate().WaitAsync(TimeSpan.FromSeconds(30));
+                restored.AssertCurrentDataEqual(first.Users.Select(x => new { x.UserKey, x.FirstName, x.LastName }));
+
+                await restored.StopStream().WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            // Only a restore with no position at all loads everything again
+            Assert.Equal(disableOperationTime ? 2 : 1, await MongoDBFixture.CountFinds(mongoClient, collectionName));
         }
 
         [Fact]

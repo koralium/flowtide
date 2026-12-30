@@ -19,9 +19,10 @@ namespace FlowtideDotNet.Base.Engine
     /// <remarks>
     /// <para>
     /// Scheduling is backed by a min-heap priority queue keyed on the next UTC fire time, together with a
-    /// dictionary that maps each <c>{operatorName}.{triggerName}</c> key to its recurrence interval.
+    /// dictionary that maps each <c>{operatorName}.{triggerName}</c> key to its current registration.
     /// When <see cref="Schedule"/> is called, the trigger's first fire time is set to
-    /// <c>DateTime.UtcNow + interval</c> and the entry is enqueued. On each <see cref="Tick"/> call,
+    /// <c>DateTime.UtcNow + interval</c> and the entry is enqueued, unless the same trigger was removed
+    /// and is still in the queue with the same interval, then it keeps its time. On each <see cref="Tick"/> call,
     /// all entries whose fire time is in the past are dequeued, re-enqueued at the next interval, and
     /// dispatched via the <see cref="IStreamTriggerCaller"/> supplied at <see cref="Initialize"/>.
     /// </para>
@@ -40,8 +41,8 @@ namespace FlowtideDotNet.Base.Engine
     public class DefaultStreamScheduler : IStreamScheduler
     {
         private IStreamTriggerCaller? _streamTriggerCaller;
-        private readonly Dictionary<string, TimeSpan> _existingSchedules;
-        private readonly PriorityQueue<(string, string), DateTime> _queue;
+        private readonly Dictionary<string, Registration> _existingSchedules;
+        private readonly PriorityQueue<Registration, DateTime> _queue;
         private readonly object _lock = new object();
 
         /// <summary>
@@ -49,8 +50,26 @@ namespace FlowtideDotNet.Base.Engine
         /// </summary>
         public DefaultStreamScheduler()
         {
-            _existingSchedules = new Dictionary<string, TimeSpan>();
-            _queue = new PriorityQueue<(string, string), DateTime>();
+            _existingSchedules = new Dictionary<string, Registration>();
+            _queue = new PriorityQueue<Registration, DateTime>();
+        }
+
+        private sealed class Registration
+        {
+            public Registration(string operatorName, string triggerName, TimeSpan interval)
+            {
+                OperatorName = operatorName;
+                TriggerName = triggerName;
+                Interval = interval;
+            }
+
+            public string OperatorName { get; }
+
+            public string TriggerName { get; }
+
+            public TimeSpan Interval { get; }
+
+            public bool Removed { get; set; }
         }
 
         /// <summary>
@@ -74,8 +93,8 @@ namespace FlowtideDotNet.Base.Engine
         /// Removes a previously registered trigger schedule so that it is no longer dispatched.
         /// </summary>
         /// <remarks>
-        /// Only the interval dictionary entry is removed. Any pending entry in the priority queue is
-        /// left in place and will be silently dropped the next time it is dequeued during <see cref="Tick"/>.
+        /// The registration is only marked as removed. It stays in the priority queue and is silently dropped
+        /// when it is dequeued during <see cref="Tick"/>, unless it has been scheduled again with the same interval.
         /// </remarks>
         /// <param name="triggerName">The name of the trigger to remove.</param>
         /// <param name="operatorName">The name of the operator that owns the trigger.</param>
@@ -84,7 +103,11 @@ namespace FlowtideDotNet.Base.Engine
         {
             lock (_lock)
             {
-                _existingSchedules.Remove($"{operatorName}.{triggerName}");
+                // It stays in the queue, to keep its time if it is scheduled again before that
+                if (_existingSchedules.TryGetValue($"{operatorName}.{triggerName}", out var registration))
+                {
+                    registration.Removed = true;
+                }
             }
             return Task.CompletedTask;
         }
@@ -94,9 +117,11 @@ namespace FlowtideDotNet.Base.Engine
         /// </summary>
         /// <remarks>
         /// The trigger is enqueued immediately with a first fire time of <c>DateTime.UtcNow + interval</c>.
+        /// A removed trigger that is still in the queue with the same interval keeps its time instead, so a
+        /// stream that restarts more often than the interval still runs it.
         /// On each subsequent fire, it is automatically re-enqueued at <c>DateTime.UtcNow + interval</c>
         /// from the moment it was dispatched. The combined key <c>{operatorName}.{triggerName}</c> must be
-        /// unique; registering a duplicate key will throw a <see cref="ArgumentException"/> from the
+        /// unique; registering a key that has not been removed will throw a <see cref="ArgumentException"/> from the
         /// underlying dictionary.
         /// </remarks>
         /// <param name="triggerName">The name identifying the trigger within the operator.</param>
@@ -107,8 +132,19 @@ namespace FlowtideDotNet.Base.Engine
         {
             lock (_lock)
             {
-                _existingSchedules.Add($"{operatorName}.{triggerName}", interval);
-                _queue.Enqueue((operatorName, triggerName), DateTime.UtcNow.Add(interval));
+                var key = $"{operatorName}.{triggerName}";
+                if (_existingSchedules.TryGetValue(key, out var existing) && existing.Removed)
+                {
+                    if (existing.Interval == interval)
+                    {
+                        existing.Removed = false;
+                        return Task.CompletedTask;
+                    }
+                    _existingSchedules.Remove(key);
+                }
+                var registration = new Registration(operatorName, triggerName, interval);
+                _existingSchedules.Add(key, registration);
+                _queue.Enqueue(registration, DateTime.UtcNow.Add(interval));
             }
 
             return Task.CompletedTask;
@@ -143,21 +179,23 @@ namespace FlowtideDotNet.Base.Engine
 
                 var triggerInfo = _queue.Dequeue();
 
-                // Try and schedule the next trigger
-                if (_existingSchedules.TryGetValue($"{triggerInfo.Item1}.{triggerInfo.Item2}", out var interval))
+                if (triggerInfo.Removed)
                 {
-                    _queue.Enqueue(triggerInfo, DateTime.UtcNow.Add(interval));
-                }
-                else
-                {
-                    // Trigger has been removed
+                    var key = $"{triggerInfo.OperatorName}.{triggerInfo.TriggerName}";
+                    // It can have been scheduled again since, with another interval
+                    if (_existingSchedules.TryGetValue(key, out var current) && ReferenceEquals(current, triggerInfo))
+                    {
+                        _existingSchedules.Remove(key);
+                    }
                     continue;
                 }
+                // Schedule the next trigger
+                _queue.Enqueue(triggerInfo, DateTime.UtcNow.Add(triggerInfo.Interval));
                 Monitor.Exit(_lock);
                 // Call the trigger
                 if (_streamTriggerCaller != null)
                 {
-                    await _streamTriggerCaller.CallTrigger(triggerInfo.Item1, triggerInfo.Item2, null);
+                    await _streamTriggerCaller.CallTrigger(triggerInfo.OperatorName, triggerInfo.TriggerName, null);
                 }
                 Monitor.Enter(_lock);
             }

@@ -12,6 +12,9 @@
 
 using FlowtideDotNet.AcceptanceTests.Internal;
 using FlowtideDotNet.Core;
+using FlowtideDotNet.Storage.Persistence;
+using FlowtideDotNet.Storage.Persistence.Reservoir;
+using FlowtideDotNet.Storage.Persistence.Reservoir.Internal;
 using MongoDB.Bson;
 using MongoDB.Driver;
 
@@ -28,6 +31,9 @@ namespace FlowtideDotNet.Connector.MongoDB.Tests
         private readonly bool addSink;
         private readonly bool addSource;
         private readonly bool disableOperationTime;
+        private readonly KeepAliveMemoryFileProvider? stateFiles;
+        private readonly TimeSpan fullReloadInterval;
+        private readonly bool enableFullReload;
 
         public MongoDBTestStream(MongoDBFixture mongoDBFixture,
             string databaseName,
@@ -38,7 +44,10 @@ namespace FlowtideDotNet.Connector.MongoDB.Tests
             Func<IMongoCollection<BsonDocument>, Task>? onInitialDataSent = null,
             bool addSink = false,
             bool addSource = false,
-            bool disableOperationTime = false) : base(testName)
+            bool disableOperationTime = false,
+            KeepAliveMemoryFileProvider? stateFiles = null,
+            TimeSpan? fullReloadInterval = null,
+            bool enableFullReload = true) : base(testName)
         {
             this.mongoDBFixture = mongoDBFixture;
             this.databaseName = databaseName;
@@ -49,6 +58,16 @@ namespace FlowtideDotNet.Connector.MongoDB.Tests
             this.addSink = addSink;
             this.addSource = addSource;
             this.disableOperationTime = disableOperationTime;
+            this.stateFiles = stateFiles;
+            this.fullReloadInterval = fullReloadInterval ?? TimeSpan.FromMilliseconds(50);
+            this.enableFullReload = enableFullReload;
+        }
+
+        protected override IPersistentStorage CreatePersistentStorage(string testName, bool ignoreSameDataCheck)
+        {
+            return stateFiles != null
+                ? new ReservoirPersistentStorage(new ReservoirStorageOptions() { FileProvider = stateFiles })
+                : base.CreatePersistentStorage(testName, ignoreSameDataCheck);
         }
 
         protected override void AddReadResolvers(IConnectorManager connectorManger)
@@ -59,7 +78,8 @@ namespace FlowtideDotNet.Connector.MongoDB.Tests
                 {
                     ConnectionString = mongoDBFixture.GetConnectionString(),
                     DisableOperationTime = disableOperationTime,
-                    FullReloadIntervalForNonReplicaSets = TimeSpan.FromMilliseconds(50)
+                    EnableFullReloadForNonReplicaSets = enableFullReload,
+                    FullReloadIntervalForNonReplicaSets = fullReloadInterval
                 });
             }
             else
