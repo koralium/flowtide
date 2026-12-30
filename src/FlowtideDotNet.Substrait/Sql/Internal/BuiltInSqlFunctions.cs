@@ -617,14 +617,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     {
                         var expr = visitor.Visit(funcExprUnnamed.Expression, emitData);
 
-                        if (valueType == null)
-                        {
-                            valueType = expr.Type;
-                        }
-                        else if (valueType != expr.Type)
-                        {
-                            valueType = new AnyType();
-                        }
+                        valueType = CommonType.Merge(valueType, expr.Type);
 
                         mapNestedExpression.Values.Add(expr.Expr);
                     }
@@ -1153,13 +1146,10 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                                 windowFunc.Arguments.Add(expr.Expr);
                                 if (i == 1) windowFunc.ExtensionUrn = expr.Type.Type == SubstraitType.Int32 ? FunctionsArithmetic.Urn : FunctionsArithmetic.FlowtideUrn;
 
-                                if (i == 0)
+                                // The second argument is the offset
+                                if (i != 1)
                                 {
-                                    returnType = expr.Type;
-                                }
-                                else if (returnType != expr.Type && i == 2)
-                                {
-                                    returnType = AnyType.Instance;
+                                    returnType = CommonType.Merge(returnType, expr.Type);
                                 }
                             }
                             else
@@ -1232,13 +1222,10 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                                 windowFunc.Arguments.Add(expr.Expr);
                                 if (i == 1) windowFunc.ExtensionUrn = expr.Type.Type == SubstraitType.Int32 ? FunctionsArithmetic.Urn : FunctionsArithmetic.FlowtideUrn;
 
-                                if (i == 0)
+                                // The second argument is the offset
+                                if (i != 1)
                                 {
-                                    returnType = expr.Type;
-                                }
-                                else if (returnType != expr.Type && i == 2)
-                                {
-                                    returnType = AnyType.Instance;
+                                    returnType = CommonType.Merge(returnType, expr.Type);
                                 }
                             }
                             else
@@ -1800,6 +1787,8 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
             };
 
             SubstraitBaseType? returnType = default;
+            // Null only when every argument is null
+            bool nullable = true;
 
             {
                 var argList = GetFunctionArguments(function.Args);
@@ -1813,14 +1802,8 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                         {
                             var expr = visitor.Visit(funcExpr.Expression, state);
 
-                            if (returnType == null)
-                            {
-                                returnType = expr.Type;
-                            }
-                            else if (returnType != expr.Type)
-                            {
-                                returnType = new AnyType();
-                            }
+                            returnType = CommonType.Merge(returnType, expr.Type);
+                            nullable &= expr.Type.Nullable || expr.Type is NullType;
 
                             coalesceFunction.Arguments.Add(expr.Expr);
                         }
@@ -1841,7 +1824,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                 throw new InvalidOperationException("Coalesce must have at least one argument");
             }
 
-            return new ExpressionData(coalesceFunction, "$coalesce", returnType);
+            return new ExpressionData(coalesceFunction, "$coalesce", nullable ? returnType : returnType.WithNullable(false));
         }
 
         private static ExpressionData VisitConcat(SqlParser.Ast.Expression.Function function, SqlExpressionVisitor visitor, EmitData state)
@@ -1867,14 +1850,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                         {
                             var expr = visitor.Visit(funcExpr.Expression, state);
 
-                            if (returnType == null)
-                            {
-                                returnType = expr.Type;
-                            }
-                            else if (returnType != expr.Type)
-                            {
-                                returnType = new AnyType();
-                            }
+                            returnType = CommonType.Merge(returnType, expr.Type);
 
                             coalesceFunction.Arguments.Add(expr.Expr);
                         }
@@ -1927,14 +1903,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                         {
                             var expr = visitor.Visit(funcExpr.Expression, state);
 
-                            if (returnType == null)
-                            {
-                                returnType = expr.Type;
-                            }
-                            else if (returnType != expr.Type && expr.Type.Type != SubstraitType.Null)
-                            {
-                                returnType = new AnyType();
-                            }
+                            returnType = CommonType.Merge(returnType, expr.Type);
 
                             greatestFunction.Arguments.Add(expr.Expr);
                         }

@@ -391,7 +391,7 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                         throw new InvalidOperationException("Could not extract emit information from with query");
                     }
                     var alias = with.Alias.Name.ToSql();
-                    var container = new CTEContainer(alias, cteEmitData, cteEmitData.GetNames().Count);
+                    var container = new CTEContainer(alias, cteEmitData, cteEmitData.GetNames().Count, with.Query.Body);
 
                     cteContainers.Add(alias, container);
                     var p = Visit(with.Query, state);
@@ -1922,7 +1922,11 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
             }
 
             var left = Visit(setOperation.Left, state);
+            // Set when the right side is a recursive part of a WITH
+            var cte = cteContainers.Values.FirstOrDefault(x => x.IsOwnUnion(setOperation));
+            var usesBefore = cte?.UsageCounter;
             var right = Visit(setOperation.Right, state);
+            var isRecursive = cte?.UsageCounter > usesBefore;
 
             Debug.Assert(left != null);
             Debug.Assert(right != null);
@@ -1956,6 +1960,10 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     {
                         cloned.UpdateType(i, rightType);
                     }
+                }
+                else if (setOperation.Op == SetOperator.Union)
+                {
+                    cloned.UpdateType(i, CommonType.MergeUnion(leftTypesList[i], rightTypesList[i], isRecursive));
                 }
             }
 

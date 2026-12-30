@@ -614,29 +614,18 @@ namespace FlowtideDotNet.Substrait.Sql
                     Then = result.Expr
                 });
 
-                if (i == 0)
-                {
-                    returnType = result.Type;
-                }
-                else if (returnType != result.Type)
-                {
-                    returnType = new AnyType();
-                }
+                returnType = CommonType.Merge(returnType, result.Type);
             }
+
+            // Without an else the result is null when no condition is true
+            SubstraitBaseType elseType = NullType.Instance;
             if (caseExpression.ElseResult != null)
             {
                 var elseResult = Visit(caseExpression.ElseResult, state);
                 elseExpr = elseResult.Expr;
-                if (returnType != elseResult.Type && elseResult.Type.Type != SubstraitType.Null)
-                {
-                    returnType = new AnyType();
-                }
+                elseType = elseResult.Type;
             }
-
-            if (returnType == null)
-            {
-                returnType = new AnyType();
-            }
+            returnType = CommonType.Merge(returnType, elseType);
 
             var ifThen = new IfThenExpression()
             {
