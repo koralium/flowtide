@@ -2888,71 +2888,79 @@ namespace FlowtideDotNet.Core.Tests.Aggregate
             Assert.Equal(1L, stagedState["h|2|2"]);
         }
 
-        [Fact]
-        public async Task FinishStagedDrainLatchesAbortedWhenDrainTaskFaultsDuringStageBatch()
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task DrainFaultFailsTheWaitingBatchOrTheNextWatermark(bool batchWaits)
         {
             _pageSizeBytes = 1024;
             var relation = MakeAggregate(
                 inputColumns: 2,
                 groupExpressions: new List<Expression>() { Field(0) },
                 measures: new List<AggregateMeasure>() { CountMeasure(), SumMeasure(1) });
-            // Small maxBytes forces StageBatch to await FinishStagedDrain when a second large batch arrives
+            // Small maxBytes makes the second batch wait for the drain
             var op = await Start(relation, buffering: true, stageEveryBatch: true, deferEveryBatch: false, maxBytes: 512, minSwapBytes: 512, drainPages: 1);
 
-            var chunk1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            using var releaseChunk1 = new ManualResetEventSlim(false);
-            int calls = 0;
+            var limit = TimeSpan.FromSeconds(15);
+            var drainEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var failDrain = new ManualResetEventSlim(false);
             op.StagedDrainChunkHookForTests = _ =>
             {
-                if (Interlocked.Increment(ref calls) == 1)
-                {
-                    chunk1Entered.TrySetResult();
-                    Assert.True(releaseChunk1.Wait(TimeSpan.FromSeconds(15)), "Chunk 1 gate timed out.");
-                    throw new InvalidOperationException("injected maxBytes drain fault");
-                }
+                drainEntered.TrySetResult();
+                Assert.True(failDrain.Wait(limit), "The drain was not released.");
+                throw new InvalidOperationException("injected drain fault");
             };
 
-            Task<Exception>? receive2Task = null;
             try
             {
                 string pad = new string('f', 64);
-                var batch1 = Enumerable.Range(0, 64).Select(i => ((object?[])new object?[] { $"{pad}_{i:D4}", (long)i }, 1)).ToList();
-                var m1 = CreateMessage(batch1, 2);
-                try { await DrainDirect(op.OnRecieve(m1.Data, 1)); } finally { m1.Data.Data.Return(); }
-                await chunk1Entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
-
-                var waitingInFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                op.WaitDrainChannelHookForTests = () => waitingInFinish.TrySetResult();
-
-                var batch2 = Enumerable.Range(100, 64).Select(i => ((object?[])new object?[] { $"{pad}_{i:D4}", (long)i }, 1)).ToList();
-                var m2 = CreateMessage(batch2, 2);
-                receive2Task = Task.Run(async () =>
+                async Task SendBatch(int start)
                 {
-                    try
+                    var message = CreateMessage(Enumerable.Range(start, 64).Select(i => ((object?[])new object?[] { $"{pad}_{i:D4}", (long)i }, 1)).ToList(), 2);
+                    try { await DrainDirect(op.OnRecieve(message.Data, 1)); } finally { message.Data.Data.Return(); }
+                }
+
+                await SendBatch(0);
+                await drainEntered.Task.WaitAsync(limit);
+                var drainTask = op.DrainTaskForTests;
+                Assert.NotNull(drainTask);
+
+                // The error frees buffer space just before the drain task has failed, so the order is fixed here
+                void FailDrain()
+                {
+                    failDrain.Set();
+                    Assert.True(((IAsyncResult)drainTask).AsyncWaitHandle.WaitOne(limit), "The drain did not end.");
+                    Assert.True(drainTask.IsFaulted);
+                }
+
+                InvalidOperationException ex;
+                if (batchWaits)
+                {
+                    bool waited = false;
+                    op.WaitDrainChannelHookForTests = () =>
                     {
-                        return await Record.ExceptionAsync(async () => await DrainDirect(op.OnRecieve(m2.Data, 1)));
-                    }
-                    finally { m2.Data.Data.Return(); }
-                });
+                        waited = true;
+                        FailDrain();
+                    };
+                    ex = await Assert.ThrowsAsync<InvalidOperationException>(() => Task.Run(() => SendBatch(100)).WaitAsync(limit));
+                    Assert.True(waited, "The batch did not wait for the drain.");
+                }
+                else
+                {
+                    FailDrain();
+                    ex = await Assert.ThrowsAsync<InvalidOperationException>(() => Task.Run(async () => await DrainDirect(InvokeOnWatermark(op, MakeWatermark(1)))).WaitAsync(limit));
+                }
+                Assert.Equal("injected drain fault", ex.Message);
 
-                await waitingInFinish.Task.WaitAsync(TimeSpan.FromSeconds(15));
-                Assert.True(op.FinishStagedDrainEntriesForTests >= 1);
-                Assert.False(receive2Task.IsCompleted);
-                releaseChunk1.Set();
-
-                var ex = Assert.IsType<InvalidOperationException>(await receive2Task.WaitAsync(TimeSpan.FromSeconds(15)));
-                Assert.Equal("injected maxBytes drain fault", ex.Message);
-
-                Assert.True(op.IsAbortedForTests, "Expected FinishStagedDrain fault path to latch _aborted=true.");
-                await Assert.ThrowsAsync<InvalidOperationException>(() => op.OnCheckpoint());
+                Assert.True(op.IsAbortedForTests, "The drain error did not abort the operator.");
+                var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => op.OnCheckpoint());
+                Assert.StartsWith("Staged drain was aborted", refused.Message);
             }
             finally
             {
-                releaseChunk1.Set();
-                if (receive2Task != null)
-                {
-                    await receive2Task.WaitAsync(TimeSpan.FromSeconds(15));
-                }
+                op.WaitDrainChannelHookForTests = null;
+                op.StagedDrainChunkHookForTests = null;
+                failDrain.Set();
             }
         }
 
