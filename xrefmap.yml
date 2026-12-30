@@ -5706,6 +5706,23 @@ references:
   fullName.vb: FlowtideDotNet.Base.Vertices.IngressVertex(Of TData).GetWatermarkNames
   nameWithType: IngressVertex<TData>.GetWatermarkNames
   nameWithType.vb: IngressVertex(Of TData).GetWatermarkNames
+- uid: FlowtideDotNet.Base.Vertices.IngressVertex`1.InitialCheckpointVersion
+  name: InitialCheckpointVersion
+  href: api/FlowtideDotNet.Base.Vertices.IngressVertex-1.html#FlowtideDotNet_Base_Vertices_IngressVertex_1_InitialCheckpointVersion
+  commentId: P:FlowtideDotNet.Base.Vertices.IngressVertex`1.InitialCheckpointVersion
+  fullName: FlowtideDotNet.Base.Vertices.IngressVertex<TData>.InitialCheckpointVersion
+  fullName.vb: FlowtideDotNet.Base.Vertices.IngressVertex(Of TData).InitialCheckpointVersion
+  nameWithType: IngressVertex<TData>.InitialCheckpointVersion
+  nameWithType.vb: IngressVertex(Of TData).InitialCheckpointVersion
+- uid: FlowtideDotNet.Base.Vertices.IngressVertex`1.InitialCheckpointVersion*
+  name: InitialCheckpointVersion
+  href: api/FlowtideDotNet.Base.Vertices.IngressVertex-1.html#FlowtideDotNet_Base_Vertices_IngressVertex_1_InitialCheckpointVersion_
+  commentId: Overload:FlowtideDotNet.Base.Vertices.IngressVertex`1.InitialCheckpointVersion
+  isSpec: "True"
+  fullName: FlowtideDotNet.Base.Vertices.IngressVertex<TData>.InitialCheckpointVersion
+  fullName.vb: FlowtideDotNet.Base.Vertices.IngressVertex(Of TData).InitialCheckpointVersion
+  nameWithType: IngressVertex<TData>.InitialCheckpointVersion
+  nameWithType.vb: IngressVertex(Of TData).InitialCheckpointVersion
 - uid: FlowtideDotNet.Base.Vertices.IngressVertex`1.InitializationCompleted
   name: InitializationCompleted()
   href: api/FlowtideDotNet.Base.Vertices.IngressVertex-1.html#FlowtideDotNet_Base_Vertices_IngressVertex_1_InitializationCompleted

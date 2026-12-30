@@ -321,6 +321,39 @@ fully complete until all dependencies are completed.</p>
 
 
 
+  <a id="FlowtideDotNet_Base_Vertices_IngressVertex_1_InitialCheckpointVersion_" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.InitialCheckpointVersion*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_InitialCheckpointVersion" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.InitialCheckpointVersion">
+    <span dir="auto">InitialCheckpointVersion</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L454"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>The checkpoint version that the first checkpoint after this initialization or restore will assign.
+Set before <a class="xref" href="FlowtideDotNet.Base.Vertices.IngressVertex-1.html#FlowtideDotNet_Base_Vertices_IngressVertex_1_InitializeOrRestore_System_Int64_FlowtideDotNet_Storage_StateManager_IStateManagerClient_">InitializeOrRestore(long, IStateManagerClient)</a> runs.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">protected long InitialCheckpointVersion { get; }</code></pre>
+  </div>
+
+
+
+
+
+  <h4 class="section">Property Value</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int64">long</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
   <a id="FlowtideDotNet_Base_Vertices_IngressVertex_1_Logger_" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.Logger*" data-overload></a>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_Logger" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.Logger">
@@ -453,7 +486,7 @@ fully complete until all dependencies are completed.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_ReadyToStop" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.ReadyToStop">
     <span dir="auto">ReadyToStop</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L872"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L894"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>True when the vertex has everything it needs for the stream to finish stopping.
@@ -487,7 +520,7 @@ first when the other substreams stop barrier has been consumed.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_SendInitialDataDoneAfterInitial" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.SendInitialDataDoneAfterInitial">
     <span dir="auto">SendInitialDataDoneAfterInitial</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L541"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L563"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Whether <a class="xref" href="FlowtideDotNet.Base.Vertices.IngressVertex-1.html#FlowtideDotNet_Base_Vertices_IngressVertex_1_InitializationCompleted">InitializationCompleted()</a> reports the initial data as done right
@@ -623,7 +656,7 @@ watermark alignment before the data has arrived, flushing partial results.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_BeforeSaveCheckpoint" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.BeforeSaveCheckpoint">
     <span dir="auto">BeforeSaveCheckpoint()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L832"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L854"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Overridable lifecycle method invoked before the save checkpoint step completes.</p>
@@ -656,7 +689,7 @@ watermark alignment before the data has arrived, flushing partial results.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_CheckpointDone_System_Int64_" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.CheckpointDone(System.Int64)">
     <span dir="auto">CheckpointDone(long)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L805"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L827"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Invoked when a checkpoint has successfully completed and its state is durable.</p>
@@ -803,7 +836,7 @@ compared against these versions.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_CreateBlock" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.CreateBlock">
     <span dir="auto">CreateBlock()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L773"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L795"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Creates and configures the internal Dataflow block based on the generated execution options.</p>
@@ -830,7 +863,7 @@ compared against these versions.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_DeleteAsync" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.DeleteAsync">
     <span dir="auto">DeleteAsync()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L782"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L804"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Deletes any persistent state associated with this vertex from the state storage.</p>
@@ -863,7 +896,7 @@ compared against these versions.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_DisposeAsync" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.DisposeAsync">
     <span dir="auto">DisposeAsync()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L738"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L760"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Asynchronously frees, releases, or resets unmanaged resources.</p>
@@ -932,7 +965,7 @@ compared against these versions.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_FailAndRollback_System_Exception_System_Nullable_System_Int64__" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.FailAndRollback(System.Exception,System.Nullable{System.Int64})">
     <span dir="auto">FailAndRollback(Exception?, long?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L851"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L873"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Triggers a rollback sequence on the data pipeline flow, optionally specifying the version and error.</p>
@@ -1007,7 +1040,7 @@ compared against these versions.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_GetLinks" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.GetLinks">
     <span dir="auto">GetLinks()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L799"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L821"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Gets an enumeration of the current target links registered to this output block.</p>
@@ -1073,7 +1106,7 @@ compared against these versions.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_InitializationCompleted" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.InitializationCompleted">
     <span dir="auto">InitializationCompleted()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L547"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L569"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Called when the internal initialization sequence has completed successfully.</p>
@@ -1106,7 +1139,7 @@ compared against these versions.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_Initialize_System_String_System_Int64_System_Int64_FlowtideDotNet_Base_IVertexHandler_FlowtideDotNet_Storage_StreamVersionInformation_" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.Initialize(System.String,System.Int64,System.Int64,FlowtideDotNet.Base.IVertexHandler,FlowtideDotNet.Storage.StreamVersionInformation)">
     <span dir="auto">Initialize(string, long, long, IVertexHandler, StreamVersionInformation?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L568"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L590"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Asynchronously initializes the vertex, wiring up metrics, dependencies, and persistent state retrieval.</p>
@@ -1156,7 +1189,7 @@ compared against these versions.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_InitializeOrRestore_System_Int64_FlowtideDotNet_Storage_StateManager_IStateManagerClient_" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.InitializeOrRestore(System.Int64,FlowtideDotNet.Storage.StateManager.IStateManagerClient)">
     <span dir="auto">InitializeOrRestore(long, IStateManagerClient)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L697"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L719"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Performs the specific state initialization or restoration logic using the state manager.</p>
@@ -1198,7 +1231,7 @@ compared against these versions.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_Link" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.Link">
     <span dir="auto">Link()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L759"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L781"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Establishes the previously configured links to target blocks in the dataflow pipeline.</p>
@@ -1306,7 +1339,7 @@ compared against these versions.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_OnFailure_System_Int64_" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.OnFailure(System.Int64)">
     <span dir="auto">OnFailure(long)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L878"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L900"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Indicates a rollback behavior hook whenever a previous version is targeted for restoring due to errors.</p>
@@ -1344,7 +1377,7 @@ compared against these versions.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_OnTrigger_System_String_System_Object_" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.OnTrigger(System.String,System.Object)">
     <span dir="auto">OnTrigger(string, object?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L715"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L737"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Invoked when a trigger activates.</p>
@@ -1386,7 +1419,7 @@ compared against these versions.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_Pause" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.Pause">
     <span dir="auto">Pause()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L815"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L837"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Temporarily stops the data output generation for the connected streams.
@@ -1415,7 +1448,7 @@ again when the stream enters its running state.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_QueueTrigger_FlowtideDotNet_Base_TriggerEvent_" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.QueueTrigger(FlowtideDotNet.Base.TriggerEvent)">
     <span dir="auto">QueueTrigger(TriggerEvent)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L704"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L726"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Queues a trigger event for asynchronous processing.</p>
@@ -1454,7 +1487,7 @@ again when the stream enters its running state.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_RegisterTrigger_System_String_System_Nullable_System_TimeSpan__" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.RegisterTrigger(System.String,System.Nullable{System.TimeSpan})">
     <span dir="auto">RegisterTrigger(string, TimeSpan?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L723"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L745"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Registers a trigger to fire optionally on a recurring schedule.</p>
@@ -1574,7 +1607,7 @@ again when the stream enters its running state.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_Resume" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.Resume">
     <span dir="auto">Resume()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L823"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L845"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Resumes normal data output generation for previously paused streams.</p>
@@ -1601,7 +1634,7 @@ again when the stream enters its running state.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_RunTask_System_Func_FlowtideDotNet_Base_Vertices_IngressOutput__0__System_Object_System_Threading_Tasks_Task__System_Object_System_Threading_Tasks_TaskCreationOptions_" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.RunTask(System.Func{FlowtideDotNet.Base.Vertices.IngressOutput{`0},System.Object,System.Threading.Tasks.Task},System.Object,System.Threading.Tasks.TaskCreationOptions)">
     <span dir="auto">RunTask(Func&lt;IngressOutput&lt;TData&gt;, object?, Task&gt;, object?, TaskCreationOptions)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L475"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L497"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Starts a background task linked to the stream's lifecycle that can output data to the stream.</p>
@@ -1646,7 +1679,7 @@ again when the stream enters its running state.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_ScheduleCheckpoint_System_TimeSpan_System_Nullable_System_Int64__" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.ScheduleCheckpoint(System.TimeSpan,System.Nullable{System.Int64})">
     <span dir="auto">ScheduleCheckpoint(TimeSpan, long?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L455"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L477"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Schedules a checkpoint to occur after the specified delay.</p>
@@ -1654,7 +1687,7 @@ again when the stream enters its running state.</p>
   <div class="markdown level1 conceptual"></div>
 
   <div class="codewrapper">
-    <pre><code class="lang-csharp hljs">protected void ScheduleCheckpoint(TimeSpan inTime, long? providedCheckpointToken = null)</code></pre>
+    <pre><code class="lang-csharp hljs">protected void ScheduleCheckpoint(TimeSpan inTime, long? checkpointVersion = null)</code></pre>
   </div>
 
   <h4 class="section">Parameters</h4>
@@ -1662,8 +1695,12 @@ again when the stream enters its running state.</p>
     <dt><code>inTime</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.timespan">TimeSpan</a></dt>
     <dd><p>The timespan indicating how long to wait before checkpointing.</p>
 </dd>
-    <dt><code>providedCheckpointToken</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int64">long</a>?</dt>
-    <dd><p>Dedup token, compared for equality only. Not a checkpoint version.</p>
+    <dt><code>checkpointVersion</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int64">long</a>?</dt>
+    <dd><p>Optional checkpoint version the request needs covered. When set, the request is dropped
+if that version is already running or has already completed, a pending timer carrying
+only covered versions is absorbed when the covering cycle starts, and when a scheduled
+timer starts a cycle whose version is still below the requested version, at most one
+immediate follow-up cycle (running + 1) is queued. When <code>null</code>, the request is unconditional.</p>
 </dd>
   </dl>
 
@@ -1748,7 +1785,7 @@ again when the stream enters its running state.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_SetHealth_System_Boolean_" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.SetHealth(System.Boolean)">
     <span dir="auto">SetHealth(bool)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L686"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L708"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Sets the health status of this vertex.</p>
@@ -1781,7 +1818,7 @@ again when the stream enters its running state.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressVertex_1_Setup_System_String_System_String_" data-uid="FlowtideDotNet.Base.Vertices.IngressVertex`1.Setup(System.String,System.String)">
     <span dir="auto">Setup(string, string)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L789"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressVertex.cs/#L811"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Assigns the stream configuration onto the vertex before initialization.</p>

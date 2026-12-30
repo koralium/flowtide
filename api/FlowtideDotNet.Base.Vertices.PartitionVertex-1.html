@@ -510,7 +510,7 @@ accurately to all downstream targets keeping the pipeline synchronized.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_PartitionVertex_1_BeforeSaveCheckpoint" data-uid="FlowtideDotNet.Base.Vertices.PartitionVertex`1.BeforeSaveCheckpoint">
     <span dir="auto">BeforeSaveCheckpoint()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/PartitionVertices/PartitionVertex.cs/#L497"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/PartitionVertices/PartitionVertex.cs/#L508"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>A notification hook invoked prior to finalizing changes in persistent stores for a checkpoint.</p>
@@ -692,7 +692,7 @@ accurately to all downstream targets keeping the pipeline synchronized.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_PartitionVertex_1_FailAndRollback_System_Exception_System_Nullable_System_Int64__" data-uid="FlowtideDotNet.Base.Vertices.PartitionVertex`1.FailAndRollback(System.Exception,System.Nullable{System.Int64})">
     <span dir="auto">FailAndRollback(Exception?, long?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/PartitionVertices/PartitionVertex.cs/#L502"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/PartitionVertices/PartitionVertex.cs/#L513"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"></div>
@@ -762,7 +762,7 @@ accurately to all downstream targets keeping the pipeline synchronized.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_PartitionVertex_1_GetLinks" data-uid="FlowtideDotNet.Base.Vertices.PartitionVertex`1.GetLinks">
     <span dir="auto">GetLinks()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/PartitionVertices/PartitionVertex.cs/#L468"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/PartitionVertices/PartitionVertex.cs/#L479"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Emits a collection composed uniquely to list downstream pipeline targets attached resolving flow branches.</p>
@@ -947,7 +947,7 @@ accurately to all downstream targets keeping the pipeline synchronized.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_PartitionVertex_1_OnFailure_System_Int64_" data-uid="FlowtideDotNet.Base.Vertices.PartitionVertex`1.OnFailure(System.Int64)">
     <span dir="auto">OnFailure(long)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/PartitionVertices/PartitionVertex.cs/#L517"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/PartitionVertices/PartitionVertex.cs/#L528"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Indicates a rollback behavior hook whenever a previous version is targeted for restoring due to errors.</p>
@@ -1130,7 +1130,7 @@ this substream's initial data has been received.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_PartitionVertex_1_Pause" data-uid="FlowtideDotNet.Base.Vertices.PartitionVertex`1.Pause">
     <span dir="auto">Pause()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/PartitionVertices/PartitionVertex.cs/#L481"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/PartitionVertices/PartitionVertex.cs/#L492"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Halts current processing. Used during debug or suspension states.</p>
@@ -1234,7 +1234,7 @@ processing logic that would require time-based or event-based triggers.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_PartitionVertex_1_Resume" data-uid="FlowtideDotNet.Base.Vertices.PartitionVertex`1.Resume">
     <span dir="auto">Resume()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/PartitionVertices/PartitionVertex.cs/#L489"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/PartitionVertices/PartitionVertex.cs/#L500"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Resumes processing of events queued while suspended.</p>
@@ -1261,22 +1261,29 @@ processing logic that would require time-based or event-based triggers.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_PartitionVertex_1_ScheduleCheckpoint_System_TimeSpan_System_Nullable_System_Int64__" data-uid="FlowtideDotNet.Base.Vertices.PartitionVertex`1.ScheduleCheckpoint(System.TimeSpan,System.Nullable{System.Int64})">
     <span dir="auto">ScheduleCheckpoint(TimeSpan, long?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/PartitionVertices/PartitionVertex.cs/#L456"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/PartitionVertices/PartitionVertex.cs/#L467"><i class="bi bi-code-slash"></i></a>
   </h3>
 
-  <div class="markdown level1 summary"></div>
+  <div class="markdown level1 summary"><p>Schedules a checkpoint to occur after the specified delay.</p>
+</div>
   <div class="markdown level1 conceptual"></div>
 
   <div class="codewrapper">
-    <pre><code class="lang-csharp hljs">protected void ScheduleCheckpoint(TimeSpan inTime, long? providedCheckpointToken = null)</code></pre>
+    <pre><code class="lang-csharp hljs">protected void ScheduleCheckpoint(TimeSpan inTime, long? checkpointVersion = null)</code></pre>
   </div>
 
   <h4 class="section">Parameters</h4>
   <dl class="parameters">
     <dt><code>inTime</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.timespan">TimeSpan</a></dt>
-    <dd></dd>
-    <dt><code>providedCheckpointToken</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int64">long</a>?</dt>
-    <dd></dd>
+    <dd><p>The timespan indicating how long to wait before checkpointing.</p>
+</dd>
+    <dt><code>checkpointVersion</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.int64">long</a>?</dt>
+    <dd><p>Optional checkpoint version the request needs covered. When set, the request is dropped
+if that version is already running or has already completed, a pending timer carrying
+only covered versions is absorbed when the covering cycle starts, and when a scheduled
+timer starts a cycle whose version is still below the requested version, at most one
+immediate follow-up cycle (running + 1) is queued. When <code>null</code>, the request is unconditional.</p>
+</dd>
   </dl>
 
 
