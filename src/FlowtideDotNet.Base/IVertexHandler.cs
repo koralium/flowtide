@@ -62,7 +62,7 @@ namespace FlowtideDotNet.Base
         /// Schedules a checkpoint to be taken by the stream engine.
         /// </summary>
         /// <param name="time">The interval after which the checkpoint should be scheduled.</param>
-        /// <param name="providedCheckpointToken">Dedup token, compared for equality only. Not a checkpoint version.</param>
+        /// <param name="providedCheckpointToken">Checkpoint version the request needs, dropped while that version is running.</param>
         void ScheduleCheckpoint(TimeSpan time, long? providedCheckpointToken);
 
         /// <summary>

@@ -755,6 +755,8 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                     var checkpoint = new Checkpoint(_context.producingTime, newTime, _context._stateManager.CurrentVersion);
                     _context.producingTime = newTime;
                     _currentCheckpoint = checkpoint;
+                    // Requests for this version are already served by this cycle.
+                    _context._currentProvidedCheckpointToken = checkpoint.CheckpointVersion;
 
                     foreach (var ingress in _context.ingressBlocks)
                     {

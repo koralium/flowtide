@@ -438,7 +438,7 @@ namespace FlowtideDotNet.Base.Vertices
         /// Schedules a checkpoint to occur after the specified delay.
         /// </summary>
         /// <param name="inTime">The timespan indicating how long to wait before checkpointing.</param>
-        /// <param name="providedCheckpointToken">Dedup token, compared for equality only. Not a checkpoint version.</param>
+        /// <param name="providedCheckpointToken">Checkpoint version the request needs, dropped while that version is running.</param>
         protected void ScheduleCheckpoint(TimeSpan inTime, long? providedCheckpointToken = default)
         {
             Debug.Assert(_ingressState?._vertexHandler != null, nameof(_ingressState._vertexHandler));
