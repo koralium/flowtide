@@ -18,6 +18,19 @@ namespace FlowtideDotNet.Substrait.Type
 
         public bool Nullable { get; set; }
 
+        // Copies the type when it must change, since types are shared between columns and expressions
+        internal SubstraitBaseType WithNullable(bool nullable)
+        {
+            // Any can hold a null whatever it came from
+            if (Nullable == nullable || (Type == SubstraitType.Any && !nullable))
+            {
+                return this;
+            }
+            var copy = (SubstraitBaseType)MemberwiseClone();
+            copy.Nullable = nullable;
+            return copy;
+        }
+
         public override bool Equals(object? obj)
         {
             return obj is SubstraitBaseType type &&

@@ -73,9 +73,9 @@ namespace FlowtideDotNet.Substrait.Sql.Internal
                     {
                         type = rightTypes[i];
                     }
-                    else if (leftTypes[i] == rightTypes[i])
+                    else if (leftTypes[i].Type == rightTypes[i].Type)
                     {
-                        type = leftTypes[i];
+                        type = setOperation.Op == SetOperator.Union ? CommonType.MergeUnion(leftTypes[i], rightTypes[i], false) : leftTypes[i];
                     }
                     else
                     {

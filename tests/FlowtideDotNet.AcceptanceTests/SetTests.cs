@@ -543,5 +543,31 @@ namespace FlowtideDotNet.AcceptanceTests
             await WaitForUpdate();
             AssertExpected();
         }
+
+        // The two sides have the fields in different order
+        [Theory]
+        [InlineData("named_struct('a', 1, 'b', 2)", "named_struct('b', 10, 'a', 20)", "v.a")]
+        [InlineData("CASE WHEN userKey = -1 THEN NULL ELSE named_struct('a', 1, 'b', 2) END", "named_struct('b', 10, 'a', 20)", "v.a")]
+        [InlineData("named_struct('x', named_struct('a', 1, 'b', 2))", "named_struct('x', named_struct('b', 10, 'a', 20))", "v.x.a")]
+        public async Task UnionReadsAStructFieldByName(string left, string right, string field)
+        {
+            GenerateData(10);
+            await StartStream($@"
+                WITH c AS (
+                    SELECT userKey, {left} AS v FROM users
+                    UNION ALL
+                    SELECT userKey, {right} AS v FROM users
+                )
+                INSERT INTO output
+                SELECT userKey, {field} AS a FROM c
+                UNION ALL
+                SELECT d.userKey, d.{field} AS a FROM (
+                    SELECT userKey, {left} AS v FROM users
+                    UNION ALL
+                    SELECT userKey, {right} AS v FROM users
+                ) d");
+            await WaitForUpdate();
+            AssertCurrentDataEqual(Users.SelectMany(x => new[] { 1, 20, 1, 20 }.Select(a => new { x.UserKey, a })));
+        }
     }
 }

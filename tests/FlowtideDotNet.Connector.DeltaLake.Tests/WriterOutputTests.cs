@@ -12,6 +12,11 @@
 
 using Apache.Arrow;
 using FlowtideDotNet.Connector.DeltaLake.Internal.Delta;
+using FlowtideDotNet.Connector.DeltaLake.Internal.Delta.ParquetFormat.ParquetWriters;
+using FlowtideDotNet.Core.ColumnStore;
+using FlowtideDotNet.Substrait.Relations;
+using FlowtideDotNet.Substrait.Sql;
+using FlowtideDotNet.Substrait.Type;
 using Stowage;
 using System.Text.Json;
 using static FlowtideDotNet.Connector.DeltaLake.Tests.DeltaTestKit;
@@ -44,6 +49,57 @@ namespace FlowtideDotNet.Connector.DeltaLake.Tests
                 x.UserKey,
                 m = x.UserKey % 2 == 0 ? new Dictionary<string, string>() { ["a"] = x.FirstName! } : null
             }));
+        }
+
+        // No CREATE TABLE, so the new table gets the types of the query
+        [Fact]
+        public async Task ANewTableTakesTheTypesOfConditionalColumns()
+        {
+            var testName = nameof(ANewTableTakesTheTypesOfConditionalColumns);
+            var storage = Files.Of.InternalMemory($"./{testName}");
+            await using var stream = new DeltaLakeSinkStream(testName, storage);
+            stream.Generate(10);
+
+            await stream.StartStream(@"
+                INSERT INTO test
+                SELECT
+                    userkey,
+                    CASE WHEN UPPER(firstName) IN ('M', 'F') THEN UPPER(firstName) ELSE 'U' END AS g,
+                    CASE WHEN userkey % 2 = 0 THEN NULL ELSE LOWER(firstName) END AS n,
+                    COALESCE(CASE WHEN userkey % 2 = 0 THEN 'x' END, 'y') AS c
+                FROM users
+            ");
+            await WaitForVersion(storage, "test", stream, 0);
+
+            await AssertReaderResult(testName, storage, "test", stream.Users.Select(x => new
+            {
+                x.UserKey,
+                g = "U",
+                n = x.UserKey % 2 == 0 ? null : x.FirstName!.ToLowerInvariant(),
+                c = x.UserKey % 2 == 0 ? "x" : "y"
+            }));
+        }
+
+        // No size holds every value of both, so the size of the first is kept
+        [Theory]
+        [InlineData("COALESCE(a, b)", 1L)]
+        [InlineData("COALESCE(a, b)", 20000000000L)]
+        [InlineData("CASE WHEN id = 1 THEN a ELSE b END", 20000000000L)]
+        public void ACombinedDecimalHasRoomForTheFirst(string expression, long value)
+        {
+            var builder = new SqlPlanBuilder();
+            builder.Sql($@"
+                CREATE TABLE t (id INT, a DECIMAL(20, 2), b DECIMAL(28, 28));
+                INSERT INTO output SELECT {expression} AS value FROM t;
+            ");
+            var write = Assert.Single(builder.GetPlan().Relations.OfType<WriteRelation>());
+            var type = Assert.IsType<DecimalType>(Assert.Single(write.TableSchema.Struct!.Types));
+
+            var writer = new ParquetDecimalWriter(type.Precision!.Value, type.Scale!.Value);
+            writer.NewBatch();
+            writer.WriteValue(new DecimalValue(value));
+            using var array = Assert.IsType<Decimal128Array>(writer.GetArray());
+            Assert.Equal(value, array.GetValue(0));
         }
 
         [Fact]
