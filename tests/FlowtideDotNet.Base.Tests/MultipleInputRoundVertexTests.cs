@@ -779,13 +779,14 @@ namespace FlowtideDotNet.Base.Tests
 
         private sealed class WatermarkTrackingRoundVertex : MultipleInputRoundVertex<Payload>
         {
-            private readonly List<Payload>[] _pending = { new List<Payload>(), new List<Payload>() };
+            private readonly List<Payload>[] _pending;
             private readonly List<(string Expected, TaskCompletionSource Tcs)> _waiters = new();
             public readonly List<string> Events = new List<string>();
 
-            public WatermarkTrackingRoundVertex(int maxDegreeOfParallelism)
-                : base(2, new ExecutionDataflowBlockOptions { BoundedCapacity = 100, MaxDegreeOfParallelism = maxDegreeOfParallelism })
+            public WatermarkTrackingRoundVertex(int maxDegreeOfParallelism, int inputs = 2)
+                : base(inputs, new ExecutionDataflowBlockOptions { BoundedCapacity = 100, MaxDegreeOfParallelism = maxDegreeOfParallelism })
             {
+                _pending = Enumerable.Range(0, inputs).Select(_ => new List<Payload>()).ToArray();
             }
 
             public override string DisplayName => "wm-round";
@@ -877,13 +878,14 @@ namespace FlowtideDotNet.Base.Tests
 
         private sealed class WatermarkTrackingPlainVertex : MultipleInputVertex<Payload>
         {
-            private readonly List<Payload>[] _pending = { new List<Payload>(), new List<Payload>() };
+            private readonly List<Payload>[] _pending;
             private readonly List<(string Expected, TaskCompletionSource Tcs)> _waiters = new();
             public readonly List<string> Events = new List<string>();
 
-            public WatermarkTrackingPlainVertex(int maxDegreeOfParallelism)
-                : base(2, new ExecutionDataflowBlockOptions { BoundedCapacity = 100, MaxDegreeOfParallelism = maxDegreeOfParallelism })
+            public WatermarkTrackingPlainVertex(int maxDegreeOfParallelism, int inputs = 2)
+                : base(inputs, new ExecutionDataflowBlockOptions { BoundedCapacity = 100, MaxDegreeOfParallelism = maxDegreeOfParallelism })
             {
+                _pending = Enumerable.Range(0, inputs).Select(_ => new List<Payload>()).ToArray();
             }
 
             public override string DisplayName => "wm-plain";
@@ -972,13 +974,13 @@ namespace FlowtideDotNet.Base.Tests
             public override Task DeleteAsync() => Task.CompletedTask;
         }
 
-        private async Task<(IStreamVertex Vertex, ITargetBlock<IStreamEvent>[] Targets, List<string> Events, Func<string, Task> WaitForEventAsync, BufferBlock<IStreamEvent> Collector)> SetupWatermarkVertex(bool useRoundVertex, int maxDop)
+        private async Task<(IStreamVertex Vertex, ITargetBlock<IStreamEvent>[] Targets, List<string> Events, Func<string, Task> WaitForEventAsync, BufferBlock<IStreamEvent> Collector)> SetupWatermarkVertex(bool useRoundVertex, int maxDop, int inputs = 2)
         {
             var collector = new BufferBlock<IStreamEvent>();
             var handler = new StubVertexHandler();
             if (useRoundVertex)
             {
-                var v = new WatermarkTrackingRoundVertex(maxDop);
+                var v = new WatermarkTrackingRoundVertex(maxDop, inputs);
                 _vertices.Add(v);
                 v.Setup(handler.StreamName, "op");
                 v.LinkTo(collector, new DataflowLinkOptions());
@@ -989,7 +991,7 @@ namespace FlowtideDotNet.Base.Tests
             }
             else
             {
-                var v = new WatermarkTrackingPlainVertex(maxDop);
+                var v = new WatermarkTrackingPlainVertex(maxDop, inputs);
                 _vertices.Add(v);
                 v.Setup(handler.StreamName, "op");
                 v.LinkTo(collector, new DataflowLinkOptions());
@@ -1223,6 +1225,50 @@ namespace FlowtideDotNet.Base.Tests
             Assert.Equal("wm-0-l_sh", Assert.IsType<StreamMessage<Payload>>(await ReceiveWithTimeout(sharedCol, sharedV)).Data.Name);
             var minWm = Assert.IsType<Watermark>(await ReceiveWithTimeout(sharedCol, sharedV));
             Assert.Equal(5L, ((LongWatermarkValue)minWm.Watermarks["shared"]).Value);
+        }
+
+        [Theory]
+        [InlineData(true, 1)]
+        [InlineData(true, 2)]
+        [InlineData(false, 1)]
+        [InlineData(false, 2)]
+        public async Task CompletedInput_LeavesTheOtherInputsOpen(bool useRoundVertex, int maxDop)
+        {
+            var (vertex, targets, _, waitForEventAsync, _) = await SetupWatermarkVertex(useRoundVertex, maxDop);
+
+            targets[0].Complete();
+            await targets[0].Completion.WaitAsync(TimeSpan.FromSeconds(10));
+
+            for (int i = 0; i < 3; i++)
+            {
+                await targets[1].SendAsync(Message($"late{i}"));
+                await waitForEventAsync($"recv:1:late{i}");
+            }
+            Assert.False(vertex.Completion.IsCompleted);
+
+            targets[1].Complete();
+            await vertex.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        [Theory]
+        [InlineData(true, 1)]
+        [InlineData(true, 2)]
+        [InlineData(false, 1)]
+        [InlineData(false, 2)]
+        public async Task InputFaultAfterAnotherCompleted_FaultsTheVertex(bool useRoundVertex, int maxDop)
+        {
+            // The third input stays open, only the fault can end the vertex.
+            var (vertex, targets, _, waitForEventAsync, _) = await SetupWatermarkVertex(useRoundVertex, maxDop, inputs: 3);
+
+            targets[0].Complete();
+            await targets[0].Completion.WaitAsync(TimeSpan.FromSeconds(10));
+            await targets[1].SendAsync(Message("before"));
+            await waitForEventAsync("recv:1:before");
+
+            targets[1].Fault(new InvalidOperationException("input fault"));
+
+            var ex = await Assert.ThrowsAnyAsync<Exception>(() => vertex.Completion.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.Contains("input fault", ex.ToString());
         }
 
         [Theory]

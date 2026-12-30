@@ -861,7 +861,7 @@ namespace FlowtideDotNet.Base.Tests
             produced.Rent(1);
             Assert.True(output.TryPost(new StreamMessage<TrackedPayload>(produced, 0)));
 
-            Assert.False(output.TryMarkInputCompleted(out var pendingFault, out _));
+            Assert.False(output.MarkInputCompleted(Task.CompletedTask, out var pendingFault));
             Assert.Null(pendingFault);
             var fault = new InvalidOperationException("late-fault-race");
             output.RecordFault(fault);
@@ -887,6 +887,42 @@ namespace FlowtideDotNet.Base.Tests
         }
 
         [Fact]
+        public async Task CancelBeforeInputCompletes_CancelsUndrainedOutput()
+        {
+            using var cts = new CancellationTokenSource();
+            var input = new ActionBlock<int>(_ => { });
+            var output = VertexOutput.CreateOutput<TrackedPayload>(
+                new ExecutionDataflowBlockOptions { BoundedCapacity = 1, CancellationToken = cts.Token }, cts.Token, () => 1);
+            VertexOutput.LinkCompletion(input, output);
+            var produced = new TrackedPayload(1);
+            produced.Rent(1);
+            Assert.True(output.TryPost(new StreamMessage<TrackedPayload>(produced, 0)));
+
+            cts.Cancel();
+            input.Complete();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => output.Completion.WaitAsync(TimeSpan.FromSeconds(10)));
+            AssertAllReturnedCleanly(new[] { produced });
+        }
+
+        [Fact]
+        public async Task FaultRecordedBeforeInputCompletes_MustNotBeLost()
+        {
+            var input = new ActionBlock<int>(_ => { });
+            var output = new BoundedOutputSource(new ExecutionDataflowBlockOptions(), CancellationToken.None);
+            VertexOutput.LinkCompletion(input, output);
+            var error = new InvalidOperationException("real error");
+
+            // FaultVertex records first, the input can complete in between.
+            output.RecordFault(error);
+            input.Complete();
+
+            var observed = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => output.Completion.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.Same(error, observed);
+        }
+
+        [Fact]
         public async Task LateFaultAfterCompleteFromInput_VertexOutputDropHook_DrainsBufferedRentablesWithoutLeak()
         {
             var output = VertexOutput.CreateOutput<TrackedPayload>(
@@ -896,7 +932,7 @@ namespace FlowtideDotNet.Base.Tests
             Assert.True(output.TryPost(new StreamMessage<TrackedPayload>(p1, 0)));
             Assert.True(output.TryPost(new StreamMessage<TrackedPayload>(p2, 0)));
 
-            Assert.False(output.TryMarkInputCompleted(out _, out _));
+            Assert.False(output.MarkInputCompleted(Task.CompletedTask, out _));
             output.CompleteFromInput();
             Assert.False(output.Completion.IsCompleted);
 
@@ -1803,6 +1839,41 @@ namespace FlowtideDotNet.Base.Tests
                 output.Complete();
                 await output.Completion.WaitAsync(TimeSpan.FromSeconds(5));
             }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task CancelRacingInputFault_MustNotReplaceTheError(bool viaVertex)
+        {
+            int lost = 0;
+            for (int iter = 0; iter < 20_000; iter++)
+            {
+                using var cts = new CancellationTokenSource();
+                var input = new ActionBlock<int>(_ => { });
+                var output = new BoundedOutputSource(
+                    new ExecutionDataflowBlockOptions { CancellationToken = cts.Token }, CancellationToken.None);
+                VertexOutput.LinkCompletion(input, output);
+
+                var error = new InvalidOperationException("real error");
+                if (viaVertex)
+                {
+                    VertexOutput.FaultVertex(input, output, error);
+                }
+                else
+                {
+                    ((IDataflowBlock)input).Fault(error);
+                }
+                // Sweeps the cancel across the input's completion.
+                var wait = Stopwatch.StartNew();
+                while (wait.Elapsed.TotalMicroseconds < iter % 300 * 0.1) { }
+                cts.Cancel();
+
+                try { await output.Completion.WaitAsync(TimeSpan.FromSeconds(10)); }
+                catch (OperationCanceledException) { lost++; }
+                catch (InvalidOperationException) { }
+            }
+            Assert.Equal(0, lost);
         }
     }
 }

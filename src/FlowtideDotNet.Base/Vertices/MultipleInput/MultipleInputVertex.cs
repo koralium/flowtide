@@ -279,15 +279,20 @@ namespace FlowtideDotNet.Base.Vertices
             foreach (var t in _targetHolders)
             {
                 t.Initialize();
-                t.LinkTo(inputTarget, new DataflowLinkOptions() { PropagateCompletion = true });
-                if (currentOutput != null)
+                // No completion, the first finished input would close the others
+                t.LinkTo(inputTarget, new DataflowLinkOptions());
+                t.Completion.ContinueWith(static (faulted, state) =>
                 {
-                    t.Completion.ContinueWith(static (faulted, state) =>
+                    var (block, outSrc) = ((IDataflowBlock, BoundedOutputSource?))state!;
+                    if (outSrc != null)
                     {
-                        var (block, outSrc) = ((IDataflowBlock, BoundedOutputSource))state!;
                         VertexOutput.FaultVertex(block, outSrc, faulted.Exception!);
-                    }, ((IDataflowBlock)inputTarget, currentOutput), CancellationToken.None, Common.GetContinuationOptions() | TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
-                }
+                    }
+                    else
+                    {
+                        block.Fault(faulted.Exception!);
+                    }
+                }, ((IDataflowBlock)inputTarget, currentOutput), CancellationToken.None, Common.GetContinuationOptions() | TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
             }
 
             if (_links.Count > 1)
@@ -318,21 +323,6 @@ namespace FlowtideDotNet.Base.Vertices
                 }
                 block.Complete();
             }, ((IDataflowBlock)inputTarget, currentOutput), CancellationToken.None, Common.GetContinuationOptions(), TaskScheduler.Default);
-
-            if (currentOutput == null)
-            {
-                Task.WhenAny(_targetHolders.Select(x => x.Completion)).ContinueWith(static (completed, state) =>
-                {
-                    var (vertex, block) = ((MultipleInputVertex<T>, IDataflowBlock))state!;
-                    foreach (var target in vertex._targetHolders)
-                    {
-                        if (target.Completion.IsFaulted)
-                        {
-                            block.Fault(target.Completion.Exception!);
-                        }
-                    }
-                }, (this, (IDataflowBlock)inputTarget), CancellationToken.None, Common.GetContinuationOptions(), TaskScheduler.Default);
-            }
 
             _currentForegroundLifetime = new ForegroundLifetime(((IDataflowBlock)inputTarget).Completion, Task.CompletedTask);
             _currentControlTargetLease = null;

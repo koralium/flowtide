@@ -99,7 +99,6 @@ namespace FlowtideDotNet.Base.Utils
 
         internal bool IsStopped => _stopped;
         internal bool SourceFaulted => _sourceFaulted;
-        internal bool IsAbandoned { get { lock (_waitLock) { return _abandoned; } } }
         internal bool IsInputCompleted { get { lock (_waitLock) { return _inputCompleted; } } }
 
         internal void AttachInput(IDataflowBlock inputBlock, Action? cancelVertex)
@@ -294,14 +293,41 @@ namespace FlowtideDotNet.Base.Utils
             }
         }
 
-        internal bool TryMarkInputCompleted(out Exception? pendingFault, out bool cancelRequested)
+        /// <summary>Marks the input as completed and settles how the output ends.</summary>
+        /// <returns>True if it ends with the fault, or cancelled when there is no fault.</returns>
+        internal bool MarkInputCompleted(Task input, out Exception? fault)
         {
+            fault = null;
             lock (_waitLock)
             {
                 _inputCompleted = true;
-                pendingFault = _pendingFault;
-                cancelRequested = _cancelRequested;
-                return pendingFault != null;
+                if (_terminalSignaled || _sourceFaulted)
+                {
+                    return false;
+                }
+                bool cancelled = _abandoned || input.IsCanceled;
+                if (!cancelled)
+                {
+                    fault = input.IsFaulted ? VertexOutput.UnwrapSingle(input.Exception!) : _pendingFault;
+                    cancelled = fault == null && _cancelRequested;
+                }
+                // Settled here, a later cancel must not replace a fault.
+                _terminalSignaled = cancelled || fault != null;
+                return _terminalSignaled;
+            }
+        }
+
+        /// <summary>Ends the output with the fault, or cancelled without one.</summary>
+        internal void EndSource(Exception? fault)
+        {
+            StopProducer();
+            if (fault != null)
+            {
+                _source.TryFault(fault);
+            }
+            else
+            {
+                _source.TryCancel(CancelOutputTokenSafe);
             }
         }
 
@@ -346,8 +372,7 @@ namespace FlowtideDotNet.Base.Utils
                 }
                 _terminalSignaled = true;
             }
-            StopProducer();
-            _source.TryFault(exception);
+            EndSource(exception);
         }
 
         internal void CancelSource()
@@ -360,8 +385,7 @@ namespace FlowtideDotNet.Base.Utils
                 }
                 _terminalSignaled = true;
             }
-            StopProducer();
-            _source.TryCancel(CancelOutputTokenSafe);
+            EndSource(null);
         }
 
         internal void Abandon()
@@ -546,7 +570,7 @@ namespace FlowtideDotNet.Base.Utils
             }
         }
 
-        private static Exception UnwrapSingle(Exception exception)
+        internal static Exception UnwrapSingle(Exception exception)
         {
             if (exception is AggregateException agg && agg.InnerExceptions.Count == 1)
             {
@@ -564,30 +588,9 @@ namespace FlowtideDotNet.Base.Utils
             inputBlock.Completion.ContinueWith(static (completed, state) =>
             {
                 var outSource = (BoundedOutputSource)state!;
-                bool hasPendingFault = outSource.TryMarkInputCompleted(out var pendingFault, out bool cancelRequested);
-                if (outSource.SourceFaulted)
+                if (outSource.MarkInputCompleted(completed, out var fault))
                 {
-                    outSource.CompleteFromInput();
-                }
-                else if (outSource.IsAbandoned)
-                {
-                    outSource.CancelSource();
-                }
-                else if (completed.IsFaulted)
-                {
-                    outSource.FaultSource(UnwrapSingle(completed.Exception!));
-                }
-                else if (completed.IsCanceled)
-                {
-                    outSource.CancelSource();
-                }
-                else if (hasPendingFault)
-                {
-                    outSource.FaultSource(pendingFault!);
-                }
-                else if (cancelRequested)
-                {
-                    outSource.CancelSource();
+                    outSource.EndSource(fault);
                 }
                 else
                 {
