@@ -9,7 +9,7 @@ TRIM(substring(value, 114, 6)) AS ExID,
 TRIM(substring(value, 120, 13)) AS ShOut,
 TRIM(substring(value, 133, 8)) as FirstTradeDate,
 TRIM(substring(value, 141, 8)) as FirstTradeExchg,
-TRIM(substring(value, 149, 12)) AS Dividend,
+CAST(TRIM(substring(value, 149, 12)) AS decimal) AS Dividend,
 TRIM(substring(value, 161, 60)) AS CoNameOrCIK,
 batchId
 FROM finwire_data

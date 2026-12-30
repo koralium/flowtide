@@ -53,7 +53,7 @@ namespace FlowtideDotNet.TpcDI.sources.prospects
         public string? Phone { get; set; }
 
         [Index(12)]
-        public decimal? Income { get; set; }
+        public long? Income { get; set; }
 
         [Index(13)]
         public int? NumberCars { get; set; }
@@ -80,7 +80,7 @@ namespace FlowtideDotNet.TpcDI.sources.prospects
         public int? NumberCreditCards { get; set; }
 
         [Index(21)]
-        public decimal? NetWorth { get; set; }
+        public long? NetWorth { get; set; }
 
         [Ignore]
         public DateTimeOffset RecordDate { get; set; }

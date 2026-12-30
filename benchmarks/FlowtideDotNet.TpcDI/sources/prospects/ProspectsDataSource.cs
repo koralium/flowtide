@@ -59,6 +59,13 @@ namespace FlowtideDotNet.TpcDI.sources.prospects
             return date;
         }
 
+        private static CsvReader CreateCsvReader(StreamReader reader)
+        {
+            var csv = new CsvReader(reader, new CsvConfiguration(CultureInfo.InvariantCulture) { Delimiter = ",", HasHeaderRecord = false });
+            csv.Context.TypeConverterOptionsCache.GetOptions<string>().NullValues.Add(string.Empty);
+            return csv;
+        }
+
         public override async Task Checkpoint()
         {
             Debug.Assert(_batchId != null, "BatchId is not initialized");
@@ -79,36 +86,20 @@ namespace FlowtideDotNet.TpcDI.sources.prospects
             }
             _batchId.Value = nextBatchId;
             var batchDate = await GetBatchDate(nextBatchId);
-            var config = new CsvConfiguration(CultureInfo.InvariantCulture) { Delimiter = ",", HasHeaderRecord = false };
 
             using (var reader = new StreamReader(stream))
-            using (var csv = new CsvReader(reader, config))
+            using (var csv = CreateCsvReader(reader))
             {
                 while (await csv.ReadAsync())
                 {
                     var prospect = csv.GetRecord<Prospect>();
                     var existingProspect = await LookupRow(prospect.AgencyID!);
 
-                    if (existingProspect == null)
-                    {
-                        prospect.RecordDate = batchDate;
-                        prospect.UpdateDate = batchDate;
-                        prospect.BatchID = (int)_batchId.Value;
-                    }
-                    else
-                    {
-                        if (prospect.Equals(existingProspect))
-                        {
-                            prospect.RecordDate = batchDate;
-                        }
-                        else
-                        {
-                            prospect.RecordDate = batchDate;
-                            prospect.UpdateDate = batchDate;
-                            prospect.BatchID = (int)_batchId.Value;
-                        }
-                    }
-                    
+                    var isUnchanged = prospect.Equals(existingProspect);
+                    prospect.RecordDate = batchDate;
+                    prospect.UpdateDate = isUnchanged ? existingProspect!.UpdateDate : batchDate;
+                    prospect.BatchID = isUnchanged ? existingProspect!.BatchID : (int)_batchId.Value;
+
                     yield return new FlowtideGenericObject<Prospect>(prospect.AgencyID!, prospect, _batchId.Value, false);
                 }
             }
@@ -132,11 +123,9 @@ namespace FlowtideDotNet.TpcDI.sources.prospects
                 throw new FileNotFoundException($"Prospect file not found.");
             }
 
-            var config = new CsvConfiguration(CultureInfo.InvariantCulture) { Delimiter = ",", HasHeaderRecord = false };
-
             _batchId.Value = 1;
             using (var reader = new StreamReader(stream))
-            using (var csv = new CsvReader(reader, config))
+            using (var csv = CreateCsvReader(reader))
             {
                 while (await csv.ReadAsync())
                 {

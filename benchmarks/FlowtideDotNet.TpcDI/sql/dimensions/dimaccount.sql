@@ -86,7 +86,8 @@ SELECT
   a.BrokerID,
   a.AccountDesc,
   a.EffectiveDate,
-  a.BatchID,
+  -- The version is created by the latest of the account and customer change
+  GREATEST(a.BatchID, c.BatchID) as BatchID,
   LIST_SORT_ASC_NULL_LAST(
 		LIST(
 			a.EffectiveDate, 
@@ -100,13 +101,13 @@ FROM accounts_per_day a
 INNER JOIN DimBrokerView b 
 ON 
 	b.BrokerID = a.BrokerID AND 
-	b.EffectiveDate <= a.EndDate AND 
-	b.endDate >= a.EffectiveDate
+	b.EffectiveDate < a.EndDate AND 
+	b.endDate > a.EffectiveDate
 INNER JOIN DimCustomerView c
 ON 
 	c.CustomerID = a.CustomerID AND
-	c.EffectiveDate <= a.EndDate AND
-	c.endDate >= a.EffectiveDate;
+	c.EffectiveDate < a.EndDate AND
+	c.endDate > a.EffectiveDate;
 
 
 CREATE VIEW DimAccountView AS

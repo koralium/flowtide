@@ -1,5 +1,7 @@
 <Solution>
   <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/FlowtideDotNet.TpcDI.DataGenerator/FlowtideDotNet.TpcDI.DataGenerator.csproj" />
+    <Project Path="benchmarks/FlowtideDotNet.TpcDI.Validator/FlowtideDotNet.TpcDI.Validator.csproj" />
     <Project Path="benchmarks/FlowtideDotNet.TpcDI/FlowtideDotNet.TpcDI.csproj" />
     <Project Path="FlowtideDotNet.TPCDI.Aspire/FlowtideDotNet.TPCDI.Aspire.csproj" />
   </Folder>

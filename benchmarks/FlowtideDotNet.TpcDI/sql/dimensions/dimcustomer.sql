@@ -47,7 +47,7 @@ ON
 	UPPER(p.FirstName) = UPPER(c.FirstName) AND
 	UPPER(p.LastName) = UPPER(c.LastName) AND
 	UPPER(p.AddressLine1) = UPPER(c.AddressLine1) AND
-	UPPER(p.AddressLine2) = UPPER(c.AddressLine2) AND
+	UPPER(COALESCE(p.AddressLine2, '')) = UPPER(COALESCE(c.AddressLine2, '')) AND
 	UPPER(p.PostalCode) = UPPER(c.PostalCode) AND
 	c.IsCurrent = true;
 

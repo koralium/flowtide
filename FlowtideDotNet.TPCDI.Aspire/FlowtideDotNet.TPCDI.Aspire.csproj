@@ -18,6 +18,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\benchmarks\FlowtideDotNet.TpcDI.DataGenerator\FlowtideDotNet.TpcDI.DataGenerator.csproj" />
+    <ProjectReference Include="..\benchmarks\FlowtideDotNet.TpcDI.Validator\FlowtideDotNet.TpcDI.Validator.csproj" />
     <ProjectReference Include="..\benchmarks\FlowtideDotNet.TpcDI\FlowtideDotNet.TpcDI.csproj" />
   </ItemGroup>
 

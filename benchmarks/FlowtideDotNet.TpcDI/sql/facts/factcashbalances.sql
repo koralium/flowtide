@@ -29,7 +29,7 @@ FROM cashbalances cb
 INNER JOIN DimAccountView da
 ON cb.AccountID = da.AccountID AND
 cb.TransactionDate >= da.EffectiveDate AND
-cb.TransactionDate <= da.EndDate;
+cb.TransactionDate < da.EndDate;
 
 INSERT INTO sink.FactCashBalances
 SELECT * FROM FactCashBalancesView;

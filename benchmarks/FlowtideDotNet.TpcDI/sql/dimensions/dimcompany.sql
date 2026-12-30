@@ -19,6 +19,12 @@ batchId
 FROM finwire_data
 WHERE RecType = 'CMP';
 
+CREATE VIEW company_checked AS
+SELECT
+  *,
+  spRating IN ('AAA', 'AA', 'AA+', 'AA-', 'A', 'A+', 'A-', 'BBB', 'BBB+', 'BBB-', 'BB', 'BB+', 'BB-', 'B', 'B+', 'B-', 'CCC', 'CCC+', 'CCC-', 'CC', 'C', 'D') AS isValidRating
+FROM company_base;
+
 CREATE VIEW DimCompanyView as
 SELECT
   surrogate_key_int64() OVER (PARTITION BY CIK, EffectiveDate) as SK_CompanyID,
@@ -26,33 +32,37 @@ SELECT
   st.ST_NAME as Status,
   CompanyName AS Name,
   i.IN_NAME AS Industry,
-  CHECK_VALUE(
-    spRating,
-	spRating IN ('AAA', 'AA', 'AA+', 'AA-', 'A', 'A+', 'A-', 'BBB', 'BBB+', 'BBB-', 'BB', 'BB+', 'BB-', 'B', 'B+', 'B-', 'CCC', 'CCC+', 'CCC-', 'CC', 'C', 'D'),
-	'CO_ID = {CIK}, CO_SP_RATE = {spRating}',
-	CIK,
-	spRating,
-	messageText => 'Invalid SPRating',
-	MessageSource => 'DimCompany'
-  ) as SPRating,
+  -- An invalid rating is reported and has no value
+  CASE
+	WHEN CHECK_TRUE(
+	  isValidRating,
+	  'CO_ID = {CIK}, CO_SP_RATE = {spRating}',
+	  CIK,
+	  spRating,
+	  messageText => 'Invalid SPRating',
+	  MessageSource => 'DimCompany'
+	) THEN spRating
+	ELSE NULL
+  END as SPRating,
   CASE 
-	WHEN starts_with(spRating, 'A') OR starts_with(spRating, 'BBB') THEN false
-	ELSE true
+	WHEN isValidRating AND (starts_with(spRating, 'A') OR starts_with(spRating, 'BBB')) THEN false
+	WHEN isValidRating THEN true
+	ELSE NULL
   END AS isLowGrade,
   ceoName AS CEO,
   addrLine1 AS AddressLine1,
-  addrLine2 AS AddressLine2,
+  CASE WHEN addrLine2 <> '' THEN addrLine2 ELSE NULL END AS AddressLine2,
   postalCode AS PostalCode,
   city AS City,
   stateProvice AS StateProv,
-  country AS Country,
+  CASE WHEN country <> '' THEN country ELSE NULL END AS Country,
   Description,
   timestamp_parse(FoundingDate, 'yyyyMMdd') as FoundingDate,
   LEAD(EffectiveDate) OVER (PARTITION BY CIK ORDER BY EffectiveDate) IS NULL AS IsCurrent,
   BatchID,
   EffectiveDate,
   COALESCE(LEAD(EffectiveDate) OVER (PARTITION BY CIK ORDER BY EffectiveDate), CAST('9999-12-31' as TIMESTAMP)) AS EndDate
-FROM company_base c
+FROM company_checked c
 INNER JOIN StatusTypeView st
 ON c.Status = st.ST_ID
 INNER JOIN IndustryView i

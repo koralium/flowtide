@@ -66,6 +66,13 @@ var combinedSql = string.Join(Environment.NewLine + Environment.NewLine,
 
 var filesLocation = Files.Of.LocalDisk("./inputdata");
 
+// Set with --output, the result is discarded if it is not set.
+var outputDirectory = builder.Configuration["output"];
+// Set with --cache-pages, state that does not fit in the cache is moved to disk.
+var cachePages = builder.Configuration.GetValue("cache-pages", 800_000);
+// Set with --parallelization
+var parallelization = builder.Configuration.GetValue("parallelization", 4);
+
 builder.Services.AddFlowtideStream("stream")
     .AddSqlTextAsPlan(combinedSql)
     .AddCustomOptions((s, p) =>
@@ -74,7 +81,7 @@ builder.Services.AddFlowtideStream("stream")
     })
     .SetOptimizerSettings(new FlowtideDotNet.Core.Optimizer.PlanOptimizerSettings()
     {
-        Parallelization = 4
+        Parallelization = parallelization
     })
     //.WriteCheckFailuresToLogger()
     .AddConnectors(c =>
@@ -97,11 +104,20 @@ builder.Services.AddFlowtideStream("stream")
 
         c.AddCatalog("sink", (sink) =>
         {
-            //sink.AddDeltaLakeSink(new FlowtideDotNet.Connector.DeltaLake.DeltaLakeOptions()
-            //{
-            //    StorageLocation = Files.Of.LocalDisk("./outputdata")
-            //});
-            sink.AddBlackholeSink("*");
+            if (outputDirectory != null)
+            {
+                sink.AddDeltaLakeSink(new FlowtideDotNet.Connector.DeltaLake.DeltaLakeOptions()
+                {
+                    StorageLocation = Files.Of.LocalDisk(outputDirectory),
+                    // The validator can only read plain parquet files
+                    EnableDeletionVectorsOnNewTables = false,
+                    EnableColumnMappingOnNewTables = false
+                });
+            }
+            else
+            {
+                sink.AddBlackholeSink("*");
+            }
         });
         
         c.AddConsoleSink("console");
@@ -111,8 +127,8 @@ builder.Services.AddFlowtideStream("stream")
     {
         s.AddFileStorage("./tmpdir");
         //s.MaxProcessMemory = 8 * 1024 * 1024 * 1024L; // 8GB
-        s.MinPageCount = 200_000;
-        s.MaxPageCount = 800_000;
+        s.MinPageCount = Math.Min(200_000, cachePages);
+        s.MaxPageCount = cachePages;
 
         //s.AddTemporaryDevelopmentStorage();
     });

@@ -10,7 +10,7 @@ SELECT
   dt.SK_CloseTimeID as SK_TimeID,
   dt.TradePrice as CurrentPrice,
   HH_AFTER_QTY as CurrentHolding,
-  1 as BatchID
+  hh.BatchID
 FROM holdinghistory_raw hh
 INNER JOIN DimTradeView dt
 ON hh.HH_T_ID = dt.TradeID;

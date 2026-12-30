@@ -2,7 +2,7 @@
 SELECT
   TX_ID,
   TX_NAME,
-  TX_RATE
+  CAST(TX_RATE AS decimal) AS TX_RATE
 FROM taxrate_raw;
 
 INSERT INTO sink.TaxRate
