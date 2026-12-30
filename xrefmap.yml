@@ -35999,6 +35999,19 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.GetPrimaryKeyColumns
   nameWithType: ColumnBatchReadBaseOperator.GetPrimaryKeyColumns
+- uid: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.InitialSent
+  name: InitialSent
+  href: api/FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.html#FlowtideDotNet_Core_Operators_Read_ColumnBatchReadBaseOperator_InitialSent
+  commentId: P:FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.InitialSent
+  fullName: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.InitialSent
+  nameWithType: ColumnBatchReadBaseOperator.InitialSent
+- uid: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.InitialSent*
+  name: InitialSent
+  href: api/FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.html#FlowtideDotNet_Core_Operators_Read_ColumnBatchReadBaseOperator_InitialSent_
+  commentId: Overload:FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.InitialSent
+  isSpec: "True"
+  fullName: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.InitialSent
+  nameWithType: ColumnBatchReadBaseOperator.InitialSent
 - uid: FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.InitializeOrRestore(System.Int64,FlowtideDotNet.Storage.StateManager.IStateManagerClient)
   name: InitializeOrRestore(long, IStateManagerClient)
   href: api/FlowtideDotNet.Core.Operators.Read.ColumnBatchReadBaseOperator.html#FlowtideDotNet_Core_Operators_Read_ColumnBatchReadBaseOperator_InitializeOrRestore_System_Int64_FlowtideDotNet_Storage_StateManager_IStateManagerClient_

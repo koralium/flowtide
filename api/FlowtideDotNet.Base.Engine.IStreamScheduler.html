@@ -191,7 +191,7 @@ correct operator vertices.</p>
 
   <h3 id="FlowtideDotNet_Base_Engine_IStreamScheduler_RemoveSchedule_System_String_System_String_" data-uid="FlowtideDotNet.Base.Engine.IStreamScheduler.RemoveSchedule(System.String,System.String)">
     <span dir="auto">RemoveSchedule(string, string)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/IStreamScheduler.cs/#L85"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/IStreamScheduler.cs/#L87"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Removes a previously registered trigger schedule so that it is no longer dispatched.</p>
@@ -228,7 +228,9 @@ correct operator vertices.</p>
   <h4 class="section" id="FlowtideDotNet_Base_Engine_IStreamScheduler_RemoveSchedule_System_String_System_String__remarks">Remarks</h4>
   <div class="markdown level1 remarks"><p>Called by <code>StreamContext.ClearTriggers</code> before each stream restart to reset all
 active schedules. Vertices re-register their triggers on every startup, so implementations
-must honour this removal and stop dispatching the given trigger after this call returns.</p>
+must honour this removal and stop dispatching the given trigger after this call returns.
+A trigger that is scheduled again with the same interval should keep the time it was due, otherwise
+a stream that restarts more often than the interval never runs it.</p>
 </div>
 
 
