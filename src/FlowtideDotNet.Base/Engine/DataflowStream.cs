@@ -13,6 +13,7 @@
 using FlowtideDotNet.Base.Engine.Internal.StateMachine;
 using FlowtideDotNet.Base.Metrics;
 using FlowtideDotNet.Base.Vertices;
+using System.Diagnostics;
 
 namespace FlowtideDotNet.Base.Engine
 {
@@ -55,6 +56,11 @@ namespace FlowtideDotNet.Base.Engine
     /// </remarks>
     public class DataflowStream : IAsyncDisposable
     {
+        /// <summary>
+        /// Time between the forced garbage collections of a tick loop.
+        /// </summary>
+        internal static readonly TimeSpan CollectInterval = TimeSpan.FromSeconds(10);
+
         private readonly StreamContext streamContext;
 
         internal DataflowStream(StreamContext streamContext)
@@ -171,11 +177,11 @@ namespace FlowtideDotNet.Base.Engine
         /// <para>
         /// This method is only active when the configured <see cref="IStreamScheduler"/> is a
         /// <see cref="DefaultStreamScheduler"/>. It calls <see cref="StartAsync"/> internally,
-        /// then enters a 10 ms periodic timer loop that calls <c>Tick</c> on the scheduler to
-        /// dispatch any due trigger events.
+        /// then enters a timer loop that calls <c>Tick</c> on the scheduler to dispatch any due
+        /// trigger events. It sleeps until the next trigger is due, between 10 and 100 ms.
         /// </para>
         /// <para>
-        /// A full garbage collection is performed once every 10 seconds (every 1000 ticks)
+        /// A full garbage collection is performed once every 10 seconds
         /// to manage native memory pressure from large stream workloads.
         /// </para>
         /// <para>
@@ -191,16 +197,17 @@ namespace FlowtideDotNet.Base.Engine
 #if DEBUG_WRITE
                 using var diagnosticsWriter = File.CreateText("diagnostics.txt");
 #endif
+                var stopCount = streamContext._stopCount;
                 await StartAsync();
-                using PeriodicTimer periodicTimer = new PeriodicTimer(TimeSpan.FromMilliseconds(10));
-                int count = 0;
+                using PeriodicTimer periodicTimer = new PeriodicTimer(streamScheduler.TimeToNextTick());
+                var sinceCollect = Stopwatch.StartNew();
                 // A dispose leaves the state, so end the loop too
-                while (await periodicTimer.WaitForNextTickAsync() && State != StreamStateValue.NotStarted && !streamContext.IsDisposed)
+                while (await periodicTimer.WaitForNextTickAsync() && stopCount == streamContext._stopCount && State != StreamStateValue.NotStarted && !streamContext.IsDisposed)
                 {
                     await streamScheduler.Tick();
-                    count++;
+                    periodicTimer.Period = streamScheduler.TimeToNextTick();
 
-                    if (count % 1000 == 0)
+                    if (sinceCollect.Elapsed >= CollectInterval)
                     {
 #if DEBUG_WRITE
                         var graph = GetDiagnosticsGraph();
@@ -213,7 +220,7 @@ namespace FlowtideDotNet.Base.Engine
 #endif
                         // Run garbage collection once every 10 seconds
                         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, true, true);
-                        count = 1;
+                        sinceCollect.Restart();
                     }
                 }
             }

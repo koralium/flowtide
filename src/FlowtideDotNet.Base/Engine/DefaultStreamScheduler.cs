@@ -27,8 +27,8 @@ namespace FlowtideDotNet.Base.Engine
     /// </para>
     /// <para>
     /// <see cref="Tick"/> is not called automatically; it must be driven externally. When using
-    /// <see cref="DataflowStream.RunAsync"/>, the stream's internal 10 ms periodic loop calls
-    /// <see cref="Tick"/> on every iteration. Custom <see cref="IStreamScheduler"/> implementations
+    /// <see cref="DataflowStream.RunAsync"/>, the stream's internal loop calls <see cref="Tick"/>
+    /// when the next trigger is due, at least every 100 ms. Custom <see cref="IStreamScheduler"/> implementations
     /// or hosting scenarios that call <see cref="DataflowStream.StartAsync"/> directly are responsible
     /// for driving <see cref="Tick"/> at the desired resolution.
     /// </para>
@@ -40,17 +40,27 @@ namespace FlowtideDotNet.Base.Engine
     public class DefaultStreamScheduler : IStreamScheduler
     {
         private IStreamTriggerCaller? _streamTriggerCaller;
-        private readonly Dictionary<string, TimeSpan> _existingSchedules;
-        private readonly PriorityQueue<(string, string), DateTime> _queue;
+        private readonly Dictionary<string, (TimeSpan Interval, long Id)> _existingSchedules;
+        private readonly PriorityQueue<(string OperatorName, string TriggerName, long Id), DateTime> _queue;
+        // Tells a trigger registered again from its removed entry.
+        private long _lastId;
         private readonly object _lock = new object();
+
+        internal const int MinTickIntervalMs = 10;
+        internal const int MaxTickIntervalMs = 100;
+
+        // Ticks so far, tests pin the loops' pace on it.
+        private long _ticks;
+
+        internal long TicksForTests => Volatile.Read(ref _ticks);
 
         /// <summary>
         /// Initializes a new instance of <see cref="DefaultStreamScheduler"/> with an empty schedule.
         /// </summary>
         public DefaultStreamScheduler()
         {
-            _existingSchedules = new Dictionary<string, TimeSpan>();
-            _queue = new PriorityQueue<(string, string), DateTime>();
+            _existingSchedules = new Dictionary<string, (TimeSpan, long)>();
+            _queue = new PriorityQueue<(string, string, long), DateTime>();
         }
 
         /// <summary>
@@ -107,11 +117,35 @@ namespace FlowtideDotNet.Base.Engine
         {
             lock (_lock)
             {
-                _existingSchedules.Add($"{operatorName}.{triggerName}", interval);
-                _queue.Enqueue((operatorName, triggerName), DateTime.UtcNow.Add(interval));
+                var id = ++_lastId;
+                _existingSchedules.Add($"{operatorName}.{triggerName}", (interval, id));
+                _queue.Enqueue((operatorName, triggerName, id), DateTime.UtcNow.Add(interval));
             }
 
             return Task.CompletedTask;
+        }
+
+        /// <summary>
+        /// How long a tick loop can sleep, until the next trigger is due.
+        /// The longest sleep bounds how late a stop or a new trigger is seen.
+        /// </summary>
+        internal TimeSpan TimeToNextTick()
+        {
+            // A subclass can do its own work in Tick.
+            if (GetType() != typeof(DefaultStreamScheduler))
+            {
+                return TimeSpan.FromMilliseconds(MinTickIntervalMs);
+            }
+            lock (_lock)
+            {
+                if (!_queue.TryPeek(out _, out var time))
+                {
+                    return TimeSpan.FromMilliseconds(MaxTickIntervalMs);
+                }
+                // Rounded up, waking just before the trigger costs another tick.
+                var wait = Math.Ceiling((time - DateTime.UtcNow).TotalMilliseconds);
+                return TimeSpan.FromMilliseconds(Math.Clamp(wait, MinTickIntervalMs, MaxTickIntervalMs));
+            }
         }
 
         /// <summary>
@@ -130,13 +164,14 @@ namespace FlowtideDotNet.Base.Engine
         /// </para>
         /// <para>
         /// This method must be called externally to advance the scheduler. When using
-        /// <see cref="DataflowStream.RunAsync"/>, it is called automatically inside the 10 ms timer loop.
+        /// <see cref="DataflowStream.RunAsync"/>, it is called automatically inside its timer loop.
         /// </para>
         /// </remarks>
         /// <returns>A task that completes when all overdue triggers for this tick have been dispatched.</returns>
         public virtual async Task Tick()
         {
             Monitor.Enter(_lock);
+            _ticks++;
             // Check if there is any trigger in queue that should be run.
             while (_queue.TryPeek(out _, out var time) && time.CompareTo(DateTime.UtcNow) <= 0)
             {
@@ -144,9 +179,9 @@ namespace FlowtideDotNet.Base.Engine
                 var triggerInfo = _queue.Dequeue();
 
                 // Try and schedule the next trigger
-                if (_existingSchedules.TryGetValue($"{triggerInfo.Item1}.{triggerInfo.Item2}", out var interval))
+                if (_existingSchedules.TryGetValue($"{triggerInfo.OperatorName}.{triggerInfo.TriggerName}", out var schedule) && schedule.Id == triggerInfo.Id)
                 {
-                    _queue.Enqueue(triggerInfo, DateTime.UtcNow.Add(interval));
+                    _queue.Enqueue(triggerInfo, DateTime.UtcNow.Add(schedule.Interval));
                 }
                 else
                 {
@@ -157,7 +192,7 @@ namespace FlowtideDotNet.Base.Engine
                 // Call the trigger
                 if (_streamTriggerCaller != null)
                 {
-                    await _streamTriggerCaller.CallTrigger(triggerInfo.Item1, triggerInfo.Item2, null);
+                    await _streamTriggerCaller.CallTrigger(triggerInfo.OperatorName, triggerInfo.TriggerName, null);
                 }
                 Monitor.Enter(_lock);
             }

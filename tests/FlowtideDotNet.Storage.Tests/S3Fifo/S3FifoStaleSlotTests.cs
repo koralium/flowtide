@@ -344,19 +344,6 @@ namespace FlowtideDotNet.Storage.Tests.S3Fifo
             Assert.Equal(0, table.GetQueueCountsForTests().SmallStale);
         }
 
-        // Handles a set number of victims and declines the rest
-        private sealed class LimitedEvictHandler : ICacheEvictHandler
-        {
-            public int Accept = int.MaxValue;
-            public int LastVictimCount;
-
-            public Task<int> Evict(List<(S3FifoCacheEntry, long)> valuesToEvict, bool isCleanup)
-            {
-                LastVictimCount = valuesToEvict.Count;
-                return Task.FromResult(Math.Min(Accept, valuesToEvict.Count));
-            }
-        }
-
         [Fact]
         public async Task GhostInsertWithoutBudgetIsTrimmedWithinThePass()
         {

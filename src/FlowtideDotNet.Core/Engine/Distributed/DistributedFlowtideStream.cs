@@ -12,6 +12,7 @@
 
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using System.Diagnostics;
 
 namespace FlowtideDotNet.Core.Engine.Distributed
 {
@@ -135,16 +136,17 @@ namespace FlowtideDotNet.Core.Engine.Distributed
                 var token = _tickCancellation.Token;
                 _tickLoop = Task.Run(async () =>
                 {
-                    using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(10));
+                    using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(Base.Engine.DefaultStreamScheduler.MinTickIntervalMs));
                     // Dispatches are not awaited inline: one into a paused or backpressured substream
                     // can park, and it must not stall dispatch for the others. Tracked per substream
                     // to bound it to one in flight each; a substream still dispatching is skipped.
                     var inflightTicks = new Dictionary<string, Task>();
-                    long tickCount = 0;
+                    var sinceCollect = Stopwatch.StartNew();
                     try
                     {
                         while (await timer.WaitForNextTickAsync(token))
                         {
+                            var nextTick = TimeSpan.FromMilliseconds(Base.Engine.DefaultStreamScheduler.MaxTickIntervalMs);
                             foreach (var substream in _substreams)
                             {
                                 // Custom schedulers are managed externally by whoever configured them
@@ -152,19 +154,25 @@ namespace FlowtideDotNet.Core.Engine.Distributed
                                 {
                                     continue;
                                 }
-                                if (inflightTicks.TryGetValue(substream.Key, out var previous) && !previous.IsCompleted)
+                                if (!inflightTicks.TryGetValue(substream.Key, out var previous) || previous.IsCompleted)
                                 {
-                                    continue;
+                                    inflightTicks[substream.Key] = TickScheduler(scheduler);
                                 }
-                                inflightTicks[substream.Key] = TickScheduler(scheduler);
+                                // Sleep until the first substream has a trigger due.
+                                var timeToNextTick = scheduler.TimeToNextTick();
+                                if (timeToNextTick < nextTick)
+                                {
+                                    nextTick = timeToNextTick;
+                                }
                             }
-                            tickCount++;
-                            if (tickCount % 1000 == 0)
+                            timer.Period = nextTick;
+                            if (sinceCollect.Elapsed >= Base.Engine.DataflowStream.CollectInterval)
                             {
                                 // Run garbage collection once every 10 seconds, the same
                                 // native memory pressure mitigation DataflowStream.RunAsync
                                 // performs for a single stream.
                                 GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, true, true);
+                                sinceCollect.Restart();
                             }
                         }
                     }

@@ -707,7 +707,7 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
                 // recurring trigger would ever fire without the loop.
                 try
                 {
-                    using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(10));
+                    using var timer = new PeriodicTimer(scheduler.TimeToNextTick());
                     while (await timer.WaitForNextTickAsync(tickToken))
                     {
                         try
@@ -720,6 +720,7 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
                             // the tick loop must keep running for the restarted stream.
                             _logger.LogDebug(e, "Trigger tick failed, retrying at the next tick.");
                         }
+                        timer.Period = scheduler.TimeToNextTick();
                     }
                 }
                 catch (OperationCanceledException)

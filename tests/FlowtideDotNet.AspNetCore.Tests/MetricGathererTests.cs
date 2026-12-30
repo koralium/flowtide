@@ -186,6 +186,31 @@ namespace FlowtideDotNet.AspNetCore.Tests
         }
 
         /// <summary>
+        /// Every series holds its newest page, idle passes must not retry them all.
+        /// </summary>
+        [Fact]
+        public async Task IdleCacheBacksOffOnHeldPages()
+        {
+            using var series = new MetricSeries(CreateOptions());
+            await series.Initialize();
+            await series.StopCacheCleanupTaskForTestsAsync();
+            for (int i = 0; i < 300; i++)
+            {
+                await series.SetValueToSerie("flowtide_metric", new Dictionary<string, string>() { { "operator", i.ToString() } }, 1000, i);
+            }
+
+            var before = series.CacheSelectionLocksForTests;
+            for (int i = 0; i < 100; i++)
+            {
+                await series.ForceCacheCleanupForTestsAsync();
+            }
+
+            // Without the back-off every pass takes the lock.
+            Assert.InRange(series.CacheSelectionLocksForTests - before, 1, 50);
+            Assert.Equal(300, series.CacheCountForTests);
+        }
+
+        /// <summary>
         /// A client that stops reading must not block other queries.
         /// </summary>
         [Theory]

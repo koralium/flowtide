@@ -10,7 +10,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using FlowtideDotNet.Storage.Memory;
+using FlowtideDotNet.Storage.Persistence.CacheStorage;
+using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Storage.StateManager.Internal.Sync;
+using Microsoft.Extensions.Logging.Abstractions;
+using System.Diagnostics.Metrics;
 using Xunit;
 
 namespace FlowtideDotNet.Storage.Tests.S3Fifo
@@ -627,6 +632,420 @@ namespace FlowtideDotNet.Storage.Tests.S3Fifo
             Assert.Equal(S3FifoQueueLocation.Small, entry.Location);
             Assert.False(table.IsInGhostForTests(0));
             objects[0].Return();
+        }
+
+        /// <summary>
+        /// Adds pages the test holds, and counts the passes that try them.
+        /// </summary>
+        private static (TestCacheObject[] Objects, Func<int> Passes) AddHeldPages(S3FifoTableSync table, int pageCount)
+        {
+            var passes = 0;
+            var handler = new TestEvictHandler() { OnEvict = (_, _) => passes++ };
+            var objects = new TestCacheObject[pageCount];
+            for (var i = 0; i < objects.Length; i++)
+            {
+                objects[i] = new TestCacheObject(i);
+                table.Add(i, objects[i], handler);
+                Assert.True(objects[i].TryRent());
+            }
+            return (objects, () => passes);
+        }
+
+        private static async Task RunPasses(S3FifoTableSync table, int count)
+        {
+            for (var i = 0; i < count; i++)
+            {
+                await table.ForceCleanup();
+            }
+        }
+
+        [Fact]
+        public async Task HeldPagesAreRetriedEveryPassWithoutBackOff()
+        {
+            using var table = await S3FifoTestHelpers.CreateStoppedTable(10, backOffOnHeldPages: false);
+            var (_, passes) = AddHeldPages(table, 10);
+
+            await RunPasses(table, 300);
+
+            Assert.Equal(300, passes());
+            Assert.Equal(10, table.Count);
+        }
+
+        [Fact]
+        public async Task HeldPagesAreRetriedLessOftenWithBackOff()
+        {
+            using var table = await S3FifoTestHelpers.CreateStoppedTable(10, backOffOnHeldPages: true);
+            var (_, passes) = AddHeldPages(table, 10);
+
+            await RunPasses(table, 300);
+
+            // Four passes see all pages, then the wait doubles.
+            Assert.Equal(36, passes());
+            Assert.Equal(10, table.Count);
+        }
+
+        [Fact]
+        public async Task EarlyDrainBacksOffOnHeldPages()
+        {
+            using var table = await S3FifoTestHelpers.CreateStoppedTable(10, drainSmallQueueEarly: true, backOffOnHeldPages: true);
+            var (_, passes) = AddHeldPages(table, 5);
+
+            await RunPasses(table, 300);
+
+            // Two passes see all pages, then the wait doubles.
+            Assert.Equal(18, passes());
+        }
+
+        /// <summary>
+        /// A pass that only saw held pages says nothing about the rest.
+        /// </summary>
+        [Fact]
+        public async Task FreePagesBehindHeldOnesDoNotWait()
+        {
+            using var table = await S3FifoTestHelpers.CreateStoppedTable(100, backOffOnHeldPages: true);
+            AddHeldPages(table, 70);
+            var handler = new TestEvictHandler();
+            for (var i = 0; i < 10; i++)
+            {
+                table.Add(1000 + i, new TestCacheObject(1000 + i), handler);
+            }
+
+            // Ten over the threshold, so seven passes see held pages.
+            await RunPasses(table, 8);
+
+            Assert.Equal(70, table.Count);
+        }
+
+        [Fact]
+        public async Task ReleasedPagesAreEvictedAfterBackOff()
+        {
+            using var table = await S3FifoTestHelpers.CreateStoppedTable(10, backOffOnHeldPages: true);
+            var (objects, _) = AddHeldPages(table, 10);
+            await RunPasses(table, 300);
+
+            foreach (var obj in objects)
+            {
+                obj.Return();
+            }
+            // The longest wait plus the pass that evicts.
+            await RunPasses(table, 129);
+
+            Assert.Equal(7, table.Count);
+        }
+
+        /// <summary>
+        /// Runs turns of the cleanup loop, which also decide when it rests.
+        /// </summary>
+        private static async Task RunLoopPasses(S3FifoTableSync table, int count)
+        {
+            for (var i = 0; i < count; i++)
+            {
+                await table.RunCleanupPass();
+            }
+        }
+
+        private static async Task AssertRestsAfterAQuietSecond(S3FifoTableSync table)
+        {
+            await RunLoopPasses(table, 99);
+            Assert.False(table.IsRestingForTests);
+            await RunLoopPasses(table, 1);
+            Assert.True(table.IsRestingForTests);
+        }
+
+        [Fact]
+        public async Task NewPageEndsTheRest()
+        {
+            using var table = await S3FifoTestHelpers.CreateStoppedTable(100);
+            table.Add(1, new TestCacheObject(1), new TestEvictHandler());
+            // The first pass sees the new page.
+            await RunLoopPasses(table, 1);
+            await AssertRestsAfterAQuietSecond(table);
+
+            table.Add(2, new TestCacheObject(2), new TestEvictHandler());
+
+            Assert.False(table.IsRestingForTests);
+            await RunLoopPasses(table, 1);
+            await AssertRestsAfterAQuietSecond(table);
+        }
+
+        /// <summary>
+        /// A waiting producer counts on the normal pace.
+        /// </summary>
+        [Fact]
+        public async Task WaitOnAFullCacheEndsTheRest()
+        {
+            using var table = await S3FifoTestHelpers.CreateStoppedTable(10);
+            AddHeldPages(table, 20);
+            await RunLoopPasses(table, 1);
+            await AssertRestsAfterAQuietSecond(table);
+
+            await table.Wait();
+
+            Assert.False(table.IsRestingForTests);
+            await AssertRestsAfterAQuietSecond(table);
+        }
+
+        [Fact]
+        public async Task EvictingCacheDoesNotRest()
+        {
+            using var table = await S3FifoTestHelpers.CreateStoppedTable(10);
+            var (objects, _) = AddHeldPages(table, 200);
+
+            // One page is freed at a time, longer than a quiet second.
+            for (var i = 0; i < 150; i++)
+            {
+                objects[i].Return();
+                await RunLoopPasses(table, 1);
+                Assert.False(table.IsRestingForTests);
+            }
+
+            Assert.InRange(table.Count, 50, 60);
+
+            // Nothing more to evict, so now it rests.
+            await RunLoopPasses(table, 110);
+            Assert.True(table.IsRestingForTests);
+        }
+
+        /// <summary>
+        /// Resting passes are ten times rarer, so each counts as ten.
+        /// </summary>
+        [Fact]
+        public async Task DeepCleanIsNotDelayedByTheRest()
+        {
+            using var table = await S3FifoTestHelpers.CreateStoppedTable(100);
+            table.Add(1, new TestCacheObject(1), new TestEvictHandler());
+            await RunLoopPasses(table, 1);
+            await AssertRestsAfterAQuietSecond(table);
+
+            // 101 passes so far, the deep clean comes at 1000.
+            await RunLoopPasses(table, 89);
+            Assert.Equal(1, table.Count);
+            await RunLoopPasses(table, 1);
+            Assert.Equal(0, table.Count);
+        }
+
+        [Fact]
+        public async Task BackOffIsNotLongerWhileResting()
+        {
+            using var table = await S3FifoTestHelpers.CreateStoppedTable(10, backOffOnHeldPages: true);
+            var (objects, _) = AddHeldPages(table, 10);
+            await RunLoopPasses(table, 400);
+            Assert.True(table.IsRestingForTests);
+            Assert.Equal(10, table.Count);
+
+            foreach (var page in objects)
+            {
+                page.Return();
+            }
+            // The longest wait of 128 passes is 13 resting ones.
+            await RunLoopPasses(table, 14);
+
+            Assert.Equal(7, table.Count);
+        }
+
+        [Fact]
+        public void RunningCacheRestsAndWakes()
+        {
+            using var table = S3FifoTestHelpers.CreateRunningTable(100);
+            var timeout = TimeSpan.FromSeconds(30);
+
+            Assert.True(SpinWait.SpinUntil(() => table.IsRestingForTests, timeout));
+            Assert.Equal(TimeSpan.FromMilliseconds(100), table.CleanupPeriodForTests);
+
+            table.Add(1, new TestCacheObject(1), new TestEvictHandler());
+
+            Assert.True(SpinWait.SpinUntil(() => table.CleanupPeriodForTests == TimeSpan.FromMilliseconds(10), timeout));
+            Assert.True(SpinWait.SpinUntil(() => table.IsRestingForTests, timeout));
+        }
+
+        /// <summary>
+        /// An eviction error restarts the loop, also while it rests.
+        /// </summary>
+        [Fact]
+        public async Task LoopRestartedByAnErrorIsNotResting()
+        {
+            using var table = S3FifoTestHelpers.CreateRunningTable(10);
+            var restingAfterError = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var failed = false;
+            var handler = new TestEvictHandler();
+            handler.OnEvict = (_, _) =>
+            {
+                if (failed)
+                {
+                    restingAfterError.TrySetResult(table.IsRestingForTests);
+                }
+                else if (table.IsRestingForTests)
+                {
+                    failed = true;
+                    throw new InvalidOperationException("Disk error");
+                }
+            };
+            // Held pages over the threshold are tried every pass.
+            for (var i = 0; i < 10; i++)
+            {
+                var obj = new TestCacheObject(i);
+                Assert.True(obj.TryRent());
+                table.Add(i, obj, handler);
+            }
+
+            Assert.False(await restingAfterError.Task.WaitAsync(TimeSpan.FromSeconds(30)));
+        }
+
+        /// <summary>
+        /// A declined page may be free, so it is not a held one.
+        /// </summary>
+        [Fact]
+        public async Task DeclinedPagesDoNotBackOff()
+        {
+            using var table = await S3FifoTestHelpers.CreateStoppedTable(10, backOffOnHeldPages: true);
+            var handler = new LimitedEvictHandler() { Accept = 0 };
+            for (var i = 0; i < 10; i++)
+            {
+                table.Add(i, new TestCacheObject(i), handler);
+            }
+            await RunPasses(table, 300);
+            Assert.Equal(10, table.Count);
+
+            handler.Accept = int.MaxValue;
+            await table.ForceCleanup();
+
+            Assert.Equal(7, table.Count);
+        }
+
+        [Fact]
+        public async Task PassThatEvictsRestartsTheBackOff()
+        {
+            using var table = await S3FifoTestHelpers.CreateStoppedTable(10, backOffOnHeldPages: true);
+            var (objects, passes) = AddHeldPages(table, 10);
+            await RunPasses(table, 70);
+            // Three over the threshold, so one release leaves work behind.
+            objects[0].Return();
+            for (var i = 0; i < 132 && table.Count == 10; i++)
+            {
+                await table.ForceCleanup();
+            }
+            Assert.Equal(9, table.Count);
+            var afterEvict = passes();
+
+            await RunPasses(table, 9);
+
+            // Five passes see all pages, one is skipped, three more run.
+            Assert.Equal(afterEvict + 8, passes());
+        }
+
+        /// <summary>
+        /// The wait runs from pass 56 to 87.
+        /// </summary>
+        [Theory]
+        [InlineData(80)]
+        [InlineData(87)]
+        public async Task NewPageRestartsTheBackOff(int addedAfter)
+        {
+            using var table = await S3FifoTestHelpers.CreateStoppedTable(10, backOffOnHeldPages: true);
+            var (_, passes) = AddHeldPages(table, 10);
+            await RunPasses(table, 79);
+            var before = passes();
+            await RunPasses(table, addedAfter - 79);
+            Assert.Equal(before, passes());
+
+            Assert.True(table.TryPeekEntry(0, out var entry));
+            var added = new TestCacheObject(100);
+            table.Add(100, added, entry.EvictHandler);
+            Assert.True(added.TryRent());
+            await table.ForceCleanup();
+            Assert.Equal(before + 1, passes());
+
+            // Three passes see all pages, waits of one and two follow.
+            await RunPasses(table, 8);
+            Assert.Equal(before + 6, passes());
+        }
+
+        [Fact]
+        public async Task PageAddedDuringAPassEndsTheBackOff()
+        {
+            using var table = await S3FifoTestHelpers.CreateStoppedTable(10, backOffOnHeldPages: true);
+            var passes = 0;
+            var handler = new TestEvictHandler();
+            handler.OnEvict = (_, _) =>
+            {
+                passes++;
+                if (passes == 28)
+                {
+                    table.Add(100, new TestCacheObject(100), handler);
+                }
+            };
+            for (var i = 0; i < 10; i++)
+            {
+                var obj = new TestCacheObject(i);
+                table.Add(i, obj, handler);
+                Assert.True(obj.TryRent());
+            }
+            // The last pass here ends a round, a long wait would follow.
+            await RunPasses(table, 91);
+            Assert.Equal(28, passes);
+
+            await table.ForceCleanup();
+
+            Assert.Equal(29, passes);
+        }
+
+        [Fact]
+        public async Task DeepCleanIsNotSkippedByBackOff()
+        {
+            using var table = await S3FifoTestHelpers.CreateStoppedTable(10, drainSmallQueueEarly: true, backOffOnHeldPages: true);
+            var handler = new TestEvictHandler();
+            for (var i = 0; i < 5; i++)
+            {
+                var obj = new TestCacheObject(i);
+                table.Add(i, obj, handler);
+                Assert.True(obj.TryRent());
+            }
+
+            // The deep clean around pass 1000 must fall inside a wait.
+            var lastPassRan = true;
+            for (var i = 0; i < 1001 && !handler.Evictions.Any(e => e.IsCleanup); i++)
+            {
+                var before = handler.Evictions.Count;
+                await table.ForceCleanup();
+                if (handler.Evictions.Any(e => e.IsCleanup))
+                {
+                    Assert.False(lastPassRan);
+                }
+                lastPassRan = handler.Evictions.Count > before;
+            }
+
+            Assert.Contains(handler.Evictions, e => e.IsCleanup);
+        }
+
+        /// <summary>
+        /// The stream caches must evict without delay unless asked otherwise.
+        /// </summary>
+        [Theory]
+        [InlineData(null, 300)]
+        [InlineData(true, 36)]
+        public async Task StateManagerBacksOffOnlyWhenAsked(bool? backOffOnHeldPages, int expectedPasses)
+        {
+            var options = new StateManagerOptions()
+            {
+                CachePageCount = 10,
+                MinCachePageCount = 0,
+                PersistentStorage = new FileCachePersistentStorage(new FileCacheOptions()
+                {
+                    DirectoryPath = $"./data/tempFiles/{nameof(StateManagerBacksOffOnlyWhenAsked)}_{expectedPasses}/persist"
+                })
+            };
+            if (backOffOnHeldPages.HasValue)
+            {
+                options.BackOffOnHeldPages = backOffOnHeldPages.Value;
+            }
+            using var manager = new StateManagerSync<object>(options, NullLoggerFactory.Instance, new Meter("backoff"), "backoff", GlobalMemoryManager.Instance);
+            await manager.InitializeAsync();
+            await manager.CacheTable.StopCleanupTask();
+            var (_, passes) = AddHeldPages(manager.CacheTable, 10);
+
+            await RunPasses(manager.CacheTable, 300);
+
+            Assert.Equal(expectedPasses, passes());
         }
 
         /// <summary>

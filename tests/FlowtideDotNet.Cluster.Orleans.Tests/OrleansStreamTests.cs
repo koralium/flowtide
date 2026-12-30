@@ -10,6 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using FlowtideDotNet.AcceptanceTests.Internal;
 using FlowtideDotNet.Core.Optimizer;
 using FlowtideDotNet.Core.Optimizer.DistributedMode;
 using FlowtideDotNet.Cluster.Orleans.Interfaces;
@@ -116,6 +117,27 @@ namespace FlowtideDotNet.Cluster.Orleans.Tests
             await WaitForResult("filter_out", expected, TimeSpan.FromSeconds(60));
 
             await streamGrain.StopStreamAsync();
+        }
+
+        [Fact]
+        public async Task GrainLoopSleepsUntilTriggers()
+        {
+            const string name = "orleans_test_tick_loop";
+            TestTableStore.AddRows("tick_loop_table", [1L, 2L]);
+            var streamGrain = _fixture.Cluster.GrainFactory.GetGrain<IStreamGrain>(name);
+            await streamGrain.StartStreamAsync(new StartStreamRequest(@"
+                CREATE TABLE tick_loop_table (val any);
+                INSERT INTO tick_loop_out SELECT val FROM tick_loop_table;", substreamCount: 1));
+            try
+            {
+                await WaitForResult("tick_loop_out", [1L, 2L], TimeSpan.FromSeconds(60));
+
+                await TickLoopProbe.AssertSleepsUntilTriggers(OrleansClusterFixtureBase.GetScheduler(name));
+            }
+            finally
+            {
+                await streamGrain.StopStreamAsync();
+            }
         }
 
         private async Task StartAndExpect(string name, string sql, List<long> expected)

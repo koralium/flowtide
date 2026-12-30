@@ -10,6 +10,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using FlowtideDotNet.Base.Engine;
+using FlowtideDotNet.Core.Engine;
 using FlowtideDotNet.DependencyInjection;
 using FlowtideDotNet.Storage.Persistence.Reservoir;
 using FlowtideDotNet.Storage.Persistence.Reservoir.Internal;
@@ -21,6 +23,7 @@ using Orleans.Configuration;
 using Orleans.Storage;
 using Orleans.TestingHost;
 using System.Collections.Concurrent;
+using System.Reflection;
 
 namespace FlowtideDotNet.Cluster.Orleans.Tests
 {
@@ -145,6 +148,19 @@ namespace FlowtideDotNet.Cluster.Orleans.Tests
             }
         }
 
+        private static readonly ConcurrentDictionary<string, FlowtideBuilder> _builders = new();
+
+        /// <summary>
+        /// The scheduler a grain ticks for a stream with one substream.
+        /// </summary>
+        internal static DefaultStreamScheduler GetScheduler(string streamName)
+        {
+            // Only the grain holds it, so it is read off the builder it was given to.
+            const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+            var streamBuilder = typeof(FlowtideBuilder).GetField("dataflowStreamBuilder", flags)!.GetValue(_builders[streamName])!;
+            return (DefaultStreamScheduler)streamBuilder.GetType().GetField("_streamScheduler", flags)!.GetValue(streamBuilder)!;
+        }
+
         private static void ConfigureSilo(ISiloBuilder siloBuilder, Action<string, string, IFlowtideStorageBuilder> streamStateStorage, TimeSpan stopDrainTimeout)
         {
             siloBuilder.Services.AddLogging(logging =>
@@ -189,7 +205,11 @@ namespace FlowtideDotNet.Cluster.Orleans.Tests
                 connectors.AddSink(new TestDataSinkFactory("*"));
             }, streamStateStorage, options =>
             {
-                options.ConfigureBuilder = (streamName, substreamName, builder) => builder.SetStopDrainTimeout(stopDrainTimeout);
+                options.ConfigureBuilder = (streamName, substreamName, builder) =>
+                {
+                    builder.SetStopDrainTimeout(stopDrainTimeout);
+                    _builders[streamName] = builder;
+                };
             });
         }
     }

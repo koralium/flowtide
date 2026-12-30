@@ -143,6 +143,21 @@ namespace FlowtideDotNet.Storage.Tests.S3Fifo
         }
     }
 
+    /// <summary>
+    /// Handles a set number of victims and declines the rest.
+    /// </summary>
+    internal sealed class LimitedEvictHandler : ICacheEvictHandler
+    {
+        public int Accept = int.MaxValue;
+        public int LastVictimCount;
+
+        public Task<int> Evict(List<(S3FifoCacheEntry, long)> valuesToEvict, bool isCleanup)
+        {
+            LastVictimCount = valuesToEvict.Count;
+            return Task.FromResult(Math.Min(Accept, valuesToEvict.Count));
+        }
+    }
+
     internal class ZeroMemoryStats : IMemoryAllocationStats
     {
         public long GetAllocatedMemory()
@@ -202,7 +217,8 @@ namespace FlowtideDotNet.Storage.Tests.S3Fifo
             bool drainSmallQueueEarly = false,
             bool adaptiveSmallQueueSize = false,
             long maxMemoryUsageInBytes = -1,
-            IMemoryAllocationStats? memoryStats = null)
+            IMemoryAllocationStats? memoryStats = null,
+            bool backOffOnHeldPages = false)
         {
             return new S3FifoTableSync(new CacheTableOptions("", NullLogger.Instance, s_meter, memoryStats ?? new ZeroMemoryStats())
             {
@@ -210,7 +226,8 @@ namespace FlowtideDotNet.Storage.Tests.S3Fifo
                 MinSize = minSize,
                 DrainSmallQueueEarly = drainSmallQueueEarly,
                 AdaptiveSmallQueueSize = adaptiveSmallQueueSize,
-                MaxMemoryUsageInBytes = maxMemoryUsageInBytes
+                MaxMemoryUsageInBytes = maxMemoryUsageInBytes,
+                BackOffOnHeldPages = backOffOnHeldPages
             });
         }
 
@@ -224,9 +241,10 @@ namespace FlowtideDotNet.Storage.Tests.S3Fifo
             bool drainSmallQueueEarly = false,
             bool adaptiveSmallQueueSize = false,
             long maxMemoryUsageInBytes = -1,
-            IMemoryAllocationStats? memoryStats = null)
+            IMemoryAllocationStats? memoryStats = null,
+            bool backOffOnHeldPages = false)
         {
-            var table = CreateRunningTable(maxSize, minSize, drainSmallQueueEarly, adaptiveSmallQueueSize, maxMemoryUsageInBytes, memoryStats);
+            var table = CreateRunningTable(maxSize, minSize, drainSmallQueueEarly, adaptiveSmallQueueSize, maxMemoryUsageInBytes, memoryStats, backOffOnHeldPages);
             await table.StopCleanupTask();
             return table;
         }

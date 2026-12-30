@@ -85,6 +85,8 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
 
         // Volatile, written and read under different locks.
         internal volatile StreamStateValue currentState;
+        // Counts stops, a quick restart hides the stopped state.
+        internal volatile int _stopCount;
         // Volatile: written by stop/delete on caller threads, read by the state machine on its own
         // threads, often outside locks. The honoring points tolerate the check-then-act window by
         // re-checking at every safe point.
@@ -399,6 +401,10 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                 }
                 previous = currentState;
                 currentState = newValue;
+                if (newValue == StreamStateValue.NotStarted)
+                {
+                    _stopCount++;
+                }
                 this._state = state;
                 this._state.SetContext(this);
             }

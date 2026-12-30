@@ -35,7 +35,7 @@ namespace FlowtideDotNet.Base.Engine
     /// <see cref="System.Threading.Timer"/>, a hosted service, or Quartz.NET — as long as they
     /// ultimately call <see cref="IStreamTriggerCaller.CallTrigger"/> when a trigger is due.
     /// <see cref="DefaultStreamScheduler"/> uses a priority-queue approach driven externally by
-    /// <see cref="DataflowStream.RunAsync"/>'s 10 ms periodic tick loop.
+    /// <see cref="DataflowStream.RunAsync"/>'s tick loop, which sleeps until the next trigger is due.
     /// </para>
     /// </remarks>
     public interface IStreamScheduler

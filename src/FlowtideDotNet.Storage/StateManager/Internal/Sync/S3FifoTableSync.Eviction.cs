@@ -54,6 +54,9 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         {
             // PeriodicTimer allocates nothing per tick, Task.Delay made a GC sawtooth.
             using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(CleanupIntervalMs));
+            m_cleanupTimer = timer;
+            // A restarted loop starts at the normal pace.
+            WakeCleanupTask();
             while (true)
             {
                 m_cleanupTokenSource.Token.ThrowIfCancellationRequested();
@@ -62,12 +65,98 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 await _fullLock.WaitAsync(m_cleanupTokenSource.Token);
                 try
                 {
-                    await Cleanup();
+                    await RunCleanupPass();
                 }
                 finally
                 {
                     _fullLock.Release();
                 }
+            }
+        }
+
+        /// <summary>
+        /// One turn of the cleanup loop, tests drive it on a stopped table.
+        /// </summary>
+        internal async Task RunCleanupPass()
+        {
+            await Cleanup();
+            RestWhileQuiet();
+        }
+
+        /// <summary>
+        /// Passes without new or evicted pages before the loop rests, about a second.
+        /// </summary>
+        private const int QuietPassesBeforeRest = 100;
+
+        /// <summary>
+        /// Normal passes a resting pass stands for.
+        /// </summary>
+        private const int RestingPassWeight = 10;
+
+        private PeriodicTimer? m_cleanupTimer;
+        private int m_resting;
+        private int m_quietPasses;
+        // Only touched by the cleanup pass.
+        private long m_restSequence;
+        private bool m_evictedInPass;
+
+        internal bool IsRestingForTests => Volatile.Read(ref m_resting) != 0;
+
+        internal TimeSpan CleanupPeriodForTests => m_cleanupTimer!.Period;
+
+        /// <summary>
+        /// Normal passes this pass counts as.
+        /// </summary>
+        private int PassWeight => Volatile.Read(ref m_resting) != 0 ? RestingPassWeight : 1;
+
+        /// <summary>
+        /// Slows the loop down once nothing happens, each wake-up costs CPU.
+        /// </summary>
+        private void RestWhileQuiet()
+        {
+            var sequence = m_correlationClock.CurrentSequence();
+            if (sequence != m_restSequence || m_evictedInPass)
+            {
+                m_restSequence = sequence;
+                m_evictedInPass = false;
+                WakeCleanupTask();
+                return;
+            }
+            if (Volatile.Read(ref m_resting) != 0 || Interlocked.Increment(ref m_quietPasses) < QuietPassesBeforeRest)
+            {
+                return;
+            }
+            // Period before flag, whoever sees the flag resets the period.
+            SetCleanupPeriod(CleanupIntervalMs * RestingPassWeight);
+            Interlocked.Exchange(ref m_resting, 1);
+            // A page or a waiter can arrive just before the flag.
+            if (m_correlationClock.CurrentSequence() != sequence || Volatile.Read(ref m_quietPasses) < QuietPassesBeforeRest)
+            {
+                WakeCleanupTask();
+            }
+        }
+
+        /// <summary>
+        /// Back to the normal pace, and restarts the quiet count.
+        /// </summary>
+        private void WakeCleanupTask()
+        {
+            Interlocked.Exchange(ref m_quietPasses, 0);
+            if (Interlocked.Exchange(ref m_resting, 0) != 0)
+            {
+                SetCleanupPeriod(CleanupIntervalMs);
+            }
+        }
+
+        private void SetCleanupPeriod(int milliseconds)
+        {
+            try
+            {
+                m_cleanupTimer!.Period = TimeSpan.FromMilliseconds(milliseconds);
+            }
+            catch (ObjectDisposedException)
+            {
+                // The loop has stopped, a restart sets its own pace.
             }
         }
 
@@ -99,6 +188,76 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 liveSmall = m_smallQueue.Count - m_smallStaleCount;
             }
             return Math.Min(liveSmall - SmallQueueTargetSize(), headroom);
+        }
+
+        /// <summary>
+        /// Longest wait between rounds that free nothing, one to two seconds.
+        /// </summary>
+        private const int MaxBackOffPasses = 128;
+
+        // Only touched by the cleanup pass.
+        private int m_backOffPasses;
+        private int m_passesToSkip;
+        private int m_triedPages;
+        private long m_backOffSequence;
+
+        /// <summary>
+        /// True while waiting after a round that freed nothing.
+        /// A new page ends the wait at once.
+        /// </summary>
+        private bool SkipPassWhileHeld()
+        {
+            if (!tableOptions.BackOffOnHeldPages)
+            {
+                return false;
+            }
+            // Checked first, a page can arrive as the wait ends.
+            var sequence = m_correlationClock.CurrentSequence();
+            if (sequence != m_backOffSequence)
+            {
+                m_backOffSequence = sequence;
+                ResetBackOff();
+                return false;
+            }
+            if (m_passesToSkip <= 0)
+            {
+                return false;
+            }
+            m_passesToSkip -= PassWeight;
+            return true;
+        }
+
+        /// <summary>
+        /// Doubles the wait after a round that freed nothing.
+        /// A round is as many tries as the cache has pages.
+        /// </summary>
+        private void UpdateBackOff(int triedCount, int evictedCount, int currentCount)
+        {
+            if (!tableOptions.BackOffOnHeldPages)
+            {
+                return;
+            }
+            if (evictedCount > 0)
+            {
+                ResetBackOff();
+                return;
+            }
+            // One pass may only see held pages, free ones can be behind.
+            m_triedPages += triedCount;
+            if (m_triedPages < currentCount)
+            {
+                return;
+            }
+            m_triedPages = 0;
+            m_backOffPasses = Math.Clamp(m_backOffPasses * 2, 1, MaxBackOffPasses);
+            m_passesToSkip = m_backOffPasses;
+        }
+
+        private void ResetBackOff()
+        {
+            m_backOffPasses = 0;
+            m_passesToSkip = 0;
+            m_triedPages = 0;
         }
 
         private int CorrelationWindowSize()
@@ -179,11 +338,19 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 }
             }
 
+            // A deep clean runs rarely and is never skipped.
+            if (!isCleanup && SkipPassWhileHeld())
+            {
+                return;
+            }
+
             // Rent the scratch set so the 10ms cadence does not allocate.
             var scratch = Interlocked.Exchange(ref m_cleanupScratch, null) ?? new CleanupScratch();
             try
             {
                 Exception? evictException;
+                int evictedCount;
+                int triedCount;
                 try
                 {
                     SelectVictims(scratch, toBeRemovedCount, currentCount - toBeRemovedCount, smallQueueOverflow);
@@ -194,7 +361,10 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
 
                     HashSet<S3FifoCacheEntry>? failedVictims;
                     (failedVictims, evictException) = await RunEvictHandlers(scratch, isCleanup);
-                    RemoveOrRequeueVictims(scratch, failedVictims);
+                    evictedCount = RemoveOrRequeueVictims(scratch, failedVictims);
+                    m_evictedInPass |= evictedCount > 0;
+                    // A declined page was never tried.
+                    triedCount = scratch.Victims.Count - (failedVictims?.Count ?? 0);
                 }
                 catch
                 {
@@ -217,6 +387,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                     // Rethrow after the victims are rehomed, so cleanup restarts.
                     ExceptionDispatchInfo.Capture(evictException).Throw();
                 }
+                UpdateBackOff(triedCount, evictedCount, currentCount);
             }
             finally
             {
@@ -356,7 +527,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 var cacheHitsLocal = TotalCacheHits() + ExternalCacheHits();
                 if (m_lastSeenCacheHits == cacheHitsLocal)
                 {
-                    m_sameCacheHitsCount++;
+                    m_sameCacheHitsCount += PassWeight;
                     if (m_sameCacheHitsCount >= 1000 && currentCount > 0)
                     {
                         // No cache hits during a long time, clear the entire cache
@@ -517,10 +688,11 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
 
         /// <summary>
         /// Removes each victim or puts it back, then applies the requeues and
-        /// ghost inserts in chunks.
+        /// ghost inserts in chunks. Returns how many were removed.
         /// </summary>
-        private void RemoveOrRequeueVictims(CleanupScratch scratch, HashSet<S3FifoCacheEntry>? failedVictims)
+        private int RemoveOrRequeueVictims(CleanupScratch scratch, HashSet<S3FifoCacheEntry>? failedVictims)
         {
+            var evictedCount = 0;
             var requeueToSmall = scratch.RequeueToSmall;
             var requeueToMain = scratch.RequeueToMain;
             var ghostInserts = scratch.GhostInserts;
@@ -603,6 +775,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                     {
                         Interlocked.Decrement(ref m_count);
                         Interlocked.Increment(ref m_pagesFreedSinceCollect);
+                        evictedCount++;
                         if (candidate.FromSmallQueue)
                         {
                             // Read the reuse bit here, a late hit still earns ghost credit.
@@ -677,6 +850,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                     Thread.Yield();
                 }
             }
+            return evictedCount;
         }
 
         /// <summary>

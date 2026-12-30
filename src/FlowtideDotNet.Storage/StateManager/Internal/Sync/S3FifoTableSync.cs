@@ -63,7 +63,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         private const int CompactionMinimumStaleCount = 1024;
 
         /// <summary>
-        /// Cadence of the background cleanup pass.
+        /// Cadence of the background cleanup pass, it slows down while quiet.
         /// </summary>
         private const int CleanupIntervalMs = 10;
 
@@ -467,6 +467,8 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         public async Task Wait()
         {
             logger.LruTableIsFull(m_streamName);
+            // The waits below count on the normal pace.
+            WakeCleanupTask();
             try
             {
                 for (int pass = 0; pass < MaxWaitPassesWhenFull; pass++)
@@ -741,6 +743,10 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             }
 
             Interlocked.Increment(ref m_count);
+            if (Volatile.Read(ref m_resting) != 0)
+            {
+                WakeCleanupTask();
+            }
         }
 
         /// <summary>

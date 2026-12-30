@@ -30,6 +30,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\FlowtideDotNet.AcceptanceTests\Internal\TickLoopProbe.cs" Link="TickLoopProbe.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Using Include="Xunit" />
   </ItemGroup>
 

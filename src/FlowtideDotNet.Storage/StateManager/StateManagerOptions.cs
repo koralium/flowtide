@@ -40,6 +40,12 @@ namespace FlowtideDotNet.Storage.StateManager
         public bool AdaptiveSmallQueueSize { get; set; } = true;
 
         /// <summary>
+        /// Wait longer between cleanup rounds that free nothing.
+        /// Off by default, a stream must evict without delay.
+        /// </summary>
+        internal bool BackOffOnHeldPages { get; set; }
+
+        /// <summary>
         /// Optional: Set a maximum process memory limit for the state manager. If the limit is reached, the state manager will start evicting pages from the cache.
         /// This can help keep the application at a steady memory usage, but can also cause performance issues if the limit is too low.
         /// Setting this value increases cache page count if memory usage is low.

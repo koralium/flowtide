@@ -46,6 +46,13 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         /// </summary>
         public bool AdaptiveSmallQueueSize { get; set; }
 
+        /// <summary>
+        /// Wait longer between rounds that free nothing.
+        /// Off by default, for caches where most pages stay held.
+        /// Held pages in the main queue can end a round too early.
+        /// </summary>
+        public bool BackOffOnHeldPages { get; set; }
+
         public string StreamName { get; }
 
         public ILogger Logger { get; }

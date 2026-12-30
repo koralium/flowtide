@@ -498,6 +498,7 @@ namespace FlowtideDotNet.Storage.StateManager
                     MinSize = options.MinCachePageCount,
                     DrainSmallQueueEarly = options.DrainSmallQueueEarly,
                     AdaptiveSmallQueueSize = options.AdaptiveSmallQueueSize,
+                    BackOffOnHeldPages = options.BackOffOnHeldPages,
                     IdleDeepClean = OnIdleDeepClean
                 });
             }
