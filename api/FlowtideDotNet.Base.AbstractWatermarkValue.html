@@ -170,7 +170,7 @@ including a BatchID that is used to split up a watermark with the same value int
 
   <h3 id="FlowtideDotNet_Base_AbstractWatermarkValue_BatchID" data-uid="FlowtideDotNet.Base.AbstractWatermarkValue.BatchID">
     <span dir="auto">BatchID</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L83"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L84"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Gets or sets the batch identifier associated with this watermark.</p>
@@ -196,7 +196,8 @@ including a BatchID that is used to split up a watermark with the same value int
 
   <h4 class="section" id="FlowtideDotNet_Base_AbstractWatermarkValue_BatchID_remarks">Remarks</h4>
   <div class="markdown level1 remarks"><p>The <a class="xref" href="FlowtideDotNet.Base.AbstractWatermarkValue.html#FlowtideDotNet_Base_AbstractWatermarkValue_BatchID">BatchID</a> is utilized when a single watermark duration or metric needs to be processed
-in chunks. By incrementing this ID, the engine splits a primary watermark value into multiple, ordered sub-batches.</p>
+in chunks. By incrementing this ID, the engine splits a primary watermark value into multiple, ordered sub-batches.
+Only the order has a meaning.</p>
 </div>
 
 
@@ -246,7 +247,7 @@ Ensures that operations such as equating and sorting only occur between watermar
 
   <h3 id="FlowtideDotNet_Base_AbstractWatermarkValue_Compare_FlowtideDotNet_Base_AbstractWatermarkValue_" data-uid="FlowtideDotNet.Base.AbstractWatermarkValue.Compare(FlowtideDotNet.Base.AbstractWatermarkValue)">
     <span dir="auto">Compare(AbstractWatermarkValue?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L108"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L119"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Compares the internal value of the watermark with another abstract watermark value.</p>
@@ -288,7 +289,7 @@ Ensures that operations such as equating and sorting only occur between watermar
 
   <h3 id="FlowtideDotNet_Base_AbstractWatermarkValue_CompareTo_FlowtideDotNet_Base_AbstractWatermarkValue_" data-uid="FlowtideDotNet.Base.AbstractWatermarkValue.CompareTo(FlowtideDotNet.Base.AbstractWatermarkValue)">
     <span dir="auto">CompareTo(AbstractWatermarkValue?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L119"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L130"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Compares the current instance with another watermark and returns an integer that indicates their relative position in the sort order.</p>
@@ -331,7 +332,7 @@ If the values are equal, the tie is broken by comparing the <a class="xref" href
 
   <h3 id="FlowtideDotNet_Base_AbstractWatermarkValue_Equals_System_Object_" data-uid="FlowtideDotNet.Base.AbstractWatermarkValue.Equals(System.Object)">
     <span dir="auto">Equals(object?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L142"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L153"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Determines whether the specified object is equal to the current watermark value.</p>
@@ -370,7 +371,7 @@ If the values are equal, the tie is broken by comparing the <a class="xref" href
 
   <h3 id="FlowtideDotNet_Base_AbstractWatermarkValue_GetHashCode" data-uid="FlowtideDotNet.Base.AbstractWatermarkValue.GetHashCode">
     <span dir="auto">GetHashCode()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L183"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L194"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Base hash function of a watermark value, only looks at typeId and batchId.</p>
@@ -407,7 +408,7 @@ if there are many unique values. Implementors of the abstraction should provide 
 
   <h3 id="FlowtideDotNet_Base_AbstractWatermarkValue_Min_FlowtideDotNet_Base_AbstractWatermarkValue_FlowtideDotNet_Base_AbstractWatermarkValue_" data-uid="FlowtideDotNet.Base.AbstractWatermarkValue.Min(FlowtideDotNet.Base.AbstractWatermarkValue,FlowtideDotNet.Base.AbstractWatermarkValue)">
     <span dir="auto">Min(AbstractWatermarkValue?, AbstractWatermarkValue?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L91"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L102"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Returns the smaller of two watermark values.</p>
@@ -453,7 +454,7 @@ if there are many unique values. Implementors of the abstraction should provide 
 
   <h3 id="FlowtideDotNet_Base_AbstractWatermarkValue_op_Equality_FlowtideDotNet_Base_AbstractWatermarkValue_FlowtideDotNet_Base_AbstractWatermarkValue_" data-uid="FlowtideDotNet.Base.AbstractWatermarkValue.op_Equality(FlowtideDotNet.Base.AbstractWatermarkValue,FlowtideDotNet.Base.AbstractWatermarkValue)">
     <span dir="auto">operator ==(AbstractWatermarkValue?, AbstractWatermarkValue?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L161"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L172"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Determines whether two specified watermark values have the same value.</p>
@@ -495,7 +496,7 @@ if there are many unique values. Implementors of the abstraction should provide 
 
   <h3 id="FlowtideDotNet_Base_AbstractWatermarkValue_op_GreaterThan_FlowtideDotNet_Base_AbstractWatermarkValue_FlowtideDotNet_Base_AbstractWatermarkValue_" data-uid="FlowtideDotNet.Base.AbstractWatermarkValue.op_GreaterThan(FlowtideDotNet.Base.AbstractWatermarkValue,FlowtideDotNet.Base.AbstractWatermarkValue)">
     <span dir="auto">operator &gt;(AbstractWatermarkValue?, AbstractWatermarkValue?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L229"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L240"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Determines whether one specified watermark value is greater than another specified watermark value.</p>
@@ -537,7 +538,7 @@ if there are many unique values. Implementors of the abstraction should provide 
 
   <h3 id="FlowtideDotNet_Base_AbstractWatermarkValue_op_GreaterThanOrEqual_FlowtideDotNet_Base_AbstractWatermarkValue_FlowtideDotNet_Base_AbstractWatermarkValue_" data-uid="FlowtideDotNet.Base.AbstractWatermarkValue.op_GreaterThanOrEqual(FlowtideDotNet.Base.AbstractWatermarkValue,FlowtideDotNet.Base.AbstractWatermarkValue)">
     <span dir="auto">operator &gt;=(AbstractWatermarkValue?, AbstractWatermarkValue?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L240"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L251"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Determines whether one specified watermark value is greater than or equal to another specified watermark value.</p>
@@ -579,7 +580,7 @@ if there are many unique values. Implementors of the abstraction should provide 
 
   <h3 id="FlowtideDotNet_Base_AbstractWatermarkValue_op_Inequality_FlowtideDotNet_Base_AbstractWatermarkValue_FlowtideDotNet_Base_AbstractWatermarkValue_" data-uid="FlowtideDotNet.Base.AbstractWatermarkValue.op_Inequality(FlowtideDotNet.Base.AbstractWatermarkValue,FlowtideDotNet.Base.AbstractWatermarkValue)">
     <span dir="auto">operator !=(AbstractWatermarkValue?, AbstractWatermarkValue?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L196"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L207"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Determines whether two specified watermark values have different values.</p>
@@ -621,7 +622,7 @@ if there are many unique values. Implementors of the abstraction should provide 
 
   <h3 id="FlowtideDotNet_Base_AbstractWatermarkValue_op_LessThan_FlowtideDotNet_Base_AbstractWatermarkValue_FlowtideDotNet_Base_AbstractWatermarkValue_" data-uid="FlowtideDotNet.Base.AbstractWatermarkValue.op_LessThan(FlowtideDotNet.Base.AbstractWatermarkValue,FlowtideDotNet.Base.AbstractWatermarkValue)">
     <span dir="auto">operator &lt;(AbstractWatermarkValue?, AbstractWatermarkValue?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L207"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L218"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Determines whether one specified watermark value is less than another specified watermark value.</p>
@@ -663,7 +664,7 @@ if there are many unique values. Implementors of the abstraction should provide 
 
   <h3 id="FlowtideDotNet_Base_AbstractWatermarkValue_op_LessThanOrEqual_FlowtideDotNet_Base_AbstractWatermarkValue_FlowtideDotNet_Base_AbstractWatermarkValue_" data-uid="FlowtideDotNet.Base.AbstractWatermarkValue.op_LessThanOrEqual(FlowtideDotNet.Base.AbstractWatermarkValue,FlowtideDotNet.Base.AbstractWatermarkValue)">
     <span dir="auto">operator &lt;=(AbstractWatermarkValue?, AbstractWatermarkValue?)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L218"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/AbstractWatermarkValue.cs/#L229"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Determines whether one specified watermark value is less than or equal to another specified watermark value.</p>

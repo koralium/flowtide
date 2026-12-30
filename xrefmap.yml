@@ -36173,6 +36173,19 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Core.Operators.Read.DeltaReadEvent.BatchData
   nameWithType: DeltaReadEvent.BatchData
+- uid: FlowtideDotNet.Core.Operators.Read.DeltaReadEvent.HasMore
+  name: HasMore
+  href: api/FlowtideDotNet.Core.Operators.Read.DeltaReadEvent.html#FlowtideDotNet_Core_Operators_Read_DeltaReadEvent_HasMore
+  commentId: P:FlowtideDotNet.Core.Operators.Read.DeltaReadEvent.HasMore
+  fullName: FlowtideDotNet.Core.Operators.Read.DeltaReadEvent.HasMore
+  nameWithType: DeltaReadEvent.HasMore
+- uid: FlowtideDotNet.Core.Operators.Read.DeltaReadEvent.HasMore*
+  name: HasMore
+  href: api/FlowtideDotNet.Core.Operators.Read.DeltaReadEvent.html#FlowtideDotNet_Core_Operators_Read_DeltaReadEvent_HasMore_
+  commentId: Overload:FlowtideDotNet.Core.Operators.Read.DeltaReadEvent.HasMore
+  isSpec: "True"
+  fullName: FlowtideDotNet.Core.Operators.Read.DeltaReadEvent.HasMore
+  nameWithType: DeltaReadEvent.HasMore
 - uid: FlowtideDotNet.Core.Operators.Read.DeltaReadEvent.Watermark
   name: Watermark
   href: api/FlowtideDotNet.Core.Operators.Read.DeltaReadEvent.html#FlowtideDotNet_Core_Operators_Read_DeltaReadEvent_Watermark

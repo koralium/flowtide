@@ -164,7 +164,8 @@ Each source has unique watermarks to allow the egress to keep track of which off
     <dl class="jumplist">
       <dt><a class="xref" href="FlowtideDotNet.Base.WatermarkSerializeFactory.html">WatermarkSerializeFactory</a></dt>
       <dd><p>Provides a global registry mapping integer type IDs to <a class="xref" href="FlowtideDotNet.Base.IWatermarkSerializer.html">IWatermarkSerializer</a> implementations.
-This allows custom watermark types to be correctly serialized and deserialized across the stream engine.</p>
+This allows custom watermark types to be correctly serialized and deserialized across the stream engine.
+A custom type must be registered before a source sends it, otherwise it can not be saved or sent to another process.</p>
 </dd>
     </dl>
     <h3 id="interfaces">

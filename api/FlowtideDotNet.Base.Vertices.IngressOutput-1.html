@@ -92,7 +92,7 @@
 
   <h1 id="FlowtideDotNet_Base_Vertices_IngressOutput_1" data-uid="FlowtideDotNet.Base.Vertices.IngressOutput`1" class="text-break">
     <span dir="auto">Class IngressOutput&lt;T&gt;</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressOutput.cs/#L27"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressOutput.cs/#L28"><i class="bi bi-code-slash"></i></a>
   </h1>
 
   <div class="facts text-secondary">
@@ -177,7 +177,7 @@ mechanisms and any paused execution states within the ingress lifecycle.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressOutput_1_CancellationToken" data-uid="FlowtideDotNet.Base.Vertices.IngressOutput`1.CancellationToken">
     <span dir="auto">CancellationToken</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressOutput.cs/#L50"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressOutput.cs/#L56"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Gets the <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.cancellationtoken">CancellationToken</a> associated with the overarching ingress vertex's lifecycle.</p>
@@ -213,7 +213,7 @@ mechanisms and any paused execution states within the ingress lifecycle.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressOutput_1_Dispose" data-uid="FlowtideDotNet.Base.Vertices.IngressOutput`1.Dispose">
     <span dir="auto">Dispose()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressOutput.cs/#L285"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressOutput.cs/#L440"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Disposes the <a class="xref" href="FlowtideDotNet.Base.Vertices.IngressOutput-1.html">IngressOutput&lt;T&gt;</a>.</p>
@@ -240,7 +240,7 @@ mechanisms and any paused execution states within the ingress lifecycle.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressOutput_1_EnterCheckpointLock" data-uid="FlowtideDotNet.Base.Vertices.IngressOutput`1.EnterCheckpointLock">
     <span dir="auto">EnterCheckpointLock()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressOutput.cs/#L174"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressOutput.cs/#L182"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Asynchronously acquires the checkpoint lock.</p>
@@ -273,7 +273,7 @@ mechanisms and any paused execution states within the ingress lifecycle.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressOutput_1_ExitCheckpointLock" data-uid="FlowtideDotNet.Base.Vertices.IngressOutput`1.ExitCheckpointLock">
     <span dir="auto">ExitCheckpointLock()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressOutput.cs/#L184"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressOutput.cs/#L192"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Releases the previously acquired checkpoint lock.</p>
@@ -300,7 +300,7 @@ mechanisms and any paused execution states within the ingress lifecycle.</p>
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressOutput_1_SendAsync__0_" data-uid="FlowtideDotNet.Base.Vertices.IngressOutput`1.SendAsync(`0)">
     <span dir="auto">SendAsync(T)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressOutput.cs/#L62"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressOutput.cs/#L68"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Asynchronously sends a data payload into the dataflow stream.</p>
@@ -344,7 +344,7 @@ the payload never reaches zero and its buffers are only reclaimed by the finaliz
 
   <h3 id="FlowtideDotNet_Base_Vertices_IngressOutput_1_SendWatermark_FlowtideDotNet_Base_Watermark_" data-uid="FlowtideDotNet.Base.Vertices.IngressOutput`1.SendWatermark(FlowtideDotNet.Base.Watermark)">
     <span dir="auto">SendWatermark(Watermark)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressOutput.cs/#L244"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressOutput.cs/#L255"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Asynchronously emits a <a class="xref" href="FlowtideDotNet.Base.Watermark.html">Watermark</a> interval into the stream to advance the downstream logical time.</p>
@@ -375,6 +375,9 @@ the payload never reaches zero and its buffers are only reclaimed by the finaliz
 
 
 
+  <h4 class="section" id="FlowtideDotNet_Base_Vertices_IngressOutput_1_SendWatermark_FlowtideDotNet_Base_Watermark__remarks">Remarks</h4>
+  <div class="markdown level1 remarks"><p>A value repeated after new data gets a higher <a class="xref" href="FlowtideDotNet.Base.AbstractWatermarkValue.html#FlowtideDotNet_Base_AbstractWatermarkValue_BatchID">BatchID</a>, a join drops an unchanged watermark.</p>
+</div>
 
 
 
@@ -383,7 +386,7 @@ the payload never reaches zero and its buffers are only reclaimed by the finaliz
 </article>
 
         <div class="contribution d-print-none">
-          <a href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressOutput.cs/#L27" class="edit-link">Edit this page</a>
+          <a href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Vertices/Ingress/IngressOutput.cs/#L28" class="edit-link">Edit this page</a>
         </div>
 
 
