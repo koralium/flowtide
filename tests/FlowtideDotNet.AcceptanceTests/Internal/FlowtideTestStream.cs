@@ -683,9 +683,9 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
 
         private bool _waitForUpdateDoesNotRequireDataChange = false;
 
-        public void WaitForUpdateDoesNotRequireDataChange()
+        public void WaitForUpdateDoesNotRequireDataChange(bool enabled = true)
         {
-            _waitForUpdateDoesNotRequireDataChange = true;
+            _waitForUpdateDoesNotRequireDataChange = enabled;
         }
 
         private void CheckpointComplete()
@@ -844,7 +844,7 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
                 {
                     // A restarted source reports its offset only when it has changes
                     sinceAsked.Restart();
-                    await Trigger("send_empty_batch");
+                    await Trigger("send_watermark");
                 }
             }
         }

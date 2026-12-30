@@ -213,6 +213,18 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
             output.ExitCheckpointLock();
         }
 
+        /// <summary>
+        /// Repeats the watermark without data, a join that has it already does not send it on.
+        /// </summary>
+        private async Task SendCurrentWatermark(IngressOutput<StreamEventBatch> output, object? state)
+        {
+            Debug.Assert(_state?.Value != null);
+            await output.EnterCheckpointLock();
+            await output.SendWatermark(new Base.Watermark(readRelation.NamedTable.DotSeperated, LongWatermarkValue.Create(_state.Value.LatestOffset)));
+            ScheduleCheckpoint(TimeSpan.FromMilliseconds(1));
+            output.ExitCheckpointLock();
+        }
+
         private async Task SendEmptyBatch(IngressOutput<StreamEventBatch> output, object? state)
         {
             Debug.Assert(_state?.Value != null);
@@ -260,6 +272,10 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
                 {
                     RunTask(SendEmptyBatch);
                 }
+            }
+            else if (triggerName == "send_watermark")
+            {
+                RunTask(SendCurrentWatermark);
             }
             else if (triggerName == "crash")
             {
@@ -338,6 +354,7 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
             await RegisterTrigger("ingress_fail_and_rollback");
             await RegisterTrigger("ingress_dependencies_done");
             await RegisterTrigger("send_empty_batch");
+            await RegisterTrigger("send_watermark");
         }
 
         protected override async Task OnCheckpoint(long checkpointTime)

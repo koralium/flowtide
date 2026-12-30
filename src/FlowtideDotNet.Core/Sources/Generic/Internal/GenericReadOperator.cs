@@ -219,6 +219,11 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
                     try
                     {
                         await _genericDataSource.RunDeltaLoad(context, deltaLoadCts.Token);
+                        if (context._openTransaction is { } transaction)
+                        {
+                            // The source returned without ending it, its rows still need a watermark
+                            await transaction.DisposeAsync();
+                        }
                         channel.Writer.TryComplete();
                     }
                     catch (Exception ex)
@@ -235,11 +240,14 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
                 PrimitiveList<int> weights = new PrimitiveList<int>(MemoryAllocator);
                 PrimitiveList<uint> iterations = new PrimitiveList<uint>(MemoryAllocator);
                 bool checkpointLockHeld = false;
+                bool hasMore = false;
+                var commands = channel.Reader.ReadAllAsync(deltaLoadCts.Token).GetAsyncEnumerator();
 
                 try
                 {
-                    await foreach (var cmd in channel.Reader.ReadAllAsync(deltaLoadCts.Token))
+                    while (await commands.MoveNextAsync())
                     {
+                        var cmd = commands.Current;
                         if (cmd.Type == DeltaLoadCommandType.BeginTransaction)
                         {
                             if (cmd.CompletionSource.Task.IsCanceled)
@@ -267,7 +275,8 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
 
                             if (weights.Count >= 100)
                             {
-                                yield return new DeltaReadEvent(new EventBatchWeighted(weights, iterations, new EventBatchData(columns)), new Base.Watermark(_watermarkName, LongWatermarkValue.Create(_lastWatermark.Value)));
+                                hasMore = true;
+                                yield return new DeltaReadEvent(new EventBatchWeighted(weights, iterations, new EventBatchData(columns)), new Base.Watermark(_watermarkName, LongWatermarkValue.Create(_lastWatermark.Value))) { HasMore = true };
                                 columns = new Column[_readRelation.BaseSchema.Names.Count];
                                 for (int i = 0; i < columns.Length; i++)
                                 {
@@ -293,18 +302,26 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
                                 iterations = new PrimitiveList<uint>(MemoryAllocator);
                                 _tempLookup.Clear();
                             }
+                            else if (hasMore)
+                            {
+                                yield return new DeltaReadEvent(null, null);
+                            }
+                            hasMore = false;
                             ExitCheckpointLock();
                             checkpointLockHeld = false;
                             cmd.CompletionSource!.TrySetResult();
                         }
                     }
+                    if (checkpointLockHeld)
+                    {
+                        // A transaction began as the load ended, it has no rows
+                        ExitCheckpointLock();
+                    }
                 }
                 finally
                 {
-                    if (checkpointLockHeld)
-                    {
-                        ExitCheckpointLock();
-                    }
+                    // The lock of a failed transaction is kept, a checkpoint would save half of it before the rollback
+                    deltaLoadCts.Cancel();
 
                     // Complete the channel to prevent new writes, then drain any
                     // unprocessed commands and cancel their TCSes. For an unbounded
@@ -312,6 +329,8 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
                     // stuck on 'await tcs.Task' — closing the channel alone won't
                     // unblock it. We must explicitly cancel remaining TCSes.
                     channel.Writer.TryComplete();
+                    commands.Current?.CompletionSource.TrySetCanceled();
+                    await commands.DisposeAsync();
                     while (channel.Reader.TryRead(out var remainingCmd))
                     {
                         remainingCmd.CompletionSource.TrySetCanceled();
@@ -346,6 +365,8 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
                 PrimitiveList<int> weights = new PrimitiveList<int>(MemoryAllocator);
                 PrimitiveList<uint> iterations = new PrimitiveList<uint>(MemoryAllocator);
 
+                bool hasMore = false;
+
                 await EnterCheckpointLock();
 
                 await foreach (var ev in _genericDataSource.DeltaLoadAsync(_lastWatermark.Value))
@@ -356,7 +377,8 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
 
                     if (weights.Count >= 100)
                     {
-                        yield return new DeltaReadEvent(new EventBatchWeighted(weights, iterations, new EventBatchData(columns)), new Base.Watermark(_watermarkName, LongWatermarkValue.Create(_lastWatermark.Value)));
+                        hasMore = true;
+                        yield return new DeltaReadEvent(new EventBatchWeighted(weights, iterations, new EventBatchData(columns)), new Base.Watermark(_watermarkName, LongWatermarkValue.Create(_lastWatermark.Value))) { HasMore = true };
                         columns = new Column[_readRelation.BaseSchema.Names.Count];
                         for (int i = 0; i < columns.Length; i++)
                         {
@@ -380,6 +402,10 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
                     for (int i = 0; i < columns.Length; i++)
                     {
                         columns[i].Dispose();
+                    }
+                    if (hasMore)
+                    {
+                        yield return new DeltaReadEvent(null, null);
                     }
                 }
 
@@ -497,7 +523,7 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
         private class DeltaLoadContext : IDeltaLoadContext<T>
         {
             private readonly Channel<DeltaLoadCommand> _channel;
-            internal bool _transactionActive;
+            internal DeltaLoadTransaction? _openTransaction;
 
             public DeltaLoadContext(Channel<DeltaLoadCommand> channel)
             {
@@ -506,7 +532,7 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
 
             public async ValueTask<IDeltaLoadTransaction<T>> BeginTransactionAsync(CancellationToken cancellationToken = default)
             {
-                if (_transactionActive)
+                if (_openTransaction != null)
                 {
                     throw new InvalidOperationException("A transaction is already active. Dispose the current transaction before beginning a new one.");
                 }
@@ -514,8 +540,8 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
                 await _channel.Writer.WriteAsync(new DeltaLoadCommand(DeltaLoadCommandType.BeginTransaction, null, tcs), cancellationToken);
                 using var registration = cancellationToken.Register(() => tcs.TrySetCanceled(cancellationToken));
                 await tcs.Task;
-                _transactionActive = true;
-                return new DeltaLoadTransaction(_channel, cancellationToken, this);
+                _openTransaction = new DeltaLoadTransaction(_channel, this);
+                return _openTransaction;
             }
 
             public async ValueTask SubmitBatchAsync(IEnumerable<FlowtideGenericObject<T>> batch, CancellationToken cancellationToken = default)
@@ -531,14 +557,12 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
         private class DeltaLoadTransaction : IDeltaLoadTransaction<T>
         {
             private readonly Channel<DeltaLoadCommand> _channel;
-            private readonly CancellationToken _cancellationToken;
             private readonly DeltaLoadContext _context;
             private bool _disposed;
 
-            public DeltaLoadTransaction(Channel<DeltaLoadCommand> channel, CancellationToken cancellationToken, DeltaLoadContext context)
+            public DeltaLoadTransaction(Channel<DeltaLoadCommand> channel, DeltaLoadContext context)
             {
                 _channel = channel;
-                _cancellationToken = cancellationToken;
                 _context = context;
             }
 
@@ -561,22 +585,22 @@ namespace FlowtideDotNet.Core.Sources.Generic.Internal
                     _disposed = true;
                     try
                     {
+                        // Not cancelled by the caller, the lock is held until the transaction ends
                         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                        await _channel.Writer.WriteAsync(new DeltaLoadCommand(DeltaLoadCommandType.DisposeTransaction, null, tcs), _cancellationToken);
-                        using var registration = _cancellationToken.Register(() => tcs.TrySetCanceled(_cancellationToken));
+                        await _channel.Writer.WriteAsync(new DeltaLoadCommand(DeltaLoadCommandType.DisposeTransaction, null, tcs));
                         await tcs.Task;
                     }
                     catch (OperationCanceledException)
                     {
-                        // Cancellation during shutdown; reader's finally block handles lock cleanup.
+                        // The load failed or was cancelled, its rows are rolled back
                     }
                     catch (ChannelClosedException)
                     {
-                        // Channel already closed; reader's finally block handles lock cleanup.
+                        // The load has already ended
                     }
                     finally
                     {
-                        _context._transactionActive = false;
+                        _context._openTransaction = null;
                     }
                 }
             }

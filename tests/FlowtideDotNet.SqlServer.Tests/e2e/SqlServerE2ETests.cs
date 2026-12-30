@@ -10,6 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using FlowtideDotNet.Base;
 using FlowtideDotNet.Connector.SqlServer;
 using FlowtideDotNet.Substrait.Sql;
 using System.Text;
@@ -802,6 +803,68 @@ namespace FlowtideDotNet.SqlServer.Tests.e2e
                 return reader.GetInt32(0);
             });
             Assert.Equal(1000, result);
+        }
+
+        /// <summary>
+        /// All rows of a transaction have the same change version.
+        /// </summary>
+        [Theory]
+        [InlineData("AFTER_ALL_DATA", 250, new long[] { 2 })]
+        [InlineData("AFTER_ALL_DATA", 200, new long[] { 1 })]
+        [InlineData("ON_EACH_BATCH", 250, new long[] { 0, 1, 2 })]
+        public async Task ChangesOfATransactionSendWatermarksAsTheModeSays(string watermarkMode, int rowCount, long[] expectedBatchIds)
+        {
+            var source = $"[test-db].[dbo].[transaction-{watermarkMode}-{rowCount}]";
+            var destination = $"[test-db].[dbo].[transaction-dest-{watermarkMode}-{rowCount}]";
+            await _fixture.RunCommand($"CREATE TABLE {source} ([id] [int] PRIMARY KEY, [name] [nvarchar](50) NOT NULL)");
+            await _fixture.RunCommand($"ALTER TABLE {source} ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF)");
+            await _fixture.RunCommand($"CREATE TABLE {destination} ([id] [int] PRIMARY KEY, [name] [nvarchar](50) NOT NULL)");
+            await _fixture.RunCommand($"INSERT INTO {source} ([id], [name]) VALUES {string.Join(",", Enumerable.Range(1, rowCount).Select(i => $"({i}, 'before')"))}");
+
+            var uploads = new List<LongWatermarkValue>();
+            using var uploaded = new SemaphoreSlim(0);
+            await using var testStream = new SqlServerTestStream($"{nameof(ChangesOfATransactionSendWatermarksAsTheModeSays)}_{watermarkMode}_{rowCount}", new SqlServerSourceOptions
+            {
+                ConnectionStringFunc = () => _fixture.ConnectionString
+            }, new SqlServerSinkOptions()
+            {
+                ConnectionStringFunc = () => _fixture.ConnectionString,
+                ExecutionMode = Core.Operators.Write.ExecutionMode.OnWatermark,
+                OnDataUploaded = (connection, watermark, checkpointId, isInitialData, tmpTable, tableName) =>
+                {
+                    lock (uploads)
+                    {
+                        uploads.Add((LongWatermarkValue)watermark.Watermarks.Values.Single());
+                    }
+                    uploaded.Release();
+                    return ValueTask.CompletedTask;
+                }
+            });
+            testStream.RegisterTableProviders((builder) =>
+            {
+                builder.AddSqlServerProvider(() => _fixture.ConnectionString);
+            });
+            await testStream.StartStream($"INSERT INTO {destination} SELECT id, name FROM {source} WITH (WATERMARK_OUTPUT_MODE = {watermarkMode})");
+
+            async Task WaitForRows(string name)
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                while (await _fixture.ExecuteReader($"SELECT count(*) FROM {destination} WHERE name = '{name}'", (reader) => reader.Read() ? reader.GetInt32(0) : 0) != rowCount)
+                {
+                    // The change is found at the next interval, so an upload can take several ticks
+                    await testStream.SchedulerTick();
+                    await uploaded.WaitAsync(100, timeout.Token);
+                }
+            }
+
+            await WaitForRows("before");
+            await _fixture.RunCommand($"UPDATE {source} SET name = 'after'");
+            await WaitForRows("after");
+            // The upload is reported after its rows can be read
+            await testStream.StopStream();
+
+            var lastVersion = uploads.Max(x => x.Value);
+            Assert.Equal(expectedBatchIds, uploads.Where(x => x.Value == lastVersion).Select(x => x.BatchID));
         }
 
         /// <summary>
