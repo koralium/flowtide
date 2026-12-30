@@ -177,6 +177,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
             InitializeBatchCollections(out PrimitiveList<int> weights, out PrimitiveList<uint> iterations, out Column[] columns);
 
             var elementCount = 0;
+            bool hasMore = false;
 
             var context = ResilienceContextPool.Shared.Get(linkedCancellation.Token);
             var resilienceState = new DeltaLoadResilienceState(State, Options, ReadRelation, PrimaryKeys);
@@ -245,7 +246,8 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                     var eventBatchData = new EventBatchData(columns);
                     var weightedBatch = new EventBatchWeighted(weights, iterations, eventBatchData);
                     Logger.ChangesFoundInTable(weights.Count, FullTableName, StreamName, Name);
-                    yield return new DeltaReadEvent(weightedBatch, new Base.Watermark(ReadRelation.NamedTable.DotSeperated, LongWatermarkValue.Create(State.Value.ChangeTrackingVersion)));
+                    hasMore = true;
+                    yield return new DeltaReadEvent(weightedBatch, new Base.Watermark(ReadRelation.NamedTable.DotSeperated, LongWatermarkValue.Create(State.Value.ChangeTrackingVersion))) { HasMore = true };
                     InitializeBatchCollections(out weights, out iterations, out columns);
                 }
             }
@@ -267,6 +269,10 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                 foreach (var column in columns)
                 {
                     column.Dispose();
+                }
+                if (hasMore)
+                {
+                    yield return new DeltaReadEvent(null, null);
                 }
             }
 

@@ -153,7 +153,7 @@ namespace FlowtideDotNet.Cluster.Orleans.Internal
                     }
                     if (e is Watermark watermark)
                     {
-                        await output.SendWatermark(watermark);
+                        await output.ForwardWatermark(watermark);
                     }
                 }
             }

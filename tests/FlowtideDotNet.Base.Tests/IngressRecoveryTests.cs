@@ -65,7 +65,7 @@ public class IngressRecoveryTests
         public string OperatorId => "source";
         public string StreamName => "ingress-recovery";
         public IMeter Metrics { get; } = new FlowtideMeter(new Meter("ingress-recovery"), new TagList(), () => "source");
-        public IStateManagerClient StateClient => null!;
+        public IStateManagerClient StateClient { get; } = new ObjectStateClientStub();
         public ILoggerFactory LoggerFactory => NullLoggerFactory.Instance;
         public IOperatorMemoryManager MemoryManager => null!;
         public void ScheduleCheckpoint(TimeSpan time, long? checkpointVersion) { }
