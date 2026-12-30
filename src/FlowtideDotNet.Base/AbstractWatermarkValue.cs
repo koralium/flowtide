@@ -79,8 +79,19 @@ namespace FlowtideDotNet.Base
         /// <remarks>
         /// The <see cref="BatchID"/> is utilized when a single watermark duration or metric needs to be processed 
         /// in chunks. By incrementing this ID, the engine splits a primary watermark value into multiple, ordered sub-batches.
+        /// Only the order has a meaning.
         /// </remarks>
         public long BatchID { get; set; }
+
+        /// <summary>
+        /// Returns a copy of this value with another batch identifier.
+        /// </summary>
+        internal AbstractWatermarkValue WithBatchId(long batchId)
+        {
+            var copy = (AbstractWatermarkValue)MemberwiseClone();
+            copy.BatchID = batchId;
+            return copy;
+        }
 
         /// <summary>
         /// Returns the smaller of two watermark values.

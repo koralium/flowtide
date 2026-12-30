@@ -1131,6 +1131,181 @@ namespace FlowtideDotNet.Base.Tests
             }
         }
 
+        private static IngressOutput<Payload> CreateSourceOutput(ITargetBlock<IStreamEvent> target)
+        {
+            // A new output starts inside the checkpoint lock
+            return new IngressOutput<Payload>(new IngressState<Payload>
+            {
+                _checkpointLock = new SemaphoreSlim(0, 1),
+                _tokenSource = new CancellationTokenSource(),
+                _vertexHandler = new StubVertexHandler(),
+                _linkCount = 1
+            }, target);
+        }
+
+        /// <summary>
+        /// Restarts a source in its own substream, the operators after it keep running.
+        /// </summary>
+        private static IngressOutput<Payload> RestartSourceOutput(IngressOutput<Payload> source, ITargetBlock<IStreamEvent> target)
+        {
+            source.Dispose();
+            var restarted = CreateSourceOutput(target);
+            restarted.RestoreSentWatermarks(source.GetSentWatermarks());
+            return restarted;
+        }
+
+        /// <summary>
+        /// Operators after the vertex hold their results until a watermark reaches them.
+        /// </summary>
+        [Theory]
+        [InlineData(true, 1)]
+        [InlineData(true, 2)]
+        [InlineData(false, 1)]
+        [InlineData(false, 2)]
+        public async Task SourceRepeatsWatermarkValueAfterNewData_WatermarkIsForwarded(bool useRoundVertex, int maxDop)
+        {
+            var (vertex, targets, events, waitForEventAsync, collector) = await SetupWatermarkVertex(useRoundVertex, maxDop);
+            using var source = CreateSourceOutput(targets[0]);
+
+            await targets[0].SendAsync(new InitWatermarksEvent(new HashSet<string> { "s0" }));
+            await targets[1].SendAsync(new InitWatermarksEvent(new HashSet<string> { "s1" }));
+            Assert.IsType<InitWatermarksEvent>(await ReceiveWithTimeout(collector, vertex));
+
+            await targets[1].SendAsync(new Watermark("s1", LongWatermarkValue.Create(10)));
+            await waitForEventAsync("input_wm:1");
+            await source.SendAsync(new Payload("first"));
+            await waitForEventAsync("recv:0:first");
+            await source.SendWatermark(new Watermark("s0", LongWatermarkValue.Create(10)));
+            Assert.Equal("wm-0-first", Assert.IsType<StreamMessage<Payload>>(await ReceiveWithTimeout(collector, vertex)).Data.Name);
+            Assert.IsType<Watermark>(await ReceiveWithTimeout(collector, vertex));
+
+            await source.SendAsync(new Payload("second"));
+            await waitForEventAsync("recv:0:second");
+            await source.SendWatermark(new Watermark("s0", LongWatermarkValue.Create(10)));
+
+            // Everything before the checkpoint belongs to the second batch
+            var cp = new Checkpoint(0, 1, 1);
+            await targets[0].SendAsync(cp);
+            await targets[1].SendAsync(cp);
+            var afterSecond = new List<IStreamEvent>();
+            while (afterSecond.Count == 0 || afterSecond[^1] is not Checkpoint)
+            {
+                afterSecond.Add(await ReceiveWithTimeout(collector, vertex));
+            }
+
+            Assert.Equal("wm-0-second", Assert.IsType<StreamMessage<Payload>>(afterSecond[0]).Data.Name);
+            var forwarded = Assert.IsType<Watermark>(afterSecond[1]);
+            Assert.Equal(10L, ((LongWatermarkValue)forwarded.Watermarks["s0"]).Value);
+            Assert.Equal(3, afterSecond.Count);
+        }
+
+        /// <summary>
+        /// Forwarding on the first path would release results from half the data.
+        /// </summary>
+        [Theory]
+        [InlineData(true, 1, false)]
+        [InlineData(true, 2, false)]
+        [InlineData(false, 1, false)]
+        [InlineData(false, 2, false)]
+        [InlineData(true, 1, true)]
+        [InlineData(true, 2, true)]
+        [InlineData(false, 1, true)]
+        [InlineData(false, 2, true)]
+        public async Task SourceRepeatsWatermarkValueAfterNewData_WaitsForBothPathsFromTheSource(bool useRoundVertex, int maxDop, bool restartSource)
+        {
+            var (vertex, targets, events, waitForEventAsync, collector) = await SetupWatermarkVertex(useRoundVertex, maxDop);
+            var sent = new BufferBlock<IStreamEvent>();
+            var source = CreateSourceOutput(sent);
+
+            await targets[0].SendAsync(new InitWatermarksEvent(new HashSet<string> { "shared" }));
+            await targets[1].SendAsync(new InitWatermarksEvent(new HashSet<string> { "shared" }));
+            Assert.IsType<InitWatermarksEvent>(await ReceiveWithTimeout(collector, vertex));
+
+            for (int batch = 0; batch < 4; batch++)
+            {
+                if (restartSource && batch == 2)
+                {
+                    source = RestartSourceOutput(source, sent);
+                }
+                await source.SendAsync(new Payload("b" + batch));
+                await source.SendWatermark(new Watermark("shared", LongWatermarkValue.Create(10)));
+                Assert.IsType<StreamMessage<Payload>>(await sent.ReceiveAsync());
+                var watermark = Assert.IsType<Watermark>(await sent.ReceiveAsync());
+
+                for (int input = 0; input < 2; input++)
+                {
+                    await targets[input].SendAsync(Message($"b{batch}"));
+                    await waitForEventAsync($"recv:{input}:b{batch}");
+                    await targets[input].SendAsync(watermark);
+                    var output = Assert.IsType<StreamMessage<Payload>>(await ReceiveWithTimeout(collector, vertex));
+                    // Only the second path completes the watermark
+                    Assert.Equal(input == 0 ? $"flush-0-b{batch}" : $"wm-1-b{batch}", output.Data.Name);
+                }
+                Assert.IsType<Watermark>(await ReceiveWithTimeout(collector, vertex));
+            }
+            source.Dispose();
+        }
+
+        /// <summary>
+        /// Two reads of one table count the same batches, also when only one of them sent initial rows or restarted.
+        /// </summary>
+        [Theory]
+        [InlineData(true, 1, false)]
+        [InlineData(true, 2, false)]
+        [InlineData(false, 1, false)]
+        [InlineData(false, 2, false)]
+        [InlineData(true, 1, true)]
+        [InlineData(true, 2, true)]
+        [InlineData(false, 1, true)]
+        [InlineData(false, 2, true)]
+        public async Task SeparateReadsOfOneTable_WaitForTheSameBatchOfBothReads(bool useRoundVertex, int maxDop, bool restartOneRead)
+        {
+            var (vertex, targets, _, waitForEventAsync, collector) = await SetupWatermarkVertex(useRoundVertex, maxDop);
+            var sentFirst = new BufferBlock<IStreamEvent>();
+            var sentSecond = new BufferBlock<IStreamEvent>();
+            using var first = CreateSourceOutput(sentFirst);
+            var second = CreateSourceOutput(sentSecond);
+
+            await targets[0].SendAsync(new InitWatermarksEvent(new HashSet<string> { "users" }));
+            await targets[1].SendAsync(new InitWatermarksEvent(new HashSet<string> { "users" }));
+            Assert.IsType<InitWatermarksEvent>(await ReceiveWithTimeout(collector, vertex));
+
+            async Task<string> Deliver(int input, BufferBlock<IStreamEvent> sent, string name)
+            {
+                Assert.IsType<StreamMessage<Payload>>(await sent.ReceiveAsync());
+                var watermark = Assert.IsType<Watermark>(await sent.ReceiveAsync());
+                await targets[input].SendAsync(Message(name));
+                await waitForEventAsync($"recv:{input}:{name}");
+                await targets[input].SendAsync(watermark);
+                return Assert.IsType<StreamMessage<Payload>>(await ReceiveWithTimeout(collector, vertex)).Data.Name;
+            }
+
+            // Only the first read sent rows in the initial load, so only it sent the first value
+            await first.SendAsync(new Payload("f0"));
+            await first.SendWatermark(new Watermark("users", LongWatermarkValue.Create(1)));
+            Assert.Equal("flush-0-f0", await Deliver(0, sentFirst, "f0"));
+
+            int batch = 1;
+            foreach (var (value, batchId) in new[] { (2, 0), (2, 1), (2, 2), (3, 0), (3, 1) })
+            {
+                if (restartOneRead && batch == 3)
+                {
+                    second = RestartSourceOutput(second, sentSecond);
+                }
+                await first.SendAsync(new Payload("f" + batch));
+                await first.SendWatermark(new Watermark("users", LongWatermarkValue.Create(value)));
+                await second.SendAsync(new Payload("s" + batch));
+                await second.SendWatermark(new Watermark("users", LongWatermarkValue.Create(value)));
+
+                Assert.Equal($"flush-0-f{batch}", await Deliver(0, sentFirst, "f" + batch));
+                Assert.Equal($"wm-1-s{batch}", await Deliver(1, sentSecond, "s" + batch));
+                var forwarded = Assert.IsType<Watermark>(await ReceiveWithTimeout(collector, vertex)).Watermarks["users"];
+                Assert.Equal(new LongWatermarkValue(value) { BatchID = batchId }, forwarded);
+                batch++;
+            }
+            second.Dispose();
+        }
+
         [Theory]
         [InlineData(true, 1)]
         [InlineData(true, 2)]

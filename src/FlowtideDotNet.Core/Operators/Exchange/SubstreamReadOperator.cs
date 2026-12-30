@@ -510,7 +510,7 @@ namespace FlowtideDotNet.Core.Operators.Exchange
                 }
                 else if (ev is Watermark watermark)
                 {
-                    await output.SendWatermark(watermark);
+                    await output.ForwardWatermark(watermark);
                     EnsureCoveringCheckpoint();
                 }
                 else if (ev is InitialDataDoneEvent initialDataDone)

@@ -34,7 +34,13 @@ namespace FlowtideDotNet.Core.Operators.Read
 
     public record struct ColumnReadEvent(EventBatchWeighted BatchData, long Watermark);
 
-    public record struct DeltaReadEvent(EventBatchWeighted? BatchData, Watermark? Watermark);
+    public record struct DeltaReadEvent(EventBatchWeighted? BatchData, Watermark? Watermark)
+    {
+        /// <summary>
+        /// Whether more events follow before the checkpoint lock is released. Only the last watermark may be sent then, so it must cover all their rows and names.
+        /// </summary>
+        public bool HasMore { get; init; }
+    }
 
     public abstract class ColumnBatchReadBaseOperator : ReadBaseOperator, IRowStoreHostVertex
     {
@@ -63,6 +69,7 @@ namespace FlowtideDotNet.Core.Operators.Read
         private ICounter<long>? _eventsCounter;
         private bool _waitingForFullLoad;
         private WatermarkOutputMode _watermarkOutputMode;
+        private Watermark? _skippedWatermark;
         // Set when the relation stores columns behind references
         private RowStoreHost? _host;
         // Set with a content store, fetched from by name
@@ -468,12 +475,32 @@ namespace FlowtideDotNet.Core.Operators.Read
             }
         }
 
+        /// <summary>
+        /// Sends the watermark of a delta event, or skips it when a later event sends one for all.
+        /// </summary>
+        private Task SendDeltaWatermark(IngressOutput<StreamEventBatch> output, DeltaReadEvent e)
+        {
+            if (e.HasMore && _watermarkOutputMode == WatermarkOutputMode.AfterAllData)
+            {
+                if (e.Watermark != null)
+                {
+                    _skippedWatermark = output.SkipWatermark(e.Watermark);
+                }
+                return Task.CompletedTask;
+            }
+            var watermark = e.Watermark ?? _skippedWatermark;
+            _skippedWatermark = null;
+            return watermark != null ? output.SendWatermark(watermark) : Task.CompletedTask;
+        }
+
         private async Task DoDeltaLoadHosted(IngressOutput<StreamEventBatch> output)
         {
+            _skippedWatermark = null;
             await foreach (var e in DeltaLoad(output.EnterCheckpointLock, output.ExitCheckpointLock, output.CancellationToken))
             {
                 if (e.BatchData != null)
                 {
+                    output.MarkBatch();
                     e.BatchData.Rent(1);
                     try
                     {
@@ -487,13 +514,12 @@ namespace FlowtideDotNet.Core.Operators.Read
                     }
                 }
 
-                if (e.Watermark != null)
-                {
-                    await output.SendWatermark(e.Watermark);
-                }
+                await SendDeltaWatermark(output, e);
 
                 ScheduleCheckpoint(TimeSpan.FromMilliseconds(1));
             }
+            // Only if the source ended with an event that has HasMore
+            await SendDeltaWatermark(output, default);
         }
 
         // The key columns of a batch, in key order
@@ -825,10 +851,12 @@ namespace FlowtideDotNet.Core.Operators.Read
             Debug.Assert(_primaryKeyColumns != null);
             Debug.Assert(_eventsCounter != null);
 
+            _skippedWatermark = null;
             await foreach (var e in DeltaLoad(output.EnterCheckpointLock, output.ExitCheckpointLock, output.CancellationToken))
             {
                 if (e.BatchData != null)
                 {
+                    output.MarkBatch();
                     e.BatchData.Rent(1);
                     PrimitiveList<int> toEmitOffsets = new PrimitiveList<int>(MemoryAllocator);
                     PrimitiveList<int> weights = new PrimitiveList<int>(MemoryAllocator);
@@ -982,13 +1010,12 @@ namespace FlowtideDotNet.Core.Operators.Read
                     e.BatchData.Return();
                 }
 
-                if (e.Watermark != null)
-                {
-                    await output.SendWatermark(e.Watermark);
-                }
+                await SendDeltaWatermark(output, e);
 
                 ScheduleCheckpoint(TimeSpan.FromMilliseconds(1));
             }
+            // Only if the source ended with an event that has HasMore
+            await SendDeltaWatermark(output, default);
         }
 
         private void DisposeUnusedColumns(EventBatchData batchData)

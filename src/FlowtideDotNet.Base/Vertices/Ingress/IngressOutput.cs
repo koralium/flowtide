@@ -10,6 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Threading.Tasks.Dataflow;
 
@@ -36,6 +37,11 @@ namespace FlowtideDotNet.Base.Vertices
         // stream would release the stop freeze and deliver data after the stop barrier.
         private volatile TaskCompletionSource? _stopGate;
         private volatile TaskCompletionSource? _pauseGate;
+        // The last sent value of each watermark name
+        private ImmutableDictionary<string, AbstractWatermarkValue> _sentValues = ImmutableDictionary<string, AbstractWatermarkValue>.Empty;
+        private bool _batchAfterWatermark;
+        // Values from the last run, each is read when its name is sent since its serializer can be registered until then
+        private ImmutableDictionary<string, SentWatermarks.SentValue> _savedValues = ImmutableDictionary<string, SentWatermarks.SentValue>.Empty;
 
         internal IngressOutput(IngressState<T> ingressState, ITargetBlock<IStreamEvent> targetBlock)
         {
@@ -81,6 +87,7 @@ namespace FlowtideDotNet.Base.Vertices
         {
             try
             {
+                _batchAfterWatermark = true;
                 await _targetBlock.SendAsync(new StreamMessage<T>(data, _ingressState._currentTime), CancellationToken);
             }
             catch
@@ -151,6 +158,7 @@ namespace FlowtideDotNet.Base.Vertices
                     await WaitForGatesAsync();
                     await EnterCheckpointLock();
                 }
+                _batchAfterWatermark = true;
                 await _targetBlock.SendAsync(new StreamMessage<T>(data, _ingressState._currentTime), CancellationToken);
             }
             catch
@@ -239,44 +247,191 @@ namespace FlowtideDotNet.Base.Vertices
         /// <summary>
         /// Asynchronously emits a <see cref="Watermark"/> interval into the stream to advance the downstream logical time.
         /// </summary>
+        /// <remarks>
+        /// A value repeated after new data gets a higher <see cref="AbstractWatermarkValue.BatchID"/>, a join drops an unchanged watermark.
+        /// </remarks>
         /// <param name="watermark">The structured watermark to propagate.</param>
         /// <returns>A <see cref="Task"/> that represents the asynchronous send operation.</returns>
         public Task SendWatermark(Watermark watermark)
         {
+            return SendWatermark(watermark, false);
+        }
+
+        /// <summary>
+        /// Sends a watermark from another substream unchanged, so it still matches its copies on other paths.
+        /// </summary>
+        internal Task ForwardWatermark(Watermark watermark)
+        {
+            return SendWatermark(watermark, true);
+        }
+
+        private Task SendWatermark(Watermark watermark, bool forwarded)
+        {
             if (_stopGate != null || _pauseGate != null)
             {
-                return SendWatermark_WaitForResume(watermark);
+                return SendWatermark_WaitForResume(watermark, forwarded);
             }
             Debug.Assert(_ingressState._vertexHandler != null, nameof(_ingressState._vertexHandler));
             watermark.SourceOperatorId = _ingressState._vertexHandler.OperatorId;
             if (_inLock)
             {
-                return _targetBlock.SendAsync(watermark, CancellationToken);
+                return SendWatermarkToTarget(watermark, forwarded);
             }
-            return SendWatermark_Slow(watermark);
+            return SendWatermark_Slow(watermark, forwarded);
         }
 
-        private async Task SendWatermark_WaitForResume(Watermark watermark)
+        /// <summary>
+        /// Counts a batch that sent no rows, so separate reads of the same table number their batches alike.
+        /// </summary>
+        internal void MarkBatch()
+        {
+            _batchAfterWatermark = true;
+        }
+
+        /// <summary>
+        /// Counts a watermark that is not sent, the next one then gets the same batch id as if it had been.
+        /// </summary>
+        internal Watermark SkipWatermark(Watermark watermark)
+        {
+            Debug.Assert(_inLock, "A checkpoint could save the watermark as sent");
+            return NumberBatches(watermark);
+        }
+
+        internal SentWatermarks GetSentWatermarks()
+        {
+            return SentWatermarks.Create(_savedValues, _sentValues, _batchAfterWatermark);
+        }
+
+        /// <summary>
+        /// Continues the numbering of the run that saved the watermarks.
+        /// </summary>
+        internal void RestoreSentWatermarks(SentWatermarks sentWatermarks)
+        {
+            _savedValues = sentWatermarks.Values.ToImmutableDictionary();
+            _batchAfterWatermark = sentWatermarks.BatchAfterWatermark;
+        }
+
+        private Task SendWatermarkToTarget(Watermark watermark, bool forwarded)
+        {
+            if (!forwarded)
+            {
+                watermark = NumberBatches(watermark);
+            }
+            return _targetBlock.SendAsync(watermark, CancellationToken);
+        }
+
+        /// <summary>
+        /// Continues the batch ids of repeated values, and raises them when a new batch changed no value.
+        /// </summary>
+        private Watermark NumberBatches(Watermark watermark)
+        {
+            var values = watermark.Watermarks as ImmutableDictionary<string, AbstractWatermarkValue> ?? watermark.Watermarks.ToImmutableDictionary();
+            if (!_savedValues.IsEmpty)
+            {
+                ReadSavedValues(values);
+            }
+            bool anyChanged = false;
+            bool anyRenumbered = false;
+            int valueCount = 0;
+            int knownCount = 0;
+            foreach (var kv in values)
+            {
+                if (kv.Value is null)
+                {
+                    continue;
+                }
+                valueCount++;
+                if (_sentValues.TryGetValue(kv.Key, out var sent))
+                {
+                    knownCount++;
+                }
+                anyRenumbered |= ContinueBatchId(kv.Value, sent, out bool changed) != kv.Value.BatchID;
+                anyChanged |= changed;
+            }
+            if (valueCount == 0)
+            {
+                return watermark;
+            }
+
+            int raise = _batchAfterWatermark && !anyChanged ? 1 : 0;
+            if (anyRenumbered || raise > 0)
+            {
+                var builder = values.ToBuilder();
+                foreach (var kv in values)
+                {
+                    if (kv.Value is null)
+                    {
+                        continue;
+                    }
+                    long batchId = ContinueBatchId(kv.Value, _sentValues.GetValueOrDefault(kv.Key), out _) + raise;
+                    if (batchId != kv.Value.BatchID)
+                    {
+                        builder[kv.Key] = kv.Value.WithBatchId(batchId);
+                    }
+                }
+                values = builder.ToImmutable();
+                watermark = new Watermark(values, watermark.StartTime, watermark.SourceOperatorId);
+            }
+
+            // Names left out of this watermark keep their last value
+            _sentValues = valueCount == values.Count && knownCount == _sentValues.Count
+                ? values
+                : _sentValues.SetItems(values.Where(x => x.Value is not null));
+            _batchAfterWatermark = false;
+            return watermark;
+        }
+
+        private void ReadSavedValues(ImmutableDictionary<string, AbstractWatermarkValue> values)
+        {
+            foreach (var kv in values)
+            {
+                if (kv.Value is not null && _savedValues.TryGetValue(kv.Key, out var saved))
+                {
+                    if (saved.Read() is { } value)
+                    {
+                        _sentValues = _sentValues.SetItem(kv.Key, value);
+                    }
+                    _savedValues = _savedValues.Remove(kv.Key);
+                }
+            }
+        }
+
+        private static long ContinueBatchId(AbstractWatermarkValue value, AbstractWatermarkValue? sent, out bool changed)
+        {
+            changed = sent is null || value.TypeId != sent.TypeId || value.Compare(sent) != 0 || value.BatchID > sent.BatchID;
+            return changed ? value.BatchID : sent!.BatchID;
+        }
+
+        private async Task SendWatermark_WaitForResume(Watermark watermark, bool forwarded)
         {
             // See SendAsync_WaitForResume, a dropped watermark makes downstream consumers
             // believe the data before it never completed.
             await WaitForGatesAsync();
-            await SendWatermark(watermark);
+            await SendWatermark(watermark, forwarded);
         }
 
-        private async Task SendWatermark_Slow(Watermark watermark)
+        private async Task SendWatermark_Slow(Watermark watermark, bool forwarded)
         {
-            await EnterCheckpointLock();
-            while (_stopGate != null || _pauseGate != null)
+            try
             {
-                // See SendAsync_Slow, a gate set while waiting for the lock must park the
-                // watermark instead of delivering it after the barrier.
-                ExitCheckpointLock();
-                await WaitForGatesAsync();
                 await EnterCheckpointLock();
+                while (_stopGate != null || _pauseGate != null)
+                {
+                    // See SendAsync_Slow, a gate set while waiting for the lock must park the
+                    // watermark instead of delivering it after the barrier.
+                    ExitCheckpointLock();
+                    await WaitForGatesAsync();
+                    await EnterCheckpointLock();
+                }
+                await SendWatermarkToTarget(watermark, forwarded);
             }
-            await _targetBlock.SendAsync(watermark, CancellationToken);
-            ExitCheckpointLock();
+            finally
+            {
+                if (_inLock)
+                {
+                    ExitCheckpointLock();
+                }
+            }
         }
 
         /// <summary>
