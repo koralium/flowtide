@@ -358,10 +358,11 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                 _context._minimumIntervalThrottleArmed = true;
                 if (_context.checkpointTask != null)
                 {
-                    _context._scheduleCheckpointTask = null;
+                    _context.CancelPendingSchedule_NoLock();
                     _context.checkpointTask.SetResult();
                     _context.checkpointTask = null;
                     _currentCheckpoint = null;
+                    _context._runningCheckpointVersion = default;
                 }
                 return true;
             }
@@ -510,17 +511,7 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                 {
                     _context.checkpointTask?.TrySetCanceled();
                     _context.checkpointTask = null;
-                    _context.inQueueCheckpoint = null;
-                    _context._currentProvidedCheckpointToken = default;
-                    _context._scheduledProvidedCheckpointToken = default;
-                    if (_context._scheduleCheckpointCancelSource != null)
-                    {
-                        _context._scheduleCheckpointCancelSource.Cancel();
-                        _context._scheduleCheckpointCancelSource.Dispose();
-                        _context._scheduleCheckpointCancelSource = null;
-                    }
-                    _context._scheduleCheckpointTask = null;
-                    _context._triggerCheckpointTime = null;
+                    _context.ClearSchedulingState_NoLock();
                 }
 
                 await TransitionTo(StreamStateValue.NotStarted);
@@ -588,7 +579,7 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             lock (_context._checkpointLock)
             {
                 // Same lock scope as the cycle start, a replacement cannot interleave.
-                if (isScheduled && !_context.TryConsumeFiringSchedule())
+                if (isScheduled && !_context.TryConsumeFiringSchedule(out _))
                 {
                     return Task.CompletedTask;
                 }
@@ -614,6 +605,8 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                 checkpoint = new StopStreamCheckpoint(_context.producingTime, newTime, _context._stateManager.CurrentVersion);
                 _context.producingTime = newTime;
                 _currentCheckpoint = checkpoint;
+                _context._runningCheckpointVersion = checkpoint.CheckpointVersion;
+                _context.AbsorbCoveredPendingSchedule_NoLock();
 
                 foreach (var ingress in _context.ingressBlocks)
                 {

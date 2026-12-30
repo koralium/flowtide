@@ -47,7 +47,7 @@ namespace FlowtideDotNet.Connector.Kafka.Tests
             public IStateManagerClient StateClient => stateClient;
             public ILoggerFactory LoggerFactory => NullLoggerFactory.Instance;
             public IOperatorMemoryManager MemoryManager => memoryManager;
-            public void ScheduleCheckpoint(TimeSpan time, long? providedCheckpointToken) { }
+            public void ScheduleCheckpoint(TimeSpan time, long? checkpointVersion) { }
             public Task RegisterTrigger(string name, TimeSpan? scheduledInterval = null) => Task.CompletedTask;
             public Task FailAndRollback(Exception? exception, long? restoreVersion = default) => Task.CompletedTask;
         }

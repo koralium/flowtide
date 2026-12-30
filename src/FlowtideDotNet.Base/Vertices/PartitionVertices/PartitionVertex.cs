@@ -453,13 +453,24 @@ namespace FlowtideDotNet.Base.Vertices
             throw new NotSupportedException("Triggers are not supported in partition vertices");
         }
 
-        protected void ScheduleCheckpoint(TimeSpan inTime, long? providedCheckpointToken = default)
+        /// <summary>
+        /// Schedules a checkpoint to occur after the specified delay.
+        /// </summary>
+        /// <param name="inTime">The timespan indicating how long to wait before checkpointing.</param>
+        /// <param name="checkpointVersion">
+        /// Optional checkpoint version the request needs covered. When set, the request is dropped
+        /// if that version is already running or has already completed, a pending timer carrying
+        /// only covered versions is absorbed when the covering cycle starts, and when a scheduled
+        /// timer starts a cycle whose version is still below the requested version, at most one
+        /// immediate follow-up cycle (running + 1) is queued. When <c>null</c>, the request is unconditional.
+        /// </param>
+        protected void ScheduleCheckpoint(TimeSpan inTime, long? checkpointVersion = default)
         {
             if (_vertexHandler == null)
             {
                 throw new NotSupportedException("Cannot schedule checkpoint before initialize");
             }
-            _vertexHandler.ScheduleCheckpoint(inTime, providedCheckpointToken);
+            _vertexHandler.ScheduleCheckpoint(inTime, checkpointVersion);
         }
 
         /// <summary>

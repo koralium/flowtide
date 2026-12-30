@@ -94,6 +94,8 @@ namespace FlowtideDotNet.Core.Operators.Exchange
         // schedules exactly one cycle; scheduling on every event would make the substreams
         // checkpoint forever, each cycle's barriers re-trigger cycles at the peers.
         private bool _uncoveredForwards;
+        // Version of the next barrier forwarded, it covers rows forwarded now.
+        private long _nextBarrierVersion;
 
         public SubstreamReadOperator(SubstreamCommunicationPoint communicationPoint, SubstreamExchangeReferenceRelation referenceRelation, DataflowBlockOptions options) : base(options)
         {
@@ -173,6 +175,7 @@ namespace FlowtideDotNet.Core.Operators.Exchange
                 _swallowNextInitWatermarks = false;
                 _localCheckpointSeen = false;
                 _uncoveredForwards = false;
+                _nextBarrierVersion = InitialCheckpointVersion;
                 // Signals from before the restore belong to the aborted epoch, replaying
                 // them would complete a new cycle too early.
                 _pendingCheckpointDoneSignals = 0;
@@ -302,10 +305,14 @@ namespace FlowtideDotNet.Core.Operators.Exchange
                     await output.SendLockingEvent(stopCheckpoint);
                     // Everything forwarded before this barrier is covered by it.
                     _uncoveredForwards = false;
+                    _nextBarrierVersion = stopCheckpoint.CheckpointVersion + 1;
                     bool replayStopSignal = false;
                     lock (_lock)
                     {
-                        _currentCheckpoint = null;
+                        if (ReferenceEquals(_currentCheckpoint, stopCheckpoint))
+                        {
+                            _currentCheckpoint = null;
+                        }
                         if (_pendingCheckpointDoneSignals > 0)
                         {
                             _pendingCheckpointDoneSignals--;
@@ -346,16 +353,16 @@ namespace FlowtideDotNet.Core.Operators.Exchange
                         }
                         else if (_waitForCheckpoint == null)
                         {
-                            _waitForCheckpoint = new TaskCompletionSource();
+                            _waitForCheckpoint = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                             scheduleCheckpoint = true;
                         }
                     }
                     Logger.LogDebug("Substream read {name} recieved checkpoint event with time {time}, schedules own checkpoint: {schedule}", Name, checkpointEvent.CheckpointTime, scheduleCheckpoint);
                     if (scheduleCheckpoint)
                     {
-                        // Schedule outside the lock to hinder any deadlocks with OnLockingEvent
-                        // we also provide the checkpoint time to make sure that the same checkpoint from the target is scheduled twice.
-                        ScheduleCheckpoint(TimeSpan.FromMilliseconds(1), checkpointEvent.CheckpointTime);
+                        // Schedule outside the lock to hinder any deadlocks with OnLockingEvent.
+                        // Dropped when this reader's next cycle is already running or completed.
+                        ScheduleCheckpoint(TimeSpan.FromMilliseconds(1), _nextBarrierVersion);
                     }
                     // A barrier that pairs with the already running local cycle schedules
                     // nothing: that is the checkpoint wave converging. Data landing after the
@@ -383,7 +390,7 @@ namespace FlowtideDotNet.Core.Operators.Exchange
                                 break;
                             }
                             Logger.LogWarning("Substream read {name} is still waiting for a local checkpoint to pair with the other substreams barrier, requesting a new checkpoint.", Name);
-                            ScheduleCheckpoint(TimeSpan.FromMilliseconds(1));
+                            ScheduleCheckpoint(TimeSpan.FromMilliseconds(1), _nextBarrierVersion);
                         }
                         if (!checkpointArrived)
                         {
@@ -436,11 +443,17 @@ namespace FlowtideDotNet.Core.Operators.Exchange
                     await output.SendLockingEvent(inStreamCheckpoint);
                     // Everything forwarded before this barrier is covered by it.
                     _uncoveredForwards = false;
+                    // Must stay right after SendLockingEvent so rows forwarded next request the
+                    // following version and cannot be dropped by the still-running cycle.
+                    _nextBarrierVersion = inStreamCheckpoint.CheckpointVersion + 1;
                     Logger.LogDebug("Substream read {name} forwarded checkpoint with time {time} downstream", Name, inStreamCheckpoint.CheckpointTime);
                     bool replaySignal = false;
                     lock (_lock)
                     {
-                        _currentCheckpoint = null;
+                        if (ReferenceEquals(_currentCheckpoint, inStreamCheckpoint))
+                        {
+                            _currentCheckpoint = null;
+                        }
                         if (_pendingCheckpointDoneSignals > 0)
                         {
                             _pendingCheckpointDoneSignals--;
@@ -506,12 +519,12 @@ namespace FlowtideDotNet.Core.Operators.Exchange
                     await output.SendAsync(streamMessage.Data);
                     // SendAsync rents for the pipeline, the read claim is returned after
                     streamMessage.Data.Return();
-                    EnsureCoveringCheckpoint();
+                    EnsureCoveringCheckpoint(output.CancellationToken);
                 }
                 else if (ev is Watermark watermark)
                 {
                     await output.ForwardWatermark(watermark);
-                    EnsureCoveringCheckpoint();
+                    EnsureCoveringCheckpoint(output.CancellationToken);
                 }
                 else if (ev is InitialDataDoneEvent initialDataDone)
                 {
@@ -797,12 +810,13 @@ namespace FlowtideDotNet.Core.Operators.Exchange
         /// barrier: scheduling on every event would make the substreams checkpoint forever,
         /// each cycle's barriers re-trigger cycles at the peers.
         /// </summary>
-        private void EnsureCoveringCheckpoint()
+        private void EnsureCoveringCheckpoint(CancellationToken cancellationToken)
         {
-            if (!_uncoveredForwards)
+            if (!_uncoveredForwards && !cancellationToken.IsCancellationRequested)
             {
                 _uncoveredForwards = true;
-                ScheduleCheckpoint(TimeSpan.FromMilliseconds(100));
+                // Dropped when the cycle that covers it is already running or completed.
+                ScheduleCheckpoint(TimeSpan.FromMilliseconds(100), _nextBarrierVersion);
             }
         }
 

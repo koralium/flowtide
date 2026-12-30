@@ -111,6 +111,14 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
 
         public override Task TriggerCheckpoint(bool isScheduled = false)
         {
+            Debug.Assert(_context != null, nameof(_context));
+            if (isScheduled)
+            {
+                lock (_context._checkpointLock)
+                {
+                    _context.TryConsumeFiringSchedule(out _);
+                }
+            }
             return Task.CompletedTask;
         }
     }

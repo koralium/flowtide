@@ -84,7 +84,7 @@ public class HostedLoadCheckpointTests : OperatorTestBase
         public IStateManagerClient StateClient => _inner.StateClient;
         public ILoggerFactory LoggerFactory => _inner.LoggerFactory;
         public IOperatorMemoryManager MemoryManager => _inner.MemoryManager;
-        public void ScheduleCheckpoint(TimeSpan time, long? providedCheckpointToken) => Scheduled++;
+        public void ScheduleCheckpoint(TimeSpan time, long? checkpointVersion) => Scheduled++;
         public Task RegisterTrigger(string name, TimeSpan? scheduledInterval = null) => _inner.RegisterTrigger(name, scheduledInterval);
         public Task FailAndRollback(Exception? exception, long? restoreVersion = default) => _inner.FailAndRollback(exception, restoreVersion);
     }

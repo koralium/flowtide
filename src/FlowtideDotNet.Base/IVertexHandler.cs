@@ -62,8 +62,14 @@ namespace FlowtideDotNet.Base
         /// Schedules a checkpoint to be taken by the stream engine.
         /// </summary>
         /// <param name="time">The interval after which the checkpoint should be scheduled.</param>
-        /// <param name="providedCheckpointToken">Dedup token, compared for equality only. Not a checkpoint version.</param>
-        void ScheduleCheckpoint(TimeSpan time, long? providedCheckpointToken);
+        /// <param name="checkpointVersion">
+        /// Optional checkpoint version the request needs covered. When set, the request is dropped
+        /// if that version is already running or has already completed, a pending timer carrying
+        /// only covered versions is absorbed when the covering cycle starts, and when a scheduled
+        /// timer starts a cycle whose version is still below the requested version, at most one
+        /// immediate follow-up cycle (running + 1) is queued. When <c>null</c>, the request is unconditional.
+        /// </param>
+        void ScheduleCheckpoint(TimeSpan time, long? checkpointVersion);
 
         /// <summary>
         /// Registers a trigger that can be called externally from the stream.

@@ -61,8 +61,40 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
         internal Task? _onFailureTask;
         internal TaskCompletionSource? checkpointTask;
         internal DateTimeOffset? inQueueCheckpoint;
-        internal long? _currentProvidedCheckpointToken;
-        internal long? _scheduledProvidedCheckpointToken;
+        // CheckpointVersion of the currently running real checkpoint cycle (never set for the
+        // initial-data placeholder). Guarded by _checkpointLock.
+        internal long? _runningCheckpointVersion;
+        // Obligation carried by the armed schedule timer (_scheduleCheckpointTask). Guarded by _checkpointLock.
+        internal CheckpointScheduleObligation _pendingSchedule;
+        // Obligation carried by inQueueCheckpoint. Guarded by _checkpointLock.
+        internal CheckpointScheduleObligation _queuedSchedule;
+
+        internal readonly struct CheckpointScheduleObligation
+        {
+            public bool HasUnconditional { get; }
+            public long? RequiredVersion { get; }
+
+            public CheckpointScheduleObligation(bool hasUnconditional, long? requiredVersion)
+            {
+                HasUnconditional = hasUnconditional;
+                RequiredVersion = requiredVersion;
+            }
+
+            public static CheckpointScheduleObligation FromVersion(long? checkpointVersion) =>
+                checkpointVersion.HasValue
+                    ? new(hasUnconditional: false, requiredVersion: checkpointVersion.Value)
+                    : new(hasUnconditional: true, requiredVersion: null);
+
+            public bool IsEmpty => !HasUnconditional && !RequiredVersion.HasValue;
+
+            public CheckpointScheduleObligation Merge(CheckpointScheduleObligation other)
+            {
+                long? requiredVersion = RequiredVersion.HasValue && other.RequiredVersion.HasValue
+                    ? Math.Max(RequiredVersion.Value, other.RequiredVersion.Value)
+                    : RequiredVersion ?? other.RequiredVersion;
+                return new CheckpointScheduleObligation(HasUnconditional || other.HasUnconditional, requiredVersion);
+            }
+        }
 
         /// <summary>
         /// Dependencies done signals that arrived while the stream was still starting, for
@@ -748,27 +780,89 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
 
         // Kept as a distinct two argument method (not an optional parameter) so it stays usable
         // as an Action<TimeSpan, long?> method group, the vertex handler schedules through it.
-        internal void TryScheduleCheckpointIn(TimeSpan timeSpan, long? providedCheckpointToken)
+        internal void TryScheduleCheckpointIn(TimeSpan timeSpan, long? checkpointVersion)
         {
-            TryScheduleCheckpointIn(timeSpan, providedCheckpointToken, bypassMinimumInterval: false);
+            TryScheduleCheckpointIn(timeSpan, checkpointVersion, bypassMinimumInterval: false);
         }
 
-        internal void TryScheduleCheckpointIn(TimeSpan timeSpan, long? providedCheckpointToken, bool bypassMinimumInterval)
+        internal void TryScheduleCheckpointIn(TimeSpan timeSpan, long? checkpointVersion, bool bypassMinimumInterval)
         {
             lock (_checkpointLock)
             {
-                TryScheduleCheckpointIn_NoLock(timeSpan, providedCheckpointToken, bypassMinimumInterval);
+                TryScheduleCheckpointIn_NoLock(timeSpan, checkpointVersion, bypassMinimumInterval);
             }
         }
 
-        internal bool TryScheduleCheckpointIn_NoLock(TimeSpan timeSpan, long? providedCheckpointToken, bool bypassMinimumInterval = false)
+        internal enum ScheduleCheckpointResult
+        {
+            Scheduled,
+            MergedIntoExisting,
+            Covered,
+            Disposed
+        }
+
+        internal bool TryScheduleCheckpointIn_NoLock(TimeSpan timeSpan, long? checkpointVersion, bool bypassMinimumInterval = false)
+        {
+            return ScheduleCheckpointIn_NoLock(timeSpan, CheckpointScheduleObligation.FromVersion(checkpointVersion), bypassMinimumInterval) == ScheduleCheckpointResult.Scheduled;
+        }
+
+        internal bool TryScheduleCheckpointIn_NoLock(TimeSpan timeSpan, CheckpointScheduleObligation obligation, bool bypassMinimumInterval = false)
+        {
+            return ScheduleCheckpointIn_NoLock(timeSpan, obligation, bypassMinimumInterval) == ScheduleCheckpointResult.Scheduled;
+        }
+
+        internal bool IsVersionCovered_NoLock(long checkpointVersion)
+        {
+            Debug.Assert(Monitor.IsEntered(_checkpointLock));
+
+            if (_runningCheckpointVersion.HasValue && checkpointVersion <= _runningCheckpointVersion.Value)
+            {
+                return true;
+            }
+            // Only use CurrentVersion as a completed-version watermark once Running/Stopping;
+            // during StartStreamState or FailureStreamState the state manager may still hold a pre-rollback version.
+            if ((currentState == StreamStateValue.Running || currentState == StreamStateValue.Stopping) &&
+                checkpointVersion < _stateManager.CurrentVersion)
+            {
+                return true;
+            }
+            return false;
+        }
+
+        internal CheckpointScheduleObligation StripCoveredVersion_NoLock(CheckpointScheduleObligation obligation)
+        {
+            Debug.Assert(Monitor.IsEntered(_checkpointLock));
+
+            if (obligation.RequiredVersion.HasValue && IsVersionCovered_NoLock(obligation.RequiredVersion.Value))
+            {
+                return new CheckpointScheduleObligation(obligation.HasUnconditional, null);
+            }
+            return obligation;
+        }
+
+        internal bool IsObligationFullyCovered_NoLock(CheckpointScheduleObligation obligation)
+        {
+            Debug.Assert(Monitor.IsEntered(_checkpointLock));
+
+            return StripCoveredVersion_NoLock(obligation).IsEmpty;
+        }
+
+        internal ScheduleCheckpointResult ScheduleCheckpointIn_NoLock(TimeSpan timeSpan, CheckpointScheduleObligation obligation, bool bypassMinimumInterval = false)
         {
             Debug.Assert(Monitor.IsEntered(_checkpointLock));
 
             if (_disposed)
             {
                 // The schedule rearms itself, a disposed stream must not schedule
-                return false;
+                return ScheduleCheckpointResult.Disposed;
+            }
+
+            // Drop any version requirement already covered by a running or completed checkpoint.
+            obligation = StripCoveredVersion_NoLock(obligation);
+
+            if (obligation.IsEmpty)
+            {
+                return ScheduleCheckpointResult.Covered;
             }
 
             // Minimum interval throttles running checkpoints only, a stop bypasses it.
@@ -787,45 +881,138 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             // This is required so checkpoints are not missed.
             if (checkpointTask != null)
             {
-                // If the provided version is the same as the running one, skip scheduling
-                // This is to hinder multiple checkpoints after one another in distributed mode
-                if (providedCheckpointToken.HasValue && _currentProvidedCheckpointToken.HasValue && providedCheckpointToken.Value == _currentProvidedCheckpointToken.Value)
-                {
-                    return false;
-                }
                 if (inQueueCheckpoint.HasValue && inQueueCheckpoint.Value.CompareTo(triggerTime) <= 0)
                 {
-                    return false;
+                    _queuedSchedule = _queuedSchedule.Merge(obligation);
+                    return ScheduleCheckpointResult.MergedIntoExisting;
                 }
                 else
                 {
-                    _scheduledProvidedCheckpointToken = providedCheckpointToken;
+                    _queuedSchedule = inQueueCheckpoint.HasValue
+                        ? _queuedSchedule.Merge(obligation)
+                        : obligation;
                     inQueueCheckpoint = triggerTime;
-                    return true;
+                    return ScheduleCheckpointResult.Scheduled;
+                }
+            }
+
+            CheckpointScheduleObligation merged;
+            if (_scheduleCheckpointTask != null)
+            {
+                if (_scheduleCheckpointTask.IsCompleted)
+                {
+                    // A completed timer task whose CTS is still current was never consumed
+                    // (for example, if a hook faulted before state dispatch). Replace it rather
+                    // than merging into a dead timer, and run any overdue obligation promptly.
+                    var dead = StripCoveredVersion_NoLock(CancelPendingSchedule_NoLock());
+                    merged = dead.Merge(obligation);
+                    if (!dead.IsEmpty)
+                    {
+                        var overdueDelay = TimeSpan.FromMilliseconds(1);
+                        if (!bypassMinimumInterval &&
+                            _dataflowStreamOptions.MinimumTimeBetweenCheckpoints != null &&
+                            _minimumIntervalThrottleArmed &&
+                            _dataflowStreamOptions.MinimumTimeBetweenCheckpoints.Value.CompareTo(overdueDelay) > 0)
+                        {
+                            overdueDelay = _dataflowStreamOptions.MinimumTimeBetweenCheckpoints.Value;
+                        }
+                        if (overdueDelay < timeSpan)
+                        {
+                            timeSpan = overdueDelay;
+                            triggerTime = DateTime.UtcNow.Add(timeSpan);
+                        }
+                    }
+                }
+                else if (_triggerCheckpointTime!.Value.CompareTo(triggerTime) <= 0)
+                {
+                    // Keep the earlier live timer while merging any uncovered obligation.
+                    _pendingSchedule = _pendingSchedule.Merge(obligation);
+                    return ScheduleCheckpointResult.MergedIntoExisting;
+                }
+                else
+                {
+                    // Cancel previous, and do a new schedule preserving uncovered obligations.
+                    var previous = StripCoveredVersion_NoLock(CancelPendingSchedule_NoLock());
+                    merged = previous.Merge(obligation);
                 }
             }
             else
             {
-                _currentProvidedCheckpointToken = providedCheckpointToken;
+                merged = obligation;
             }
-
-            if (_scheduleCheckpointTask != null)
-            {
-                if (_triggerCheckpointTime!.Value.CompareTo(triggerTime) <= 0)
-                {
-                    return false;
-                }
-                // Cancel previous, and do a new schedule
-                _scheduleCheckpointCancelSource!.Cancel();
-                _scheduleCheckpointCancelSource.Dispose();
-                _scheduleCheckpointCancelSource = null;
-            }
+            _pendingSchedule = merged;
             _triggerCheckpointTime = triggerTime;
             var cancelSource = new CancellationTokenSource();
             _scheduleCheckpointCancelSource = cancelSource;
             _scheduleCheckpointTask = Task.Delay(timeSpan, cancelSource.Token)
                 .ContinueWith(t => TriggerScheduledCheckpoint(cancelSource), cancelSource.Token);
-            return true;
+            return ScheduleCheckpointResult.Scheduled;
+        }
+
+        internal void ClearSchedulingState_NoLock()
+        {
+            Debug.Assert(Monitor.IsEntered(_checkpointLock));
+
+            inQueueCheckpoint = null;
+            _queuedSchedule = default;
+            _runningCheckpointVersion = default;
+            CancelPendingSchedule_NoLock();
+        }
+
+        internal CheckpointScheduleObligation CancelPendingSchedule_NoLock()
+        {
+            Debug.Assert(Monitor.IsEntered(_checkpointLock));
+
+            var previous = _pendingSchedule;
+            _pendingSchedule = default;
+            if (_scheduleCheckpointCancelSource != null)
+            {
+                _scheduleCheckpointCancelSource.Cancel();
+                _scheduleCheckpointCancelSource.Dispose();
+                _scheduleCheckpointCancelSource = null;
+            }
+            _scheduleCheckpointTask = null;
+            _triggerCheckpointTime = null;
+            return previous;
+        }
+
+        internal void AbsorbCoveredPendingSchedule_NoLock()
+        {
+            Debug.Assert(Monitor.IsEntered(_checkpointLock));
+
+            if (_scheduleCheckpointTask == null)
+            {
+                return;
+            }
+            var remaining = StripCoveredVersion_NoLock(_pendingSchedule);
+            if (remaining.IsEmpty)
+            {
+                CancelPendingSchedule_NoLock();
+            }
+            else
+            {
+                _pendingSchedule = remaining;
+            }
+        }
+
+        internal void StripCoveredQueuedSchedule_NoLock()
+        {
+            Debug.Assert(Monitor.IsEntered(_checkpointLock));
+
+            if (!inQueueCheckpoint.HasValue)
+            {
+                return;
+            }
+            var remaining = StripCoveredVersion_NoLock(_queuedSchedule);
+            if (remaining.IsEmpty)
+            {
+                _queuedSchedule = default;
+                inQueueCheckpoint = null;
+            }
+            else
+            {
+                _queuedSchedule = remaining;
+            }
         }
 
         private void TriggerScheduledCheckpoint(CancellationTokenSource schedule)
@@ -848,17 +1035,22 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
         /// <summary>
         /// Consumes the firing schedule timer, false when it was superseded.
         /// </summary>
-        internal bool TryConsumeFiringSchedule()
+        internal bool TryConsumeFiringSchedule(out CheckpointScheduleObligation obligation)
         {
             Debug.Assert(Monitor.IsEntered(_checkpointLock));
 
             if (_firingSchedule == null || !ReferenceEquals(_scheduleCheckpointCancelSource, _firingSchedule))
             {
+                obligation = default;
                 return false;
             }
+            var consumed = _scheduleCheckpointCancelSource;
+            obligation = _pendingSchedule;
+            _pendingSchedule = default;
             _scheduleCheckpointTask = null;
             _triggerCheckpointTime = null;
             _scheduleCheckpointCancelSource = null;
+            consumed?.Dispose();
             return true;
         }
 
@@ -1177,15 +1369,7 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                     checkpointTask = null;
                 }
                 // Cancel the schedule chain, it rearms itself
-                if (_scheduleCheckpointCancelSource != null)
-                {
-                    _scheduleCheckpointCancelSource.Cancel();
-                    _scheduleCheckpointCancelSource.Dispose();
-                    _scheduleCheckpointCancelSource = null;
-                }
-                _scheduleCheckpointTask = null;
-                _triggerCheckpointTime = null;
-                inQueueCheckpoint = null;
+                ClearSchedulingState_NoLock();
             }
 
             await WaitForStateManagerToSettle("Dispose");

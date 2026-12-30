@@ -448,11 +448,33 @@ namespace FlowtideDotNet.Base.Vertices
         }
 
         /// <summary>
+        /// The checkpoint version that the first checkpoint after this initialization or restore will assign.
+        /// Set before <see cref="InitializeOrRestore"/> runs.
+        /// </summary>
+        protected long InitialCheckpointVersion
+        {
+            get
+            {
+                if (_ingressState?._vertexHandler == null)
+                {
+                    throw new NotSupportedException("Cannot read InitialCheckpointVersion before initialize");
+                }
+                return _ingressState._currentTime;
+            }
+        }
+
+        /// <summary>
         /// Schedules a checkpoint to occur after the specified delay.
         /// </summary>
         /// <param name="inTime">The timespan indicating how long to wait before checkpointing.</param>
-        /// <param name="providedCheckpointToken">Dedup token, compared for equality only. Not a checkpoint version.</param>
-        protected void ScheduleCheckpoint(TimeSpan inTime, long? providedCheckpointToken = default)
+        /// <param name="checkpointVersion">
+        /// Optional checkpoint version the request needs covered. When set, the request is dropped
+        /// if that version is already running or has already completed, a pending timer carrying
+        /// only covered versions is absorbed when the covering cycle starts, and when a scheduled
+        /// timer starts a cycle whose version is still below the requested version, at most one
+        /// immediate follow-up cycle (running + 1) is queued. When <c>null</c>, the request is unconditional.
+        /// </param>
+        protected void ScheduleCheckpoint(TimeSpan inTime, long? checkpointVersion = default)
         {
             Debug.Assert(_ingressState?._vertexHandler != null, nameof(_ingressState._vertexHandler));
 
@@ -460,7 +482,7 @@ namespace FlowtideDotNet.Base.Vertices
             {
                 throw new NotSupportedException("Cannot schedule checkpoint before initialize");
             }
-            _ingressState._vertexHandler.ScheduleCheckpoint(inTime, providedCheckpointToken);
+            _ingressState._vertexHandler.ScheduleCheckpoint(inTime, checkpointVersion);
         }
 
         private sealed record TaskState(Func<IngressOutput<TData>, object?, Task> func, IngressOutput<TData> ingressOutput, object? state, int taskId);
