@@ -29,12 +29,12 @@ public class StartupCheckpointSchedulingTests
         {
             var start = stream.StartAsync();
             await sink.Initializing.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            foreach (var token in new long[] { 321, 322 })
+            foreach (var version in new long?[] { 1L, null })
             {
                 Task fired;
                 lock (context._checkpointLock)
                 {
-                    context.TryScheduleCheckpointIn(TimeSpan.FromMilliseconds(1), token);
+                    context.TryScheduleCheckpointIn(TimeSpan.FromMilliseconds(1), version);
                     fired = context._scheduleCheckpointTask!;
                 }
                 // Join the actual timer dispatch while initialization is still held.
@@ -43,10 +43,12 @@ public class StartupCheckpointSchedulingTests
             Assert.False(sink.CheckpointCompleted.Task.IsCompleted);
             lock (context._checkpointLock)
             {
-                // An elapsed request must wait for startup, not for another timer.
+                // An elapsed request must wait for startup, not for another timer, and subsequent
+                // elapsed requests must merge into the queued obligation rather than dropping it.
                 Assert.Null(context._scheduleCheckpointTask);
                 Assert.NotNull(context.inQueueCheckpoint);
-                Assert.Equal(321L, context._scheduledProvidedCheckpointToken);
+                Assert.Equal(1L, context._queuedSchedule.RequiredVersion);
+                Assert.True(context._queuedSchedule.HasUnconditional);
             }
             sink.Release.TrySetResult();
             await start.WaitAsync(TimeSpan.FromSeconds(10));

@@ -55,6 +55,10 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
         public override Task Initialize(StreamStateValue previousState)
         {
             Debug.Assert(_context != null, nameof(_context));
+            lock (_context._checkpointLock)
+            {
+                _context.ClearSchedulingState_NoLock();
+            }
             // The delete supersedes a pause, the teardown must never park on the pause marker.
             lock (_lock)
             {
@@ -157,6 +161,11 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             await _context.WaitForStateManagerToSettle("Delete");
             _context._stateManager.Dispose();
 
+            lock (_context._checkpointLock)
+            {
+                _context.ClearSchedulingState_NoLock();
+            }
+
             await TransitionTo(StreamStateValue.Deleted);
         }
 
@@ -176,6 +185,14 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
 
         public override Task TriggerCheckpoint(bool isScheduled = false)
         {
+            Debug.Assert(_context != null, nameof(_context));
+            if (isScheduled)
+            {
+                lock (_context._checkpointLock)
+                {
+                    _context.TryConsumeFiringSchedule(out _);
+                }
+            }
             return Task.CompletedTask;
         }
 

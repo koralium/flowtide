@@ -98,17 +98,7 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                 // would otherwise make scheduling requests after the recovery compare against
                 // trigger times in the past and be dropped, leaving the stream without
                 // checkpoints until an external trigger arrives.
-                _context.inQueueCheckpoint = null;
-                _context._currentProvidedCheckpointToken = default;
-                _context._scheduledProvidedCheckpointToken = default;
-                if (_context._scheduleCheckpointCancelSource != null)
-                {
-                    _context._scheduleCheckpointCancelSource.Cancel();
-                    _context._scheduleCheckpointCancelSource.Dispose();
-                    _context._scheduleCheckpointCancelSource = null;
-                }
-                _context._scheduleCheckpointTask = null;
-                _context._triggerCheckpointTime = null;
+                _context.ClearSchedulingState_NoLock();
                 // Dependency done signals stashed while a prior startup was still running belong
                 // to the aborted generation, the peer re-acks after the rollback. Keeping them
                 // would let the first checkpoint after the restart complete without a real
@@ -166,6 +156,13 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                     _context._logger.LogDebug("Failure handling disposing block {block} on stream {stream}", key, _context.streamName);
                     await block.DisposeAsync();
                 });
+                // Clear scheduling state again after every block from the aborted epoch has
+                // stopped and been disposed, so late schedules raced before block teardown
+                // cannot leak pre-rollback versions into the restored run.
+                lock (_context._checkpointLock)
+                {
+                    _context.ClearSchedulingState_NoLock();
+                }
                 _context._logger.LogDebug("Failure handling stop and dispose finished on stream {stream}", _context.streamName);
             }
             finally { _context._blockTeardownGate.Release(); }
@@ -275,6 +272,7 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                 _context._stateManager.Dispose();
                 lock (_context._checkpointLock)
                 {
+                    _context.ClearSchedulingState_NoLock();
                     // Check if any stop task source exist
                     if (_context._stopTask != null)
                     {
@@ -314,10 +312,11 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             {
                 lock (_context._checkpointLock)
                 {
-                    // Reschedule checkpoint, a superseded timer has nothing to reschedule.
-                    if (_context.TryConsumeFiringSchedule())
+                    // Reschedule checkpoint, preserving the firing timer's obligation rather
+                    // than upgrading version-only requests to unconditional.
+                    if (_context.TryConsumeFiringSchedule(out var firedObligation))
                     {
-                        _context.TryScheduleCheckpointIn_NoLock(TimeSpan.FromSeconds(10), default);
+                        _context.TryScheduleCheckpointIn_NoLock(TimeSpan.FromSeconds(10), firedObligation);
                     }
                 }
                 return Task.CompletedTask;

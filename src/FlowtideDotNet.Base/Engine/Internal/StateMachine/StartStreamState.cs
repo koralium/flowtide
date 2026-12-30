@@ -324,10 +324,17 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                 {
                     // Keep an elapsed request until startup completes. Retrying on a
                     // ten-second timer can exceed a connected peer's stop deadline.
-                    if (_context.TryConsumeFiringSchedule() && !_context.inQueueCheckpoint.HasValue)
+                    if (_context.TryConsumeFiringSchedule(out var firedObligation))
                     {
-                        _context.inQueueCheckpoint = DateTimeOffset.UtcNow;
-                        _context._scheduledProvidedCheckpointToken = _context._currentProvidedCheckpointToken;
+                        if (!_context.inQueueCheckpoint.HasValue)
+                        {
+                            _context.inQueueCheckpoint = DateTimeOffset.UtcNow;
+                            _context._queuedSchedule = firedObligation;
+                        }
+                        else
+                        {
+                            _context._queuedSchedule = _context._queuedSchedule.Merge(firedObligation);
+                        }
                     }
                 }
             }

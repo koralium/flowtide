@@ -20,6 +20,7 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
     internal class RunningStreamState : StreamStateMachineState
     {
         private Task? _initialBatchTask;
+        private TaskCompletionSource? _initialPlaceholderTask;
         private readonly object _lock = new object();
         private HashSet<string>? nonCheckpointedEgresses;
         private HashSet<string>? waitingForDependencies;
@@ -424,8 +425,16 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             {
                 // A callback can acknowledge failure and finish normally after its run
                 // has been fenced. It must not complete a successor's checkpoint.
-                // Initial-data completion also releases a placeholder during stop.
-                if (checkpointCommitted && !_context.IsCurrentState(this)) return;
+                // Initial-data completion also releases its own placeholder during stop,
+                // so fence it by placeholder identity rather than current state.
+                if (checkpointCommitted)
+                {
+                    if (!_context.IsCurrentState(this)) return;
+                }
+                else if (_initialPlaceholderTask == null || !ReferenceEquals(_context.checkpointTask, _initialPlaceholderTask))
+                {
+                    return;
+                }
                 if (_context.RawStatus == StreamStatus.Failing)
                 {
                     // If the stream was in the failure status, we can now set it to running to mark that it is operational
@@ -443,11 +452,15 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                 }
                 if (_context.checkpointTask != null)
                 {
-                    _context._scheduleCheckpointTask = null;
+                    if (!checkpointCommitted)
+                    {
+                        _initialPlaceholderTask = null;
+                    }
+                    _context.AbsorbCoveredPendingSchedule_NoLock();
                     _context.checkpointTask.SetResult();
                     _context.checkpointTask = null;
                     _currentCheckpoint = null;
-                    _context._currentProvidedCheckpointToken = default;
+                    _context._runningCheckpointVersion = default;
 
                     if (_context._wantedState == StreamStateValue.NotStarted ||
                         _context._wantedState == StreamStateValue.Deleting)
@@ -473,6 +486,10 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                             // ignores.
                             // A delete on a queued stop still needs the drain.
                             // Bypass the interval, a stop must never wait for it.
+                            if (_context.inQueueCheckpoint.HasValue)
+                            {
+                                _context.CancelPendingSchedule_NoLock();
+                            }
                             TryPromoteQueuedCheckpoint(forStopDrain: true);
                         }
                         // The transition takes the context lock and must not run under the
@@ -486,10 +503,31 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                     else
                     {
                         _doingCheckpoint = false;
-                        if (!TryPromoteQueuedCheckpoint())
+                        if (_context.inQueueCheckpoint.HasValue && _context._scheduleCheckpointTask != null)
                         {
-                            throw new InvalidOperationException("Checkpoint could not be scheduled.");
+                            // Supersede any timer armed before this cycle finished (including one
+                            // already firing and waiting on _contextLock): preserve both its uncovered
+                            // obligation and any earlier deadline in the queued request, and cleanly
+                            // cancel/dispose its CTS.
+                            var supersededTime = _context._triggerCheckpointTime;
+                            var superseded = _context.StripCoveredVersion_NoLock(_context.CancelPendingSchedule_NoLock());
+                            if (!superseded.IsEmpty)
+                            {
+                                _context._queuedSchedule = _context._queuedSchedule.Merge(superseded);
+                                if (supersededTime.HasValue)
+                                {
+                                    var supersededOffset = new DateTimeOffset(supersededTime.Value, TimeSpan.Zero);
+                                    if (supersededOffset < _context.inQueueCheckpoint.Value)
+                                    {
+                                        _context.inQueueCheckpoint = supersededOffset;
+                                    }
+                                }
+                            }
                         }
+                        var promoted = TryPromoteQueuedCheckpoint();
+                        Debug.Assert(
+                            promoted || _context.IsDisposed || !_context.IsCurrentState(this),
+                            "Queued checkpoint could not be promoted while stream is running.");
                     }
                 }
             }
@@ -501,19 +539,28 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
 
         /// <summary>
         /// Promotes a checkpoint that was queued while a cycle held the checkpoint slot to a
-        /// real schedule, now that the slot is free. Returns false only when there is a queued
-        /// checkpoint that could not be scheduled because an earlier schedule already exists;
-        /// true when it promoted the queued checkpoint or there was nothing queued. Must be
-        /// called while holding the checkpoint lock.
+        /// real schedule, now that the slot is free. Returns true when nothing was queued, when
+        /// the queued obligation is already covered or merged into an earlier live timer, or when
+        /// a new schedule timer was armed. Returns false only when the stream is disposed or no
+        /// longer in this running state. Must be called while holding the checkpoint lock.
         /// </summary>
         /// <param name="forStopDrain">True for a stop drain.</param>
         private bool TryPromoteQueuedCheckpoint(bool forStopDrain = false)
         {
             Debug.Assert(_context != null, nameof(_context));
+            Debug.Assert(_context.checkpointTask == null, "TryPromoteQueuedCheckpoint must only run when no checkpoint holds the slot.");
             if (!_context.inQueueCheckpoint.HasValue)
             {
                 return true;
             }
+            if (_context.IsDisposed || (!forStopDrain && !_context.IsCurrentState(this)))
+            {
+                return false;
+            }
+            // A version would leak past the stop.
+            var obligation = forStopDrain
+                ? StreamContext.CheckpointScheduleObligation.FromVersion(null)
+                : _context._queuedSchedule;
             // The queued deadline can carry a clamp.
             var span = forStopDrain
                 ? TimeSpan.FromMilliseconds(1)
@@ -522,11 +569,10 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             {
                 span = TimeSpan.FromMilliseconds(1);
             }
-            // A version would leak past the stop.
-            var providedToken = forStopDrain ? default : _context._scheduledProvidedCheckpointToken;
-            if (_context.TryScheduleCheckpointIn_NoLock(span, providedToken, forStopDrain))
+            var outcome = _context.ScheduleCheckpointIn_NoLock(span, obligation, forStopDrain);
+            if (outcome != StreamContext.ScheduleCheckpointResult.Disposed)
             {
-                _context._scheduledProvidedCheckpointToken = default;
+                _context._queuedSchedule = default;
                 _context.inQueueCheckpoint = null;
                 return true;
             }
@@ -571,10 +617,17 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                     }
                     _context._earlyDependenciesDone.Clear();
 
+                    // Drop any startup-armed version requests already completed before this run.
+                    _context.AbsorbCoveredPendingSchedule_NoLock();
+                    _context.StripCoveredQueuedSchedule_NoLock();
+
                     if (_context._dataflowStreamOptions.WaitForCheckpointAfterInitialData)
                     {
-                        // Set the checkpoint task to stop any other checkpoint from happening
-                        _context.checkpointTask = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        // Set the checkpoint task to stop any other checkpoint from happening.
+                        // _runningCheckpointVersion stays null: this is only a placeholder.
+                        _initialPlaceholderTask = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        _context.checkpointTask = _initialPlaceholderTask;
+                        _context._runningCheckpointVersion = default;
                     }
                     _initialized = true;
                     // A timer may have elapsed while the stream was starting. With an
@@ -647,7 +700,7 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                     // A stop or delete has been requested, no new checkpoint should start.
                     // The wish must be honored here, between checkpoints nothing else picks
                     // it up and the caller would wait forever.
-                    if (isScheduled && !_context.TryConsumeFiringSchedule())
+                    if (isScheduled && !_context.TryConsumeFiringSchedule(out _))
                     {
                         // Superseded timer, a newer schedule owns the request.
                         return Task.CompletedTask;
@@ -679,8 +732,9 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             StreamStateValue wishTransition;
             lock (_context._checkpointLock)
             {
+                StreamContext.CheckpointScheduleObligation firedObligation = default;
                 // Same lock scope as the cycle start, a replacement cannot interleave.
-                if (isScheduled && !_context.TryConsumeFiringSchedule())
+                if (isScheduled && !_context.TryConsumeFiringSchedule(out firedObligation))
                 {
                     return Task.CompletedTask;
                 }
@@ -706,7 +760,15 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                     {
                         // A peer's barrier can schedule a cycle between the transition and Initialize: started now it
                         // would be overwritten by the initial data placeholder and run beside the next cycle.
-                        _context.TryScheduleCheckpointIn_NoLock(TimeSpan.FromMilliseconds(1), _context._scheduledProvidedCheckpointToken);
+                        var requeue = isScheduled ? firedObligation : StreamContext.CheckpointScheduleObligation.FromVersion(null);
+                        _context.TryScheduleCheckpointIn_NoLock(TimeSpan.FromMilliseconds(1), requeue);
+                        return Task.CompletedTask;
+                    }
+                    // A version-only timer armed during startup may already be covered once Running.
+                    // Check before flipping _doingCheckpoint so a covered timer neither starts a
+                    // spurious cycle nor marks the initial-data placeholder as an active checkpoint.
+                    if (isScheduled && _context.IsObligationFullyCovered_NoLock(firedObligation))
+                    {
                         return Task.CompletedTask;
                     }
                     // The wish check and the checkpoint start must share one lock scope. If
@@ -718,10 +780,11 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                     // Only support a single concurrent checkpoint for now for simplicity
                     if (_context.checkpointTask != null)
                     {
-                        // Enqueue the checkpoint as soon as possible. The scheduled provided
-                        // version must not be cleared here, the queued cycle is later promoted
-                        // with it and the same version dedup would break without it.
-                        _context.TryScheduleCheckpointIn_NoLock(TimeSpan.FromMilliseconds(1), _context._scheduledProvidedCheckpointToken);
+                        // Enqueue the checkpoint as soon as possible, preserving the firing timer's
+                        // own obligation so covered version requests are dropped and uncovered
+                        // requests keep their required version or unconditional status.
+                        var requeue = isScheduled ? firedObligation : StreamContext.CheckpointScheduleObligation.FromVersion(null);
+                        _context.TryScheduleCheckpointIn_NoLock(TimeSpan.FromMilliseconds(1), requeue);
                         return _context.checkpointTask.Task;
                     }
                     _context._logger.StartingCheckpoint(_context.streamName);
@@ -755,6 +818,28 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                     var checkpoint = new Checkpoint(_context.producingTime, newTime, _context._stateManager.CurrentVersion);
                     _context.producingTime = newTime;
                     _currentCheckpoint = checkpoint;
+                    // Must be published before DoLockingEvent below so any concurrent or re-entrant
+                    // version-qualified request sees this cycle as running under _checkpointLock.
+                    _context._runningCheckpointVersion = checkpoint.CheckpointVersion;
+                    // Absorb any already-armed timer whose only obligation is covered by this cycle
+                    // while preserving unconditional and later-version obligations.
+                    _context.AbsorbCoveredPendingSchedule_NoLock();
+                    if (isScheduled && firedObligation.RequiredVersion.HasValue && firedObligation.RequiredVersion.Value > checkpoint.CheckpointVersion)
+                    {
+                        var nextVersion = checkpoint.CheckpointVersion + 1;
+                        if (firedObligation.RequiredVersion.Value > nextVersion)
+                        {
+                            _context._logger.LogWarning(
+                                "Stream {stream} checkpoint schedule requested version {requestedVersion} while starting version {runningVersion}; capping follow-up to {nextVersion}.",
+                                _context.streamName,
+                                firedObligation.RequiredVersion.Value,
+                                checkpoint.CheckpointVersion,
+                                nextVersion);
+                        }
+                        _context.TryScheduleCheckpointIn_NoLock(
+                            TimeSpan.FromMilliseconds(1),
+                            nextVersion);
+                    }
 
                     foreach (var ingress in _context.ingressBlocks)
                     {
