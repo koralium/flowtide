@@ -283,8 +283,8 @@ namespace FlowtideDotNet.AcceptanceTests.MultiJoin
                 {
                     // A restarted source says where it stands only when it has changes, here every source is asked to
                     sinceAsked.Restart();
-                    await chain.Trigger("send_empty_batch");
-                    await multi.Trigger("send_empty_batch");
+                    await chain.Trigger("send_watermark");
+                    await multi.Trigger("send_watermark");
                 }
             }
             try

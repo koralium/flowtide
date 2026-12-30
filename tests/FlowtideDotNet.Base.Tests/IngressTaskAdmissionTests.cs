@@ -168,7 +168,7 @@ public class IngressTaskAdmissionTests
         public string OperatorId => "source";
         public string StreamName => "ingress-admission";
         public IMeter Metrics { get; } = new FlowtideMeter(new Meter("ingress-admission"), new TagList(), () => "source");
-        public IStateManagerClient StateClient => null!;
+        public IStateManagerClient StateClient { get; } = new ObjectStateClientStub();
         public ILoggerFactory LoggerFactory => NullLoggerFactory.Instance;
         public IOperatorMemoryManager MemoryManager => null!;
         public void ScheduleCheckpoint(TimeSpan time, long? checkpointVersion) { }

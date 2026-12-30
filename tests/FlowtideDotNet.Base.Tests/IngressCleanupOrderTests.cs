@@ -187,7 +187,7 @@ public class IngressCleanupOrderTests
         public string OperatorId => "source";
         public string StreamName => "ingress-cleanup";
         public IMeter Metrics { get; } = new FlowtideMeter(new Meter("ingress-cleanup"), new TagList(), () => "source");
-        public IStateManagerClient StateClient => null!;
+        public IStateManagerClient StateClient { get; } = new ObjectStateClientStub();
         public ILoggerFactory LoggerFactory { get; init; } = NullLoggerFactory.Instance;
         public IOperatorMemoryManager MemoryManager => null!;
         public void ScheduleCheckpoint(TimeSpan time, long? checkpointVersion) { }
