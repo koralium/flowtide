@@ -271,6 +271,10 @@ namespace FlowtideDotNet.Connector.Files.Internal.XmlFiles
 
             if (_batchNumber.Value > 0)
             {
+                if (_fileOptions.DeltaGetNextFiles != null)
+                {
+                    await RegisterTrigger("delta_load", _fileOptions.DeltaInterval);
+                }
                 return;
             }
 

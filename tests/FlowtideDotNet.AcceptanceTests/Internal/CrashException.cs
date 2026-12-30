@@ -12,7 +12,7 @@
 
 namespace FlowtideDotNet.AcceptanceTests.Internal
 {
-    internal class CrashException : Exception
+    public class CrashException : Exception
     {
         public CrashException()
         {
