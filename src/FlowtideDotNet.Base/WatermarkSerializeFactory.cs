@@ -12,6 +12,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
@@ -21,10 +22,12 @@ namespace FlowtideDotNet.Base
     /// <summary>
     /// Provides a global registry mapping integer type IDs to <see cref="IWatermarkSerializer"/> implementations.
     /// This allows custom watermark types to be correctly serialized and deserialized across the stream engine.
+    /// A custom type must be registered before a source sends it, otherwise it can not be saved or sent to another process.
     /// </summary>
     public static class WatermarkSerializeFactory
     {
-        private static Dictionary<int, IWatermarkSerializer> _serializers = new Dictionary<int, IWatermarkSerializer>();
+        // Replaced when a type is registered, so reads need no lock
+        private static volatile Dictionary<int, IWatermarkSerializer> _serializers = new Dictionary<int, IWatermarkSerializer>();
         private static object _addLock = new object();
 
         static WatermarkSerializeFactory()
@@ -49,6 +52,14 @@ namespace FlowtideDotNet.Base
         }
 
         /// <summary>
+        /// Gets the serializer of a type, returns false when none is registered.
+        /// </summary>
+        internal static bool TryGetWatermarkSerializer(int typeId, [NotNullWhen(true)] out IWatermarkSerializer? serializer)
+        {
+            return _serializers.TryGetValue(typeId, out serializer);
+        }
+
+        /// <summary>
         /// Attempts to safely register a new <see cref="IWatermarkSerializer"/> for a specific type identifier.
         /// </summary>
         /// <param name="typeId">The unique integer identifier to associate with the serializer.</param>
@@ -62,7 +73,7 @@ namespace FlowtideDotNet.Base
                 {
                     return false; // Type ID already registered
                 }
-                _serializers[typeId] = serializer;
+                _serializers = new Dictionary<int, IWatermarkSerializer>(_serializers) { [typeId] = serializer };
                 return true;
             }
         }
@@ -82,7 +93,7 @@ namespace FlowtideDotNet.Base
                 {
                     throw new ArgumentException($"A serializer for type ID {typeId} is already registered.", nameof(typeId));
                 }
-                _serializers[typeId] = serializer;
+                _serializers = new Dictionary<int, IWatermarkSerializer>(_serializers) { [typeId] = serializer };
             }
         }
     }

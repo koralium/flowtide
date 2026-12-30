@@ -37,6 +37,7 @@ namespace FlowtideDotNet.Base.Vertices
         public IMeter? _metrics;
         public bool _taskEnabled = false;
         public int _linkCount;
+        public IObjectState<SentWatermarks>? _sentWatermarks;
     }
 
     /// <summary>
@@ -365,6 +366,7 @@ namespace FlowtideDotNet.Base.Vertices
                     output.Stop();
                 }
                 await OnCheckpoint(checkpoint.CheckpointTime);
+                await SaveSentWatermarks(output);
                 await output.SendLockingEvent(lockingEvent);
                 if (AutoCompleteDependencies)
                 {
@@ -384,6 +386,17 @@ namespace FlowtideDotNet.Base.Vertices
             {
                 _logger.IngressFinishedLockingEvent(Name, lockingEvent.GetType().Name);
             }
+        }
+
+        /// <summary>
+        /// Saves the last sent watermarks, an operator in another substream keeps them when this source restarts.
+        /// </summary>
+        private async Task SaveSentWatermarks(IngressOutput<TData> output)
+        {
+            Debug.Assert(_ingressState?._sentWatermarks != null, nameof(_ingressState._sentWatermarks));
+
+            _ingressState._sentWatermarks.Value = output.GetSentWatermarks();
+            await _ingressState._sentWatermarks.Commit();
         }
 
         /// <summary>
@@ -650,6 +663,13 @@ namespace FlowtideDotNet.Base.Vertices
                 }
                 return measurements;
             });
+
+            Debug.Assert(_ingressState._output != null, nameof(_ingressState._output));
+            _ingressState._sentWatermarks = await vertexHandler.StateClient.GetOrCreateObjectStateAsync<SentWatermarks>("sent_watermarks");
+            if (_ingressState._sentWatermarks.Value != null)
+            {
+                _ingressState._output.RestoreSentWatermarks(_ingressState._sentWatermarks.Value);
+            }
 
             await InitializeOrRestore(restoreTime, vertexHandler.StateClient);
 

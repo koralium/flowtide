@@ -175,7 +175,7 @@ public class IngressStopCallbackTests
         public string OperatorId => "source";
         public string StreamName => "ingress-cleanup-audit";
         public IMeter Metrics { get; }
-        public IStateManagerClient StateClient => null!;
+        public IStateManagerClient StateClient { get; } = new ObjectStateClientStub();
         public ILoggerFactory LoggerFactory { get; }
         public IOperatorMemoryManager MemoryManager => null!;
         public void ScheduleCheckpoint(TimeSpan time, long? checkpointVersion) { }

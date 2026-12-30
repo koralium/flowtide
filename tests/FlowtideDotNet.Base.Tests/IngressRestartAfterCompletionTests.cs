@@ -59,7 +59,7 @@ public class IngressRestartAfterCompletionTests
         public string StreamName => "ingress-restart";
         public FlowtideMeter Metrics { get; } = new FlowtideMeter(new Meter("ingress-restart"), new TagList(), () => "source");
         IMeter IVertexHandler.Metrics => Metrics;
-        public IStateManagerClient StateClient => null!;
+        public IStateManagerClient StateClient { get; } = new ObjectStateClientStub();
         public ILoggerFactory LoggerFactory => NullLoggerFactory.Instance;
         public IOperatorMemoryManager MemoryManager => null!;
         public void ScheduleCheckpoint(TimeSpan time, long? checkpointVersion) { }
