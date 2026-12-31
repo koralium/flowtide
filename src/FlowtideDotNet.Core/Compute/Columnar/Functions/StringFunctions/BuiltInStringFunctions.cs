@@ -363,6 +363,18 @@ namespace FlowtideDotNet.Core.Compute.Columnar.Functions.StringFunctions
                 lengthInt = Math.Min(lengthInt, str.Length - startInt + 1);
             }
 
+            if (startInt >= 1 && lengthInt >= 0)
+            {
+                // ASCII characters are one byte each, the byte after the end can start a combining mark
+                var asciiEnd = startInt - 1 + lengthInt;
+                if (Ascii.IsValid(str.Slice(0, Math.Min(asciiEnd, str.Length - 1) + 1)))
+                {
+                    result._type = ArrowTypeId.String;
+                    result._stringValue = new StringValue(strVal.Memory.Slice(startInt - 1, lengthInt));
+                    return result;
+                }
+            }
+
             var reader = new Utf8GraphemeReader(str);
 
             int index = 0;

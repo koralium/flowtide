@@ -163,30 +163,32 @@ namespace FlowtideDotNet.Core.Compute.Columnar
 
         public override System.Linq.Expressions.Expression? VisitCastExpression(CastExpression castExpression, ColumnParameterInfo state)
         {
-            var visitState = state.UpdateResultDataValue(System.Linq.Expressions.Expression.Constant(new DataValueContainer()));
-            var expr = Visit(castExpression.Expression, visitState);
+            var expr = Visit(castExpression.Expression, state);
 
             if (expr == null)
             {
                 throw new InvalidOperationException("The expression to cast is null.");
             }
 
+            // Every cast has its own result, a function can have more than one cast in its arguments
+            var result = System.Linq.Expressions.Expression.Constant(new DataValueContainer());
+
             switch (castExpression.Type.Type)
             {
                 case SubstraitType.String:
-                    return ColumnCastImplementations.CallCastToString(expr, state.ResultDataValue);
+                    return ColumnCastImplementations.CallCastToString(expr, result);
                 case SubstraitType.Int32:
                 case SubstraitType.Int64:
-                    return ColumnCastImplementations.CallCastToInt(expr, state.ResultDataValue);
+                    return ColumnCastImplementations.CallCastToInt(expr, result);
                 case SubstraitType.Decimal:
-                    return ColumnCastImplementations.CallCastToDecimal(expr, state.ResultDataValue);
+                    return ColumnCastImplementations.CallCastToDecimal(expr, result);
                 case SubstraitType.Bool:
-                    return ColumnCastImplementations.CallCastToBool(expr, state.ResultDataValue);
+                    return ColumnCastImplementations.CallCastToBool(expr, result);
                 case SubstraitType.Fp32:
                 case SubstraitType.Fp64:
-                    return ColumnCastImplementations.CallCastToDouble(expr, state.ResultDataValue);
+                    return ColumnCastImplementations.CallCastToDouble(expr, result);
                 case SubstraitType.TimestampTz:
-                    return ColumnCastImplementations.CallCastToTimestamp(expr, state.ResultDataValue);
+                    return ColumnCastImplementations.CallCastToTimestamp(expr, result);
             }
 
             throw new InvalidOperationException($"The type {castExpression.Type.Type} is not supported in cast.");

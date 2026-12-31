@@ -87,7 +87,7 @@ namespace FlowtideDotNet.Core.Operators.Buffer
         {
             Debug.Assert(_tree != null);
             Debug.Assert(_eventsProcessed != null);
-            _eventsProcessed.Add(msg.Events.Count);
+            _eventsProcessed.Add(msg.Data.Weights.Count);
 
             EventBatchData? outputData = default;
 

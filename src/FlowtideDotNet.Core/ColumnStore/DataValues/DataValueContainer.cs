@@ -52,11 +52,11 @@ namespace FlowtideDotNet.Core.ColumnStore
 
         public double AsDouble => _doubleValue.AsDouble;
 
-        public IListValue AsList => _listValue!.AsList;
+        public IListValue AsList => _listValue!;
 
         public ReadOnlySpan<byte> AsBinary => _binaryValue.AsBinary;
 
-        public IMapValue AsMap => _mapValue!.AsMap;
+        public IMapValue AsMap => _mapValue!;
 
         public decimal AsDecimal => _decimalValue.AsDecimal;
 

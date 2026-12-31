@@ -1,0 +1,39 @@
+### SUBSTRAIT_SCALAR_TEST: v1.0
+### SUBSTRAIT_INCLUDE: 'extension:io.substrait:functions_string'
+
+# ascii: Only ASCII characters
+substring('abcdefg'::str, 3::i64, 2::i64) = 'cd'::str
+substring('abcdefg'::str, 7::i64, 1::i64) = 'g'::str
+substring('abcdefg'::str, 6::i64, 10::i64) = 'fg'::str
+substring('abcdefg'::str, 3::i64, 0::i64) = ''::str
+substring('abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnop'::str, 187::i64, 60::i64) = 'efghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijkl'::str
+
+# later_multi_byte: Characters that are not ASCII after or inside the part that is cut out
+substring('abcåde'::str, 1::i64, 2::i64) = 'ab'::str
+substring('abcåde'::str, 1::i64, 3::i64) = 'abc'::str
+substring('abcåde'::str, 2::i64, 4::i64) = 'bcåd'::str
+substring('abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopå'::str, 187::i64, 60::i64) = 'efghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijkl'::str
+
+# combining_marks: A combining mark belongs to the character before it
+substring('aébc'::str, 1::i64, 2::i64) = 'aé'::str
+substring('aébc'::str, 2::i64, 1::i64) = 'é'::str
+substring('aébc'::str, 3::i64, 1::i64) = 'b'::str
+substring('aé'::str, 1::i64, 1::i64) = 'a'::str
+substring('abq́'::str, 1::i64, 2::i64) = 'ab'::str
+substring('abq́'::str, 1::i64, 3::i64) = 'abq́'::str
+substring('q́bc'::str, 2::i64, 1::i64) = 'b'::str
+
+# earlier_multi_byte: Characters that are not ASCII before the start are one character each
+substring('åbcd'::str, 3::i64, 2::i64) = 'cd'::str
+substring('😊bcd'::str, 2::i64, 1::i64) = 'b'::str
+
+# bounds: Start and length at or outside the edges
+substring('abc'::str, 1::i64, 3::i64) = 'abc'::str
+substring('abc'::str, 3::i64, 1::i64) = 'c'::str
+substring('abc'::str, 4::i64, 1::i64) = ''::str
+substring('abc'::str, 0::i64, 2::i64) = null::str
+substring('abc'::str, -1::i64, 2::i64) = null::str
+substring('abc'::str, 2::i64, -1::i64) = 'bc'::str
+substring('abc'::str, 1::i64, -2::i64) = 'abc'::str
+substring(''::str, 1::i64, 1::i64) = ''::str
+substring(''::str, 0::i64, 1::i64) = null::str

@@ -39,6 +39,9 @@ namespace FlowtideDotNet.Core.Tests
         private Meter? _operatorMemoryMeter;
         internal FunctionsRegister FunctionsRegister { get; private set; }
 
+        /// <summary>Stream name in the metrics, a test that reads counters needs a name of its own.</summary>
+        protected virtual string StreamName => "stream";
+
         public OperatorTestBase()
         {
             FunctionsRegister = new FunctionsRegister();
@@ -110,7 +113,7 @@ namespace FlowtideDotNet.Core.Tests
                 throw new InvalidOperationException("State manager is not initialized");
             }
 
-            var metrics = new StreamMetrics("stream");
+            var metrics = new StreamMetrics(StreamName);
             var vertexHandler = new VertexHandler(
                 "stream",
                 "1",

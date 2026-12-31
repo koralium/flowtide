@@ -152,19 +152,19 @@ namespace FlowtideDotNet.Core.Compute.Columnar
             if (value.Type == ArrowTypeId.Double)
             {
                 result._type = ArrowTypeId.String;
-                result._stringValue = new StringValue(value.AsDouble.ToString());
+                result._stringValue = new StringValue(value.AsDouble.ToString(CultureInfo.InvariantCulture));
                 return result;
             }
             if (value.Type == ArrowTypeId.Int64)
             {
                 result._type = ArrowTypeId.String;
-                result._stringValue = new StringValue(value.AsLong.ToString());
+                result._stringValue = new StringValue(value.AsLong.ToString(CultureInfo.InvariantCulture));
                 return result;
             }
             if (value.Type == ArrowTypeId.Decimal128)
             {
                 result._type = ArrowTypeId.String;
-                result._stringValue = new StringValue(value.AsDecimal.ToString());
+                result._stringValue = new StringValue(value.AsDecimal.ToString(CultureInfo.InvariantCulture));
                 return result;
             }
             if (value.Type == ArrowTypeId.Timestamp)
@@ -219,7 +219,7 @@ namespace FlowtideDotNet.Core.Compute.Columnar
                         return result;
                     }
                 case ArrowTypeId.String:
-                    if (long.TryParse(value.AsString.ToString(), out long intValue))
+                    if (long.TryParse(value.AsString.Span, CultureInfo.InvariantCulture, out long intValue))
                     {
                         result._type = ArrowTypeId.Int64;
                         result._int64Value = new Int64Value(intValue);
@@ -277,7 +277,9 @@ namespace FlowtideDotNet.Core.Compute.Columnar
                         return result;
                     }
                 case ArrowTypeId.String:
-                    if (decimal.TryParse(value.AsString.ToString(), CultureInfo.InvariantCulture, out var decimalValue))
+                    var stringValue = value.AsString;
+                    if (TryParsePlainDecimal(stringValue.Span, out var decimalValue) ||
+                        decimal.TryParse(stringValue.Span, CultureInfo.InvariantCulture, out decimalValue))
                     {
                         result._type = ArrowTypeId.Decimal128;
                         result._decimalValue = new DecimalValue(decimalValue);
@@ -309,6 +311,53 @@ namespace FlowtideDotNet.Core.Compute.Columnar
                     result._type = ArrowTypeId.Null;
                     return result;
             }
+        }
+
+        /// <summary>Reads up to 19 digits with an optional minus sign and decimal point, false means that the full parser is needed.</summary>
+        private static bool TryParsePlainDecimal(ReadOnlySpan<byte> utf8, out decimal value)
+        {
+            // 19 digits always fit in an unsigned long
+            const int MaxLength = 19;
+
+            value = default;
+            bool isNegative = utf8.Length > 0 && utf8[0] == (byte)'-';
+            if (isNegative)
+            {
+                utf8 = utf8.Slice(1);
+            }
+            if (utf8.Length > MaxLength)
+            {
+                return false;
+            }
+
+            ulong number = 0;
+            int pointIndex = -1;
+            for (int i = 0; i < utf8.Length; i++)
+            {
+                uint digit = (uint)(utf8[i] - '0');
+                if (digit <= 9)
+                {
+                    number = number * 10 + digit;
+                }
+                else if (utf8[i] == (byte)'.' && pointIndex < 0)
+                {
+                    pointIndex = i;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+
+            int digitCount = pointIndex < 0 ? utf8.Length : utf8.Length - 1;
+            if (digitCount == 0)
+            {
+                return false;
+            }
+
+            int scale = pointIndex < 0 ? 0 : utf8.Length - pointIndex - 1;
+            value = new decimal((int)number, (int)(number >> 32), 0, isNegative, (byte)scale);
+            return true;
         }
 
         internal static IDataValue CastToBool<T>(T value, DataValueContainer result)
@@ -384,7 +433,7 @@ namespace FlowtideDotNet.Core.Compute.Columnar
                         return result;
                     }
                 case ArrowTypeId.String:
-                    if (double.TryParse(value.AsString.ToString(), out var doubleValue))
+                    if (double.TryParse(value.AsString.Span, CultureInfo.InvariantCulture, out var doubleValue))
                     {
                         result._type = ArrowTypeId.Double;
                         result._doubleValue = new DoubleValue(doubleValue);
