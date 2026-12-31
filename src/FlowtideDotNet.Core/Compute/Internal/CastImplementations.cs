@@ -11,6 +11,7 @@
 // limitations under the License.
 
 using FlexBuffers;
+using System.Globalization;
 using System.Linq.Expressions;
 
 namespace FlowtideDotNet.Core.Compute.Internal
@@ -79,7 +80,7 @@ namespace FlowtideDotNet.Core.Compute.Internal
                         return ZeroIntValue;
                     }
                 case FlexBuffers.Type.String:
-                    if (long.TryParse(value.AsString, out long intValue))
+                    if (long.TryParse(value.AsString, CultureInfo.InvariantCulture, out long intValue))
                     {
                         return FlxValue.FromBytes(FlexBuffer.SingleValue(intValue));
                     }
@@ -114,7 +115,7 @@ namespace FlowtideDotNet.Core.Compute.Internal
                         return ZeroDecimalValue;
                     }
                 case FlexBuffers.Type.String:
-                    if (decimal.TryParse(value.AsString, out var decimalValue))
+                    if (decimal.TryParse(value.AsString, CultureInfo.InvariantCulture, out var decimalValue))
                     {
                         return FlxValue.FromBytes(FlexBuffer.SingleValue(decimalValue));
                     }
@@ -181,7 +182,7 @@ namespace FlowtideDotNet.Core.Compute.Internal
                         return ZeroDoubleValue;
                     }
                 case FlexBuffers.Type.String:
-                    if (double.TryParse(value.AsString, out var doubleValue))
+                    if (double.TryParse(value.AsString, CultureInfo.InvariantCulture, out var doubleValue))
                     {
                         return FlxValue.FromBytes(FlexBuffer.SingleValue(doubleValue));
                     }

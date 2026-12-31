@@ -11,6 +11,7 @@
 // limitations under the License.
 
 using FlexBuffers;
+using System.Globalization;
 using System.Text;
 
 namespace FlowtideDotNet.Core.Compute.Internal
@@ -52,7 +53,7 @@ namespace FlowtideDotNet.Core.Compute.Internal
             }
             if (value.ValueType == FlexBuffers.Type.Int)
             {
-                return value.AsLong.ToString();
+                return value.AsLong.ToString(CultureInfo.InvariantCulture);
             }
             if (value.ValueType == FlexBuffers.Type.Null)
             {
@@ -60,7 +61,7 @@ namespace FlowtideDotNet.Core.Compute.Internal
             }
             if (value.ValueType == FlexBuffers.Type.Float)
             {
-                return value.AsDouble.ToString();
+                return value.AsDouble.ToString(CultureInfo.InvariantCulture);
             }
             if (value.ValueType == FlexBuffers.Type.Bool)
             {
@@ -80,7 +81,7 @@ namespace FlowtideDotNet.Core.Compute.Internal
             }
             if (value.ValueType == FlexBuffers.Type.Decimal)
             {
-                return value.AsDecimal.ToString();
+                return value.AsDecimal.ToString(CultureInfo.InvariantCulture);
             }
             throw new NotImplementedException();
         }

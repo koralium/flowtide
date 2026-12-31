@@ -1,0 +1,64 @@
+### SUBSTRAIT_SCALAR_TEST: v1.0
+### SUBSTRAIT_INCLUDE: 'extension:io.substrait:functions_comparison'
+
+# basic: Null when equal, otherwise the first value
+nullif(1::i64, 1::i64) = null::i64
+nullif(1::i64, 2::i64) = 1::i64
+nullif('hello'::str, 'hello'::str) = null::str
+nullif('hello'::str, 'Hello'::str) = 'hello'::str
+nullif('hello'::str, ''::str) = 'hello'::str
+nullif(''::str, ''::str) = null::str
+nullif(true::bool, true::bool) = null::bool
+nullif(true::bool, false::bool) = true::bool
+
+# null_input: Examples with null as input
+nullif(null::i64, 1::i64) = null::i64
+nullif(1::i64, null::i64) = 1::i64
+nullif(null::str, null::str) = null::str
+
+# floating_point: Both values are floating point
+nullif(1.5::fp64, 1.5::fp64) = null::fp64
+nullif(1.5::fp64, 2.5::fp64) = 1.5::fp64
+
+# decimal: Both values are decimals
+nullif(1.75::dec<38, 2>, 1.75::dec<38, 2>) = null::dec<38, 2>
+nullif(1.75::dec<38, 2>, 1.1::dec<38, 2>) = 1.75::dec<38, 2>
+
+# mixed_numbers: A decimal is compared by value with the other number types
+nullif(0::dec<38, 2>, 0::i64) = null::dec<38, 2>
+nullif(1.75::dec<38, 2>, 0::i64) = 1.75::dec<38, 2>
+nullif(2::i64, 2::dec<38, 0>) = null::i64
+nullif(3::i64, 2::dec<38, 0>) = 3::i64
+nullif(1.5::dec<38, 2>, 1.5::fp64) = null::dec<38, 2>
+nullif(1.5::fp64, 1.5::dec<38, 2>) = null::fp64
+nullif(1.5::dec<38, 2>, inf::fp64) = 1.5::dec<38, 2>
+
+# timestamps: The result is still a timestamp
+nullif('2016-12-31T13:30:15'::ts, '2016-12-31T13:30:15'::ts) = null::ts
+nullif('2016-12-31T13:30:15'::ts, '2017-12-31T13:30:15'::ts) = '2016-12-31T13:30:15'::ts
+
+# not_a_decimal: Floating point numbers that no decimal can be equal to
+nullif(1.5::dec<38, 2>, nan::fp64) = 1.5::dec<38, 2>
+nullif(nan::fp64, 1.5::dec<38, 2>) = nan::fp64
+nullif(1.5::dec<38, 2>, -inf::fp64) = 1.5::dec<38, 2>
+nullif(1.5::dec<38, 2>, 79228162514264337593543950336.0::fp64) = 1.5::dec<38, 2>
+nullif(1.5::dec<38, 2>, -79228162514264337593543950336.0::fp64) = 1.5::dec<38, 2>
+
+# floating_point_edges: NaN and negative zero
+nullif(nan::fp64, nan::fp64) = null::fp64
+nullif(-0.0::fp64, 0.0::fp64) = null::fp64
+
+# large_integer: An integer is compared exactly with a decimal
+nullif(9007199254740993::dec<38, 0>, 9007199254740993::i64) = null::dec<38, 0>
+nullif(9007199254740992::dec<38, 0>, 9007199254740993::i64) = 9007199254740992::dec<38, 0>
+
+# double_precision: A double is compared with a decimal as if it was cast to decimal, which keeps 15 digits
+nullif(1::dec<38, 0>, 1.0000000000000002::fp64) = null::dec<38, 0>
+
+# integer_and_floating_point: Never equal, cast one of them
+nullif(1::i64, 1.0::fp64) = 1::i64
+nullif(1.0::fp64, 1::i64) = 1.0::fp64
+
+# null_and_decimal: Null is not converted to a number
+nullif(null::i64, 0::dec<38, 2>) = null::i64
+nullif(0::dec<38, 2>, null::i64) = 0::dec<38, 2>

@@ -44,6 +44,20 @@ namespace FlowtideDotNet.Core.Compute.Columnar.Functions
             functionsRegister.RegisterScalarMethod(FunctionsComparison.Urn, FunctionsComparison.isInfinite, typeof(BuiltInComparisonFunctions), nameof(IsInfiniteImplementation));
             functionsRegister.RegisterScalarMethod(FunctionsComparison.Urn, FunctionsComparison.IsNan, typeof(BuiltInComparisonFunctions), nameof(IsNanImplementation));
 
+            functionsRegister.RegisterColumnScalarFunction(FunctionsComparison.Urn, FunctionsComparison.NullIf,
+                (scalarFunction, parametersInfo, visitor, functionServices) =>
+                {
+                    var x = visitor.Visit(scalarFunction.Arguments[0], parametersInfo);
+                    var y = visitor.Visit(scalarFunction.Arguments[1], parametersInfo);
+
+                    if (x == null || y == null)
+                    {
+                        throw new InvalidOperationException("Could not compile nullif function");
+                    }
+
+                    return Expression.Call(Expression.Constant(new NullIfFunction()), nameof(NullIfFunction.Evaluate), [x.Type, y.Type], x, y);
+                });
+
             functionsRegister.RegisterColumnScalarFunction(FunctionsComparison.Urn, FunctionsComparison.Coalesce,
                 (scalarFunction, parametersInfo, visitor, functionServices) =>
                 {

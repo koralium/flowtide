@@ -10,6 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using System.Globalization;
 using Xunit.Abstractions;
 
 namespace FlowtideDotNet.AcceptanceTests
@@ -65,7 +66,7 @@ namespace FlowtideDotNet.AcceptanceTests
 
             await WaitForUpdate();
 
-            AssertCurrentDataEqual(Users.Select(u => new { userkey = u.DoubleValue.ToString() }));
+            AssertCurrentDataEqual(Users.Select(u => new { userkey = u.DoubleValue.ToString(CultureInfo.InvariantCulture) }));
         }
 
         [Fact]
@@ -81,7 +82,7 @@ namespace FlowtideDotNet.AcceptanceTests
 
             await WaitForUpdate();
 
-            AssertCurrentDataEqual(Orders.Select(u => new { money = u.Money.ToString() }));
+            AssertCurrentDataEqual(Orders.Select(u => new { money = u.Money?.ToString(CultureInfo.InvariantCulture) }));
         }
 
         [Fact]
