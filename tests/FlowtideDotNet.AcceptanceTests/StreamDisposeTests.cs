@@ -42,7 +42,7 @@ namespace FlowtideDotNet.AcceptanceTests
 
             protected override void AddWriteResolvers(IConnectorManager connectorManger)
             {
-                connectorManger.AddSink(new MockSinkFactory("*", _ => { }, 0, _ => { }, onChangeRowsReceived: _ =>
+                connectorManger.AddSink(new MockSinkFactory("*", data => data.Dispose(), 0, _ => { }, onChangeRowsReceived: _ =>
                 {
                     SinkEntered = true;
                     SinkGate.Wait(TimeSpan.FromSeconds(60));

@@ -72,7 +72,7 @@ internal static class CheckpointFinalityProbe
                 plan.Sql(sql);
                 var connectors = new ConnectorManager();
                 connectors.AddSource(new MockSourceFactory("*", db, false));
-                connectors.AddSink(new MockSinkFactory("*", _ => { }, 0, _ => { },
+                connectors.AddSink(new MockSinkFactory("*", data => data.Dispose(), 0, _ => { },
                     onChangeRowsReceived: count => Interlocked.Add(ref received, count)));
                 var store = new Store(member == "a" ? scenario.SlowCommitMs : 0);
                 stores.Add(store);

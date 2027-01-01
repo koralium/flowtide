@@ -10,4 +10,8 @@
     <ProjectReference Include="..\FlowtideDotNet.AspNetCore\FlowtideDotNet.AspNetCore.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="FlowtideDotNet.TestFramework.Tests" />
+  </ItemGroup>
+
 </Project>
