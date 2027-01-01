@@ -162,7 +162,7 @@ namespace FlowtideDotNet.AcceptanceTests.Distributed
                     substreamBuilder.WithSuiteLateMaterialization();
                     var connectorManager = new ConnectorManager();
                     connectorManager.AddSource(new MockSourceFactory("*", _db, true));
-                    connectorManager.AddSink(new MockSinkFactory("*", data => latestData[substreamName] = data.Count, 0, _ => { }));
+                    connectorManager.AddSink(new MockSinkFactory("*", data => { latestData[substreamName] = data.Count; data.Dispose(); }, 0, _ => { }));
                     substreamBuilder.AddConnectorManager(connectorManager);
                     substreamBuilder.WithFailureListener(e => failures.Add((substreamName, e)));
                     substreamBuilder.WithLoggerFactory(LoggerFactory.Create(b => b.SetMinimumLevel(LogLevel.Debug).AddProvider(_logs)));
@@ -217,7 +217,7 @@ namespace FlowtideDotNet.AcceptanceTests.Distributed
                     substreamBuilder.WithSuiteLateMaterialization();
                     var connectorManager = new ConnectorManager();
                     connectorManager.AddSource(new MockSourceFactory("*", _db, true));
-                    connectorManager.AddSink(new MockSinkFactory("*", data => latestData[substreamName] = data.Count, 0, _ => { }));
+                    connectorManager.AddSink(new MockSinkFactory("*", data => { latestData[substreamName] = data.Count; data.Dispose(); }, 0, _ => { }));
                     substreamBuilder.AddConnectorManager(connectorManager);
                     substreamBuilder.WithFailureListener(e => failures.Add((substreamName, e)));
                     substreamBuilder.WithLoggerFactory(LoggerFactory.Create(b => b.SetMinimumLevel(LogLevel.Debug).AddProvider(_logs)));
@@ -292,7 +292,7 @@ namespace FlowtideDotNet.AcceptanceTests.Distributed
                         substreamBuilder.WithSuiteLateMaterialization();
                         var connectorManager = new ConnectorManager();
                         connectorManager.AddSource(new MockSourceFactory("*", _db, true));
-                        connectorManager.AddSink(new MockSinkFactory("*", data => latestData[substreamName] = data.Count, 0, _ => { }));
+                        connectorManager.AddSink(new MockSinkFactory("*", data => { latestData[substreamName] = data.Count; data.Dispose(); }, 0, _ => { }));
                         substreamBuilder.AddConnectorManager(connectorManager);
                         substreamBuilder.WithFailureListener(e => failures.Add((substreamName, e)));
                         substreamBuilder.WithLoggerFactory(LoggerFactory.Create(b => b.SetMinimumLevel(LogLevel.Debug).AddProvider(_logs)));
@@ -367,7 +367,7 @@ namespace FlowtideDotNet.AcceptanceTests.Distributed
                         substreamBuilder.WithSuiteLateMaterialization();
                         var connectorManager = new ConnectorManager();
                         connectorManager.AddSource(new MockSourceFactory("*", _db, true));
-                        connectorManager.AddSink(new MockSinkFactory("*", data => latestData[substreamName] = data.Count, 0, _ => { }));
+                        connectorManager.AddSink(new MockSinkFactory("*", data => { latestData[substreamName] = data.Count; data.Dispose(); }, 0, _ => { }));
                         substreamBuilder.AddConnectorManager(connectorManager);
                         substreamBuilder.WithFailureListener(e => failures.Add((substreamName, e)));
                         substreamBuilder.WithLoggerFactory(LoggerFactory.Create(b => b.SetMinimumLevel(LogLevel.Debug).AddProvider(_logs)));
@@ -463,7 +463,7 @@ namespace FlowtideDotNet.AcceptanceTests.Distributed
                         substreamBuilder.WithSuiteLateMaterialization();
                         var connectorManager = new ConnectorManager();
                         connectorManager.AddSource(new MockSourceFactory("*", _db, true));
-                        connectorManager.AddSink(new MockSinkFactory("*", data => latestData[substreamName] = data.Count, 0, _ => { }));
+                        connectorManager.AddSink(new MockSinkFactory("*", data => { latestData[substreamName] = data.Count; data.Dispose(); }, 0, _ => { }));
                         substreamBuilder.AddConnectorManager(connectorManager);
                         substreamBuilder.WithFailureListener(e => failures.Add((substreamName, e)));
                         substreamBuilder.WithLoggerFactory(LoggerFactory.Create(b => b.SetMinimumLevel(LogLevel.Debug).AddProvider(_logs)));

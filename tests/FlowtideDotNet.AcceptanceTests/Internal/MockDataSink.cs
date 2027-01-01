@@ -34,7 +34,6 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
         private int _checkpointsBeforeCrash;
         private bool watermarkRecieved = false;
         private Action<Watermark> onWatermark;
-        private EventBatchData? _lastSentBatch;
 
         private IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>? _tree;
 
@@ -208,21 +207,18 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
 
             var newData = new EventBatchData(columns);
 
-            if (_lastSentBatch != null && watermarkRecieved)
-            {
-                _lastSentBatch.Dispose();
-            }
-
-            _lastSentBatch = newData;
-
             await _tree.Commit();
 
             if (watermarkRecieved)
             {
+                // The receiver owns the batch from here, only it knows if a test still reads it
                 onDataChange(newData);
                 watermarkRecieved = false;
             }
-
+            else
+            {
+                newData.Dispose();
+            }
         }
 
         protected override async Task OnRecieve(StreamEventBatch msg, long time)

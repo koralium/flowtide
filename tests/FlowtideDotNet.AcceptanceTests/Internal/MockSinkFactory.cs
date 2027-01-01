@@ -33,6 +33,10 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
         private readonly Action<long>? onCompact;
         private readonly Action<long>? onCommitVersion;
 
+        /// <param name="onDataUpdate">
+        /// Owns the rows it is given. It disposes them if nobody reads them, rows that a test may still read
+        /// are left to the garbage collector.
+        /// </param>
         public MockSinkFactory(string regexPattern, Action<EventBatchData> onDataUpdate, int egressCrashOnCheckpointCount, Action<Watermark> onwatermark, int checkpointsBeforeCrash = 0, int deleteFailCount = 0, Action<int>? onChangeRowsReceived = null, Action<long>? onCheckpointDone = null, Action<long>? onCompact = null, Action<long>? onCommitVersion = null) : base(regexPattern)
         {
             this.onDataUpdate = onDataUpdate;

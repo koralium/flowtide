@@ -59,7 +59,7 @@ namespace FlowtideDotNet.TestFramework.Tests
             return builder.GetPlan();
         }
 
-        private static async Task RunAsync(string sql, TestDataTable source, TestDataSink sink, Func<StreamTestMonitor, Task> test)
+        internal static async Task RunAsync(string sql, TestDataTable source, TestDataSink sink, Func<StreamTestMonitor, Task> test)
         {
             var tempDir = Path.Combine(Path.GetTempPath(), "flowtide_tests", Guid.NewGuid().ToString("N"));
             var monitor = new StreamTestMonitor();

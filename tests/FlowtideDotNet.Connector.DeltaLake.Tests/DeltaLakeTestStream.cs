@@ -66,7 +66,7 @@ namespace FlowtideDotNet.Connector.DeltaLake.Tests
                 : base.CreatePersistentStorage(testName, ignoreSameDataCheck);
         }
 
-        // Copied, the sink disposes a snapshot when it publishes the next one.
+        // Copied, the base disposes a snapshot when the next one is published.
         protected override void OnDataUpdate(EventBatchData actualData)
         {
             if (published != null)

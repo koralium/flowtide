@@ -49,6 +49,8 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
         private readonly string testName;
         private readonly List<ILoggerProvider> _addedLoggerProviders = new List<ILoggerProvider>();
         private EventBatchData? _actualData;
+        // A test was given the current batch and may still read it, so the garbage collector frees it
+        private bool _actualDataHandedOut;
         int updateCounter = 0;
         int waitCounter = 0;
         FlowtideBuilder flowtideBuilder;
@@ -595,7 +597,15 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
         {
             lock (_lock)
             {
-                _actualData = actualData;
+                if (_actualData != actualData)
+                {
+                    if (!_actualDataHandedOut)
+                    {
+                        _actualData?.Dispose();
+                    }
+                    _actualData = actualData;
+                    _actualDataHandedOut = false;
+                }
                 _dataUpdated = true;
                 _publishedWatermark = _lastWatermark;
                 _runsAtPublish = RunningCount;
@@ -917,15 +927,22 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
 
         public void AssertCurrentDataEqual<T>(IEnumerable<T> data)
         {
-            var expectedBatch = BatchConverter.ConvertToBatchSorted(data, GlobalMemoryManager.Instance);
-            EventBatchAssertion.Equal(expectedBatch, _actualData!);
-            expectedBatch.Dispose();
+            using var expectedBatch = BatchConverter.ConvertToBatchSorted(data, GlobalMemoryManager.Instance);
+            // The next publish disposes the batch, so it waits for the compare
+            lock (_lock)
+            {
+                EventBatchAssertion.Equal(expectedBatch, _actualData!);
+            }
         }
 
         public EventBatchData GetActualRowsAsVectors()
         {
-            Assert.NotNull(_actualData);
-            return _actualData;
+            lock (_lock)
+            {
+                Assert.NotNull(_actualData);
+                _actualDataHandedOut = true;
+                return _actualData;
+            }
         }
 
         public async ValueTask DisposeAsync()

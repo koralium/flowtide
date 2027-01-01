@@ -27,6 +27,8 @@ namespace FlowtideDotNet.TestFramework
         private int updateVersion = 0;
         private int waitedVersion = 0;
         EventBatchData? _currentData;
+        // A test was given the current batch and may still read it, so the garbage collector frees it
+        private bool _currentDataGivenOut;
         private object _lock = new object();
         private Exception? _error;
         public TestDataSink()
@@ -34,7 +36,17 @@ namespace FlowtideDotNet.TestFramework
 
         }
 
-        public EventBatchData? CurrentData => _currentData;
+        public EventBatchData? CurrentData
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    _currentDataGivenOut = true;
+                    return _currentData;
+                }
+            }
+        }
 
         public IReadOnlyList<string>? PrimaryKeyNames { get; internal set; }
 
@@ -43,7 +55,12 @@ namespace FlowtideDotNet.TestFramework
             lock (_lock)
             {
                 updateVersion++;
+                if (!_currentDataGivenOut)
+                {
+                    _currentData?.Dispose();
+                }
                 _currentData = data;
+                _currentDataGivenOut = false;
             }
         }
 
@@ -80,6 +97,7 @@ namespace FlowtideDotNet.TestFramework
                 {
                     throw new InvalidOperationException("No data available");
                 }
+                _currentDataGivenOut = true;
                 return _currentData;
             }
             finally
@@ -93,8 +111,12 @@ namespace FlowtideDotNet.TestFramework
 
         public bool IsCurrentDataEqual<T>(IEnumerable<T> data)
         {
-            var expectedBatch = BatchConverter.ConvertToBatchSorted(data, GlobalMemoryManager.Instance);
-            return new EventBatchDataComparer().Equals(expectedBatch, _currentData);
+            using var expectedBatch = BatchConverter.ConvertToBatchSorted(data, GlobalMemoryManager.Instance);
+            // The next publish disposes the batch, so it waits for the compare
+            lock (_lock)
+            {
+                return new EventBatchDataComparer().Equals(expectedBatch, _currentData);
+            }
         }
     }
 }

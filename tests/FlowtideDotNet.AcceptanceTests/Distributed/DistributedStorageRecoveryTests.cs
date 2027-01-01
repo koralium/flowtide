@@ -37,7 +37,7 @@ public class DistributedStorageRecoveryTests
         plan.Sql(sql);
         var connectors = new ConnectorManager();
         connectors.AddSource(new MockSourceFactory("*", db, false));
-        connectors.AddSink(new MockSinkFactory("*", _ => { }, 0, _ => { }, onCommitVersion: commit));
+        connectors.AddSink(new MockSinkFactory("*", data => data.Dispose(), 0, _ => { }, onCommitVersion: commit));
         var builder = new FlowtideBuilder(name).AddPlan(plan.GetPlan(), false);
         if (storage == null)
         {
