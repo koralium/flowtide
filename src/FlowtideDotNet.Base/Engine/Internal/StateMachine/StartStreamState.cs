@@ -605,21 +605,34 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
 
             var completionTasks = _context.GetCompletionTasks();
 
-            _context._onFailureTask = Task.WhenAny(completionTasks).ContinueWith((task) =>
+            var failureWatchers = new Task[completionTasks.Count];
+            var watcherState = new FailureWatcherState(_context, _myBlockGeneration);
+            for (int i = 0; i < completionTasks.Count; i++)
             {
-                foreach (var comp in completionTasks)
-                {
-                    if (comp.IsFaulted)
+                failureWatchers[i] = completionTasks[i].ContinueWith(
+                    static (completed, state) =>
                     {
-                        return _context.RequestFailure(_myBlockGeneration, comp.Exception, null);
-                    }
-                }
-                if (task.IsFaulted)
-                {
-                    return _context.RequestFailure(_myBlockGeneration, task.Exception, null);
-                }
-                return Task.CompletedTask;
-            }).Unwrap();
+                        if (!completed.IsFaulted)
+                        {
+                            return Task.CompletedTask;
+                        }
+                        var watcher = (FailureWatcherState)state!;
+                        if (watcher.Context.IsBlockStopException(completed.Exception))
+                        {
+                            return Task.CompletedTask;
+                        }
+                        if (Interlocked.Exchange(ref watcher.Reported, 1) != 0)
+                        {
+                            return Task.CompletedTask;
+                        }
+                        return watcher.Context.RequestFailure(watcher.Generation, completed.Exception, null);
+                    },
+                    watcherState,
+                    CancellationToken.None,
+                    global::DataflowStream.dataflow.Internal.Common.GetContinuationOptions(),
+                    TaskScheduler.Default).Unwrap();
+            }
+            _context._onFailureTask = Task.WhenAll(failureWatchers);
 
             // Run an init locking event through the stream to initialize information such as watermarks.
             // Watermark initialization must go through this flow so all blocks know what watermarks will pass through it.
@@ -672,6 +685,19 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
         /// teardown has already cleaned them and a successor start's blocks own the flag -
         /// touching those faults the successor mid start and wedges the stream.
         /// </summary>
+        private sealed class FailureWatcherState
+        {
+            public readonly StreamContext Context;
+            public readonly int Generation;
+            public int Reported;
+
+            public FailureWatcherState(StreamContext context, int generation)
+            {
+                Context = context;
+                Generation = generation;
+            }
+        }
+
         private async Task AbandonStartedBlocks()
         {
             Debug.Assert(_context != null, nameof(_context));

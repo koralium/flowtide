@@ -74,6 +74,8 @@ namespace DataflowStream.dataflow.Internal
         private readonly BoundingStateWithPostponed<TInput>? _boundingState;
         /// <summary>The reordering buffer used by the owner.  May be null.</summary>
         private readonly IReorderingBuffer? _reorderingBuffer;
+        /// <summary>Optional callback invoked for each accepted input message dropped on fault or cancellation.</summary>
+        private readonly Action<TInput>? _onMessageDropped;
 
         /// <summary>Gets the object used as the incoming lock.</summary>
         private object IncomingLock { get { return _messages; } }
@@ -103,12 +105,14 @@ namespace DataflowStream.dataflow.Internal
         /// <param name="reorderingBuffer">The reordering buffer used by the owner; may be null.</param>
         /// <param name="dataflowBlockOptions">The options to use to configure this block. The target core assumes these options are immutable.</param>
         /// <param name="targetCoreOptions">Options for how the target core should behave.</param>
+        /// <param name="onMessageDropped">Optional callback invoked for accepted queued messages discarded on fault or cancellation.</param>
         internal TargetCore(
             ITargetBlock<TInput> owningTarget,
             Action<KeyValuePair<TInput, long>> callAction,
             IReorderingBuffer? reorderingBuffer,
             ExecutionDataflowBlockOptions dataflowBlockOptions,
-            TargetCoreOptions targetCoreOptions)
+            TargetCoreOptions targetCoreOptions,
+            Action<TInput>? onMessageDropped = null)
         {
             // Validate internal arguments
             Debug.Assert(owningTarget != null, "Core must be associated with a target block.");
@@ -121,6 +125,7 @@ namespace DataflowStream.dataflow.Internal
             _reorderingBuffer = reorderingBuffer;
             _dataflowBlockOptions = dataflowBlockOptions;
             _targetCoreOptions = targetCoreOptions;
+            _onMessageDropped = onMessageDropped;
             _messages = dataflowBlockOptions.MaxDegreeOfParallelism == 1 ?
                 new SingleProducerSingleConsumerQueue<KeyValuePair<TInput, long>>() :
                 new MultiProducerMultiConsumerQueue<KeyValuePair<TInput, long>>();
@@ -155,12 +160,13 @@ namespace DataflowStream.dataflow.Internal
                     Common.AddException(ref _exceptions, exception, unwrapInnerExceptions);
                 }
 
-                // Clear the messages queue if requested
-                if (dropPendingMessages)
-                {
-                    KeyValuePair<TInput, long> dummy;
-                    while (_messages.TryDequeue(out dummy)) ;
-                }
+                // Do not drain _messages here: when MaxDegreeOfParallelism == 1, _messages is a
+                // SingleProducerSingleConsumerQueue, so draining under IncomingLock would race
+                // ProcessMessagesLoopCore and CompleteBlockOncePossible, and invoking _onMessageDropped
+                // after CompleteBlockIfPossible() would let Completion settle before drops finish.
+                // CompleteBlockOncePossible() is the sole terminal drainer once _numberOfOutstandingOperations == 0
+                // and before _completionSource is resolved. (And when _decliningPermanently was already true
+                // from Complete(), an ignored external Fault() leaves queued messages intact to finish processing.)
 
                 // Revert the dirty processing state if requested
                 if (revertProcessingState)
@@ -431,6 +437,8 @@ namespace DataflowStream.dataflow.Internal
                         }
                     }
 
+                    if (CanceledOrFaulted) break;
+
                     if (useAsyncCompletion)
                     {
                         // Get the next message if DOP is available.
@@ -527,6 +535,11 @@ namespace DataflowStream.dataflow.Internal
 
             lock (IncomingLock)
             {
+                if (CanceledOrFaulted)
+                {
+                    messageWithId = default;
+                    return false;
+                }
                 // If we have room for another asynchronous operation, reserve it.
                 // If later it turns out that we had no work to fill the slot, we'll undo the addition.
                 parallelismAvailable = HasRoomForMoreOperations;
@@ -618,7 +631,10 @@ namespace DataflowStream.dataflow.Internal
             Common.ContractAssertMonitorStatus(IncomingLock, held: false);
 
             // Iterate until we either consume a message successfully or there are no more postponed messages.
+            result = default;
             bool countIncrementedExpectingToGetItem = false;
+            bool transferIncremented = false;
+            bool dequeuedFromMessages = false;
             long messageId = Common.INVALID_REORDERING_ID;
             while (true)
             {
@@ -626,13 +642,30 @@ namespace DataflowStream.dataflow.Internal
                 lock (IncomingLock)
                 {
                     // If we are declining permanently, don't consume postponed messages.
-                    if (_decliningPermanently) break;
+                    if (_decliningPermanently)
+                    {
+                        if (transferIncremented)
+                        {
+                            _boundingState!.OutstandingTransfers--;
+                            transferIncremented = false;
+                        }
+                        break;
+                    }
 
                     // New messages may have been queued up while we weren't holding the lock.
                     // In particular, the input queue may have been filled up and messages may have
                     // gotten postponed. If we process such a postponed message, we would mess up the
                     // order. Therefore, we have to double-check the input queue first.
-                    if (!forPostponementTransfer && _messages.TryDequeue(out result)) return true;
+                    if (!forPostponementTransfer && _messages.TryDequeue(out result))
+                    {
+                        if (countIncrementedExpectingToGetItem)
+                        {
+                            countIncrementedExpectingToGetItem = false;
+                            _boundingState!.CurrentCount -= 1;
+                        }
+                        dequeuedFromMessages = true;
+                        break;
+                    }
 
                     // We can consume a message to process if there's one to process and also if
                     // if we have logical room within our bound for the message.
@@ -643,6 +676,11 @@ namespace DataflowStream.dataflow.Internal
                             countIncrementedExpectingToGetItem = false;
                             _boundingState.CurrentCount -= 1;
                         }
+                        if (transferIncremented)
+                        {
+                            _boundingState.OutstandingTransfers--;
+                            transferIncremented = false;
+                        }
                         break;
                     }
                     if (!countIncrementedExpectingToGetItem)
@@ -651,16 +689,35 @@ namespace DataflowStream.dataflow.Internal
                         messageId = _nextAvailableInputMessageId.Value++; // optimistically assign an ID
                         Debug.Assert(messageId != Common.INVALID_REORDERING_ID, "The assigned message ID is invalid.");
                         _boundingState.CurrentCount += 1; // optimistically take bounding space
-                        if (forPostponementTransfer)
-                        {
-                            Debug.Assert(_boundingState.OutstandingTransfers >= 0, "Expected TryConsumePostponedMessage to not be negative.");
-                            _boundingState.OutstandingTransfers++; // temporarily force postponement until we've successfully consumed the element
-                        }
+                    }
+                    if (forPostponementTransfer && !transferIncremented)
+                    {
+                        Debug.Assert(_boundingState.OutstandingTransfers >= 0, "Expected TryConsumePostponedMessage to not be negative.");
+                        _boundingState.OutstandingTransfers++; // temporarily force postponement until we've successfully consumed the element
+                        transferIncremented = true;
                     }
                 } // Must not call to source while holding lock
 
-                bool consumed;
-                TInput? consumedValue = element.Key.ConsumeMessage(element.Value, _owningTarget, out consumed);
+                bool consumed = false;
+                TInput? consumedValue;
+                try
+                {
+                    consumedValue = element.Key.ConsumeMessage(element.Value, _owningTarget, out consumed);
+                }
+                catch
+                {
+                    if (transferIncremented)
+                    {
+                        lock (IncomingLock)
+                        {
+                            _boundingState!.OutstandingTransfers--;
+                            transferIncremented = false;
+                        }
+                    }
+                    if (_reorderingBuffer != null && messageId != Common.INVALID_REORDERING_ID) _reorderingBuffer.IgnoreItem(messageId);
+                    if (countIncrementedExpectingToGetItem) ChangeBoundingCount(-1);
+                    throw;
+                }
                 if (consumed)
                 {
                     result = new KeyValuePair<TInput, long>(consumedValue!, messageId);
@@ -668,10 +725,14 @@ namespace DataflowStream.dataflow.Internal
                 }
                 else
                 {
-                    if (forPostponementTransfer)
+                    if (transferIncremented)
                     {
-                        // We didn't consume message so we need to decrement because we haven't consumed the element.
-                        _boundingState.OutstandingTransfers--;
+                        lock (IncomingLock)
+                        {
+                            // We didn't consume message so we need to decrement because we haven't consumed the element.
+                            _boundingState!.OutstandingTransfers--;
+                            transferIncremented = false;
+                        }
                     }
                 }
             }
@@ -684,6 +745,11 @@ namespace DataflowStream.dataflow.Internal
             // Similarly, we optimistically increased the bounding count, expecting to get another message in.
             // Since we didn't, we need to fix the bounding count back to what it should have been.
             if (countIncrementedExpectingToGetItem) ChangeBoundingCount(-1);
+
+            if (dequeuedFromMessages)
+            {
+                return true;
+            }
 
             // Inform the caller that no message could be consumed.
             result = default;
@@ -760,7 +826,20 @@ namespace DataflowStream.dataflow.Internal
             // we don't reset the bounding count here, as the block as a whole may still be active.
             KeyValuePair<TInput, long> ignored;
             IProducerConsumerQueue<KeyValuePair<TInput, long>> messages = _messages;
-            while (messages.TryDequeue(out ignored)) ;
+            while (messages.TryDequeue(out ignored))
+            {
+                if (_onMessageDropped != null)
+                {
+                    try
+                    {
+                        _onMessageDropped(ignored.Key);
+                    }
+                    catch (Exception dropExc)
+                    {
+                        Common.AddException(ref _exceptions, dropExc);
+                    }
+                }
+            }
 
             // If we completed with any unhandled exception, finish in an error state
             if (Volatile.Read(ref _exceptions) != null)

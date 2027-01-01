@@ -223,13 +223,10 @@ namespace FlowtideDotNet.Base.Tests
             // Second barrier completes alignment, flush must precede the checkpoint event
             await vertex.Targets[1].SendAsync(new Checkpoint(0, 1, 1));
 
-            var first = await ReceiveWithTimeout(collector, vertex);
-            var flushedA = Assert.IsType<StreamMessage<string>>(first);
-            Assert.Equal("a", flushedA.Data);
-
-            var second = await ReceiveWithTimeout(collector, vertex);
-            var flushedB = Assert.IsType<StreamMessage<string>>(second);
-            Assert.Equal("b", flushedB.Data);
+            // The inputs are independent, either message can be first
+            var first = Assert.IsType<StreamMessage<string>>(await ReceiveWithTimeout(collector, vertex));
+            var second = Assert.IsType<StreamMessage<string>>(await ReceiveWithTimeout(collector, vertex));
+            Assert.Equal(["a", "b"], new[] { first.Data, second.Data }.Order());
 
             var third = await ReceiveWithTimeout(collector, vertex);
             Assert.IsAssignableFrom<ICheckpointEvent>(third);

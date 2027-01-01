@@ -10,7 +10,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using DataflowStream.dataflow.Internal;
+using DataflowStream.dataflow.Internal.Extensions;
 using FlowtideDotNet.Base.dataflow;
+using FlowtideDotNet.Base.Utils;
 using FlowtideDotNet.Storage;
 using System.Diagnostics;
 using System.Threading.Tasks.Dataflow;
@@ -25,11 +28,50 @@ namespace FlowtideDotNet.Base.Vertices
     {
         private TransformBlock<KeyValuePair<int, IStreamEvent>, IStreamEvent>? _block;
         private ISourceBlock<IStreamEvent>? _source;
+        private Task? _completion;
         private readonly List<(ITargetBlock<IStreamEvent>, DataflowLinkOptions)> _links = new List<(ITargetBlock<IStreamEvent>, DataflowLinkOptions)>();
         private readonly ExecutionDataflowBlockOptions executionDataflowBlockOptions;
         private string? _operatorName;
 
-        public Task Completion => _block?.Completion ?? throw new InvalidOperationException("Completion can only be fetched after create blocks method.");
+        public Task Completion
+        {
+            get
+            {
+                var completion = Volatile.Read(ref _completion);
+                if (completion != null)
+                {
+                    return completion;
+                }
+                lock (_links)
+                {
+                    if (_completion != null)
+                    {
+                        return _completion;
+                    }
+                    var block = _block;
+                    var source = _source;
+                    if (block == null || source == null)
+                    {
+                        throw new InvalidOperationException("Completion can only be fetched after create blocks method.");
+                    }
+                    if (ReferenceEquals(source, block))
+                    {
+                        completion = block.Completion;
+                    }
+                    else
+                    {
+                        completion = Task.WhenAll(block.Completion, source.Completion);
+                        completion.ContinueWith(
+                            static completed => _ = completed.Exception,
+                            CancellationToken.None,
+                            Common.GetContinuationOptions() | TaskContinuationOptions.OnlyOnFaulted,
+                            TaskScheduler.Default);
+                    }
+                    Volatile.Write(ref _completion, completion);
+                    return completion;
+                }
+            }
+        }
 
         public FixedPointSource(ExecutionDataflowBlockOptions executionDataflowBlockOptions)
         {
@@ -46,21 +88,73 @@ namespace FlowtideDotNet.Base.Vertices
 
         public string DisplayName => throw new NotImplementedException();
 
-        public void Initialize()
+        internal sealed class GenerationHandle
         {
-            _block = new TransformBlock<KeyValuePair<int, IStreamEvent>, IStreamEvent>(x => x.Value, executionDataflowBlockOptions);
+            private readonly IDataflowBlock _block;
+            private readonly IDataflowBlock _source;
 
-            if (_links.Count > 1)
+            public GenerationHandle(IDataflowBlock block, IDataflowBlock source)
+            {
+                _block = block;
+                _source = source;
+            }
+
+            public void Fault(Exception exception)
+            {
+                _block.Fault(exception);
+                if (!ReferenceEquals(_source, _block))
+                {
+                    _source.Fault(exception);
+                }
+            }
+        }
+
+        public GenerationHandle Initialize(Action<Exception>? onFault = null, CancellationToken cancellationToken = default)
+        {
+            var blockOptions = executionDataflowBlockOptions.DefaultOrClone();
+            if (cancellationToken.CanBeCanceled)
+            {
+                blockOptions.CancellationToken = cancellationToken;
+            }
+            var block = new TransformBlock<KeyValuePair<int, IStreamEvent>, IStreamEvent>(x => x.Value, blockOptions);
+
+            block.Completion.ContinueWith(
+                static (completed, state) =>
+                {
+                    var ex = VertexOutput.UnwrapSingle(completed.Exception!);
+                    ((Action<Exception>?)state)?.Invoke(ex);
+                },
+                onFault,
+                CancellationToken.None,
+                Common.GetContinuationOptions() | TaskContinuationOptions.OnlyOnFaulted,
+                TaskScheduler.Default);
+
+            bool multiLink;
+            lock (_links)
+            {
+                multiLink = _links.Count > 1;
+            }
+
+            ISourceBlock<IStreamEvent> source;
+            if (multiLink)
             {
                 // If there are more than 1 link, we must broadcast the message to all targets
-                var broadcastBlock = new GuaranteedBroadcastBlock<IStreamEvent>(executionDataflowBlockOptions);
-                _source = broadcastBlock;
-                _block.LinkTo(broadcastBlock, new DataflowLinkOptions() { PropagateCompletion = true });
+                var broadcastBlock = new GuaranteedBroadcastBlock<IStreamEvent>(blockOptions, onFault);
+                source = broadcastBlock;
+                block.LinkTo(broadcastBlock, new DataflowLinkOptions() { PropagateCompletion = true });
             }
             else
             {
-                _source = _block;
+                source = block;
             }
+
+            lock (_links)
+            {
+                _block = block;
+                _source = source;
+                Volatile.Write(ref _completion, null);
+            }
+            return new GenerationHandle(block, source);
         }
 
         public void Link()
@@ -74,8 +168,8 @@ namespace FlowtideDotNet.Base.Vertices
 
         public void Complete()
         {
-            Debug.Assert(_source != null);
-            _source.Complete();
+            Debug.Assert(_block != null);
+            _block.Complete();
         }
 
         public IStreamEvent? ConsumeMessage(DataflowMessageHeader messageHeader, ITargetBlock<IStreamEvent> target, out bool messageConsumed)
@@ -86,13 +180,27 @@ namespace FlowtideDotNet.Base.Vertices
 
         public void Fault(Exception exception)
         {
-            Debug.Assert(_source != null);
-            _source.Fault(exception);
+            Debug.Assert(_block != null && _source != null);
+            ((IDataflowBlock)_block).Fault(exception);
+            if (!ReferenceEquals(_source, _block))
+            {
+                _source.Fault(exception);
+            }
         }
 
         public IDisposable LinkTo(ITargetBlock<IStreamEvent> target, DataflowLinkOptions linkOptions)
         {
-            _links.Add((target, linkOptions));
+            lock (_links)
+            {
+                for (int i = 0; i < _links.Count; i++)
+                {
+                    if (ReferenceEquals(_links[i].Item1, target))
+                    {
+                        return default!;
+                    }
+                }
+                _links.Add((target, linkOptions));
+            }
             return default!;
         }
 

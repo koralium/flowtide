@@ -17,6 +17,7 @@ namespace FlowtideDotNet.Base.Utils
         private readonly IRentable rentable;
         private readonly IAsyncEnumerable<TSource> source;
         private readonly Func<TSource, TDest> func;
+        private int _returned;
 
         public AsyncEnumerableReturnRentable(IRentable rentable, IAsyncEnumerable<TSource> source, Func<TSource, TDest> func)
         {
@@ -25,15 +26,23 @@ namespace FlowtideDotNet.Base.Utils
             this.func = func;
         }
 
+        private void ReturnOnce()
+        {
+            if (Interlocked.Exchange(ref _returned, 1) == 0)
+            {
+                rentable.Return();
+            }
+        }
+
         internal class Enumerator : IAsyncEnumerator<TDest>
         {
-            private readonly IRentable rentable;
+            private readonly AsyncEnumerableReturnRentable<TSource, TDest> owner;
             private readonly IAsyncEnumerator<TSource> enumerator;
             private readonly Func<TSource, TDest> func;
 
-            public Enumerator(IRentable rentable, IAsyncEnumerator<TSource> enumerator, Func<TSource, TDest> func)
+            public Enumerator(AsyncEnumerableReturnRentable<TSource, TDest> owner, IAsyncEnumerator<TSource> enumerator, Func<TSource, TDest> func)
             {
-                this.rentable = rentable;
+                this.owner = owner;
                 this.enumerator = enumerator;
                 this.func = func;
             }
@@ -42,18 +51,53 @@ namespace FlowtideDotNet.Base.Utils
 
             public ValueTask DisposeAsync()
             {
+                ValueTask disposeTask;
+                try
+                {
+                    disposeTask = enumerator.DisposeAsync();
+                }
+                catch
+                {
+                    owner.ReturnOnce();
+                    throw;
+                }
+                if (disposeTask.IsCompleted)
+                {
+                    owner.ReturnOnce();
+                    return disposeTask;
+                }
+                return DisposeAsync_Slow(disposeTask);
+            }
 
-                return enumerator.DisposeAsync();
+            private async ValueTask DisposeAsync_Slow(ValueTask disposeTask)
+            {
+                try
+                {
+                    await disposeTask.ConfigureAwait(false);
+                }
+                finally
+                {
+                    owner.ReturnOnce();
+                }
             }
 
             public ValueTask<bool> MoveNextAsync()
             {
-                var valuetask = enumerator.MoveNextAsync();
+                ValueTask<bool> valuetask;
+                try
+                {
+                    valuetask = enumerator.MoveNextAsync();
+                }
+                catch
+                {
+                    owner.ReturnOnce();
+                    throw;
+                }
                 if (valuetask.IsCompletedSuccessfully)
                 {
                     if (!valuetask.Result)
                     {
-                        rentable.Return();
+                        owner.ReturnOnce();
                         return ValueTask.FromResult(false);
                     }
                     return ValueTask.FromResult(true);
@@ -63,18 +107,34 @@ namespace FlowtideDotNet.Base.Utils
 
             private async ValueTask<bool> MoveNextAsync_Slow(ValueTask<bool> task)
             {
-                var result = await task;
-                if (!result)
+                try
                 {
-                    rentable.Return();
+                    var result = await task.ConfigureAwait(false);
+                    if (!result)
+                    {
+                        owner.ReturnOnce();
+                    }
+                    return result;
                 }
-                return result;
+                catch
+                {
+                    owner.ReturnOnce();
+                    throw;
+                }
             }
         }
 
         public IAsyncEnumerator<TDest> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
-            return new Enumerator(rentable, source.GetAsyncEnumerator(cancellationToken), func);
+            try
+            {
+                return new Enumerator(this, source.GetAsyncEnumerator(cancellationToken), func);
+            }
+            catch
+            {
+                ReturnOnce();
+                throw;
+            }
         }
     }
 }

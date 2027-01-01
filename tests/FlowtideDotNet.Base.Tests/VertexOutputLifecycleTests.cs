@@ -739,7 +739,7 @@ namespace FlowtideDotNet.Base.Tests
                 vertex.Link();
                 await vertex.Initialize("op", 0, 0, new StubVertexHandler(), null);
 
-                var action = (ActionBlock<IStreamEvent>)typeof(UnaryVertex<TrackedPayload>)
+                var action = (DropAwareActionBlock<IStreamEvent>)typeof(UnaryVertex<TrackedPayload>)
                     .GetField("_actionBlock", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(vertex)!;
                 vertex.Pause();
                 await vertex.SendAsync(new StreamMessage<TrackedPayload>(input, 1));
@@ -861,7 +861,7 @@ namespace FlowtideDotNet.Base.Tests
             produced.Rent(1);
             Assert.True(output.TryPost(new StreamMessage<TrackedPayload>(produced, 0)));
 
-            Assert.False(output.TryMarkInputCompleted(out var pendingFault, out _));
+            Assert.False(output.MarkInputCompleted(Task.CompletedTask, out var pendingFault));
             Assert.Null(pendingFault);
             var fault = new InvalidOperationException("late-fault-race");
             output.RecordFault(fault);
@@ -887,6 +887,42 @@ namespace FlowtideDotNet.Base.Tests
         }
 
         [Fact]
+        public async Task CancelBeforeInputCompletes_CancelsUndrainedOutput()
+        {
+            using var cts = new CancellationTokenSource();
+            var input = new ActionBlock<int>(_ => { });
+            var output = VertexOutput.CreateOutput<TrackedPayload>(
+                new ExecutionDataflowBlockOptions { BoundedCapacity = 1, CancellationToken = cts.Token }, cts.Token, () => 1);
+            VertexOutput.LinkCompletion(input, output);
+            var produced = new TrackedPayload(1);
+            produced.Rent(1);
+            Assert.True(output.TryPost(new StreamMessage<TrackedPayload>(produced, 0)));
+
+            cts.Cancel();
+            input.Complete();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => output.Completion.WaitAsync(TimeSpan.FromSeconds(10)));
+            AssertAllReturnedCleanly(new[] { produced });
+        }
+
+        [Fact]
+        public async Task FaultRecordedBeforeInputCompletes_MustNotBeLost()
+        {
+            var input = new ActionBlock<int>(_ => { });
+            var output = new BoundedOutputSource(new ExecutionDataflowBlockOptions(), CancellationToken.None);
+            VertexOutput.LinkCompletion(input, output);
+            var error = new InvalidOperationException("real error");
+
+            // FaultVertex records first, the input can complete in between.
+            output.RecordFault(error);
+            input.Complete();
+
+            var observed = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => output.Completion.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.Same(error, observed);
+        }
+
+        [Fact]
         public async Task LateFaultAfterCompleteFromInput_VertexOutputDropHook_DrainsBufferedRentablesWithoutLeak()
         {
             var output = VertexOutput.CreateOutput<TrackedPayload>(
@@ -896,7 +932,7 @@ namespace FlowtideDotNet.Base.Tests
             Assert.True(output.TryPost(new StreamMessage<TrackedPayload>(p1, 0)));
             Assert.True(output.TryPost(new StreamMessage<TrackedPayload>(p2, 0)));
 
-            Assert.False(output.TryMarkInputCompleted(out _, out _));
+            Assert.False(output.MarkInputCompleted(Task.CompletedTask, out _));
             output.CompleteFromInput();
             Assert.False(output.Completion.IsCompleted);
 
@@ -957,7 +993,7 @@ namespace FlowtideDotNet.Base.Tests
             vertex.Link();
             await vertex.Initialize("operator", 0, 0, new StubVertexHandler(), null);
 
-            var action = (ActionBlock<IStreamEvent>)typeof(UnaryVertex<TrackedPayload>)
+            var action = (DropAwareActionBlock<IStreamEvent>)typeof(UnaryVertex<TrackedPayload>)
                 .GetField("_actionBlock", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(vertex)!;
             var input = new TrackedPayload(99);
             input.Rent(1);
@@ -1017,7 +1053,7 @@ namespace FlowtideDotNet.Base.Tests
 
             var funnelBlock = (BufferBlock<KeyValuePair<int, IStreamEvent>>)typeof(MultipleInputRoundVertex<TrackedPayload>)
                 .GetField("_funnel", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(vertex)!;
-            var actionBlock = (ActionBlock<KeyValuePair<int, IStreamEvent>>)typeof(MultipleInputRoundVertex<TrackedPayload>)
+            var actionBlock = (DropAwareActionBlock<KeyValuePair<int, IStreamEvent>>)typeof(MultipleInputRoundVertex<TrackedPayload>)
                 .GetField("_transformBlock", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(vertex)!;
 
             // Hold a gate message in OnRecieve so all 3 round inputs queue together in _funnel and form one OnRecieveRound batch.
@@ -1040,8 +1076,11 @@ namespace FlowtideDotNet.Base.Tests
                 await WaitUntilAsync(() => funnelBlock.Count == 0 && actionBlock.InputCount == 0, "Round batch did not enter RunRoundSingleAsync and park at PauseGate.");
                 Assert.Equal(0, Volatile.Read(ref vertex.RoundCalls));
 
-                vertex.Fault(new InvalidOperationException("round-pause-fault"));
-                await Assert.ThrowsAnyAsync<Exception>(() => vertex.Completion.WaitAsync(TimeSpan.FromSeconds(5)));
+                var expected = new InvalidOperationException("round-pause-fault");
+                vertex.Fault(expected);
+                var observed = await Assert.ThrowsAsync<InvalidOperationException>(() => vertex.Completion.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.Same(expected, observed);
+                Assert.True(vertex.Completion.IsFaulted);
                 await vertex.DisposeAsync();
                 AssertAllReturnedCleanly(new[] { gateInput }.Concat(inputs));
                 Assert.Empty(vertex.Created);
@@ -1069,13 +1108,18 @@ namespace FlowtideDotNet.Base.Tests
 
                 if (mode == "fault")
                 {
-                    vertex.Fault(new InvalidOperationException("round-fault"));
+                    var expected = new InvalidOperationException("round-fault");
+                    vertex.Fault(expected);
+                    var observed = await Assert.ThrowsAsync<InvalidOperationException>(() => vertex.Completion.WaitAsync(TimeSpan.FromSeconds(5)));
+                    Assert.Same(expected, observed);
+                    Assert.True(vertex.Completion.IsFaulted);
                 }
                 else
                 {
                     await ((IStreamVertexCancellation)vertex).CancelPendingOperations();
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => vertex.Completion.WaitAsync(TimeSpan.FromSeconds(5)));
+                    Assert.True(vertex.Completion.IsCanceled);
                 }
-                await Assert.ThrowsAnyAsync<Exception>(() => vertex.Completion.WaitAsync(TimeSpan.FromSeconds(5)));
             }
 
             await vertex.DisposeAsync();
@@ -1109,7 +1153,7 @@ namespace FlowtideDotNet.Base.Tests
                 vertex.Link();
                 await vertex.Initialize("op", 0, 0, new StubVertexHandler(), null);
 
-                var action = (ActionBlock<IStreamEvent>)typeof(UnaryVertex<TrackedPayload>)
+                var action = (DropAwareActionBlock<IStreamEvent>)typeof(UnaryVertex<TrackedPayload>)
                     .GetField("_actionBlock", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(vertex)!;
                 vertex.Pause();
                 await vertex.SendAsync(new StreamMessage<TrackedPayload>(input, 1));
@@ -1170,7 +1214,7 @@ namespace FlowtideDotNet.Base.Tests
 
                 var funnelBlock = (BufferBlock<KeyValuePair<int, IStreamEvent>>)typeof(MultipleInputRoundVertex<TrackedPayload>)
                     .GetField("_funnel", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(vertex)!;
-                var actionBlock = (ActionBlock<KeyValuePair<int, IStreamEvent>>)typeof(MultipleInputRoundVertex<TrackedPayload>)
+                var actionBlock = (DropAwareActionBlock<KeyValuePair<int, IStreamEvent>>)typeof(MultipleInputRoundVertex<TrackedPayload>)
                     .GetField("_transformBlock", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(vertex)!;
 
                 var gate = new TrackedPayload(76); gate.Rent(1);
@@ -1264,8 +1308,10 @@ namespace FlowtideDotNet.Base.Tests
                 vertex.Link();
                 await vertex.Initialize("op", 0, 0, new StubVertexHandler(), null);
 
-                vertex.Fault(new InvalidOperationException("first-run-fault"));
-                await Assert.ThrowsAnyAsync<Exception>(() => vertex.Completion.WaitAsync(TimeSpan.FromSeconds(5)));
+                var firstFault = new InvalidOperationException("first-run-fault");
+                vertex.Fault(firstFault);
+                var observedFirst = await Assert.ThrowsAsync<InvalidOperationException>(() => vertex.Completion.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.Same(firstFault, observedFirst);
 
                 vertex.EmittedCount = 0;
                 vertex.ReachedNotify = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1299,8 +1345,10 @@ namespace FlowtideDotNet.Base.Tests
                 vertex.Link();
                 await vertex.Initialize("op", 0, 0, new StubVertexHandler(), null);
 
-                vertex.Fault(new InvalidOperationException("first-run-fault"));
-                await Assert.ThrowsAnyAsync<Exception>(() => vertex.Completion.WaitAsync(TimeSpan.FromSeconds(5)));
+                var firstFault = new InvalidOperationException("first-run-fault");
+                vertex.Fault(firstFault);
+                var observedFirst = await Assert.ThrowsAsync<InvalidOperationException>(() => vertex.Completion.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.Same(firstFault, observedFirst);
 
                 vertex.EmittedCount = 0;
                 vertex.ReachedNotify = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1529,7 +1577,7 @@ namespace FlowtideDotNet.Base.Tests
             vertex.CreateBlock();
             vertex.Link();
             await vertex.Initialize("op", 0, 0, new StubVertexHandler(), null);
-            var input = (ActionBlock<IStreamEvent>)typeof(UnaryVertex<int>)
+            var input = (DropAwareActionBlock<IStreamEvent>)typeof(UnaryVertex<int>)
                 .GetField("_actionBlock", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(vertex)!;
 
             try
@@ -1732,6 +1780,44 @@ namespace FlowtideDotNet.Base.Tests
             await vertex.DisposeAsync();
             Assert.True(secondToken.IsCancellationRequested);
         }
+
+        // Pre-existing gap the round vertex closes with its funnel drain: a fault on one
+        // input stops the shared block, a message another input already accepted stays in that input's buffer
+        // and is cleared without being returned when the vertex token is cancelled.
+        [Fact]
+        public async Task MultiVertex_InputFault_ReturnsMessagesQueuedOnTheOtherInputs()
+        {
+            var vertex = new AuditMultiVertex(boundedCapacity: 1, emitCount: 3) { NotifyAtEmit = 3 };
+            var downstream = new BufferBlock<IStreamEvent>(new DataflowBlockOptions { BoundedCapacity = 1 });
+            vertex.Setup("stream", "op");
+            vertex.LinkTo(downstream, new DataflowLinkOptions());
+            vertex.CreateBlock();
+            vertex.Link();
+            await vertex.Initialize("op", 0, 0, new StubVertexHandler(), null);
+
+            var busy = new TrackedPayload(100);
+            busy.Rent(1);
+            await vertex.Targets[0].SendAsync(new StreamMessage<TrackedPayload>(busy, 1));
+            // The third output waits for room, the block holds the first message
+            await vertex.ReachedNotify.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            var queued = new TrackedPayload(101);
+            queued.Rent(1);
+            Assert.True(await vertex.Targets[0].SendAsync(new StreamMessage<TrackedPayload>(queued, 1)).WaitAsync(TimeSpan.FromSeconds(10)));
+
+            var inputFault = new InvalidOperationException("input fault");
+            vertex.Targets[1].Fault(inputFault);
+            var observedFault = await Assert.ThrowsAsync<InvalidOperationException>(() => vertex.Completion.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.Same(inputFault, observedFault);
+            Assert.True(vertex.Completion.IsFaulted);
+            DrainDownstream(downstream);
+            await vertex.DisposeAsync();
+            await vertex.Targets[0].Completion.ContinueWith(_ => { }).WaitAsync(TimeSpan.FromSeconds(10));
+
+            AssertAllReturnedCleanly(vertex.Created);
+            AssertAllReturnedCleanly(new[] { busy });
+            AssertAllReturnedCleanly(new[] { queued });
+        }
     }
 
     [CollectionDefinition("BoundedOutputSourceStress", DisableParallelization = true)]
@@ -1803,6 +1889,126 @@ namespace FlowtideDotNet.Base.Tests
                 output.Complete();
                 await output.Completion.WaitAsync(TimeSpan.FromSeconds(5));
             }
+        }
+
+        private sealed class StressRentable : IRentable
+        {
+            private int _refCount;
+            private int _underflows;
+            public int RefCount => Volatile.Read(ref _refCount);
+            public bool HadUnderflow => Volatile.Read(ref _underflows) > 0;
+            public void Rent(int count) => Interlocked.Add(ref _refCount, count);
+            public void Return()
+            {
+                if (Interlocked.Decrement(ref _refCount) < 0)
+                {
+                    Interlocked.Increment(ref _underflows);
+                }
+            }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task CancelRacingInputFault_MustNotReplaceTheError(bool viaVertex)
+        {
+            using var cts = new CancellationTokenSource();
+            var options = new ExecutionDataflowBlockOptions
+            {
+                BoundedCapacity = 4,
+                CancellationToken = cts.Token
+            };
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var input = new ActionBlock<int>(async _ =>
+            {
+                entered.TrySetResult();
+                await release.Task;
+            }, options);
+            var output = VertexOutput.CreateOutput<StressRentable>(options, cts.Token, () => 1);
+            VertexOutput.LinkCompletion(input, output);
+
+            var buffered = new StressRentable();
+            buffered.Rent(1);
+            Assert.True(output.TryPost(new StreamMessage<StressRentable>(buffered, 1)));
+            Assert.True(input.Post(1));
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var error = new InvalidOperationException("real error");
+            try
+            {
+                if (viaVertex)
+                {
+                    output.RecordFault(error);
+                    cts.Cancel();
+                    ((IDataflowBlock)input).Fault(error);
+                }
+                else
+                {
+                    ((IDataflowBlock)input).Fault(error);
+                    cts.Cancel();
+                }
+            }
+            finally
+            {
+                release.TrySetResult();
+            }
+
+            var observed = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => output.Completion.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.Same(error, observed);
+            Assert.True(output.Completion.IsFaulted);
+            Assert.Equal(0, buffered.RefCount);
+            Assert.False(buffered.HadUnderflow);
+        }
+
+        [Fact]
+        public async Task SplitStepCancelBetweenMarkInputCompletedAndEndSource_MustNotReplaceTheError()
+        {
+            using var cts = new CancellationTokenSource();
+            var options = new ExecutionDataflowBlockOptions { BoundedCapacity = 4, CancellationToken = cts.Token };
+            var output = VertexOutput.CreateOutput<StressRentable>(options, cts.Token, () => 1);
+            var buffered = new StressRentable();
+            buffered.Rent(1);
+            Assert.True(output.TryPost(new StreamMessage<StressRentable>(buffered, 1)));
+
+            var error = new InvalidOperationException("split-step-real-error");
+            Assert.True(output.MarkInputCompleted(Task.FromException(error), out var fault));
+            Assert.Same(error, fault);
+
+            // Cancel fires between MarkInputCompleted and EndSource; must not turn the fault into Canceled.
+            cts.Cancel();
+            output.EndSource(fault);
+
+            var observed = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => output.Completion.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Same(error, observed);
+            Assert.Equal(0, buffered.RefCount);
+            Assert.False(buffered.HadUnderflow);
+        }
+
+        // the vertices build the input and the output from the same options, so the
+        // stream's cancel also cancels the input block. A cancel landing inside FaultVertex, after
+        // RecordFault and before inputBlock.Fault, makes the input decline without the exception and
+        // complete Canceled. The recorded fault must still win.
+        [Fact]
+        public async Task CancelInsideFaultVertex_SharedToken_MustNotReplaceTheError()
+        {
+            using var cts = new CancellationTokenSource();
+            var options = new ExecutionDataflowBlockOptions { CancellationToken = cts.Token };
+            var input = new ActionBlock<int>(_ => { }, options);
+            var output = new BoundedOutputSource(options, cts.Token);
+            VertexOutput.LinkCompletion(input, output);
+            var error = new InvalidOperationException("real error");
+
+            // FaultVertex split at the point the cancel can land
+            output.RecordFault(error);
+            cts.Cancel();
+            ((IDataflowBlock)input).Fault(error);
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => input.Completion.WaitAsync(TimeSpan.FromSeconds(10)));
+            var observed = await Record.ExceptionAsync(() => output.Completion.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.Same(error, observed);
         }
     }
 }
