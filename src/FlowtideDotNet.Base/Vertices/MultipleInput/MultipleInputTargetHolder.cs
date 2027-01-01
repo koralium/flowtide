@@ -61,10 +61,11 @@ namespace FlowtideDotNet.Base.Vertices
         }
 
         internal ITargetBlock<IStreamEvent>? CurrentTarget => target;
+        internal MultipleInputTarget<IStreamEvent>? CurrentTargetInstance => target;
 
-        internal void Initialize()
+        internal void Initialize(DataflowBlockOptions? overrideOptions = null, Action<Exception>? onFault = null)
         {
-            target = new MultipleInputTarget<IStreamEvent>(targetId, blockOptions);
+            target = new MultipleInputTarget<IStreamEvent>(targetId, overrideOptions ?? blockOptions, onFault);
         }
 
         internal void TryComplete()

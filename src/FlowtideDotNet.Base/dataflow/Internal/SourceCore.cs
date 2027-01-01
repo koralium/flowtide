@@ -75,6 +75,8 @@ namespace DataflowStream.dataflow.Internal
         private readonly Func<ISourceBlock<TOutput>, TOutput, IList<TOutput>?, int>? _itemCountingFunc;
         /// <summary>Optional callback invoked with buffered messages cleared on terminal completion.</summary>
         private readonly Action<ISourceBlock<TOutput>, List<TOutput>>? _messagesDroppedAction;
+        /// <summary>Whether scheduler failures should defer setting declining until the owner completes.</summary>
+        private readonly bool _deferDecliningOnSchedulerFailure;
 
         // *** These fields are mutated during execution.
 
@@ -85,11 +87,15 @@ namespace DataflowStream.dataflow.Internal
         /// <summary>The target that the next message is reserved for, or null if nothing is reserved.</summary>
         private ITargetBlock<TOutput>? _nextMessageReservedFor; // protected by OutgoingLock
         /// <summary>Whether all future messages should be declined.</summary>
-        private bool _decliningPermanently; // Protected by ValueLock
+        private volatile bool _decliningPermanently; // Written under ValueLock, read volatile on producer fast path
         /// <summary>Whether this block should again attempt to offer messages to targets.</summary>
         private bool _enableOffering = true; // Protected by ValueLock, sometimes read with volatile reads
         /// <summary>Whether someone has reserved the right to call CompleteBlockOncePossible.</summary>
         private bool _completionReserved; // Protected by OutgoingLock
+        /// <summary>Whether CompleteBlockOncePossible has already drained buffered messages.</summary>
+        private bool _completionDrained; // Protected by OutgoingLock + ValueLock
+        /// <summary>Whether the owning block explicitly canceled this source core via TryCancel.</summary>
+        private volatile bool _canceledByOwner; // Written under OutgoingLock + ValueLock
         /// <summary>Exceptions that may have occurred and gone unhandled during processing.</summary>
         private List<Exception>? _exceptions; // Protected by ValueLock, sometimes read with volatile reads
 
@@ -102,12 +108,15 @@ namespace DataflowStream.dataflow.Internal
         /// Action to invoke when the owner needs to be able to count the number of individual
         /// items in an output or set of outputs.
         /// </param>
+        /// <param name="messagesDroppedAction">Optional callback invoked when buffered messages are discarded during terminal completion.</param>
+        /// <param name="deferDecliningOnSchedulerFailure">Whether scheduler failures should defer setting declining until the owner completes.</param>
         internal SourceCore(
             ISourceBlock<TOutput> owningSource, DataflowBlockOptions dataflowBlockOptions,
             Action<ISourceBlock<TOutput>> completeAction,
             Action<ISourceBlock<TOutput>, int>? itemsRemovedAction = null,
             Func<ISourceBlock<TOutput>, TOutput, IList<TOutput>?, int>? itemCountingFunc = null,
-            Action<ISourceBlock<TOutput>, List<TOutput>>? messagesDroppedAction = null)
+            Action<ISourceBlock<TOutput>, List<TOutput>>? messagesDroppedAction = null,
+            bool deferDecliningOnSchedulerFailure = false)
         {
             Debug.Assert(owningSource != null, "Core must be associated with a source.");
             Debug.Assert(dataflowBlockOptions != null, "Options must be provided to configure the core.");
@@ -120,6 +129,7 @@ namespace DataflowStream.dataflow.Internal
             _itemCountingFunc = itemCountingFunc;
             _completeAction = completeAction;
             _messagesDroppedAction = messagesDroppedAction;
+            _deferDecliningOnSchedulerFailure = deferDecliningOnSchedulerFailure;
 
             // Construct members that depend on the args
             _targetRegistry = new TargetRegistry<TOutput>(_owningSource);
@@ -409,9 +419,74 @@ namespace DataflowStream.dataflow.Internal
         internal bool TryAddMessage(TOutput item)
         {
             if (_decliningPermanently || HasExceptions) return false;
+            return TryAddMessageAfterDecliningCheck(item);
+        }
+
+        internal bool TryAddMessageAfterDecliningCheckForTests(TOutput item) =>
+            TryAddMessageAfterDecliningCheck(item);
+
+        private bool TryAddMessageAfterDecliningCheck(TOutput item)
+        {
             _messages.Enqueue(item);
 
             Interlocked.MemoryBarrier();
+
+            if (_decliningPermanently || HasExceptions)
+            {
+                List<TOutput>? dropped = null;
+                bool completionOwned = false;
+                lock (OutgoingLock)
+                {
+                    lock (ValueLock)
+                    {
+                        if (_completionDrained)
+                        {
+                            completionOwned = true;
+                            if (!_messages.IsEmpty)
+                            {
+                                if (_messagesDroppedAction != null)
+                                {
+                                    dropped = new List<TOutput>();
+                                    while (_messages.TryDequeue(out var d))
+                                    {
+                                        dropped.Add(d);
+                                    }
+                                }
+                                else
+                                {
+                                    while (_messages.TryDequeue(out _))
+                                    {
+                                    }
+                                    return false;
+                                }
+                            }
+                        }
+                        else if (_completionReserved)
+                        {
+                            // CompleteBlockOncePossible has been scheduled and has not drained yet;
+                            // it is guaranteed to observe and drain this item before resolving Completion.
+                            // Never fall through to OfferAsyncIfNecessaryWithValueLock once completion is reserved.
+                            return true;
+                        }
+                    }
+                }
+                if (dropped != null)
+                {
+                    try
+                    {
+                        _messagesDroppedAction!(_owningSource, dropped);
+                    }
+                    catch
+                    {
+                        // Contain drop-callback exceptions so TryPost does not corrupt caller rent ownership.
+                    }
+                    return true;
+                }
+                if (completionOwned)
+                {
+                    return true;
+                }
+            }
 
             if (_taskForOutputProcessing == null)
             {
@@ -523,6 +598,18 @@ namespace DataflowStream.dataflow.Internal
             }
         }
 
+        /// <summary>Gets the first recorded exception if any.</summary>
+        internal Exception? FirstException
+        {
+            get
+            {
+                lock (ValueLock)
+                {
+                    return _exceptions != null && _exceptions.Count > 0 ? _exceptions[0] : null;
+                }
+            }
+        }
+
         internal bool TryAddException(Exception exception)
         {
             lock (ValueLock)
@@ -548,13 +635,14 @@ namespace DataflowStream.dataflow.Internal
                     }
                     Common.AddException(ref _exceptions, exception);
                     _decliningPermanently = true;
+                    Interlocked.MemoryBarrier();
                     CompleteBlockIfPossible();
                     return true;
                 }
             }
         }
 
-        internal bool TryCancel(Action cancelToken)
+        internal bool TryCancel(bool onlyIfBuffered = false)
         {
             lock (OutgoingLock)
             {
@@ -564,8 +652,13 @@ namespace DataflowStream.dataflow.Internal
                     {
                         return false;
                     }
-                    cancelToken();
+                    if (onlyIfBuffered && _messages.IsEmpty)
+                    {
+                        return false;
+                    }
+                    _canceledByOwner = true;
                     _decliningPermanently = true;
+                    Interlocked.MemoryBarrier();
                     CompleteBlockIfPossible();
                     return true;
                 }
@@ -578,6 +671,7 @@ namespace DataflowStream.dataflow.Internal
             lock (ValueLock)
             {
                 _decliningPermanently = true;
+                Interlocked.MemoryBarrier();
 
                 // CompleteAdding may be called in a context where an incoming lock is held.  We need to
                 // call CompleteBlockIfPossible, but we can't do so if the incoming lock is held.
@@ -820,7 +914,7 @@ namespace DataflowStream.dataflow.Internal
             }
 
             // If there's any work to be done...
-            if (targetsAvailable && !_dataflowBlockOptions.CancellationToken.IsCancellationRequested && !HasExceptions)
+            if (targetsAvailable && !IsCanceled && !HasExceptions)
             {
                 // Create task and store into _taskForOutputProcessing prior to scheduling the task
                 // so that _taskForOutputProcessing will be visibly set in the task loop.
@@ -843,7 +937,7 @@ namespace DataflowStream.dataflow.Internal
                     // And last, notify the owner / try to complete the block.
                     AddException(exception);
                     _taskForOutputProcessing = null;
-                    if (_messagesDroppedAction == null)
+                    if (!_deferDecliningOnSchedulerFailure)
                     {
                         _decliningPermanently = true;
                     }
@@ -853,11 +947,7 @@ namespace DataflowStream.dataflow.Internal
                     Task.Factory.StartNew(state =>
                     {
                         var thisSourceCore = (SourceCore<TOutput>)state!;
-                        if (thisSourceCore._messagesDroppedAction != null)
-                        {
-                            thisSourceCore._completeAction(thisSourceCore._owningSource);
-                            return;
-                        }
+                        thisSourceCore._completeAction(thisSourceCore._owningSource);
                         lock (thisSourceCore.OutgoingLock)
                         {
                             lock (thisSourceCore.ValueLock)
@@ -899,7 +989,7 @@ namespace DataflowStream.dataflow.Internal
                         DEFAULT_RELEASE_LOCK_ITERATIONS : maxMessagesPerTask;
 
                 for (int messageCounter = 0;
-                    messageCounter < maxMessagesPerTask && !_dataflowBlockOptions.CancellationToken.IsCancellationRequested && !HasExceptions;)
+                    messageCounter < maxMessagesPerTask && !IsCanceled && !HasExceptions;)
                 {
                     lock (OutgoingLock)
                     {
@@ -908,7 +998,7 @@ namespace DataflowStream.dataflow.Internal
                         // stop trying until something changes in the future.
                         for (
                             int lockReleaseCounter = 0;
-                            messageCounter < maxMessagesPerTask && lockReleaseCounter < releaseLockIterations && !_dataflowBlockOptions.CancellationToken.IsCancellationRequested && !HasExceptions;
+                            messageCounter < maxMessagesPerTask && lockReleaseCounter < releaseLockIterations && !IsCanceled && !HasExceptions;
                             ++messageCounter, ++lockReleaseCounter)
                         {
                             if (!OfferToTargets()) return;
@@ -949,15 +1039,18 @@ namespace DataflowStream.dataflow.Internal
             }
         }
 
+        /// <summary>Gets whether cancellation has been signaled via options token or owner TryCancel.</summary>
+        private bool IsCanceled => _canceledByOwner || _dataflowBlockOptions.CancellationToken.IsCancellationRequested;
+
         /// <summary>Gets whether the source has had cancellation requested or an exception has occurred.</summary>
         private bool CanceledOrFaulted
         {
             get
             {
-                // Cancellation is honored as soon as the CancellationToken has been signaled.
+                // Cancellation is honored as soon as the CancellationToken has been signaled or TryCancel succeeded.
                 // Faulting is honored after an exception has been encountered and the owning block
                 // has invoked Complete on us.
-                return _dataflowBlockOptions.CancellationToken.IsCancellationRequested ||
+                return IsCanceled ||
                     HasExceptions && _decliningPermanently;
             }
         }
@@ -1031,8 +1124,11 @@ namespace DataflowStream.dataflow.Internal
                     }
                     else
                     {
-                        _messages.Clear();
+                        while (_messages.TryDequeue(out _))
+                        {
+                        }
                     }
+                    _completionDrained = true;
 
                     // Save a local reference to the exceptions list and null out the field,
                     // so that if the target side tries to add an exception this late,
@@ -1060,7 +1156,7 @@ namespace DataflowStream.dataflow.Internal
                 _completionTask.TrySetException(exceptions);
             }
             // If it's due to cancellation, finish in a canceled state
-            else if (_dataflowBlockOptions.CancellationToken.IsCancellationRequested)
+            else if (IsCanceled)
             {
                 _completionTask.TrySetCanceled();
             }

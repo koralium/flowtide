@@ -291,14 +291,16 @@ namespace FlowtideDotNet.Base.Vertices
         /// <param name="exception">The exception that caused the fault.</param>
         public void Fault(Exception exception)
         {
-            _cancellationTokenSource?.Cancel();
+            ArgumentNullException.ThrowIfNull(exception);
             if (_targetBlock == null)
             {
                 // The block is created first at start, a failure before that (for example
                 // storage initialization) has nothing to fault.
+                VertexOutput.CancelSafeSwallow(_cancellationTokenSource);
                 return;
             }
-            _targetBlock.Fault(exception);
+            _targetBlock.Fault(VertexOutput.UnwrapSingle(exception));
+            VertexOutput.CancelSafeSwallow(_cancellationTokenSource);
         }
 
         Task IStreamVertexCancellation.CancelPendingOperations() =>

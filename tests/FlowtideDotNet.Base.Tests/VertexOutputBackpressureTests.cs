@@ -789,7 +789,7 @@ namespace FlowtideDotNet.Base.Tests
             await WireBoundedAsync(pausedVertex, downstreamCap: 2);
             pausedVertex.Pause();
 
-            var pausedAction = (ActionBlock<IStreamEvent>)typeof(UnaryVertex<TrackedPayload>)
+            var pausedAction = (DropAwareActionBlock<IStreamEvent>)typeof(UnaryVertex<TrackedPayload>)
                 .GetField("_actionBlock", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(pausedVertex)!;
 
             var pausedInput = new TrackedPayload(99);

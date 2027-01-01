@@ -38,13 +38,36 @@ namespace FlowtideDotNet.Base.Vertices
     /// </remarks>
     public abstract class UnaryVertex<T> : IPropagatorBlock<IStreamEvent, IStreamEvent>, IStreamVertex, IStreamVertexCancellation
     {
+        private sealed class GenerationState
+        {
+            public readonly IDataflowBlock InputBlock;
+            public readonly BoundedOutputSource? OutputBlock;
+            public readonly IDataflowBlock? BroadcastBlock;
+            public readonly CancellationTokenSource Cts;
+
+            public GenerationState(
+                IDataflowBlock inputBlock,
+                BoundedOutputSource? outputBlock,
+                IDataflowBlock? broadcastBlock,
+                CancellationTokenSource cts)
+            {
+                InputBlock = inputBlock;
+                OutputBlock = outputBlock;
+                BroadcastBlock = broadcastBlock;
+                Cts = cts;
+            }
+
+            public Task GetCompletion() => OutputBlock?.Completion ?? InputBlock.Completion;
+        }
+
         private TransformManyBlock<IStreamEvent, IStreamEvent>? _transformBlock;
-        private ActionBlock<IStreamEvent>? _actionBlock;
+        private DropAwareActionBlock<IStreamEvent>? _actionBlock;
         private BoundedOutputSource? _outputBlock;
         private ParallelSource<IStreamEvent>? _parallelSource;
         private ParallelUnaryTarget<IStreamEvent>? _parallelTarget;
         private ITargetBlock<IStreamEvent>? _targetBlock;
         private ISourceBlock<IStreamEvent>? _sourceBlock;
+        private volatile GenerationState? _generation;
         private readonly ExecutionDataflowBlockOptions executionDataflowBlockOptions;
         private readonly List<(ITargetBlock<IStreamEvent>, DataflowLinkOptions)> _links = new List<(ITargetBlock<IStreamEvent>, DataflowLinkOptions)>();
         private long _currentTime = 0;
@@ -82,7 +105,7 @@ namespace FlowtideDotNet.Base.Vertices
         /// Gets the version information of the currently running stream.
         /// </summary>
         public StreamVersionInformation? StreamVersion => _streamVersion;
-        private CancellationTokenSource? _cancelToken = new CancellationTokenSource();
+        private volatile CancellationTokenSource? _cancelToken = new CancellationTokenSource();
 
         protected CancellationToken CancellationToken => _cancelToken?.Token ?? CancellationToken.None;
 
@@ -90,7 +113,7 @@ namespace FlowtideDotNet.Base.Vertices
 
         protected UnaryVertex(ExecutionDataflowBlockOptions executionDataflowBlockOptions)
         {
-            this.executionDataflowBlockOptions = executionDataflowBlockOptions;
+            this.executionDataflowBlockOptions = executionDataflowBlockOptions.DefaultOrClone();
         }
 
         private bool ShouldWait()
@@ -100,16 +123,28 @@ namespace FlowtideDotNet.Base.Vertices
             {
                 return false;
             }
-            return _transformBlock?.OutputCount >= executionDataflowBlockOptions.BoundedCapacity;
+            return executionDataflowBlockOptions.BoundedCapacity > 0 &&
+                _transformBlock?.OutputCount >= executionDataflowBlockOptions.BoundedCapacity;
         }
 
         [MemberNotNull(nameof(_targetBlock), nameof(_sourceBlock))]
         private void InitializeBlocks()
         {
-            var previousOutput = _outputBlock;
-            var previousCancel = _cancelToken;
-            var cancelToken = new CancellationTokenSource();
+            var previousGeneration = Interlocked.Exchange(ref _generation, null);
+            var previousOutput = previousGeneration?.OutputBlock ?? _outputBlock;
+            var previousCancel = Interlocked.Exchange(ref _cancelToken, null);
+            previousOutput?.Abandon();
+            VertexOutput.CancelAndDisposeSafe(previousCancel);
+
+            var callerToken = executionDataflowBlockOptions.CancellationToken;
+            var cancelToken = callerToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(callerToken)
+                : new CancellationTokenSource();
             _cancelToken = cancelToken;
+            var ct = cancelToken.Token;
+
+            IDataflowBlock currentInputBlock;
+            BoundedOutputSource? currentOutput = null;
 
             if (executionDataflowBlockOptions.GetSupportsParallelExecution())
             {
@@ -117,7 +152,7 @@ namespace FlowtideDotNet.Base.Vertices
                 {
                     throw new NotSupportedException("Events must be ordered to ensure that checkpointing still works");
                 }
-                var transformBlock = new TransformManyBlock<IStreamEvent, IStreamEvent>(CancellationFault.Wrap<IStreamEvent, IStreamEvent>(this, cancelToken.Token, (streamEvent) =>
+                var transformBlock = new TransformManyBlock<IStreamEvent, IStreamEvent>(CancellationFault.Wrap<IStreamEvent, IStreamEvent>(this, ct, (streamEvent) =>
                 {
                     if (streamEvent is ILockingEvent ev)
                     {
@@ -145,7 +180,7 @@ namespace FlowtideDotNet.Base.Vertices
                         var enumerator = OnRecieve(streamMessage.Data, streamMessage.Time);
                         if (_pauseGate.IsPaused)
                         {
-                            enumerator = WaitForPause(enumerator);
+                            enumerator = WaitForPause(enumerator, ct);
                         }
                         if (streamMessage.Data is IRentable inputRentable)
                         {
@@ -196,12 +231,15 @@ namespace FlowtideDotNet.Base.Vertices
                 _outputBlock = null;
                 _targetBlock = parallelTarget;
                 _sourceBlock = parallelSource;
+                currentInputBlock = transformBlock;
             }
             else
             {
-                var ct = cancelToken.Token;
-                var outputBlock = VertexOutput.CreateOutput<T>(executionDataflowBlockOptions, ct, () => _links.Count);
-                var actionBlock = new ActionBlock<IStreamEvent>(CancellationFault.Wrap<IStreamEvent>(this, ct, (streamEvent) => ProcessEventSingleAsync(streamEvent, outputBlock, ct)), executionDataflowBlockOptions);
+                var outputBlock = VertexOutput.CreateOutput<T>(executionDataflowBlockOptions, ct, () => _links.Count, expectAttachedInput: true);
+                var actionBlock = new DropAwareActionBlock<IStreamEvent>(
+                    CancellationFault.Wrap<IStreamEvent>(this, ct, (streamEvent) => ProcessEventSingleAsync(streamEvent, outputBlock, ct)),
+                    executionDataflowBlockOptions,
+                    onMessageDropped: static ev => VertexOutput.ReturnEvent(ev, 1));
                 VertexOutput.LinkCompletion(actionBlock, outputBlock, () => VertexOutput.CancelSafe(cancelToken));
 
                 _outputBlock = outputBlock;
@@ -211,18 +249,36 @@ namespace FlowtideDotNet.Base.Vertices
                 _parallelTarget = null;
                 _targetBlock = actionBlock;
                 _sourceBlock = outputBlock;
+                currentInputBlock = actionBlock;
+                currentOutput = outputBlock;
             }
 
+            IDataflowBlock? broadcastBlock = null;
             if (_links.Count > 1)
             {
-                var broadcastBlock = new GuaranteedBroadcastBlock<IStreamEvent>(executionDataflowBlockOptions);
+                var broadcast = new GuaranteedBroadcastBlock<IStreamEvent>(
+                    new ExecutionDataflowBlockOptions()
+                    {
+                        BoundedCapacity = executionDataflowBlockOptions.BoundedCapacity,
+                        TaskScheduler = executionDataflowBlockOptions.TaskScheduler,
+                        CancellationToken = ct
+                    },
+                    onFault: ex =>
+                    {
+                        VertexOutput.FaultVertex(currentInputBlock, currentOutput, ex);
+                        VertexOutput.CancelSafeSwallow(cancelToken);
+                    });
+                broadcastBlock = broadcast;
                 var existingSource = _sourceBlock;
-                _sourceBlock = broadcastBlock;
-                existingSource.LinkTo(broadcastBlock, new DataflowLinkOptions() { PropagateCompletion = true });
+                _sourceBlock = broadcast;
+                existingSource.LinkTo(broadcast, new DataflowLinkOptions() { PropagateCompletion = true });
             }
 
-            previousOutput?.Abandon();
-            VertexOutput.CancelAndDisposeSafe(previousCancel);
+            _generation = new GenerationState(
+                currentInputBlock,
+                currentOutput,
+                broadcastBlock,
+                cancelToken);
         }
 
         private Task ProcessEventSingleAsync(IStreamEvent streamEvent, BoundedOutputSource outputBlock, CancellationToken ct)
@@ -519,12 +575,14 @@ namespace FlowtideDotNet.Base.Vertices
             _parallelTarget!.ReleaseCheckpoint();
         }
 
-        private async IAsyncEnumerable<T> WaitForPause(IAsyncEnumerable<T> input)
+        private async IAsyncEnumerable<T> WaitForPause(
+            IAsyncEnumerable<T> input,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
         {
             var task = _pauseGate.PauseTask;
             if (task != null)
             {
-                await task;
+                await task.WaitAsync(ct).ConfigureAwait(false);
             }
 
             await foreach (var element in input)
@@ -582,13 +640,19 @@ namespace FlowtideDotNet.Base.Vertices
         /// <summary>
         /// Gets a task that represents the completion of the vertex processing block.
         /// </summary>
-        public Task Completion => _outputBlock?.Completion ?? _transformBlock?.Completion ?? throw new InvalidOperationException("Completion can only be fetched after CreateBlocks.");
+        public Task Completion => _generation?.GetCompletion() ?? _outputBlock?.Completion ?? _transformBlock?.Completion ?? throw new InvalidOperationException("Completion can only be fetched after CreateBlocks.");
 
         /// <summary>
         /// Signals to the dataflow block that it should not process any new elements and complete its execution gracefully.
         /// </summary>
         public void Complete()
         {
+            var gen = _generation;
+            if (gen != null)
+            {
+                gen.InputBlock.Complete();
+                return;
+            }
             if (_actionBlock != null)
             {
                 _actionBlock.Complete();
@@ -619,33 +683,18 @@ namespace FlowtideDotNet.Base.Vertices
         /// <param name="exception">The triggering exception.</param>
         public void Fault(Exception exception)
         {
-            if (_actionBlock == null && _transformBlock == null)
+            ArgumentNullException.ThrowIfNull(exception);
+            var gen = _generation;
+            if (gen == null)
             {
                 // The block is created first at start, a failure before that (for example
                 // storage initialization) has nothing to fault.
                 return;
             }
-            if (_actionBlock != null)
-            {
-                VertexOutput.FaultVertex(_actionBlock, _outputBlock!, exception);
-                VertexOutput.CancelSafe(_cancelToken);
-                return;
-            }
-            VertexOutput.CancelSafe(_cancelToken);
-            (_transformBlock as IDataflowBlock)!.Fault(exception);
-            if (_transformBlock!.TryReceiveAll(out var pendingMessages))
-            {
-                foreach (var pendingMessage in pendingMessages)
-                {
-                    if (pendingMessage is StreamMessage<T> streamMessage && streamMessage.Data is IRentable rentable)
-                    {
-                        for (var i = 0; i < _links.Count; i++)
-                        {
-                            rentable.Return();
-                        }
-                    }
-                }
-            }
+            var unwrapped = VertexOutput.UnwrapSingle(exception);
+            VertexOutput.FaultVertex(gen.InputBlock, gen.OutputBlock, unwrapped);
+            gen.BroadcastBlock?.Fault(unwrapped);
+            VertexOutput.CancelSafeSwallow(gen.Cts);
         }
 
         /// <summary>
@@ -656,6 +705,13 @@ namespace FlowtideDotNet.Base.Vertices
         /// <returns>Null, breaking a link is not possible in a stream</returns>
         public IDisposable LinkTo(ITargetBlock<IStreamEvent> target, DataflowLinkOptions linkOptions)
         {
+            for (int i = 0; i < _links.Count; i++)
+            {
+                if (ReferenceEquals(_links[i].Item1, target))
+                {
+                    return default!;
+                }
+            }
             _links.Add((target, linkOptions));
             return default!;
         }
@@ -708,10 +764,10 @@ namespace FlowtideDotNet.Base.Vertices
         /// </summary>
         public virtual ValueTask DisposeAsync()
         {
-            _outputBlock?.Abandon();
-            var cts = _cancelToken;
-            _cancelToken = null;
-            VertexOutput.CancelAndDisposeSafe(cts);
+            var gen = Interlocked.Exchange(ref _generation, null);
+            var cts = Interlocked.Exchange(ref _cancelToken, null);
+            (gen?.OutputBlock ?? _outputBlock)?.Abandon();
+            VertexOutput.CancelAndDisposeSafe(gen?.Cts ?? cts);
             return ValueTask.CompletedTask;
         }
 

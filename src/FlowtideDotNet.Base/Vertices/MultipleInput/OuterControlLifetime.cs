@@ -14,23 +14,32 @@ using System.Threading.Tasks.Dataflow;
 
 namespace FlowtideDotNet.Base.Vertices
 {
-    /// <summary>Captures one block generation's concrete target-zero control endpoint and fault lifetime.</summary>
+    /// <summary>Captures one block generation's concrete control endpoints and fault lifetime.</summary>
     internal sealed class ControlTargetLease
     {
-        private readonly ITargetBlock<IStreamEvent> _target;
+        private readonly ITargetBlock<IStreamEvent>[] _targets;
         private readonly Task _actorCompletion;
         private readonly Action<Exception> _faultEndpoint;
+
+        internal ControlTargetLease(
+            ITargetBlock<IStreamEvent>[] targets,
+            CancellationToken blockLifetimeToken,
+            Task actorCompletion,
+            Action<Exception> faultEndpoint)
+        {
+            _targets = targets;
+            BlockLifetimeToken = blockLifetimeToken;
+            _actorCompletion = actorCompletion;
+            _faultEndpoint = faultEndpoint;
+        }
 
         internal ControlTargetLease(
             ITargetBlock<IStreamEvent> target,
             CancellationToken blockLifetimeToken,
             Task actorCompletion,
             Action<Exception> faultEndpoint)
+            : this(new[] { target }, blockLifetimeToken, actorCompletion, faultEndpoint)
         {
-            _target = target;
-            BlockLifetimeToken = blockLifetimeToken;
-            _actorCompletion = actorCompletion;
-            _faultEndpoint = faultEndpoint;
         }
 
         public CancellationToken BlockLifetimeToken { get; }
@@ -39,9 +48,21 @@ namespace FlowtideDotNet.Base.Vertices
             BlockLifetimeToken.IsCancellationRequested ||
             _actorCompletion.IsCompleted;
 
-        public Task<bool> SendAsync(IStreamEvent streamEvent, CancellationToken cancellationToken)
+        public async Task<bool> SendAsync(IStreamEvent streamEvent, CancellationToken cancellationToken)
         {
-            return _target.SendAsync(streamEvent, cancellationToken);
+            for (int i = 0; i < _targets.Length; i++)
+            {
+                var target = _targets[i];
+                if (target.Completion.IsCompleted)
+                {
+                    continue;
+                }
+                if (await target.SendAsync(streamEvent, cancellationToken).ConfigureAwait(false))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         public void FaultCapturedLifetime(Exception exception)

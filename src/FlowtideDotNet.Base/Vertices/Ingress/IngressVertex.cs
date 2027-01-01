@@ -139,23 +139,26 @@ namespace FlowtideDotNet.Base.Vertices
                 ingressState._checkpointLock = new SemaphoreSlim(1, 1);
                 ingressState._block = new BufferBlock<IStreamEvent>(options);
                 ingressState._linkCount = _links.Count;
+                ingressState._tokenSource = new CancellationTokenSource();
 
                 ISourceBlock<IStreamEvent> source = ingressState._block;
 
                 if (_links.Count > 1)
                 {
-                    var broadcastBlock = new GuaranteedBroadcastBlock<IStreamEvent>(new ExecutionDataflowBlockOptions()
-                    {
-                        MaxDegreeOfParallelism = 1,
-                        BoundedCapacity = options.BoundedCapacity
-                    });
+                    var broadcastBlock = new GuaranteedBroadcastBlock<IStreamEvent>(
+                        new ExecutionDataflowBlockOptions()
+                        {
+                            MaxDegreeOfParallelism = 1,
+                            BoundedCapacity = options.BoundedCapacity,
+                            TaskScheduler = options.TaskScheduler
+                        },
+                        onFault: ex => FaultState(ingressState, ex, swallowCancelExceptions: true));
                     source = broadcastBlock;
                     ingressState._block.LinkTo(broadcastBlock, new DataflowLinkOptions() { PropagateCompletion = true });
                 }
 
                 ingressState._sourceBlock = source;
                 ingressState._output = new IngressOutput<TData>(ingressState, ingressState._block);
-                ingressState._tokenSource = new CancellationTokenSource();
                 _ingressState = ingressState;
                 // Completion may be dispatched after recovery created another run.
                 // Its cancellation and task gate belong to this block's state only.
@@ -265,26 +268,45 @@ namespace FlowtideDotNet.Base.Vertices
         /// <param name="exception">The <see cref="Exception"/> that caused the faulting.</param>
         public void Fault(Exception exception)
         {
-            if (_ingressState?._block == null || _ingressState._tokenSource == null)
+            IngressState<TData>? ingressState;
+            lock (_stateLock)
+            {
+                ingressState = _ingressState;
+            }
+            if (ingressState == null)
             {
                 // The block is created first at start, a failure before that (for example
                 // storage initialization) has nothing to fault.
                 return;
             }
-            IngressState<TData> ingressState;
+            FaultState(ingressState, exception, swallowCancelExceptions: false);
+        }
+
+        private void FaultState(IngressState<TData> ingressState, Exception exception, bool swallowCancelExceptions)
+        {
+            if (ingressState._block == null || ingressState._tokenSource == null)
+            {
+                return;
+            }
             lock (_stateLock)
             {
-                ingressState = _ingressState;
                 ingressState._taskEnabled = false;
             }
             try
             {
                 // Outside the lock: its callbacks run here and may need it
-                ingressState._tokenSource!.Cancel();
+                if (swallowCancelExceptions)
+                {
+                    VertexOutput.CancelSafeSwallow(ingressState._tokenSource);
+                }
+                else
+                {
+                    ingressState._tokenSource.Cancel();
+                }
             }
             finally
             {
-                (ingressState._block as IDataflowBlock)!.Fault(exception);
+                (ingressState._block as IDataflowBlock).Fault(exception);
             }
         }
 
@@ -296,6 +318,13 @@ namespace FlowtideDotNet.Base.Vertices
         /// <returns>An IDisposable that, upon calling Dispose, will disconnect the source from the target.</returns>
         public IDisposable LinkTo(ITargetBlock<IStreamEvent> target, DataflowLinkOptions linkOptions)
         {
+            for (int i = 0; i < _links.Count; i++)
+            {
+                if (ReferenceEquals(_links[i].Item1, target))
+                {
+                    return default!;
+                }
+            }
             _links.Add((target, linkOptions));
             return default!;
         }

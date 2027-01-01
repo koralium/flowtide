@@ -25,11 +25,15 @@ namespace FlowtideDotNet.Base.Vertices
         /// <summary>The bounding state for when in bounding mode; null if not bounding.</summary>
         private readonly BoundingStateWithPostponedAndTask<T>? _boundingState;
         private readonly int _targetId;
+        private readonly Action<Exception>? _onFault;
+        private int _faultNotified;
 
         /// <summary>Whether all future messages should be declined on the target.</summary>
         private bool _targetDecliningPermanently;
         /// <summary>A task has reserved the right to run the target's completion routine.</summary>
         private bool _targetCompletionReserved;
+        /// <summary>Whether CompleteTargetIfPossible has invoked _source.Complete().</summary>
+        private bool _sourceCompleted;
         /// <summary>Gets the lock object used to synchronize incoming requests.</summary>
         private object IncomingLock { get { return _source; } }
 
@@ -41,11 +45,14 @@ namespace FlowtideDotNet.Base.Vertices
         { }
 
         /// <summary>Initializes the <see cref="BufferBlock{T}"/> with the specified <see cref="DataflowBlockOptions"/>.</summary>
+        /// <param name="targetId">The target input index.</param>
         /// <param name="dataflowBlockOptions">The options with which to configure this <see cref="BufferBlock{T}"/>.</param>
+        /// <param name="onFault">Optional callback invoked synchronously when this target faults.</param>
         /// <exception cref="System.ArgumentNullException">The <paramref name="dataflowBlockOptions"/> is null (Nothing in Visual Basic).</exception>
-        public MultipleInputTarget(int targetId, DataflowBlockOptions dataflowBlockOptions)
+        public MultipleInputTarget(int targetId, DataflowBlockOptions dataflowBlockOptions, Action<Exception>? onFault = null)
         {
             _targetId = targetId;
+            _onFault = onFault;
 
             if (dataflowBlockOptions is null)
             {
@@ -63,10 +70,22 @@ namespace FlowtideDotNet.Base.Vertices
                 _boundingState = new BoundingStateWithPostponedAndTask<T>(dataflowBlockOptions.BoundedCapacity);
             }
 
-            // Initialize the source state
+            // Initialize the source state with drop cleanup so faulted/canceled inputs never leak buffered IRentables.
             _source = new SourceCore<KeyValuePair<int, T>>(this, dataflowBlockOptions,
                 owningSource => ((MultipleInputTarget<T>)owningSource).Complete(),
-                onItemsRemoved);
+                onItemsRemoved,
+                itemCountingFunc: null,
+                messagesDroppedAction: static (_, dropped) =>
+                {
+                    for (int i = 0; i < dropped.Count; i++)
+                    {
+                        if (dropped[i].Value is IStreamEvent ev)
+                        {
+                            FlowtideDotNet.Base.Utils.VertexOutput.ReturnEvent(ev, 1);
+                        }
+                    }
+                },
+                deferDecliningOnSchedulerFailure: true);
 
             // It is possible that the source half may fault on its own, e.g. due to a task scheduler exception.
             // In those cases we need to fault the target half to drop its buffered messages and to release its
@@ -74,14 +93,16 @@ namespace FlowtideDotNet.Base.Vertices
             // to handle multiple completion requests and to carry over only one.
             _source.Completion.ContinueWith((completed, state) =>
             {
-                var thisBlock = ((MultipleInputTarget<T>)state!) as IDataflowBlock;
+                var thisBlock = (MultipleInputTarget<T>)state!;
                 Debug.Assert(completed.IsFaulted, "The source must be faulted in order to trigger a target completion.");
-                thisBlock.Fault(completed.Exception!);
+                var ex = FlowtideDotNet.Base.Utils.VertexOutput.UnwrapSingle(completed.Exception!);
+                ((IDataflowBlock)thisBlock).Fault(ex);
+                thisBlock.NotifyFaultOnce(ex);
             }, this, CancellationToken.None, Common.GetContinuationOptions() | TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
 
-            // Handle async cancellation requests by declining on the target
+            // Handle async cancellation requests by declining on the target and re-triggering source completion if already reserved.
             Common.WireCancellationToComplete(
-                dataflowBlockOptions.CancellationToken, _source.Completion, owningSource => ((MultipleInputTarget<T>)owningSource!).Complete(), this);
+                dataflowBlockOptions.CancellationToken, _source.Completion, owningSource => ((MultipleInputTarget<T>)owningSource!).OnCancelRequested(), this);
             DataflowEtwProvider etwLog = DataflowEtwProvider.Log;
             if (etwLog.IsEnabled())
             {
@@ -174,6 +195,23 @@ namespace FlowtideDotNet.Base.Vertices
         /// <include file='XmlDocs/CommonXmlDocComments.xml' path='CommonXmlDocComments/Blocks/Member[@name="Complete"]/*' />
         public void Complete() { CompleteCore(exception: null, storeExceptionEvenIfAlreadyCompleting: false); }
 
+        private void OnCancelRequested()
+        {
+            bool sourceAlreadyCompleted;
+            lock (IncomingLock)
+            {
+                _targetDecliningPermanently = true;
+                sourceAlreadyCompleted = _sourceCompleted;
+                CompleteTargetIfPossible();
+            }
+
+            if (sourceAlreadyCompleted)
+            {
+                // Called outside IncomingLock because SourceCore.OnItemsRemoved acquires OutgoingLock -> IncomingLock.
+                _source.TryCancel();
+            }
+        }
+
         /// <include file='XmlDocs/CommonXmlDocComments.xml' path='CommonXmlDocComments/Blocks/Member[@name="Fault"]/*' />
         void IDataflowBlock.Fault(Exception exception)
         {
@@ -185,18 +223,29 @@ namespace FlowtideDotNet.Base.Vertices
             CompleteCore(exception, storeExceptionEvenIfAlreadyCompleting: false);
         }
 
+        private void NotifyFaultOnce(Exception exception)
+        {
+            if (_onFault != null && Interlocked.Exchange(ref _faultNotified, 1) == 0)
+            {
+                _onFault(exception);
+            }
+        }
+
         private void CompleteCore(Exception? exception, bool storeExceptionEvenIfAlreadyCompleting, bool revertProcessingState = false)
         {
             Debug.Assert(storeExceptionEvenIfAlreadyCompleting || !revertProcessingState,
                             "Indicating dirty processing state may only come with storeExceptionEvenIfAlreadyCompleting==true.");
 
+            Exception? faultToNotify = null;
             lock (IncomingLock)
             {
                 // Faulting from outside is allowed until we start declining permanently.
                 // Faulting from inside is allowed at any time.
                 if (exception != null && (!_targetDecliningPermanently || storeExceptionEvenIfAlreadyCompleting))
                 {
-                    _source.AddException(exception);
+                    var unwrapped = FlowtideDotNet.Base.Utils.VertexOutput.UnwrapSingle(exception);
+                    _source.AddException(unwrapped);
+                    faultToNotify = unwrapped;
                 }
 
                 // Revert the dirty processing state if requested
@@ -210,6 +259,11 @@ namespace FlowtideDotNet.Base.Vertices
                 // Trigger completion
                 _targetDecliningPermanently = true;
                 CompleteTargetIfPossible();
+            }
+
+            if (faultToNotify != null)
+            {
+                NotifyFaultOnce(faultToNotify);
             }
         }
 
@@ -448,12 +502,17 @@ namespace FlowtideDotNet.Base.Vertices
                             thisBufferBlock._source.AddExceptions(exceptions);
                         }
 
+                        lock (thisBufferBlock.IncomingLock)
+                        {
+                            thisBufferBlock._sourceCompleted = true;
+                        }
                         thisBufferBlock._source.Complete();
                     }, this, CancellationToken.None, Common.GetCreationOptionsForTask(), TaskScheduler.Default);
                 }
                 // Otherwise, we can just decline the source directly.
                 else
                 {
+                    _sourceCompleted = true;
                     _source.Complete();
                 }
             }

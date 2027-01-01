@@ -25,6 +25,11 @@ namespace FlowtideDotNet.Base
         /// Gets or internal sets the logical stream time associated with this message.
         /// </summary>
         public abstract long Time { get; internal set; }
+
+        /// <summary>
+        /// Gets the underlying <see cref="IRentable"/> payload when the message data implements it, otherwise null.
+        /// </summary>
+        internal virtual IRentable? Rentable => null;
     }
 
     /// <summary>
@@ -53,5 +58,7 @@ namespace FlowtideDotNet.Base
         /// Gets or internal sets the current logical stream time associated with this message.
         /// </summary>
         public override long Time { get; internal set; }
+
+        internal override IRentable? Rentable => Data as IRentable;
     }
 }

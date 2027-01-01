@@ -1215,7 +1215,32 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             }
         }
 
-        private bool IsBlockStopException(Exception? exception)
+        internal bool IsBlockStopException(Exception? exception)
+        {
+            bool tearingDown = currentState is StreamStateValue.Deleting or StreamStateValue.Stopping;
+            return IsBlockStopExceptionCore(exception, tearingDown, hasBlockStop: false);
+        }
+
+        private static bool ContainsBlockStopException(Exception exception)
+        {
+            if (exception is BlockStopException)
+            {
+                return true;
+            }
+            if (exception is AggregateException aggregate)
+            {
+                for (int i = 0; i < aggregate.InnerExceptions.Count; i++)
+                {
+                    if (ContainsBlockStopException(aggregate.InnerExceptions[i]))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static bool IsBlockStopExceptionCore(Exception? exception, bool tearingDown, bool hasBlockStop)
         {
             if (exception == null)
             {
@@ -1225,9 +1250,25 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             {
                 return true;
             }
+            if (tearingDown && hasBlockStop && (exception is OperationCanceledException or ObjectDisposedException))
+            {
+                return true;
+            }
             if (exception is AggregateException aggregate)
             {
-                return aggregate.InnerExceptions.Any(IsBlockStopException);
+                if (aggregate.InnerExceptions.Count == 0)
+                {
+                    return false;
+                }
+                bool containsStop = hasBlockStop || ContainsBlockStopException(aggregate);
+                for (int i = 0; i < aggregate.InnerExceptions.Count; i++)
+                {
+                    if (!IsBlockStopExceptionCore(aggregate.InnerExceptions[i], tearingDown, containsStop))
+                    {
+                        return false;
+                    }
+                }
+                return true;
             }
             return false;
         }

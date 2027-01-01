@@ -331,15 +331,16 @@ namespace FlowtideDotNet.Base.Tests
         }
 
         [Fact]
-        public async Task MultipleInputVertexEndsCancelledOnItsOwnCancel()
+        public async Task MultipleInputVertexPassesItsOwnCancelThroughOnFault()
         {
             var vertex = new HeldMultiVertex();
             await Start(vertex);
             await vertex.Targets[0].SendAsync(new StreamMessage<string>("a", 1));
 
-            await FaultWhileHeld(vertex, vertex.Gate, new InvalidOperationException("stop"));
+            var stop = new InvalidOperationException("stop");
+            await FaultWhileHeld(vertex, vertex.Gate, stop);
 
-            Assert.True(vertex.Completion.IsCanceled);
+            Assert.Same(stop, Assert.Single(vertex.Completion.Exception!.InnerExceptions));
         }
 
         [Fact]

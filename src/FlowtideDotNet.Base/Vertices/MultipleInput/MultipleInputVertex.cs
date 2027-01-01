@@ -41,11 +41,41 @@ namespace FlowtideDotNet.Base.Vertices
     /// </remarks>
     public abstract class MultipleInputVertex<T> : ISourceBlock<IStreamEvent>, IStreamVertex, IStreamVertexCancellation
     {
+        private sealed class GenerationState
+        {
+            public readonly IDataflowBlock InputBlock;
+            public readonly BoundedOutputSource? OutputBlock;
+            public readonly IDataflowBlock? BroadcastBlock;
+            public readonly MultipleInputTarget<IStreamEvent>[] Targets;
+            public readonly CancellationTokenSource Cts;
+            public readonly CancellationToken Token;
+
+            public GenerationState(
+                IDataflowBlock inputBlock,
+                BoundedOutputSource? outputBlock,
+                IDataflowBlock? broadcastBlock,
+                MultipleInputTarget<IStreamEvent>[] targets,
+                CancellationTokenSource cts,
+                CancellationToken token)
+            {
+                InputBlock = inputBlock;
+                OutputBlock = outputBlock;
+                BroadcastBlock = broadcastBlock;
+                Targets = targets;
+                Cts = cts;
+                Token = token;
+            }
+
+            public Task GetCompletion() => OutputBlock?.Completion ?? InputBlock.Completion;
+        }
+
         private readonly MultipleInputTargetHolder[] _targetHolders;
         private TransformManyBlock<KeyValuePair<int, IStreamEvent>, IStreamEvent>? _transformBlock;
-        private ActionBlock<KeyValuePair<int, IStreamEvent>>? _actionBlock;
+        private DropAwareActionBlock<KeyValuePair<int, IStreamEvent>>? _actionBlock;
         private BoundedOutputSource? _outputBlock;
         private ISourceBlock<IStreamEvent>? _sourceBlock;
+        private volatile GenerationState? _generation;
+        private int _generationId;
 
         private ILockingEvent?[]? _targetInCheckpoint;
         private ILockingEvent[]? _lastSeenCheckpointEvents;
@@ -67,7 +97,7 @@ namespace FlowtideDotNet.Base.Vertices
         private readonly ExecutionDataflowBlockOptions executionDataflowBlockOptions;
         private readonly List<(ITargetBlock<IStreamEvent>, DataflowLinkOptions)> _links = new List<(ITargetBlock<IStreamEvent>, DataflowLinkOptions)>();
         private bool _isHealthy = true;
-        private CancellationTokenSource? tokenSource;
+        private volatile CancellationTokenSource? tokenSource;
         protected CancellationToken CancellationToken => tokenSource?.Token ?? CancellationToken.None;
         private ForegroundLifetime _currentForegroundLifetime = ForegroundLifetime.Completed;
         private ControlTargetLease? _currentControlTargetLease;
@@ -128,12 +158,12 @@ namespace FlowtideDotNet.Base.Vertices
             var clone = executionDataflowBlockOptions.DefaultOrClone();
             clone.EnsureOrdered = true;
             this.targetCount = targetCount;
-            this.executionDataflowBlockOptions = executionDataflowBlockOptions;
+            this.executionDataflowBlockOptions = clone;
             _targetHolders = new MultipleInputTargetHolder[targetCount];
 
             for (int i = 0; i < targetCount; i++)
             {
-                _targetHolders[i] = new MultipleInputTargetHolder(i, executionDataflowBlockOptions);
+                _targetHolders[i] = new MultipleInputTargetHolder(i, clone);
             }
         }
 
@@ -141,18 +171,54 @@ namespace FlowtideDotNet.Base.Vertices
         {
             var previousLifetime = _currentForegroundLifetime;
             OnBlockReplacing(previousLifetime);
-            var previousOutput = _outputBlock;
-            var previousTokenSource = tokenSource;
-            var cts = new CancellationTokenSource();
-            tokenSource = cts;
+            var previousGeneration = Interlocked.Exchange(ref _generation, null);
+            var previousOutput = previousGeneration?.OutputBlock ?? _outputBlock;
+            var previousTokenSource = Interlocked.Exchange(ref tokenSource, null);
+            previousOutput?.Abandon();
+            VertexOutput.CancelAndDisposeSafe(previousTokenSource);
+            int generationId;
+            bool[] generationSentDataSinceLastWatermark;
+            lock (_targetCheckpointLock)
+            {
+                generationId = Interlocked.Increment(ref _generationId);
+                _targetInCheckpoint = new ILockingEvent[targetCount];
+                _lastSeenCheckpointEvents = null;
+                _targetLockingPrepare = new Guid?[targetCount];
+                _expectsLockingPrepare = new bool[targetCount];
+                _targetWatermarks = new Watermark[targetCount];
+                generationSentDataSinceLastWatermark = new bool[targetCount];
+                _targetSentDataSinceLastWatermark = generationSentDataSinceLastWatermark;
+                _targetSentWatermark = new bool[targetCount];
+                _currentWatermark = null;
+                _previousWatermark = null;
+                _initialWatermarkSent = false;
+                _isInIteration = false;
 
-            executionDataflowBlockOptions.CancellationToken = cts.Token;
+                for (int i = 0; i < generationSentDataSinceLastWatermark.Length; i++)
+                {
+                    // We set this to true for the initial data, so all inputs have time to send their initial data before the first watermark is sent.
+                    // If a target does not send any data, it will still send an InitialDataDoneEvent which will handle that input.
+                    generationSentDataSinceLastWatermark[i] = true;
+                }
+            }
+
+            var callerToken = executionDataflowBlockOptions.CancellationToken;
+            var cts = callerToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(callerToken)
+                : new CancellationTokenSource();
+            tokenSource = cts;
+            var ct = cts.Token;
+
+            var generationOptions = executionDataflowBlockOptions.DefaultOrClone();
+            generationOptions.CancellationToken = ct;
+
+            var capturedTargets = new MultipleInputTarget<IStreamEvent>[_targetHolders.Length];
             ITargetBlock<KeyValuePair<int, IStreamEvent>> inputTarget;
             BoundedOutputSource? currentOutput = null;
 
-            if (executionDataflowBlockOptions.GetSupportsParallelExecution())
+            if (generationOptions.GetSupportsParallelExecution())
             {
-                var transformBlock = new TransformManyBlock<KeyValuePair<int, IStreamEvent>, IStreamEvent>(CancellationFault.Wrap<KeyValuePair<int, IStreamEvent>, IStreamEvent>(this, cts.Token, (r) =>
+                var transformBlock = new TransformManyBlock<KeyValuePair<int, IStreamEvent>, IStreamEvent>(CancellationFault.Wrap<KeyValuePair<int, IStreamEvent>, IStreamEvent>(this, ct, (r) =>
                 {
                     if (r.Value is ILockingEvent ev)
                     {
@@ -177,7 +243,7 @@ namespace FlowtideDotNet.Base.Vertices
                         var enumerator = OnTrigger(triggerEvent.Name, triggerEvent.State);
                         if (_pauseGate.IsPaused)
                         {
-                            enumerator = WaitForPause(enumerator);
+                            enumerator = WaitForPause(enumerator, ct);
                         }
                         return new AsyncEnumerableDowncast<T, IStreamEvent>(enumerator, (source) =>
                         {
@@ -192,10 +258,19 @@ namespace FlowtideDotNet.Base.Vertices
                     {
                         Debug.Assert(_targetSentDataSinceLastWatermark != null);
                         _targetSentDataSinceLastWatermark[r.Key] = true;
-                        var enumerator = OnRecieve(r.Key, streamMessage.Data, streamMessage.Time);
+                        IAsyncEnumerable<T> enumerator;
+                        try
+                        {
+                            enumerator = OnRecieve(r.Key, streamMessage.Data, streamMessage.Time);
+                        }
+                        catch
+                        {
+                            (streamMessage.Data as IRentable)?.Return();
+                            throw;
+                        }
                         if (_pauseGate.IsPaused)
                         {
-                            enumerator = WaitForPause(enumerator);
+                            enumerator = WaitForPause(enumerator, ct);
                         }
 
                         if (streamMessage.Data is IRentable rentable)
@@ -223,16 +298,19 @@ namespace FlowtideDotNet.Base.Vertices
                     }
                     if (r.Value is Watermark watermark)
                     {
-                        return HandleWatermark(r.Key, watermark);
+                        return HandleWatermark(r.Key, watermark, generationId);
                     }
                     if (r.Value is InitialDataDoneEvent initialDataDone)
                     {
-                        return HandleInitialDataDoneEvent(r.Key, initialDataDone);
+                        return HandleInitialDataDoneEvent(r.Key, initialDataDone, generationId);
                     }
                     throw new NotSupportedException();
-                }), executionDataflowBlockOptions);
+                }), generationOptions);
 
-                var parallelSource = new ParallelSource<IStreamEvent>(HandleCheckpoint, CheckpointSent, executionDataflowBlockOptions);
+                var parallelSource = new ParallelSource<IStreamEvent>(
+                    ev => HandleCheckpoint(ev, _lastSeenCheckpointEvents, generationId),
+                    () => ReleaseCheckpoints(capturedTargets),
+                    generationOptions);
                 transformBlock.LinkTo(parallelSource, new DataflowLinkOptions()
                 {
                     PropagateCompletion = true
@@ -246,11 +324,11 @@ namespace FlowtideDotNet.Base.Vertices
             }
             else
             {
-                var ct = cts.Token;
-                var outputBlock = VertexOutput.CreateOutput<T>(executionDataflowBlockOptions, ct, () => _links.Count);
-                var actionBlock = new ActionBlock<KeyValuePair<int, IStreamEvent>>(
-                    CancellationFault.Wrap<KeyValuePair<int, IStreamEvent>>(this, ct, (r) => ProcessEventSingleAsync(r, outputBlock, ct)),
-                    executionDataflowBlockOptions);
+                var outputBlock = VertexOutput.CreateOutput<T>(generationOptions, ct, () => _links.Count, expectAttachedInput: true);
+                var actionBlock = new DropAwareActionBlock<KeyValuePair<int, IStreamEvent>>(
+                    CancellationFault.Wrap<KeyValuePair<int, IStreamEvent>>(this, ct, (r) => ProcessEventSingleAsync(r, outputBlock, capturedTargets, generationSentDataSinceLastWatermark, ct, generationId)),
+                    generationOptions,
+                    onMessageDropped: VertexOutput.ReturnKeyedEvent);
                 VertexOutput.LinkCompletion(actionBlock, outputBlock, () => VertexOutput.CancelSafe(cts));
                 _outputBlock = outputBlock;
                 _actionBlock = actionBlock;
@@ -261,112 +339,85 @@ namespace FlowtideDotNet.Base.Vertices
                 currentOutput = outputBlock;
             }
 
-            _targetInCheckpoint = new ILockingEvent[targetCount];
-            _targetLockingPrepare = new Guid?[targetCount];
-            _expectsLockingPrepare = new bool[targetCount];
-            _targetWatermarks = new Watermark[targetCount];
-            _targetSentDataSinceLastWatermark = new bool[targetCount];
-            _targetSentWatermark = new bool[targetCount];
-            _initialWatermarkSent = false;
-
-            for (int i = 0; i < _targetSentDataSinceLastWatermark.Length; i++)
-            {
-                // We set this to true for the initial data, so all inputs have time to send their initial data before the first watermark is sent.
-                // If a target does not send any data, it will still send an InitialDataDoneEvent which will handle that input.
-                _targetSentDataSinceLastWatermark[i] = true;
-            }
-
-            foreach (var t in _targetHolders)
-            {
-                t.Initialize();
-                t.LinkTo(inputTarget, new DataflowLinkOptions() { PropagateCompletion = true });
-                if (currentOutput != null)
-                {
-                    t.Completion.ContinueWith(static (faulted, state) =>
-                    {
-                        var (block, outSrc) = ((IDataflowBlock, BoundedOutputSource))state!;
-                        VertexOutput.FaultVertex(block, outSrc, faulted.Exception!);
-                    }, ((IDataflowBlock)inputTarget, currentOutput), CancellationToken.None, Common.GetContinuationOptions() | TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
-                }
-            }
-
+            IDataflowBlock? broadcastBlock = null;
             if (_links.Count > 1)
             {
-                var broadcastBlock = new GuaranteedBroadcastBlock<IStreamEvent>(new ExecutionDataflowBlockOptions()
-                {
-                    BoundedCapacity = executionDataflowBlockOptions.BoundedCapacity
-                });
+                var broadcast = new GuaranteedBroadcastBlock<IStreamEvent>(
+                    new ExecutionDataflowBlockOptions()
+                    {
+                        BoundedCapacity = generationOptions.BoundedCapacity,
+                        TaskScheduler = generationOptions.TaskScheduler,
+                        CancellationToken = ct
+                    },
+                    onFault: ex =>
+                    {
+                        VertexOutput.FaultVertex((IDataflowBlock)inputTarget, currentOutput, ex);
+                        VertexOutput.CancelSafeSwallow(cts);
+                    });
+                broadcastBlock = broadcast;
                 var existingSource = _sourceBlock;
-                _sourceBlock = broadcastBlock;
-                existingSource.LinkTo(broadcastBlock, new DataflowLinkOptions() { PropagateCompletion = true });
+                _sourceBlock = broadcast;
+                existingSource.LinkTo(broadcast, new DataflowLinkOptions() { PropagateCompletion = true });
             }
 
-            // Completed propogation
-            Task.WhenAll(_targetHolders.Select(x => x.Completion)).ContinueWith(static (completed, state) =>
-            {
-                var (block, outSrc) = ((IDataflowBlock, BoundedOutputSource?))state!;
-                if (completed.IsFaulted)
+            var coordinator = new MultiInputCompletionCoordinator(
+                _targetHolders.Length,
+                (IDataflowBlock)inputTarget,
+                currentOutput,
+                onInputFault: ex =>
                 {
-                    if (outSrc != null)
+                    broadcastBlock?.Fault(ex);
+                    VertexOutput.CancelSafeSwallow(cts);
+                    for (int i = 0; i < capturedTargets.Length; i++)
                     {
-                        VertexOutput.FaultVertex(block, outSrc, completed.Exception!);
+                        capturedTargets[i]?.Complete();
                     }
-                    else
-                    {
-                        block.Fault(completed.Exception!);
-                    }
-                }
-                block.Complete();
-            }, ((IDataflowBlock)inputTarget, currentOutput), CancellationToken.None, Common.GetContinuationOptions(), TaskScheduler.Default);
+                },
+                onAllCompleted: () => inputTarget.Complete());
 
-            if (currentOutput == null)
+            for (int i = 0; i < _targetHolders.Length; i++)
             {
-                Task.WhenAny(_targetHolders.Select(x => x.Completion)).ContinueWith(static (completed, state) =>
-                {
-                    var (vertex, block) = ((MultipleInputVertex<T>, IDataflowBlock))state!;
-                    foreach (var target in vertex._targetHolders)
-                    {
-                        if (target.Completion.IsFaulted)
-                        {
-                            block.Fault(target.Completion.Exception!);
-                        }
-                    }
-                }, (this, (IDataflowBlock)inputTarget), CancellationToken.None, Common.GetContinuationOptions(), TaskScheduler.Default);
+                var t = _targetHolders[i];
+                t.Initialize(generationOptions, coordinator.SignalFault);
+                capturedTargets[i] = t.CurrentTargetInstance!;
+                // No completion, the first finished input would close the others
+                t.LinkTo(inputTarget, new DataflowLinkOptions());
+                coordinator.Attach(t.Completion);
             }
 
+            _generation = new GenerationState(
+                (IDataflowBlock)inputTarget,
+                currentOutput,
+                broadcastBlock,
+                capturedTargets,
+                cts,
+                ct);
             _currentForegroundLifetime = new ForegroundLifetime(((IDataflowBlock)inputTarget).Completion, Task.CompletedTask);
             _currentControlTargetLease = null;
-
-            previousOutput?.Abandon();
-            VertexOutput.CancelAndDisposeSafe(previousTokenSource);
         }
 
         private ControlTargetLease? CreateControlTargetLease()
         {
-            var block = (_actionBlock as IDataflowBlock) ?? _transformBlock;
-            if (_targetHolders.Length == 0 || _targetHolders[0].CurrentTarget == null || block == null || tokenSource == null)
+            var gen = _generation;
+            if (gen == null || gen.Targets.Length == 0)
             {
                 return null;
             }
-            var capturedTarget = _targetHolders[0].CurrentTarget!;
-            var capturedBlock = block;
-            var capturedOutput = _outputBlock;
-            var capturedCts = tokenSource;
+            var capturedTargets = new ITargetBlock<IStreamEvent>[gen.Targets.Length];
+            for (int i = 0; i < gen.Targets.Length; i++)
+            {
+                capturedTargets[i] = gen.Targets[i];
+            }
             return new ControlTargetLease(
-                capturedTarget,
-                capturedCts.Token,
-                capturedBlock.Completion,
+                capturedTargets,
+                gen.Token,
+                gen.InputBlock.Completion,
                 ex =>
                 {
-                    if (capturedOutput != null)
-                    {
-                        VertexOutput.FaultVertex(capturedBlock, capturedOutput, ex);
-                    }
-                    else
-                    {
-                        capturedBlock.Fault(ex);
-                    }
-                    VertexOutput.CancelSafe(capturedCts);
+                    var unwrapped = VertexOutput.UnwrapSingle(ex);
+                    VertexOutput.FaultVertex(gen.InputBlock, gen.OutputBlock, unwrapped);
+                    gen.BroadcastBlock?.Fault(unwrapped);
+                    VertexOutput.CancelSafeSwallow(gen.Cts);
                 });
         }
 
@@ -382,19 +433,45 @@ namespace FlowtideDotNet.Base.Vertices
         internal async ValueTask QuiesceCurrentForegroundAsync(Exception? fault = null)
         {
             var lifetime = _currentForegroundLifetime;
-            foreach (var target in _targetHolders)
-            {
-                target.TryComplete();
-            }
+            var gen = _generation;
             if (fault != null)
             {
+                // Fault before completing targets so input completion cannot race ahead and resolve RanToCompletion.
                 Fault(fault);
+                if (gen != null)
+                {
+                    for (int i = 0; i < gen.Targets.Length; i++)
+                    {
+                        gen.Targets[i]?.Complete();
+                    }
+                }
+                else
+                {
+                    foreach (var target in _targetHolders)
+                    {
+                        target.TryComplete();
+                    }
+                }
             }
             else
             {
-                _outputBlock?.Abandon();
-                VertexOutput.CancelSafe(tokenSource);
-                (_actionBlock as IDataflowBlock ?? _transformBlock)?.Complete();
+                (gen?.OutputBlock ?? _outputBlock)?.Abandon();
+                VertexOutput.CancelSafeSwallow(gen?.Cts ?? tokenSource);
+                if (gen != null)
+                {
+                    for (int i = 0; i < gen.Targets.Length; i++)
+                    {
+                        gen.Targets[i]?.Complete();
+                    }
+                }
+                else
+                {
+                    foreach (var target in _targetHolders)
+                    {
+                        target.TryComplete();
+                    }
+                }
+                (gen?.InputBlock ?? _actionBlock as IDataflowBlock ?? _transformBlock)?.Complete();
             }
             try
             {
@@ -404,9 +481,31 @@ namespace FlowtideDotNet.Base.Vertices
             {
                 // Observe actor fault or cancellation during teardown
             }
+            if (gen != null)
+            {
+                for (int i = 0; i < gen.Targets.Length; i++)
+                {
+                    var target = gen.Targets[i];
+                    if (target != null)
+                    {
+                        try { await target.Completion.ConfigureAwait(false); } catch { }
+                    }
+                }
+            }
+            var outputBlock = gen?.OutputBlock ?? _outputBlock;
+            if (outputBlock != null)
+            {
+                try { await outputBlock.Completion.ConfigureAwait(false); } catch { }
+            }
         }
 
-        private Task ProcessEventSingleAsync(KeyValuePair<int, IStreamEvent> r, BoundedOutputSource outputBlock, CancellationToken ct)
+        private Task ProcessEventSingleAsync(
+            KeyValuePair<int, IStreamEvent> r,
+            BoundedOutputSource outputBlock,
+            MultipleInputTarget<IStreamEvent>[] capturedTargets,
+            bool[] targetSentDataSinceLastWatermark,
+            CancellationToken ct,
+            int generationId)
         {
             if (outputBlock.IsStopped)
             {
@@ -418,8 +517,7 @@ namespace FlowtideDotNet.Base.Vertices
             }
             if (r.Value is StreamMessage<T> streamMessage)
             {
-                Debug.Assert(_targetSentDataSinceLastWatermark != null);
-                _targetSentDataSinceLastWatermark[r.Key] = true;
+                targetSentDataSinceLastWatermark[r.Key] = true;
                 var inputRentable = streamMessage.Data as IRentable;
                 if (_pauseGate.IsPaused)
                 {
@@ -439,7 +537,7 @@ namespace FlowtideDotNet.Base.Vertices
             }
             if (r.Value is Watermark watermark)
             {
-                return ProcessWatermarkSingleAsync(r.Key, watermark, outputBlock);
+                return ProcessWatermarkSingleAsync(r.Key, watermark, outputBlock, generationId);
             }
             if (r.Value is ILockingEvent ev)
             {
@@ -451,7 +549,7 @@ namespace FlowtideDotNet.Base.Vertices
                 if (TargetInCheckpoint(r.Key, ev, out var checkpoints))
                 {
                     _lastSeenCheckpointEvents = checkpoints;
-                    return ProcessCheckpointSingleAsync(ev, outputBlock);
+                    return ProcessCheckpointSingleAsync(ev, outputBlock, capturedTargets, checkpoints, generationId);
                 }
                 return Task.CompletedTask;
             }
@@ -470,7 +568,7 @@ namespace FlowtideDotNet.Base.Vertices
             }
             if (r.Value is InitialDataDoneEvent initialDataDone)
             {
-                return ProcessInitialDataDoneSingleAsync(r.Key, initialDataDone, outputBlock);
+                return ProcessInitialDataDoneSingleAsync(r.Key, initialDataDone, outputBlock, generationId);
             }
             throw new NotSupportedException();
         }
@@ -543,11 +641,15 @@ namespace FlowtideDotNet.Base.Vertices
             }
         }
 
-        private async Task ProcessInitialDataDoneSingleAsync(int targetId, InitialDataDoneEvent initialDataDoneEvent, BoundedOutputSource outputBlock)
+        private async Task ProcessInitialDataDoneSingleAsync(int targetId, InitialDataDoneEvent initialDataDoneEvent, BoundedOutputSource outputBlock, int generationId)
         {
-            if (!TryResolveInitialDataDone(targetId, out bool emitInitialMarker))
+            if (Volatile.Read(ref _generationId) != generationId)
             {
-                if (!_isInIteration)
+                return;
+            }
+            if (!TryResolveInitialDataDone(targetId, generationId, out bool emitInitialMarker, out var emittedWatermark, out bool watermarkChanged, out bool stale))
+            {
+                if (!stale && !_isInIteration)
                 {
                     await VertexOutput.EmitManyCheckedAsync(OnInputWatermark(targetId), outputBlock, _links.Count, _currentTime).ConfigureAwait(false);
                 }
@@ -562,75 +664,113 @@ namespace FlowtideDotNet.Base.Vertices
                 await VertexOutput.SendEventAsync(outputBlock, initialDataDoneEvent).ConfigureAwait(false);
                 return;
             }
-            if (!_currentWatermark!.Equals(_previousWatermark))
+            if (watermarkChanged)
             {
-                if (!await VertexOutput.EmitManyCheckedAsync(OnWatermark(_currentWatermark), outputBlock, _links.Count, _currentTime).ConfigureAwait(false))
+                if (!await VertexOutput.EmitManyCheckedAsync(OnWatermark(emittedWatermark!), outputBlock, _links.Count, _currentTime).ConfigureAwait(false))
                 {
                     return;
                 }
-                _previousWatermark = _currentWatermark;
+                lock (_targetCheckpointLock)
+                {
+                    if (Volatile.Read(ref _generationId) != generationId)
+                    {
+                        return;
+                    }
+                    _previousWatermark = emittedWatermark;
+                }
             }
             else if (!await VertexOutput.EmitManyCheckedAsync(OnInputWatermark(targetId), outputBlock, _links.Count, _currentTime).ConfigureAwait(false))
             {
                 return;
             }
-            await VertexOutput.SendEventAsync(outputBlock, _currentWatermark).ConfigureAwait(false);
+            await VertexOutput.SendEventAsync(outputBlock, emittedWatermark!).ConfigureAwait(false);
         }
 
-        private bool TryResolveInitialDataDone(int targetId, out bool emitInitialMarker)
+        private bool TryResolveInitialDataDone(int targetId, int generationId, out bool emitInitialMarker, out Watermark? emittedWatermark, out bool watermarkChanged, out bool stale)
         {
-            Debug.Assert(_targetWatermarkNames != null, nameof(_targetWatermarkNames));
-            Debug.Assert(_targetWatermarks != null, nameof(_targetWatermarks));
-            Debug.Assert(_targetSentWatermark != null);
-            Debug.Assert(_targetSentDataSinceLastWatermark != null);
-
-            emitInitialMarker = false;
-            if (_initialWatermarkSent || _isInIteration)
+            lock (_targetCheckpointLock)
             {
-                return false;
-            }
+                emitInitialMarker = false;
+                emittedWatermark = null;
+                watermarkChanged = false;
+                if (Volatile.Read(ref _generationId) != generationId)
+                {
+                    stale = true;
+                    return false;
+                }
+                stale = false;
+                Debug.Assert(_targetWatermarkNames != null, nameof(_targetWatermarkNames));
+                Debug.Assert(_targetWatermarks != null, nameof(_targetWatermarks));
+                Debug.Assert(_targetSentWatermark != null);
+                Debug.Assert(_targetSentDataSinceLastWatermark != null);
 
-            _targetSentWatermark[targetId] = true;
-
-            for (int i = 0; i < _targetSentDataSinceLastWatermark.Length; i++)
-            {
-                if (_targetSentDataSinceLastWatermark[i] && !_targetSentWatermark[i])
+                if (_initialWatermarkSent || _isInIteration)
                 {
                     return false;
                 }
-            }
-            for (int i = 0; i < _targetSentDataSinceLastWatermark.Length; i++)
-            {
-                _targetSentDataSinceLastWatermark[i] = false;
-                _targetSentWatermark[i] = false;
-            }
 
-            bool hasRecievedWatermark = false;
-            for (int i = 0; i < _targetWatermarks.Length; i++)
-            {
-                if (_targetWatermarks[i] != null)
+                _targetSentWatermark[targetId] = true;
+
+                for (int i = 0; i < _targetSentDataSinceLastWatermark.Length; i++)
                 {
-                    hasRecievedWatermark = true;
-                    break;
+                    if (_targetSentDataSinceLastWatermark[i] && !_targetSentWatermark[i])
+                    {
+                        return false;
+                    }
                 }
+                for (int i = 0; i < _targetSentDataSinceLastWatermark.Length; i++)
+                {
+                    _targetSentDataSinceLastWatermark[i] = false;
+                    _targetSentWatermark[i] = false;
+                }
+
+                bool hasRecievedWatermark = false;
+                for (int i = 0; i < _targetWatermarks.Length; i++)
+                {
+                    if (_targetWatermarks[i] != null)
+                    {
+                        hasRecievedWatermark = true;
+                        break;
+                    }
+                }
+                _initialWatermarkSent = true;
+                emitInitialMarker = !hasRecievedWatermark || (_currentWatermark == null);
+                if (!emitInitialMarker)
+                {
+                    emittedWatermark = _currentWatermark;
+                    watermarkChanged = !emittedWatermark!.Equals(_previousWatermark);
+                }
+                return true;
             }
-            _initialWatermarkSent = true;
-            emitInitialMarker = !hasRecievedWatermark || (_currentWatermark == null);
-            return true;
         }
 
-        private async Task ProcessWatermarkSingleAsync(int targetId, Watermark watermark, BoundedOutputSource outputBlock)
+        private async Task ProcessWatermarkSingleAsync(int targetId, Watermark watermark, BoundedOutputSource outputBlock, int generationId)
         {
-            var newWatermark = UpdateWatermarkState(targetId, watermark);
-            if (newWatermark != null && !_currentWatermark!.Equals(_previousWatermark))
+            if (Volatile.Read(ref _generationId) != generationId)
+            {
+                return;
+            }
+            var newWatermark = UpdateWatermarkState(targetId, watermark, generationId, out var emittedWatermark, out bool watermarkChanged, out bool stale);
+            if (stale)
+            {
+                return;
+            }
+            if (newWatermark != null && watermarkChanged)
             {
                 if (!await VertexOutput.EmitManyCheckedAsync(OnWatermark(newWatermark), outputBlock, _links.Count, _currentTime).ConfigureAwait(false))
                 {
                     return;
                 }
-                _previousWatermark = _currentWatermark;
-                _initialWatermarkSent = true;
-                await VertexOutput.SendEventAsync(outputBlock, _currentWatermark).ConfigureAwait(false);
+                lock (_targetCheckpointLock)
+                {
+                    if (Volatile.Read(ref _generationId) != generationId)
+                    {
+                        return;
+                    }
+                    _previousWatermark = emittedWatermark;
+                    _initialWatermarkSent = true;
+                }
+                await VertexOutput.SendEventAsync(outputBlock, emittedWatermark!).ConfigureAwait(false);
                 return;
             }
             if (!_isInIteration)
@@ -639,7 +779,12 @@ namespace FlowtideDotNet.Base.Vertices
             }
         }
 
-        private async Task ProcessCheckpointSingleAsync(ILockingEvent checkpointEvent, BoundedOutputSource outputBlock)
+        private async Task ProcessCheckpointSingleAsync(
+            ILockingEvent checkpointEvent,
+            BoundedOutputSource outputBlock,
+            MultipleInputTarget<IStreamEvent>[] capturedTargets,
+            ILockingEvent[]? checkpoints,
+            int generationId)
         {
             if (checkpointEvent is ICheckpointEvent)
             {
@@ -652,8 +797,8 @@ namespace FlowtideDotNet.Base.Vertices
             {
                 return;
             }
-            var transformedEvent = await HandleCheckpoint(checkpointEvent).ConfigureAwait(false);
-            CheckpointSent();
+            var transformedEvent = await HandleCheckpoint(checkpointEvent, checkpoints, generationId).ConfigureAwait(false);
+            ReleaseCheckpoints(capturedTargets);
             await VertexOutput.SendEventAsync(outputBlock, transformedEvent).ConfigureAwait(false);
         }
 
@@ -699,83 +844,96 @@ namespace FlowtideDotNet.Base.Vertices
             return true;
         }
 
-        private Watermark? UpdateWatermarkState(int targetId, Watermark watermark)
+        private Watermark? UpdateWatermarkState(int targetId, Watermark watermark, int generationId, out Watermark? emittedWatermark, out bool watermarkChanged, out bool stale)
         {
-            Debug.Assert(_targetWatermarkNames != null, nameof(_targetWatermarkNames));
-            Debug.Assert(_targetWatermarks != null, nameof(_targetWatermarks));
-            Debug.Assert(_targetSentWatermark != null);
-            Debug.Assert(_targetSentDataSinceLastWatermark != null);
+            lock (_targetCheckpointLock)
+            {
+                emittedWatermark = null;
+                watermarkChanged = false;
+                if (Volatile.Read(ref _generationId) != generationId)
+                {
+                    stale = true;
+                    return null;
+                }
+                stale = false;
+                Debug.Assert(_targetWatermarkNames != null, nameof(_targetWatermarkNames));
+                Debug.Assert(_targetWatermarks != null, nameof(_targetWatermarks));
+                Debug.Assert(_targetSentWatermark != null);
+                Debug.Assert(_targetSentDataSinceLastWatermark != null);
 
 #if DEBUG_WRITE
-            allInput?.WriteLine($"Watermark: {JsonSerializer.Serialize(watermark)} from target {targetId}");
-            allInput?.Flush();
+                allInput?.WriteLine($"Watermark: {JsonSerializer.Serialize(watermark)} from target {targetId}");
+                allInput?.Flush();
 #endif
 
-            if (_currentWatermark == null)
-            {
-                _currentWatermark = new Watermark(ImmutableDictionary<string, AbstractWatermarkValue>.Empty, watermark.StartTime)
+                if (_currentWatermark == null)
+                {
+                    _currentWatermark = new Watermark(ImmutableDictionary<string, AbstractWatermarkValue>.Empty, watermark.StartTime)
+                    {
+                        SourceOperatorId = watermark.SourceOperatorId
+                    };
+                    _previousWatermark = _currentWatermark;
+                }
+                _targetSentWatermark[targetId] = true;
+                _targetWatermarks[targetId] = watermark;
+
+                var currentDict = _currentWatermark.Watermarks;
+                foreach (var kv in watermark.Watermarks)
+                {
+                    AbstractWatermarkValue? watermarkValue = kv.Value;
+                    for (int i = 0; i < _targetWatermarkNames.Length; i++)
+                    {
+                        if (_targetWatermarkNames[i].Contains(kv.Key))
+                        {
+                            if (_targetWatermarks[i] != null &&
+                                _targetWatermarks[i].Watermarks.TryGetValue(kv.Key, out var otherTargetOffset))
+                            {
+                                watermarkValue = AbstractWatermarkValue.Min(watermarkValue, otherTargetOffset);
+                            }
+                            else
+                            {
+                                watermarkValue = null;
+                            }
+                        }
+                    }
+                    if (watermarkValue != null)
+                    {
+                        currentDict = currentDict.SetItem(kv.Key, watermarkValue);
+                    }
+                }
+                var newWatermark = new Watermark(currentDict, watermark.StartTime)
                 {
                     SourceOperatorId = watermark.SourceOperatorId
                 };
-                _previousWatermark = _currentWatermark;
-            }
-            _targetSentWatermark[targetId] = true;
-            _targetWatermarks[targetId] = watermark;
 
-            var currentDict = _currentWatermark.Watermarks;
-            foreach (var kv in watermark.Watermarks)
-            {
-                AbstractWatermarkValue? watermarkValue = kv.Value;
-                for (int i = 0; i < _targetWatermarkNames.Length; i++)
+                if (!newWatermark.Equals(_currentWatermark))
                 {
-                    if (_targetWatermarkNames[i].Contains(kv.Key))
-                    {
-                        if (_targetWatermarks[i] != null &&
-                            _targetWatermarks[i].Watermarks.TryGetValue(kv.Key, out var otherTargetOffset))
-                        {
-                            watermarkValue = AbstractWatermarkValue.Min(watermarkValue, otherTargetOffset);
-                        }
-                        else
-                        {
-                            watermarkValue = null;
-                        }
-                    }
+                    _currentWatermark = newWatermark;
                 }
-                if (watermarkValue != null)
-                {
-                    currentDict = currentDict.SetItem(kv.Key, watermarkValue);
-                }
-            }
-            var newWatermark = new Watermark(currentDict, watermark.StartTime)
-            {
-                SourceOperatorId = watermark.SourceOperatorId
-            };
 
-            if (!newWatermark.Equals(_currentWatermark))
-            {
-                _currentWatermark = newWatermark;
-            }
-
-            if (!_isInIteration)
-            {
-                for (int i = 0; i < _targetSentDataSinceLastWatermark.Length; i++)
+                if (!_isInIteration)
                 {
-                    if (_targetSentDataSinceLastWatermark[i] && !_targetSentWatermark[i])
+                    for (int i = 0; i < _targetSentDataSinceLastWatermark.Length; i++)
                     {
+                        if (_targetSentDataSinceLastWatermark[i] && !_targetSentWatermark[i])
+                        {
 #if DEBUG_WRITE
-                        allInput?.WriteLine($"Not sending watermark because target {i} has sent data but not watermark since last watermark");
-                        allInput?.Flush();
+                            allInput?.WriteLine($"Not sending watermark because target {i} has sent data but not watermark since last watermark");
+                            allInput?.Flush();
 #endif
-                        return null;
+                            return null;
+                        }
+                    }
+                    for (int i = 0; i < _targetSentDataSinceLastWatermark.Length; i++)
+                    {
+                        _targetSentDataSinceLastWatermark[i] = false;
+                        _targetSentWatermark[i] = false;
                     }
                 }
-                for (int i = 0; i < _targetSentDataSinceLastWatermark.Length; i++)
-                {
-                    _targetSentDataSinceLastWatermark[i] = false;
-                    _targetSentWatermark[i] = false;
-                }
+                emittedWatermark = _currentWatermark;
+                watermarkChanged = !emittedWatermark.Equals(_previousWatermark);
+                return newWatermark;
             }
-            return newWatermark;
         }
 
         private IAsyncEnumerable<IStreamEvent> HandleLockingEventPrepare(int targetId, LockingEventPrepare lockingEventPrepare)
@@ -805,11 +963,15 @@ namespace FlowtideDotNet.Base.Vertices
             return EmptyAsyncEnumerable<T>.Instance;
         }
 
-        private async IAsyncEnumerable<IStreamEvent> HandleInitialDataDoneEvent(int targetId, InitialDataDoneEvent initialDataDoneEvent)
+        private async IAsyncEnumerable<IStreamEvent> HandleInitialDataDoneEvent(int targetId, InitialDataDoneEvent initialDataDoneEvent, int generationId)
         {
-            if (!TryResolveInitialDataDone(targetId, out bool emitInitialMarker))
+            if (Volatile.Read(ref _generationId) != generationId)
             {
-                if (!_isInIteration)
+                yield break;
+            }
+            if (!TryResolveInitialDataDone(targetId, generationId, out bool emitInitialMarker, out var emittedWatermark, out bool watermarkChanged, out bool stale))
+            {
+                if (!stale && !_isInIteration)
                 {
                     await foreach (var e in OnInputWatermark(targetId))
                     {
@@ -837,9 +999,9 @@ namespace FlowtideDotNet.Base.Vertices
                 yield break;
             }
 
-            if (!_currentWatermark!.Equals(_previousWatermark))
+            if (watermarkChanged)
             {
-                await foreach (var e in OnWatermark(_currentWatermark))
+                await foreach (var e in OnWatermark(emittedWatermark!))
                 {
                     if (e is IRentable rentable)
                     {
@@ -847,7 +1009,14 @@ namespace FlowtideDotNet.Base.Vertices
                     }
                     yield return new StreamMessage<T>(e, _currentTime);
                 }
-                _previousWatermark = _currentWatermark;
+                lock (_targetCheckpointLock)
+                {
+                    if (Volatile.Read(ref _generationId) != generationId)
+                    {
+                        yield break;
+                    }
+                    _previousWatermark = emittedWatermark;
+                }
             }
             else
             {
@@ -861,14 +1030,22 @@ namespace FlowtideDotNet.Base.Vertices
                 }
             }
 
-            yield return _currentWatermark;
+            yield return emittedWatermark!;
         }
 
-        private async IAsyncEnumerable<IStreamEvent> HandleWatermark(int targetId, Watermark watermark)
+        private async IAsyncEnumerable<IStreamEvent> HandleWatermark(int targetId, Watermark watermark, int generationId)
         {
-            var newWatermark = UpdateWatermarkState(targetId, watermark);
+            if (Volatile.Read(ref _generationId) != generationId)
+            {
+                yield break;
+            }
+            var newWatermark = UpdateWatermarkState(targetId, watermark, generationId, out var emittedWatermark, out bool watermarkChanged, out bool stale);
+            if (stale)
+            {
+                yield break;
+            }
             // Only emit watermark when values changed
-            if (newWatermark != null && !_currentWatermark!.Equals(_previousWatermark))
+            if (newWatermark != null && watermarkChanged)
             {
                 await foreach (var e in OnWatermark(newWatermark))
                 {
@@ -878,9 +1055,16 @@ namespace FlowtideDotNet.Base.Vertices
                     }
                     yield return new StreamMessage<T>(e, _currentTime);
                 }
-                _previousWatermark = _currentWatermark;
-                _initialWatermarkSent = true;
-                yield return _currentWatermark;
+                lock (_targetCheckpointLock)
+                {
+                    if (Volatile.Read(ref _generationId) != generationId)
+                    {
+                        yield break;
+                    }
+                    _previousWatermark = emittedWatermark;
+                    _initialWatermarkSent = true;
+                }
+                yield return emittedWatermark!;
                 yield break;
             }
             if (!_isInIteration)
@@ -915,8 +1099,12 @@ namespace FlowtideDotNet.Base.Vertices
             return EmptyAsyncEnumerable<T>.Instance;
         }
 
-        private async Task<ILockingEvent> HandleCheckpoint(ILockingEvent lockingEvent)
+        private async Task<ILockingEvent> HandleCheckpoint(ILockingEvent lockingEvent, ILockingEvent[]? checkpoints, int generationId)
         {
+            if (Volatile.Read(ref _generationId) != generationId)
+            {
+                return lockingEvent;
+            }
             Debug.Assert(_targetLockingPrepare != null);
             // Reset all targets that was in the locking prepare state
             for (int i = 0; i < _targetLockingPrepare.Length; i++)
@@ -933,11 +1121,12 @@ namespace FlowtideDotNet.Base.Vertices
             }
             if (lockingEvent is InitWatermarksEvent initWatermarksEvent)
             {
-                Debug.Assert(_lastSeenCheckpointEvents != null, nameof(_lastSeenCheckpointEvents));
+                var seenEvents = checkpoints ?? _lastSeenCheckpointEvents;
+                Debug.Assert(seenEvents != null, nameof(_lastSeenCheckpointEvents));
 
                 HashSet<string> uniqueNames = new HashSet<string>();
                 List<IReadOnlySet<string>> targetsWatermarks = new List<IReadOnlySet<string>>();
-                foreach (var e in _lastSeenCheckpointEvents)
+                foreach (var e in seenEvents)
                 {
                     if (e is InitWatermarksEvent previous)
                     {
@@ -953,8 +1142,15 @@ namespace FlowtideDotNet.Base.Vertices
                         targetsWatermarks.Add(new HashSet<string>());
                     }
                 }
-                _targetWatermarkNames = targetsWatermarks.ToArray();
-                _currentWatermark = new Watermark(uniqueNames.Select(x => new KeyValuePair<string, AbstractWatermarkValue>(x, null!)).ToImmutableDictionary(), DateTimeOffset.UtcNow);
+                lock (_targetCheckpointLock)
+                {
+                    if (Volatile.Read(ref _generationId) != generationId)
+                    {
+                        return initWatermarksEvent;
+                    }
+                    _targetWatermarkNames = targetsWatermarks.ToArray();
+                    _currentWatermark = new Watermark(uniqueNames.Select(x => new KeyValuePair<string, AbstractWatermarkValue>(x, null!)).ToImmutableDictionary(), DateTimeOffset.UtcNow);
+                }
 
 
                 return initWatermarksEvent;
@@ -962,11 +1158,11 @@ namespace FlowtideDotNet.Base.Vertices
             return lockingEvent;
         }
 
-        private void CheckpointSent()
+        private static void ReleaseCheckpoints(MultipleInputTarget<IStreamEvent>[] targets)
         {
-            foreach (var target in _targetHolders)
+            for (int i = 0; i < targets.Length; i++)
             {
-                target.ReleaseCheckpoint();
+                targets[i]?.ReleaseCheckpoint();
             }
         }
 
@@ -991,12 +1187,14 @@ namespace FlowtideDotNet.Base.Vertices
             return EmptyAsyncEnumerable<T>.Instance;
         }
 
-        private async IAsyncEnumerable<T> WaitForPause(IAsyncEnumerable<T> input)
+        private async IAsyncEnumerable<T> WaitForPause(
+            IAsyncEnumerable<T> input,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
         {
             var task = _pauseGate.PauseTask;
             if (task != null)
             {
-                await task;
+                await task.WaitAsync(ct).ConfigureAwait(false);
             }
 
             await foreach (var element in input)
@@ -1075,7 +1273,7 @@ namespace FlowtideDotNet.Base.Vertices
         /// <summary>
         /// Gets a task that represents the completion of the vertex processing block.
         /// </summary>
-        public Task Completion => _outputBlock?.Completion ?? _transformBlock?.Completion ?? throw new InvalidOperationException("Completion can only be fetched after create blocks method.");
+        public Task Completion => _generation?.GetCompletion() ?? _outputBlock?.Completion ?? _parallelSource?.Completion ?? _transformBlock?.Completion ?? throw new InvalidOperationException("Completion can only be fetched after create blocks method.");
 
         /// <summary>
         /// The input targets for the vertex
@@ -1087,14 +1285,26 @@ namespace FlowtideDotNet.Base.Vertices
         /// </summary>
         public void Complete()
         {
-            Debug.Assert(_actionBlock != null || _transformBlock != null, nameof(_transformBlock));
+            var gen = _generation;
+            if (gen != null)
+            {
+                // Cancel before completing targets so ControlTargetLease.IsStoppingOrTerminal is true
+                // before any target declines new control sends.
+                VertexOutput.CancelSafe(gen.Cts);
+                for (int i = 0; i < gen.Targets.Length; i++)
+                {
+                    gen.Targets[i]?.Complete();
+                }
+                gen.InputBlock.Complete();
+                return;
+            }
 
+            Debug.Assert(_actionBlock != null || _transformBlock != null, nameof(_transformBlock));
+            VertexOutput.CancelSafe(tokenSource);
             foreach (var target in _targetHolders)
             {
                 target.Complete();
             }
-            VertexOutput.CancelSafe(tokenSource);
-
             if (_actionBlock != null)
             {
                 _actionBlock.Complete();
@@ -1123,19 +1333,18 @@ namespace FlowtideDotNet.Base.Vertices
         /// <param name="exception">The triggering exception.</param>
         public void Fault(Exception exception)
         {
-            VertexOutput.CancelSafe(tokenSource);
-            if (_actionBlock != null)
-            {
-                VertexOutput.FaultVertex(_actionBlock, _outputBlock!, exception);
-                return;
-            }
-            if (_transformBlock == null)
+            ArgumentNullException.ThrowIfNull(exception);
+            var gen = _generation;
+            if (gen == null)
             {
                 // The block is created first at start, a failure before that (for example
                 // storage initialization) has nothing to fault.
                 return;
             }
-            (_transformBlock as IDataflowBlock).Fault(exception);
+            var unwrapped = VertexOutput.UnwrapSingle(exception);
+            VertexOutput.FaultVertex(gen.InputBlock, gen.OutputBlock, unwrapped);
+            gen.BroadcastBlock?.Fault(unwrapped);
+            VertexOutput.CancelSafeSwallow(gen.Cts);
         }
 
         /// <summary>
@@ -1146,6 +1355,13 @@ namespace FlowtideDotNet.Base.Vertices
         /// <returns>Null, breaking a link is not possible in a stream</returns>
         public IDisposable LinkTo(ITargetBlock<IStreamEvent> target, DataflowLinkOptions linkOptions)
         {
+            for (int i = 0; i < _links.Count; i++)
+            {
+                if (ReferenceEquals(_links[i].Item1, target))
+                {
+                    return default!;
+                }
+            }
             _links.Add((target, linkOptions));
             return default!;
         }
@@ -1312,27 +1528,52 @@ namespace FlowtideDotNet.Base.Vertices
         /// Enqueues an execution trigger.
         /// </summary>
         /// <param name="triggerEvent">The event data concerning the trigger schedule and state.</param>
-        public Task QueueTrigger(TriggerEvent triggerEvent)
+        public async Task QueueTrigger(TriggerEvent triggerEvent)
         {
-            // Trigger injection happens at the first target.
-            // This is done to make sure that it doesnt run if a checkpoint is being done.
-            return _targetHolders.First().SendAsync(triggerEvent);
+            // Trigger injection routes through any open input target so it stays checkpoint-gated
+            // even after input 0 has completed independently.
+            for (int i = 0; i < _targetHolders.Length; i++)
+            {
+                var target = _targetHolders[i].CurrentTarget;
+                if (target == null || target.Completion.IsCompleted)
+                {
+                    continue;
+                }
+                if (await target.SendAsync(triggerEvent).ConfigureAwait(false))
+                {
+                    return;
+                }
+            }
         }
 
         /// <summary>
         /// Disposes internal async resources asynchronously.
         /// </summary>
-        public virtual ValueTask DisposeAsync()
+        public virtual async ValueTask DisposeAsync()
         {
-            _outputBlock?.Abandon();
-            var cts = tokenSource;
-            tokenSource = null;
-            VertexOutput.CancelAndDisposeSafe(cts);
+            var gen = Interlocked.Exchange(ref _generation, null);
+            var cts = Interlocked.Exchange(ref tokenSource, null);
+            (gen?.OutputBlock ?? _outputBlock)?.Abandon();
+            VertexOutput.CancelAndDisposeSafe(gen?.Cts ?? cts);
+            if (gen != null)
+            {
+                for (int i = 0; i < gen.Targets.Length; i++)
+                {
+                    gen.Targets[i]?.Complete();
+                }
+                for (int i = 0; i < gen.Targets.Length; i++)
+                {
+                    var target = gen.Targets[i];
+                    if (target != null)
+                    {
+                        try { await target.Completion.ConfigureAwait(false); } catch { }
+                    }
+                }
+            }
 #if DEBUG_WRITE
             allInput?.Dispose();
             allInput = null;
 #endif
-            return ValueTask.CompletedTask;
         }
 
         /// <summary>

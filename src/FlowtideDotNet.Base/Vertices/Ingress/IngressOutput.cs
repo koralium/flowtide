@@ -88,7 +88,11 @@ namespace FlowtideDotNet.Base.Vertices
             try
             {
                 _batchAfterWatermark = true;
-                await _targetBlock.SendAsync(new StreamMessage<T>(data, _ingressState._currentTime), CancellationToken);
+                if (!await _targetBlock.SendAsync(new StreamMessage<T>(data, _ingressState._currentTime), CancellationToken))
+                {
+                    CancellationToken.ThrowIfCancellationRequested();
+                    throw new OperationCanceledException(CancellationToken);
+                }
             }
             catch
             {
@@ -159,7 +163,11 @@ namespace FlowtideDotNet.Base.Vertices
                     await EnterCheckpointLock();
                 }
                 _batchAfterWatermark = true;
-                await _targetBlock.SendAsync(new StreamMessage<T>(data, _ingressState._currentTime), CancellationToken);
+                if (!await _targetBlock.SendAsync(new StreamMessage<T>(data, _ingressState._currentTime), CancellationToken))
+                {
+                    CancellationToken.ThrowIfCancellationRequested();
+                    throw new OperationCanceledException(CancellationToken);
+                }
             }
             catch
             {

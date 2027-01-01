@@ -24,13 +24,23 @@ namespace FlowtideDotNet.Base.Utils
     {
         private static readonly Exception s_sourceFaultAbort = new OperationCanceledException("Vertex output faulted.");
 
+        private enum TerminalState : byte
+        {
+            None = 0,
+            Canceled = 1,
+            Faulted = 2,
+            Completed = 3
+        }
+
         private readonly SourceCore<IStreamEvent> _source;
         private readonly int _boundedCapacity;
         private readonly CancellationTokenSource _outputCancel;
         private readonly CancellationTokenRegistration _producerCancelReg;
         private readonly CancellationTokenRegistration _optionsCancelReg;
         private readonly Action<IList<IStreamEvent>>? _onMessagesDropped;
+        private readonly bool _expectAttachedInput;
         private readonly object _waitLock = new object();
+        private readonly object _terminalDispatchLock = new object();
         private ManualResetValueTaskSourceCore<bool> _waiter;
         private IDataflowBlock? _inputBlock;
         private Action? _cancelVertex;
@@ -39,8 +49,9 @@ namespace FlowtideDotNet.Base.Utils
         private bool _disposed;
         private bool _inputCompleted;
         private bool _cancelRequested;
-        private bool _terminalSignaled;
+        private bool _producerCancelRequested;
         private bool _abandoned;
+        private TerminalState _terminalState;
         private volatile bool _waiting;
         private volatile bool _stopped;
         private volatile bool _sourceFaulted;
@@ -48,10 +59,12 @@ namespace FlowtideDotNet.Base.Utils
         public BoundedOutputSource(
             ExecutionDataflowBlockOptions options,
             CancellationToken producerCancel,
-            Action<IList<IStreamEvent>>? onMessagesDropped = null)
+            Action<IList<IStreamEvent>>? onMessagesDropped = null,
+            bool expectAttachedInput = true)
         {
             _boundedCapacity = options.BoundedCapacity;
             _onMessagesDropped = onMessagesDropped;
+            _expectAttachedInput = expectAttachedInput;
             _outputCancel = new CancellationTokenSource();
             _waiter.RunContinuationsAsynchronously = true;
 
@@ -73,7 +86,8 @@ namespace FlowtideDotNet.Base.Utils
                 static owningSource => ((BoundedOutputSource)owningSource).OnSourceException(),
                 onItemsRemoved,
                 itemCountingFunc: null,
-                static (owningSource, dropped) => ((BoundedOutputSource)owningSource).OnMessagesDropped(dropped));
+                static (owningSource, dropped) => ((BoundedOutputSource)owningSource).OnMessagesDropped(dropped),
+                deferDecliningOnSchedulerFailure: true);
 
             if (options.CancellationToken.CanBeCanceled)
             {
@@ -84,7 +98,7 @@ namespace FlowtideDotNet.Base.Utils
             if (producerCancel.CanBeCanceled && producerCancel != options.CancellationToken)
             {
                 _producerCancelReg = producerCancel.Register(
-                    static state => ((BoundedOutputSource)state!).StopProducer(),
+                    static state => ((BoundedOutputSource)state!).OnProducerCancelRequested(),
                     this);
             }
 
@@ -99,7 +113,6 @@ namespace FlowtideDotNet.Base.Utils
 
         internal bool IsStopped => _stopped;
         internal bool SourceFaulted => _sourceFaulted;
-        internal bool IsAbandoned { get { lock (_waitLock) { return _abandoned; } } }
         internal bool IsInputCompleted { get { lock (_waitLock) { return _inputCompleted; } } }
 
         internal void AttachInput(IDataflowBlock inputBlock, Action? cancelVertex)
@@ -221,6 +234,36 @@ namespace FlowtideDotNet.Base.Utils
             SignalWaiter(false);
         }
 
+        private void OnProducerCancelRequested()
+        {
+            StopProducer();
+            lock (_terminalDispatchLock)
+            {
+                bool canCancelBuffered = false;
+                lock (_waitLock)
+                {
+                    _producerCancelRequested = true;
+                    if (_inputCompleted &&
+                        !_sourceFaulted &&
+                        (_terminalState == TerminalState.None || _terminalState == TerminalState.Completed))
+                    {
+                        canCancelBuffered = true;
+                    }
+                }
+                if (canCancelBuffered && _source.TryCancel(onlyIfBuffered: true))
+                {
+                    lock (_waitLock)
+                    {
+                        if (!_sourceFaulted && _terminalState != TerminalState.Faulted)
+                        {
+                            _terminalState = TerminalState.Canceled;
+                        }
+                    }
+                    CancelOutputTokenSafe();
+                }
+            }
+        }
+
         private void OnMessagesDropped(List<IStreamEvent> dropped)
         {
             _onMessagesDropped?.Invoke(dropped);
@@ -238,6 +281,7 @@ namespace FlowtideDotNet.Base.Utils
                     return;
                 }
                 _sourceFaulted = true;
+                _terminalState = TerminalState.Faulted;
                 input = _inputBlock;
                 cancelVertex = _cancelVertex;
                 inputAlreadyDone = _inputCompleted;
@@ -264,20 +308,30 @@ namespace FlowtideDotNet.Base.Utils
 
         private void OnBlockCancelRequested()
         {
-            bool runLateCancel = false;
-            lock (_waitLock)
-            {
-                _cancelRequested = true;
-                if (_inputCompleted && !_terminalSignaled)
-                {
-                    _terminalSignaled = true;
-                    runLateCancel = true;
-                }
-            }
             StopProducer();
-            if (runLateCancel)
+            lock (_terminalDispatchLock)
             {
-                _source.TryCancel(CancelOutputTokenSafe);
+                bool shouldCancel = false;
+                lock (_waitLock)
+                {
+                    _cancelRequested = true;
+                    // Standalone instances (not expecting an attached input and not yet attached) cancel
+                    // immediately without waiting for Complete(). Attached instances (including before
+                    // LinkCompletion when expectAttachedInput is true) defer until MarkInputCompleted so
+                    // an already-canceled token cannot settle _source ahead of an input fault.
+                    if (((!_expectAttachedInput && _inputBlock == null) || _inputCompleted) &&
+                        !_sourceFaulted &&
+                        _terminalState != TerminalState.Faulted &&
+                        _terminalState != TerminalState.Canceled)
+                    {
+                        _terminalState = TerminalState.Canceled;
+                        shouldCancel = true;
+                    }
+                }
+                if (shouldCancel && _source.TryCancel())
+                {
+                    CancelOutputTokenSafe();
+                }
             }
         }
 
@@ -294,43 +348,162 @@ namespace FlowtideDotNet.Base.Utils
             }
         }
 
-        internal bool TryMarkInputCompleted(out Exception? pendingFault, out bool cancelRequested)
+        /// <summary>Marks the input as completed and settles how the output ends.</summary>
+        /// <returns>True if it ends with the fault, or cancelled when there is no fault.</returns>
+        internal bool MarkInputCompleted(Task input, out Exception? fault)
         {
+            fault = null;
             lock (_waitLock)
             {
                 _inputCompleted = true;
-                pendingFault = _pendingFault;
-                cancelRequested = _cancelRequested;
-                return pendingFault != null;
+                if (_sourceFaulted || _terminalState == TerminalState.Faulted || _terminalState == TerminalState.Completed)
+                {
+                    return false;
+                }
+                if (_abandoned)
+                {
+                    if (_terminalState == TerminalState.Canceled)
+                    {
+                        return false;
+                    }
+                    _terminalState = TerminalState.Canceled;
+                    return true;
+                }
+                // Faults always take priority over cancellation so a racing cancel cannot discard a real error.
+                fault = input.IsFaulted
+                    ? VertexOutput.UnwrapSingle(input.Exception!)
+                    : _pendingFault;
+                if (fault != null)
+                {
+                    _terminalState = TerminalState.Faulted;
+                    return true;
+                }
+                if (input.IsCanceled || _cancelRequested)
+                {
+                    if (_terminalState == TerminalState.Canceled)
+                    {
+                        return false;
+                    }
+                    _terminalState = TerminalState.Canceled;
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        /// <summary>Ends the output with the fault, or cancelled without one.</summary>
+        internal void EndSource(Exception? fault)
+        {
+            StopProducer();
+            lock (_terminalDispatchLock)
+            {
+                if (fault != null)
+                {
+                    lock (_waitLock)
+                    {
+                        if (_sourceFaulted)
+                        {
+                            return;
+                        }
+                    }
+                    _source.TryFault(fault);
+                }
+                else
+                {
+                    lock (_waitLock)
+                    {
+                        if (_sourceFaulted || _terminalState == TerminalState.Faulted)
+                        {
+                            return;
+                        }
+                    }
+                    if (_source.TryCancel())
+                    {
+                        CancelOutputTokenSafe();
+                    }
+                }
             }
         }
 
         internal void RecordFault(Exception exception)
         {
-            Exception? faultToSignal = null;
-            lock (_waitLock)
-            {
-                _pendingFault ??= exception;
-                if (_inputCompleted && !_terminalSignaled)
-                {
-                    _terminalSignaled = true;
-                    faultToSignal = _pendingFault;
-                }
-            }
+            ArgumentNullException.ThrowIfNull(exception);
+            var unwrapped = VertexOutput.UnwrapSingle(exception);
             StopProducer();
-            if (faultToSignal != null)
+            lock (_terminalDispatchLock)
             {
-                _source.TryFault(faultToSignal);
+                Exception? faultToSignal = null;
+                lock (_waitLock)
+                {
+                    if (_sourceFaulted || _abandoned)
+                    {
+                        return;
+                    }
+                    _pendingFault ??= unwrapped;
+                    if (_inputCompleted && _terminalState != TerminalState.Faulted)
+                    {
+                        faultToSignal = _pendingFault;
+                    }
+                }
+                if (faultToSignal != null && _source.TryFault(faultToSignal))
+                {
+                    lock (_waitLock)
+                    {
+                        _terminalState = TerminalState.Faulted;
+                    }
+                }
             }
         }
 
         internal void CompleteFromInput()
         {
+            lock (_terminalDispatchLock)
+            {
+                bool checkProducerCancel;
+                lock (_waitLock)
+                {
+                    if (_terminalState != TerminalState.None && !_sourceFaulted)
+                    {
+                        return;
+                    }
+                    checkProducerCancel = !_sourceFaulted && _producerCancelRequested;
+                    if (!checkProducerCancel && !_sourceFaulted)
+                    {
+                        _terminalState = TerminalState.Completed;
+                    }
+                }
+                if (checkProducerCancel)
+                {
+                    SettleProducerCancelOrComplete();
+                    return;
+                }
+                _source.Complete();
+            }
+        }
+
+        private void SettleProducerCancelOrComplete()
+        {
+            if (_source.TryCancel(onlyIfBuffered: true))
+            {
+                lock (_waitLock)
+                {
+                    if (!_sourceFaulted && _terminalState != TerminalState.Faulted)
+                    {
+                        _terminalState = TerminalState.Canceled;
+                    }
+                }
+                CancelOutputTokenSafe();
+                return;
+            }
             lock (_waitLock)
             {
-                if (_terminalSignaled)
+                if (_terminalState != TerminalState.None && !_sourceFaulted)
                 {
                     return;
+                }
+                if (!_sourceFaulted)
+                {
+                    _terminalState = TerminalState.Completed;
                 }
             }
             _source.Complete();
@@ -338,30 +511,48 @@ namespace FlowtideDotNet.Base.Utils
 
         internal void FaultSource(Exception exception)
         {
-            lock (_waitLock)
-            {
-                if (_terminalSignaled)
-                {
-                    return;
-                }
-                _terminalSignaled = true;
-            }
+            ArgumentNullException.ThrowIfNull(exception);
+            var unwrapped = VertexOutput.UnwrapSingle(exception);
             StopProducer();
-            _source.TryFault(exception);
+            lock (_terminalDispatchLock)
+            {
+                lock (_waitLock)
+                {
+                    if (_sourceFaulted || _abandoned || _terminalState == TerminalState.Faulted)
+                    {
+                        return;
+                    }
+                    _pendingFault ??= unwrapped;
+                    unwrapped = _pendingFault;
+                }
+                if (_source.TryFault(unwrapped))
+                {
+                    lock (_waitLock)
+                    {
+                        _terminalState = TerminalState.Faulted;
+                    }
+                }
+            }
         }
 
         internal void CancelSource()
         {
-            lock (_waitLock)
-            {
-                if (_terminalSignaled)
-                {
-                    return;
-                }
-                _terminalSignaled = true;
-            }
             StopProducer();
-            _source.TryCancel(CancelOutputTokenSafe);
+            lock (_terminalDispatchLock)
+            {
+                lock (_waitLock)
+                {
+                    if (_sourceFaulted || _terminalState == TerminalState.Faulted || _terminalState == TerminalState.Canceled)
+                    {
+                        return;
+                    }
+                    _terminalState = TerminalState.Canceled;
+                }
+                if (_source.TryCancel())
+                {
+                    CancelOutputTokenSafe();
+                }
+            }
         }
 
         internal void Abandon()
@@ -377,8 +568,9 @@ namespace FlowtideDotNet.Base.Utils
                 hasActiveInput = input != null && !_inputCompleted;
             }
             StopProducer();
-            _producerCancelReg.Dispose();
-            _optionsCancelReg.Dispose();
+            // Unregister without blocking on any concurrent cancellation callback.
+            _producerCancelReg.Unregister();
+            _optionsCancelReg.Unregister();
             try
             {
                 cancelVertex?.Invoke();
@@ -400,7 +592,7 @@ namespace FlowtideDotNet.Base.Utils
         {
             lock (_waitLock)
             {
-                if (!_disposed)
+                if (!_disposed && !_outputCancel.IsCancellationRequested)
                 {
                     _outputCancel.Cancel();
                 }
@@ -434,11 +626,69 @@ namespace FlowtideDotNet.Base.Utils
                 return;
             }
             StopProducer();
-            _source.Complete();
+            lock (_terminalDispatchLock)
+            {
+                bool shouldCancel = false;
+                bool checkProducerCancel = false;
+                Exception? faultToSignal = null;
+                lock (_waitLock)
+                {
+                    if (_inputBlock == null)
+                    {
+                        _inputCompleted = true;
+                    }
+                    if (_sourceFaulted ||
+                        _terminalState == TerminalState.Faulted ||
+                        _terminalState == TerminalState.Canceled ||
+                        _terminalState == TerminalState.Completed)
+                    {
+                        return;
+                    }
+                    if (_pendingFault != null)
+                    {
+                        _terminalState = TerminalState.Faulted;
+                        faultToSignal = _pendingFault;
+                    }
+                    else if (_abandoned || _cancelRequested)
+                    {
+                        _terminalState = TerminalState.Canceled;
+                        shouldCancel = true;
+                    }
+                    else if (_producerCancelRequested)
+                    {
+                        checkProducerCancel = true;
+                    }
+                    else
+                    {
+                        _terminalState = TerminalState.Completed;
+                    }
+                }
+                if (faultToSignal != null)
+                {
+                    _source.TryFault(faultToSignal);
+                }
+                else if (shouldCancel)
+                {
+                    if (_source.TryCancel())
+                    {
+                        CancelOutputTokenSafe();
+                    }
+                }
+                else if (checkProducerCancel)
+                {
+                    SettleProducerCancelOrComplete();
+                }
+                else
+                {
+                    _source.Complete();
+                }
+            }
         }
 
         public void Fault(Exception exception)
         {
+            ArgumentNullException.ThrowIfNull(exception);
+            var unwrapped = VertexOutput.UnwrapSingle(exception);
             IDataflowBlock? input;
             lock (_waitLock)
             {
@@ -446,11 +696,11 @@ namespace FlowtideDotNet.Base.Utils
             }
             if (input != null)
             {
-                RecordFault(exception);
-                input.Fault(exception);
+                RecordFault(unwrapped);
+                input.Fault(unwrapped);
                 return;
             }
-            FaultSource(exception);
+            FaultSource(unwrapped);
         }
 
         public IDisposable LinkTo(ITargetBlock<IStreamEvent> target, DataflowLinkOptions linkOptions)
@@ -482,12 +732,14 @@ namespace FlowtideDotNet.Base.Utils
         public static BoundedOutputSource CreateOutput<T>(
             ExecutionDataflowBlockOptions options,
             CancellationToken producerCancel,
-            Func<int> getLinkCount)
+            Func<int> getLinkCount,
+            bool expectAttachedInput = true)
         {
             return new BoundedOutputSource(
                 options,
                 producerCancel,
-                dropped => ReturnMessages<T>(dropped, getLinkCount()));
+                dropped => ReturnMessages<T>(dropped, getLinkCount()),
+                expectAttachedInput);
         }
 
         public static void CancelSafe(CancellationTokenSource? cts)
@@ -504,6 +756,24 @@ namespace FlowtideDotNet.Base.Utils
                 }
             }
             catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        public static void CancelSafeSwallow(CancellationTokenSource? cts)
+        {
+            if (cts == null)
+            {
+                return;
+            }
+            try
+            {
+                if (!cts.IsCancellationRequested)
+                {
+                    cts.Cancel();
+                }
+            }
+            catch
             {
             }
         }
@@ -546,11 +816,34 @@ namespace FlowtideDotNet.Base.Utils
             }
         }
 
-        private static Exception UnwrapSingle(Exception exception)
+        internal static Exception UnwrapSingle(Exception exception)
         {
-            if (exception is AggregateException agg && agg.InnerExceptions.Count == 1)
+            while (exception is AggregateException agg)
             {
-                return agg.InnerExceptions[0];
+                if (agg.InnerExceptions.Count == 1)
+                {
+                    exception = agg.InnerExceptions[0];
+                    continue;
+                }
+                if (agg.InnerExceptions.Count > 1)
+                {
+                    var first = UnwrapSingle(agg.InnerExceptions[0]);
+                    bool allSame = true;
+                    for (int i = 1; i < agg.InnerExceptions.Count; i++)
+                    {
+                        if (!ReferenceEquals(UnwrapSingle(agg.InnerExceptions[i]), first))
+                        {
+                            allSame = false;
+                            break;
+                        }
+                    }
+                    if (allSame)
+                    {
+                        exception = first;
+                        continue;
+                    }
+                }
+                break;
             }
             return exception;
         }
@@ -563,31 +856,11 @@ namespace FlowtideDotNet.Base.Utils
             output.AttachInput(inputBlock, cancelVertex);
             inputBlock.Completion.ContinueWith(static (completed, state) =>
             {
+                _ = completed.Exception;
                 var outSource = (BoundedOutputSource)state!;
-                bool hasPendingFault = outSource.TryMarkInputCompleted(out var pendingFault, out bool cancelRequested);
-                if (outSource.SourceFaulted)
+                if (outSource.MarkInputCompleted(completed, out var fault))
                 {
-                    outSource.CompleteFromInput();
-                }
-                else if (outSource.IsAbandoned)
-                {
-                    outSource.CancelSource();
-                }
-                else if (completed.IsFaulted)
-                {
-                    outSource.FaultSource(UnwrapSingle(completed.Exception!));
-                }
-                else if (completed.IsCanceled)
-                {
-                    outSource.CancelSource();
-                }
-                else if (hasPendingFault)
-                {
-                    outSource.FaultSource(pendingFault!);
-                }
-                else if (cancelRequested)
-                {
-                    outSource.CancelSource();
+                    outSource.EndSource(fault);
                 }
                 else
                 {
@@ -598,12 +871,26 @@ namespace FlowtideDotNet.Base.Utils
 
         public static void FaultVertex(
             IDataflowBlock inputBlock,
-            BoundedOutputSource output,
+            BoundedOutputSource? output,
             Exception exception)
         {
+            ArgumentNullException.ThrowIfNull(exception);
             var fault = UnwrapSingle(exception);
-            output.RecordFault(fault);
+            output?.RecordFault(fault);
             inputBlock.Fault(fault);
+        }
+
+        internal static void ReturnEvent(IStreamEvent streamEvent, int count = 1)
+        {
+            if (count > 0 && streamEvent is StreamMessage message && message.Rentable is { } rentable)
+            {
+                ReturnRent(rentable, count);
+            }
+        }
+
+        internal static void ReturnKeyedEvent(KeyValuePair<int, IStreamEvent> keyedEvent)
+        {
+            ReturnEvent(keyedEvent.Value, 1);
         }
 
         internal static void ReturnMessages<T>(IList<IStreamEvent> pendingMessages, int linkCount)
@@ -764,7 +1051,8 @@ namespace FlowtideDotNet.Base.Utils
                     else if (linkCount == 0)
                     {
                         preRentedSingle.Return();
-                        preRentedSingle = null;
+                        inputRentable?.Return();
+                        return;
                     }
                 }
                 var msg = new StreamMessage<T>(item, time);

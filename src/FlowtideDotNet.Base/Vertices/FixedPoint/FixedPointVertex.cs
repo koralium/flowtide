@@ -46,12 +46,39 @@ namespace FlowtideDotNet.Base.Vertices
     /// </remarks>
     public abstract class FixedPointVertex<T> : IStreamVertex, IStreamVertexCancellation
     {
+        private sealed class GenerationState
+        {
+            public readonly TransformManyBlock<KeyValuePair<int, IStreamEvent>, KeyValuePair<int, IStreamEvent>> TransformBlock;
+            public readonly MultipleInputTarget<IStreamEvent> IngressTarget;
+            public readonly MultipleInputTarget<IStreamEvent> FeedbackTarget;
+            public readonly FixedPointSource.GenerationHandle EgressHandle;
+            public readonly FixedPointSource.GenerationHandle LoopHandle;
+            public readonly CancellationTokenSource Cts;
+
+            public GenerationState(
+                TransformManyBlock<KeyValuePair<int, IStreamEvent>, KeyValuePair<int, IStreamEvent>> transformBlock,
+                MultipleInputTarget<IStreamEvent> ingressTarget,
+                MultipleInputTarget<IStreamEvent> feedbackTarget,
+                FixedPointSource.GenerationHandle egressHandle,
+                FixedPointSource.GenerationHandle loopHandle,
+                CancellationTokenSource cts)
+            {
+                TransformBlock = transformBlock;
+                IngressTarget = ingressTarget;
+                FeedbackTarget = feedbackTarget;
+                EgressHandle = egressHandle;
+                LoopHandle = loopHandle;
+                Cts = cts;
+            }
+        }
+
         private readonly MultipleInputTargetHolder _ingressTarget;
         private readonly MultipleInputTargetHolder _feedbackTarget;
         private readonly FixedPointSource _egressSource;
         private readonly FixedPointSource _loopSource;
         private readonly ExecutionDataflowBlockOptions _executionDataflowBlockOptions;
         private TransformManyBlock<KeyValuePair<int, IStreamEvent>, KeyValuePair<int, IStreamEvent>>? _transformBlock;
+        private volatile GenerationState? _generation;
         private string? _name;
         private string? _streamName;
         private ILockingEvent? _waitingLockingEvent;
@@ -87,7 +114,7 @@ namespace FlowtideDotNet.Base.Vertices
         private readonly PauseGate _pauseGate = new PauseGate();
         private IMemoryAllocator? _memoryAllocator;
         private bool _receivedInitialLoadDoneEvent;
-        private CancellationTokenSource _cancelToken = new CancellationTokenSource();
+        private volatile CancellationTokenSource? _cancelToken = new CancellationTokenSource();
 
         /// <summary>
         /// Gets the memory allocator for managing native memory allocations within this vertex.
@@ -123,8 +150,11 @@ namespace FlowtideDotNet.Base.Vertices
         /// </param>
         public FixedPointVertex(ExecutionDataflowBlockOptions executionDataflowBlockOptions)
         {
-            executionDataflowBlockOptions.BoundedCapacity = executionDataflowBlockOptions.BoundedCapacity * 10;
             var clone = executionDataflowBlockOptions.DefaultOrClone();
+            if (clone.BoundedCapacity > 0)
+            {
+                clone.BoundedCapacity = clone.BoundedCapacity * 10;
+            }
             clone.EnsureOrdered = true;
             clone.MaxDegreeOfParallelism = 1;
             _executionDataflowBlockOptions = clone;
@@ -154,7 +184,8 @@ namespace FlowtideDotNet.Base.Vertices
         /// <exception cref="InvalidOperationException">
         /// Thrown when accessed before <see cref="CreateBlock"/> has been called.
         /// </exception>
-        public Task Completion => _transformBlock?.Completion ?? throw new InvalidOperationException("Completion can only be fetched after create blocks method.");
+        public Task Completion => (_generation?.TransformBlock ?? _transformBlock)?.Completion
+            ?? throw new InvalidOperationException("Completion can only be fetched after create blocks method.");
 
         /// <summary>
         /// Gets the unique configured operator name of the vertex.
@@ -193,11 +224,14 @@ namespace FlowtideDotNet.Base.Vertices
             return new SingleAsyncEnumerable<KeyValuePair<int, IStreamEvent>>(new KeyValuePair<int, IStreamEvent>(1, prepare));
         }
 
-        private IAsyncEnumerable<KeyValuePair<int, IStreamEvent>> FeedbackInCheckpoint(ILockingEvent ev)
+        private IAsyncEnumerable<KeyValuePair<int, IStreamEvent>> FeedbackInCheckpoint(
+            ILockingEvent ev,
+            MultipleInputTarget<IStreamEvent>? capturedIngress,
+            MultipleInputTarget<IStreamEvent>? capturedFeedback)
         {
-            // Release both input targets from checkpoint so they can start to recieve data again
-            _ingressTarget.ReleaseCheckpoint();
-            _feedbackTarget.ReleaseCheckpoint();
+            // Release both captured input targets from checkpoint so they can start to receive data again
+            capturedIngress?.ReleaseCheckpoint();
+            capturedFeedback?.ReleaseCheckpoint();
 
             _sentLockingEvent = false;
             if (ev is ICheckpointEvent checkpoint)
@@ -278,11 +312,52 @@ namespace FlowtideDotNet.Base.Vertices
         /// </summary>
         public void CreateBlock()
         {
+            var previousGeneration = Interlocked.Exchange(ref _generation, null);
+            var previousCancel = Interlocked.Exchange(ref _cancelToken, null);
+            VertexOutput.CancelAndDisposeSafe(previousGeneration?.Cts ?? previousCancel);
+            if (previousGeneration != null)
+            {
+                previousGeneration.IngressTarget.Complete();
+                previousGeneration.FeedbackTarget.Complete();
+            }
+            else
+            {
+                _ingressTarget.TryComplete();
+                _feedbackTarget.TryComplete();
+            }
+
+            var callerToken = _executionDataflowBlockOptions.CancellationToken;
+            var cts = callerToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(callerToken)
+                : new CancellationTokenSource();
+            var ct = cts.Token;
+            _cancelToken = cts;
+
             singleReadSource = false;
             _receivedInitialLoadDoneEvent = false;
-            _cancelToken = new CancellationTokenSource();
+            _waitingLockingEvent = null;
+            _currentPrepareId = default;
+            _messageCountSinceLockingEventPrepare = 0;
+            _sentLockingEvent = false;
+            _targetPrepareCount = 0;
+            _anyOtherInputsNotInCheckpoint = false;
+            _latestWatermark = null;
 
-            _transformBlock = new TransformManyBlock<KeyValuePair<int, IStreamEvent>, KeyValuePair<int, IStreamEvent>>(CancellationFault.Wrap<KeyValuePair<int, IStreamEvent>, KeyValuePair<int, IStreamEvent>>(this, _cancelToken.Token, (r) =>
+            var generationOptions = _executionDataflowBlockOptions.DefaultOrClone();
+            generationOptions.CancellationToken = ct;
+
+            var transformOptions = new ExecutionDataflowBlockOptions
+            {
+                MaxDegreeOfParallelism = 1,
+                EnsureOrdered = true,
+                TaskScheduler = generationOptions.TaskScheduler,
+                CancellationToken = ct
+            };
+
+            MultipleInputTarget<IStreamEvent>? capturedIngress = null;
+            MultipleInputTarget<IStreamEvent>? capturedFeedback = null;
+
+            var transformBlock = new TransformManyBlock<KeyValuePair<int, IStreamEvent>, KeyValuePair<int, IStreamEvent>>(CancellationFault.Wrap<KeyValuePair<int, IStreamEvent>, KeyValuePair<int, IStreamEvent>>(this, ct, (r) =>
             {
                 if (r.Value is ILockingEvent ev)
                 {
@@ -292,7 +367,7 @@ namespace FlowtideDotNet.Base.Vertices
                     }
                     else if (r.Key == 1)
                     {
-                        return FeedbackInCheckpoint(ev);
+                        return FeedbackInCheckpoint(ev, capturedIngress, capturedFeedback);
                     }
                     else
                     {
@@ -329,10 +404,19 @@ namespace FlowtideDotNet.Base.Vertices
                     // Recieve from ingress
                     if (r.Key == 0)
                     {
-                        var enumerator = OnIngressRecieve(streamMessage.Data, streamMessage.Time);
+                        IAsyncEnumerable<KeyValuePair<int, StreamMessage<T>>> enumerator;
+                        try
+                        {
+                            enumerator = OnIngressRecieve(streamMessage.Data, streamMessage.Time);
+                        }
+                        catch
+                        {
+                            (streamMessage.Data as IRentable)?.Return();
+                            throw;
+                        }
                         if (_pauseGate.IsPaused)
                         {
-                            enumerator = WaitForPause(enumerator);
+                            enumerator = WaitForPause(enumerator, ct);
                         }
                         if (streamMessage.Data is IRentable rentable)
                         {
@@ -375,10 +459,19 @@ namespace FlowtideDotNet.Base.Vertices
                     if (r.Key == 1)
                     {
                         _messageCountSinceLockingEventPrepare++;
-                        var enumerator = OnFeedbackRecieve(streamMessage.Data, streamMessage.Time);
+                        IAsyncEnumerable<KeyValuePair<int, StreamMessage<T>>> enumerator;
+                        try
+                        {
+                            enumerator = OnFeedbackRecieve(streamMessage.Data, streamMessage.Time);
+                        }
+                        catch
+                        {
+                            (streamMessage.Data as IRentable)?.Return();
+                            throw;
+                        }
                         if (_pauseGate.IsPaused)
                         {
-                            enumerator = WaitForPause(enumerator);
+                            enumerator = WaitForPause(enumerator, ct);
                         }
                         if (streamMessage.Data is IRentable rentable)
                         {
@@ -428,25 +521,57 @@ namespace FlowtideDotNet.Base.Vertices
                     return EmptyAsyncEnumerable<KeyValuePair<int, IStreamEvent>>.Instance;
                 }
                 throw new NotSupportedException();
-            }), new ExecutionDataflowBlockOptions()
+            }),
+            transformOptions);
+            _transformBlock = transformBlock;
+
+            FixedPointSource.GenerationHandle? capturedEgress = null;
+            FixedPointSource.GenerationHandle? capturedLoop = null;
+
+            Action<Exception> onOutputFault = ex =>
             {
-                MaxDegreeOfParallelism = 1
-            });
+                VertexOutput.FaultVertex(transformBlock, null, ex);
+                capturedEgress?.Fault(ex);
+                capturedLoop?.Fault(ex);
+                VertexOutput.CancelSafeSwallow(cts);
+                capturedIngress?.Complete();
+                capturedFeedback?.Complete();
+            };
 
-            // Link targets
-            _ingressTarget.Initialize();
-            _feedbackTarget.Initialize();
-            _ingressTarget.LinkTo(_transformBlock, new DataflowLinkOptions() { PropagateCompletion = true });
-            _feedbackTarget.LinkTo(_transformBlock, new DataflowLinkOptions() { PropagateCompletion = true });
-
-
-            // Create egress and loop source blocks
-            _egressSource.Initialize();
-            _loopSource.Initialize();
+            // Create egress and loop source blocks bound to the generation token before attaching inputs
+            // so fault-before-cancel handles are initialized before any input fault can fire.
+            capturedEgress = _egressSource.Initialize(onOutputFault, ct);
+            capturedLoop = _loopSource.Initialize(onOutputFault, ct);
 
             // Link the egress and loop source blocks to the transform block
-            _transformBlock.LinkTo(_egressSource.Target, x => x.Key == 0);
-            _transformBlock.LinkTo(_loopSource.Target, x => x.Key == 1);
+            transformBlock.LinkTo(_egressSource.Target, new DataflowLinkOptions { PropagateCompletion = true }, x => x.Key == 0);
+            transformBlock.LinkTo(_loopSource.Target, new DataflowLinkOptions { PropagateCompletion = true }, x => x.Key == 1);
+
+            // Link targets independently so the first completed input cannot close the other.
+            var coordinator = new MultiInputCompletionCoordinator(
+                2,
+                transformBlock,
+                output: null,
+                onInputFault: ex =>
+                {
+                    capturedEgress.Fault(ex);
+                    capturedLoop.Fault(ex);
+                    VertexOutput.CancelSafeSwallow(cts);
+                    capturedIngress?.Complete();
+                    capturedFeedback?.Complete();
+                },
+                onAllCompleted: () => transformBlock.Complete());
+
+            _ingressTarget.Initialize(generationOptions, onFault: coordinator.SignalFault);
+            _feedbackTarget.Initialize(generationOptions, onFault: coordinator.SignalFault);
+            capturedIngress = _ingressTarget.CurrentTargetInstance!;
+            capturedFeedback = _feedbackTarget.CurrentTargetInstance!;
+            _ingressTarget.LinkTo(transformBlock, new DataflowLinkOptions());
+            _feedbackTarget.LinkTo(transformBlock, new DataflowLinkOptions());
+            coordinator.Attach(_ingressTarget.Completion);
+            coordinator.Attach(_feedbackTarget.Completion);
+
+            _generation = new GenerationState(transformBlock, capturedIngress, capturedFeedback, capturedEgress, capturedLoop, cts);
         }
 
         private IAsyncEnumerable<KeyValuePair<int, IStreamEvent>> HandleWatermark(int targetId, Watermark watermark)
@@ -490,12 +615,14 @@ namespace FlowtideDotNet.Base.Vertices
             return EmptyAsyncEnumerable<KeyValuePair<int, T>>.Instance;
         }
 
-        private async IAsyncEnumerable<KeyValuePair<int, StreamMessage<T>>> WaitForPause(IAsyncEnumerable<KeyValuePair<int, StreamMessage<T>>> input)
+        private async IAsyncEnumerable<KeyValuePair<int, StreamMessage<T>>> WaitForPause(
+            IAsyncEnumerable<KeyValuePair<int, StreamMessage<T>>> input,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
         {
             var task = _pauseGate.PauseTask;
             if (task != null)
             {
-                await task;
+                await task.WaitAsync(ct).ConfigureAwait(false);
             }
 
             await foreach (var element in input)
@@ -516,9 +643,23 @@ namespace FlowtideDotNet.Base.Vertices
         /// <summary>
         /// Releases any resources held by this vertex asynchronously.
         /// </summary>
-        public virtual ValueTask DisposeAsync()
+        public virtual async ValueTask DisposeAsync()
         {
-            return ValueTask.CompletedTask;
+            var gen = Interlocked.Exchange(ref _generation, null);
+            var cts = Interlocked.Exchange(ref _cancelToken, null);
+            VertexOutput.CancelAndDisposeSafe(gen?.Cts ?? cts);
+            if (gen != null)
+            {
+                gen.IngressTarget.Complete();
+                gen.FeedbackTarget.Complete();
+                try { await gen.IngressTarget.Completion.ConfigureAwait(false); } catch { }
+                try { await gen.FeedbackTarget.Completion.ConfigureAwait(false); } catch { }
+            }
+            else
+            {
+                _ingressTarget.TryComplete();
+                _feedbackTarget.TryComplete();
+            }
         }
 
         /// <summary>
@@ -527,17 +668,24 @@ namespace FlowtideDotNet.Base.Vertices
         /// <param name="exception">The exception that caused the fault.</param>
         public void Fault(Exception exception)
         {
-            if (_transformBlock == null)
+            ArgumentNullException.ThrowIfNull(exception);
+            var gen = _generation;
+            if (gen == null)
             {
                 // The block is created first at start, a failure before that (for example
                 // storage initialization) has nothing to fault.
                 return;
             }
-            _cancelToken.Cancel();
-            (_transformBlock as IDataflowBlock).Fault(exception);
+            var unwrapped = VertexOutput.UnwrapSingle(exception);
+            VertexOutput.FaultVertex(gen.TransformBlock, null, unwrapped);
+            gen.EgressHandle.Fault(unwrapped);
+            gen.LoopHandle.Fault(unwrapped);
+            VertexOutput.CancelSafeSwallow(gen.Cts);
+            gen.IngressTarget.Complete();
+            gen.FeedbackTarget.Complete();
         }
 
-        Task IStreamVertexCancellation.CancelPendingOperations() => _cancelToken.CancelAsync();
+        Task IStreamVertexCancellation.CancelPendingOperations() => VertexOutput.CancelPendingOperationsSafe(_cancelToken);
 
         /// <summary>
         /// Returns all downstream <see cref="ITargetBlock{IStreamEvent}"/> linked to the egress and loop sources.
@@ -701,6 +849,13 @@ namespace FlowtideDotNet.Base.Vertices
         /// </summary>
         public void Complete()
         {
+            var gen = _generation;
+            if (gen != null)
+            {
+                gen.FeedbackTarget.Complete();
+                gen.IngressTarget.Complete();
+                return;
+            }
             _feedbackTarget.Complete();
             _ingressTarget.Complete();
         }
