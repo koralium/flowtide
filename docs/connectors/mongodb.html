@@ -97,6 +97,7 @@
 <h2 id="source">Source</h2>
 <p>The MongoDB source allows a user to create a stream that reads data from MongoDB and any changes on the collection.
 The connector requires that change stream is enabled on the MongoDB instance to function.</p>
+<p>On a sharded cluster the user should be allowed to run the <code>collStats</code> command, which the built-in <code>read</code> role allows. Without it the source still gives the right result, but looks up more documents than it needs to.</p>
 <p>To add the <em>MongoDB source</em> add the following line to the <em>ConnectorManager</em>:</p>
 <pre><code class="lang-csharp">connectorManager.AddMongoDbSource(&quot;connectionString&quot;);
 </code></pre>
