@@ -405,6 +405,16 @@ namespace FlowtideDotNet.Base.Vertices
                 .ContinueWith((task, state) =>
                 {
                     var thisBlock = (ParallelSource<T>)state!;
+                    if (task.IsFaulted)
+                    {
+                        ((IDataflowBlock)thisBlock).Fault(task.Exception!.InnerException!);
+                        return;
+                    }
+                    if (task.IsCanceled)
+                    {
+                        // Only when the stream stops, the vertex makes a failure of any other cancel
+                        return;
+                    }
                     lock (thisBlock.IncomingLock)
                     {
                         var outputEvent = (T)task.Result;

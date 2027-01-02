@@ -27,18 +27,17 @@ namespace FlowtideDotNet.Base.Tests;
 // Regression tests for stray checkpoint cancellation.
 // - the stock TransformManyBlock actors (parallel MultipleInputVertex, FixedPointVertex) still discard
 //   accepted queued inputs on fault without returning their input rent;
-// - a canceled parallel checkpoint completes the vertex instead of faulting it;
 // - parallel vertex Completion finishes while operator code of the generation still runs.
 public class VertexStrayCheckpointCancellationTests
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
 
     // A cancellation the stream did not request must fault the vertex, as CancellationFault.Wrap does
-    // in single-thread mode. In parallel mode ParallelSource.ProcessCheckpoint maps a canceled
-    // checkpoint task to a graceful Complete(), so the vertex Completion (now the ParallelSource)
-    // ends RanToCompletion while the checkpoint is never forwarded and the inputs stay gated.
+    // in single-thread mode. In parallel mode the checkpoint is a task of its own, without the
+    // fault it would never be forwarded and the inputs would stay gated.
     [Theory]
     [InlineData(1)]
+    [InlineData(2)]
     public async Task StrayCanceledCheckpoint_FaultsTheVertex(int maxDop)
     {
         var vertex = new StrayCancelCheckpointVertex(maxDop);
@@ -51,6 +50,7 @@ public class VertexStrayCheckpointCancellationTests
             vertex.Release.TrySetResult();
             await Record.ExceptionAsync(() => vertex.Completion.WaitAsync(Timeout));
             Assert.True(vertex.Completion.IsFaulted, $"Completion was {vertex.Completion.Status}");
+            Assert.IsType<InvalidOperationException>(vertex.Completion.Exception!.InnerException);
         }
         finally
         {
@@ -108,7 +108,7 @@ public class VertexStrayCheckpointCancellationTests
         public string OperatorId => "op";
         public string StreamName => "review-b";
         public IMeter Metrics { get; } = new FlowtideMeter(new Meter("review-b"), new TagList(), () => "test");
-        public IStateManagerClient StateClient => null!;
+        public IStateManagerClient StateClient { get; } = new ObjectStateClientStub();
         public ILoggerFactory LoggerFactory => NullLoggerFactory.Instance;
         public IOperatorMemoryManager MemoryManager => null!;
         public void ScheduleCheckpoint(TimeSpan time, long? checkpointVersion) { }

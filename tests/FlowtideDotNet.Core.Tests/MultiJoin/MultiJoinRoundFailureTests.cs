@@ -15,6 +15,7 @@ using FlowtideDotNet.Base.Engine;
 using FlowtideDotNet.Base.Engine.Internal;
 using FlowtideDotNet.Base.Metrics;
 using FlowtideDotNet.Base.Metrics.Internal;
+using FlowtideDotNet.Base.Tests;
 using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.ColumnStore;
 using FlowtideDotNet.Core.ColumnStore.DataValues;
@@ -626,7 +627,7 @@ namespace FlowtideDotNet.Core.Tests.MultiJoin
             public string OperatorId => "op";
             public string StreamName => _streamName;
             public IMeter Metrics { get; } = new FlowtideMeter(new Meter("test"), new TagList(), () => "test");
-            public IStateManagerClient StateClient => null!;
+            public IStateManagerClient StateClient { get; } = new ObjectStateClientStub();
             public ILoggerFactory LoggerFactory => NullLoggerFactory.Instance;
             public IOperatorMemoryManager MemoryManager => null!;
             public void ScheduleCheckpoint(TimeSpan time, long? checkpointVersion) { }

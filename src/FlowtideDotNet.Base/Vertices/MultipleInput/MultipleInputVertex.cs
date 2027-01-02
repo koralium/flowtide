@@ -19,8 +19,8 @@ using FlowtideDotNet.Storage;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.StateManager;
 using Microsoft.Extensions.Logging;
-using System.Collections.Immutable;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Diagnostics.Metrics;
 using System.Text;
 using System.Text.Json;
@@ -83,10 +83,8 @@ namespace FlowtideDotNet.Base.Vertices
         private Guid?[]? _targetLockingPrepare;
         private bool[]? _expectsLockingPrepare;
 
-        private IReadOnlySet<string>[]? _targetWatermarkNames;
-        private Watermark[]? _targetWatermarks;
-        private Watermark? _currentWatermark;
-        private Watermark? _previousWatermark;
+        // Used under _targetCheckpointLock, as the run it belongs to can be replaced
+        private readonly InputWatermarks _inputWatermarks;
         private bool[]? _targetSentDataSinceLastWatermark;
         private bool[]? _targetSentWatermark;
         private bool _isInIteration = false;
@@ -158,6 +156,7 @@ namespace FlowtideDotNet.Base.Vertices
             var clone = executionDataflowBlockOptions.DefaultOrClone();
             clone.EnsureOrdered = true;
             this.targetCount = targetCount;
+            _inputWatermarks = new InputWatermarks(targetCount);
             this.executionDataflowBlockOptions = clone;
             _targetHolders = new MultipleInputTargetHolder[targetCount];
 
@@ -185,12 +184,10 @@ namespace FlowtideDotNet.Base.Vertices
                 _lastSeenCheckpointEvents = null;
                 _targetLockingPrepare = new Guid?[targetCount];
                 _expectsLockingPrepare = new bool[targetCount];
-                _targetWatermarks = new Watermark[targetCount];
+                _inputWatermarks.Reset();
                 generationSentDataSinceLastWatermark = new bool[targetCount];
                 _targetSentDataSinceLastWatermark = generationSentDataSinceLastWatermark;
                 _targetSentWatermark = new bool[targetCount];
-                _currentWatermark = null;
-                _previousWatermark = null;
                 _initialWatermarkSent = false;
                 _isInIteration = false;
 
@@ -308,7 +305,7 @@ namespace FlowtideDotNet.Base.Vertices
                 }), generationOptions);
 
                 var parallelSource = new ParallelSource<IStreamEvent>(
-                    ev => HandleCheckpoint(ev, _lastSeenCheckpointEvents, generationId),
+                    ev => CancellationFault.FaultBlock(this, generationOptions.CancellationToken, transformBlock, () => HandleCheckpoint(ev, _lastSeenCheckpointEvents, generationId)),
                     () => ReleaseCheckpoints(capturedTargets),
                     generationOptions);
                 transformBlock.LinkTo(parallelSource, new DataflowLinkOptions()
@@ -647,7 +644,7 @@ namespace FlowtideDotNet.Base.Vertices
             {
                 return;
             }
-            if (!TryResolveInitialDataDone(targetId, generationId, out bool emitInitialMarker, out var emittedWatermark, out bool watermarkChanged, out bool stale))
+            if (!TryResolveInitialDataDone(targetId, generationId, out var toForward, out bool stale))
             {
                 if (!stale && !_isInIteration)
                 {
@@ -655,7 +652,7 @@ namespace FlowtideDotNet.Base.Vertices
                 }
                 return;
             }
-            if (emitInitialMarker)
+            if (toForward == null)
             {
                 if (!await VertexOutput.EmitManyCheckedAsync(OnInputWatermark(targetId), outputBlock, _links.Count, _currentTime).ConfigureAwait(false))
                 {
@@ -664,45 +661,38 @@ namespace FlowtideDotNet.Base.Vertices
                 await VertexOutput.SendEventAsync(outputBlock, initialDataDoneEvent).ConfigureAwait(false);
                 return;
             }
-            if (watermarkChanged)
-            {
-                if (!await VertexOutput.EmitManyCheckedAsync(OnWatermark(emittedWatermark!), outputBlock, _links.Count, _currentTime).ConfigureAwait(false))
-                {
-                    return;
-                }
-                lock (_targetCheckpointLock)
-                {
-                    if (Volatile.Read(ref _generationId) != generationId)
-                    {
-                        return;
-                    }
-                    _previousWatermark = emittedWatermark;
-                }
-            }
-            else if (!await VertexOutput.EmitManyCheckedAsync(OnInputWatermark(targetId), outputBlock, _links.Count, _currentTime).ConfigureAwait(false))
-            {
-                return;
-            }
-            await VertexOutput.SendEventAsync(outputBlock, emittedWatermark!).ConfigureAwait(false);
+            await ForwardWatermarkSingleAsync(toForward, outputBlock, generationId).ConfigureAwait(false);
         }
 
-        private bool TryResolveInitialDataDone(int targetId, int generationId, out bool emitInitialMarker, out Watermark? emittedWatermark, out bool watermarkChanged, out bool stale)
+        private async Task<bool> ForwardWatermarkSingleAsync(Watermark watermark, BoundedOutputSource outputBlock, int generationId)
+        {
+            if (!await VertexOutput.EmitManyCheckedAsync(OnWatermark(watermark), outputBlock, _links.Count, _currentTime).ConfigureAwait(false))
+            {
+                return false;
+            }
+            if (Volatile.Read(ref _generationId) != generationId)
+            {
+                return false;
+            }
+            await VertexOutput.SendEventAsync(outputBlock, watermark).ConfigureAwait(false);
+            return true;
+        }
+
+        /// <summary>
+        /// Returns true when all inputs have their initial data, <paramref name="toForward"/> is null if there is no watermark to send on.
+        /// </summary>
+        private bool TryResolveInitialDataDone(int targetId, int generationId, out Watermark? toForward, out bool stale)
         {
             lock (_targetCheckpointLock)
             {
-                emitInitialMarker = false;
-                emittedWatermark = null;
-                watermarkChanged = false;
+                toForward = null;
                 if (Volatile.Read(ref _generationId) != generationId)
                 {
                     stale = true;
                     return false;
                 }
                 stale = false;
-                Debug.Assert(_targetWatermarkNames != null, nameof(_targetWatermarkNames));
-                Debug.Assert(_targetWatermarks != null, nameof(_targetWatermarks));
                 Debug.Assert(_targetSentWatermark != null);
-                Debug.Assert(_targetSentDataSinceLastWatermark != null);
 
                 if (_initialWatermarkSent || _isInIteration)
                 {
@@ -710,38 +700,53 @@ namespace FlowtideDotNet.Base.Vertices
                 }
 
                 _targetSentWatermark[targetId] = true;
-
-                for (int i = 0; i < _targetSentDataSinceLastWatermark.Length; i++)
+                if (!TryStartNextWatermark())
                 {
-                    if (_targetSentDataSinceLastWatermark[i] && !_targetSentWatermark[i])
-                    {
-                        return false;
-                    }
-                }
-                for (int i = 0; i < _targetSentDataSinceLastWatermark.Length; i++)
-                {
-                    _targetSentDataSinceLastWatermark[i] = false;
-                    _targetSentWatermark[i] = false;
-                }
-
-                bool hasRecievedWatermark = false;
-                for (int i = 0; i < _targetWatermarks.Length; i++)
-                {
-                    if (_targetWatermarks[i] != null)
-                    {
-                        hasRecievedWatermark = true;
-                        break;
-                    }
+                    return false;
                 }
                 _initialWatermarkSent = true;
-                emitInitialMarker = !hasRecievedWatermark || (_currentWatermark == null);
-                if (!emitInitialMarker)
-                {
-                    emittedWatermark = _currentWatermark;
-                    watermarkChanged = !emittedWatermark!.Equals(_previousWatermark);
-                }
+                toForward = _inputWatermarks.Take();
                 return true;
             }
+        }
+
+        /// <summary>
+        /// Returns false when an input has sent data but not its watermark. Called under the lock.
+        /// </summary>
+        private bool TryStartNextWatermark()
+        {
+            Debug.Assert(_targetSentWatermark != null);
+            Debug.Assert(_targetSentDataSinceLastWatermark != null);
+
+            if (HasDataWithoutWatermark())
+            {
+                return false;
+            }
+            for (int i = 0; i < _targetSentDataSinceLastWatermark.Length; i++)
+            {
+                _targetSentDataSinceLastWatermark[i] = false;
+                _targetSentWatermark[i] = false;
+            }
+            return true;
+        }
+
+        private bool HasDataWithoutWatermark()
+        {
+            Debug.Assert(_targetSentWatermark != null);
+            Debug.Assert(_targetSentDataSinceLastWatermark != null);
+
+            for (int i = 0; i < _targetSentDataSinceLastWatermark.Length; i++)
+            {
+                if (_targetSentDataSinceLastWatermark[i] && !_targetSentWatermark[i])
+                {
+#if DEBUG_WRITE
+                    allInput?.WriteLine($"Not sending watermark because target {i} has sent data but not watermark since last watermark");
+                    allInput?.Flush();
+#endif
+                    return true;
+                }
+            }
+            return false;
         }
 
         private async Task ProcessWatermarkSingleAsync(int targetId, Watermark watermark, BoundedOutputSource outputBlock, int generationId)
@@ -750,27 +755,13 @@ namespace FlowtideDotNet.Base.Vertices
             {
                 return;
             }
-            var newWatermark = UpdateWatermarkState(targetId, watermark, generationId, out var emittedWatermark, out bool watermarkChanged, out bool stale);
-            if (stale)
+            if (!TryUpdateWatermarks(targetId, watermark, generationId, out var toForward))
             {
                 return;
             }
-            if (newWatermark != null && watermarkChanged)
+            if (toForward != null)
             {
-                if (!await VertexOutput.EmitManyCheckedAsync(OnWatermark(newWatermark), outputBlock, _links.Count, _currentTime).ConfigureAwait(false))
-                {
-                    return;
-                }
-                lock (_targetCheckpointLock)
-                {
-                    if (Volatile.Read(ref _generationId) != generationId)
-                    {
-                        return;
-                    }
-                    _previousWatermark = emittedWatermark;
-                    _initialWatermarkSent = true;
-                }
-                await VertexOutput.SendEventAsync(outputBlock, emittedWatermark!).ConfigureAwait(false);
+                await ForwardWatermarkSingleAsync(toForward, outputBlock, generationId).ConfigureAwait(false);
                 return;
             }
             if (!_isInIteration)
@@ -788,6 +779,11 @@ namespace FlowtideDotNet.Base.Vertices
         {
             if (checkpointEvent is ICheckpointEvent)
             {
+                // Ahead of the checkpoint, so the operators after this one do not keep the rows in their state. Not called in parallel mode
+                if (TryAlignBatchIds(generationId, out var toForward) && !await ForwardWatermarkSingleAsync(toForward, outputBlock, generationId).ConfigureAwait(false))
+                {
+                    return;
+                }
                 if (!await VertexOutput.EmitManyCheckedAsync(OnCheckpointFlush(), outputBlock, _links.Count, _currentTime).ConfigureAwait(false))
                 {
                     return;
@@ -844,95 +840,46 @@ namespace FlowtideDotNet.Base.Vertices
             return true;
         }
 
-        private Watermark? UpdateWatermarkState(int targetId, Watermark watermark, int generationId, out Watermark? emittedWatermark, out bool watermarkChanged, out bool stale)
+        /// <summary>
+        /// Returns false when the watermark belongs to an earlier run, <paramref name="toForward"/> is the watermark to send on if there is one.
+        /// </summary>
+        private bool TryUpdateWatermarks(int targetId, Watermark watermark, int generationId, out Watermark? toForward)
         {
             lock (_targetCheckpointLock)
             {
-                emittedWatermark = null;
-                watermarkChanged = false;
+                toForward = null;
                 if (Volatile.Read(ref _generationId) != generationId)
                 {
-                    stale = true;
-                    return null;
+                    return false;
                 }
-                stale = false;
-                Debug.Assert(_targetWatermarkNames != null, nameof(_targetWatermarkNames));
-                Debug.Assert(_targetWatermarks != null, nameof(_targetWatermarks));
                 Debug.Assert(_targetSentWatermark != null);
-                Debug.Assert(_targetSentDataSinceLastWatermark != null);
 
 #if DEBUG_WRITE
                 allInput?.WriteLine($"Watermark: {JsonSerializer.Serialize(watermark)} from target {targetId}");
                 allInput?.Flush();
 #endif
 
-                if (_currentWatermark == null)
-                {
-                    _currentWatermark = new Watermark(ImmutableDictionary<string, AbstractWatermarkValue>.Empty, watermark.StartTime)
-                    {
-                        SourceOperatorId = watermark.SourceOperatorId
-                    };
-                    _previousWatermark = _currentWatermark;
-                }
                 _targetSentWatermark[targetId] = true;
-                _targetWatermarks[targetId] = watermark;
+                _inputWatermarks.Update(targetId, watermark);
 
-                var currentDict = _currentWatermark.Watermarks;
-                foreach (var kv in watermark.Watermarks)
+                if (_isInIteration || TryStartNextWatermark())
                 {
-                    AbstractWatermarkValue? watermarkValue = kv.Value;
-                    for (int i = 0; i < _targetWatermarkNames.Length; i++)
-                    {
-                        if (_targetWatermarkNames[i].Contains(kv.Key))
-                        {
-                            if (_targetWatermarks[i] != null &&
-                                _targetWatermarks[i].Watermarks.TryGetValue(kv.Key, out var otherTargetOffset))
-                            {
-                                watermarkValue = AbstractWatermarkValue.Min(watermarkValue, otherTargetOffset);
-                            }
-                            else
-                            {
-                                watermarkValue = null;
-                            }
-                        }
-                    }
-                    if (watermarkValue != null)
-                    {
-                        currentDict = currentDict.SetItem(kv.Key, watermarkValue);
-                    }
+                    toForward = _inputWatermarks.Take();
+                    _initialWatermarkSent |= toForward != null;
                 }
-                var newWatermark = new Watermark(currentDict, watermark.StartTime)
-                {
-                    SourceOperatorId = watermark.SourceOperatorId
-                };
+                return true;
+            }
+        }
 
-                if (!newWatermark.Equals(_currentWatermark))
-                {
-                    _currentWatermark = newWatermark;
-                }
-
-                if (!_isInIteration)
-                {
-                    for (int i = 0; i < _targetSentDataSinceLastWatermark.Length; i++)
-                    {
-                        if (_targetSentDataSinceLastWatermark[i] && !_targetSentWatermark[i])
-                        {
-#if DEBUG_WRITE
-                            allInput?.WriteLine($"Not sending watermark because target {i} has sent data but not watermark since last watermark");
-                            allInput?.Flush();
-#endif
-                            return null;
-                        }
-                    }
-                    for (int i = 0; i < _targetSentDataSinceLastWatermark.Length; i++)
-                    {
-                        _targetSentDataSinceLastWatermark[i] = false;
-                        _targetSentWatermark[i] = false;
-                    }
-                }
-                emittedWatermark = _currentWatermark;
-                watermarkChanged = !emittedWatermark.Equals(_previousWatermark);
-                return newWatermark;
+        private bool TryAlignBatchIds(int generationId, [NotNullWhen(true)] out Watermark? toForward)
+        {
+            lock (_targetCheckpointLock)
+            {
+                // Not in a loop, it must stay quiet once its inputs are aligned
+                bool aligned = Volatile.Read(ref _generationId) == generationId && !_isInIteration && !HasDataWithoutWatermark() && _inputWatermarks.TryAlignBatchIds();
+                toForward = aligned ? _inputWatermarks.Take() : null;
+                _initialWatermarkSent |= toForward != null;
+                return toForward != null;
             }
         }
 
@@ -969,7 +916,7 @@ namespace FlowtideDotNet.Base.Vertices
             {
                 yield break;
             }
-            if (!TryResolveInitialDataDone(targetId, generationId, out bool emitInitialMarker, out var emittedWatermark, out bool watermarkChanged, out bool stale))
+            if (!TryResolveInitialDataDone(targetId, generationId, out var toForward, out bool stale))
             {
                 if (!stale && !_isInIteration)
                 {
@@ -984,7 +931,7 @@ namespace FlowtideDotNet.Base.Vertices
                 }
                 yield break;
             }
-            if (emitInitialMarker)
+            if (toForward == null)
             {
                 await foreach (var e in OnInputWatermark(targetId))
                 {
@@ -999,38 +946,26 @@ namespace FlowtideDotNet.Base.Vertices
                 yield break;
             }
 
-            if (watermarkChanged)
+            await foreach (var e in ForwardWatermark(toForward, generationId))
             {
-                await foreach (var e in OnWatermark(emittedWatermark!))
-                {
-                    if (e is IRentable rentable)
-                    {
-                        rentable.Rent(_links.Count);
-                    }
-                    yield return new StreamMessage<T>(e, _currentTime);
-                }
-                lock (_targetCheckpointLock)
-                {
-                    if (Volatile.Read(ref _generationId) != generationId)
-                    {
-                        yield break;
-                    }
-                    _previousWatermark = emittedWatermark;
-                }
+                yield return e;
             }
-            else
-            {
-                await foreach (var e in OnInputWatermark(targetId))
-                {
-                    if (e is IRentable rentable)
-                    {
-                        rentable.Rent(_links.Count);
-                    }
-                    yield return new StreamMessage<T>(e, _currentTime);
-                }
-            }
+        }
 
-            yield return emittedWatermark!;
+        private async IAsyncEnumerable<IStreamEvent> ForwardWatermark(Watermark watermark, int generationId)
+        {
+            await foreach (var e in OnWatermark(watermark))
+            {
+                if (e is IRentable rentable)
+                {
+                    rentable.Rent(_links.Count);
+                }
+                yield return new StreamMessage<T>(e, _currentTime);
+            }
+            if (Volatile.Read(ref _generationId) == generationId)
+            {
+                yield return watermark;
+            }
         }
 
         private async IAsyncEnumerable<IStreamEvent> HandleWatermark(int targetId, Watermark watermark, int generationId)
@@ -1039,32 +974,17 @@ namespace FlowtideDotNet.Base.Vertices
             {
                 yield break;
             }
-            var newWatermark = UpdateWatermarkState(targetId, watermark, generationId, out var emittedWatermark, out bool watermarkChanged, out bool stale);
-            if (stale)
+            if (!TryUpdateWatermarks(targetId, watermark, generationId, out var toForward))
             {
                 yield break;
             }
             // Only emit watermark when values changed
-            if (newWatermark != null && watermarkChanged)
+            if (toForward != null)
             {
-                await foreach (var e in OnWatermark(newWatermark))
+                await foreach (var e in ForwardWatermark(toForward, generationId))
                 {
-                    if (e is IRentable rentable)
-                    {
-                        rentable.Rent(_links.Count);
-                    }
-                    yield return new StreamMessage<T>(e, _currentTime);
+                    yield return e;
                 }
-                lock (_targetCheckpointLock)
-                {
-                    if (Volatile.Read(ref _generationId) != generationId)
-                    {
-                        yield break;
-                    }
-                    _previousWatermark = emittedWatermark;
-                    _initialWatermarkSent = true;
-                }
-                yield return emittedWatermark!;
                 yield break;
             }
             if (!_isInIteration)
@@ -1116,7 +1036,20 @@ namespace FlowtideDotNet.Base.Vertices
             {
                 _currentTime = checkpointEvent.NewTime;
                 await OnCheckpoint();
-                _lastSeenCheckpointEvents = null;
+                IObjectState<InputWatermarks.SavedState>? savedWatermarks;
+                lock (_targetCheckpointLock)
+                {
+                    if (Volatile.Read(ref _generationId) != generationId)
+                    {
+                        return checkpointEvent;
+                    }
+                    savedWatermarks = _inputWatermarks.PrepareSave();
+                    _lastSeenCheckpointEvents = null;
+                }
+                if (savedWatermarks != null)
+                {
+                    await savedWatermarks.Commit();
+                }
                 return checkpointEvent;
             }
             if (lockingEvent is InitWatermarksEvent initWatermarksEvent)
@@ -1124,16 +1057,11 @@ namespace FlowtideDotNet.Base.Vertices
                 var seenEvents = checkpoints ?? _lastSeenCheckpointEvents;
                 Debug.Assert(seenEvents != null, nameof(_lastSeenCheckpointEvents));
 
-                HashSet<string> uniqueNames = new HashSet<string>();
                 List<IReadOnlySet<string>> targetsWatermarks = new List<IReadOnlySet<string>>();
                 foreach (var e in seenEvents)
                 {
                     if (e is InitWatermarksEvent previous)
                     {
-                        foreach (var name in previous.WatermarkNames)
-                        {
-                            uniqueNames.Add(name);
-                        }
                         initWatermarksEvent = initWatermarksEvent.AddWatermarkNames(previous.WatermarkNames);
                         targetsWatermarks.Add(previous.WatermarkNames);
                     }
@@ -1148,10 +1076,8 @@ namespace FlowtideDotNet.Base.Vertices
                     {
                         return initWatermarksEvent;
                     }
-                    _targetWatermarkNames = targetsWatermarks.ToArray();
-                    _currentWatermark = new Watermark(uniqueNames.Select(x => new KeyValuePair<string, AbstractWatermarkValue>(x, null!)).ToImmutableDictionary(), DateTimeOffset.UtcNow);
+                    _inputWatermarks.SetNames(targetsWatermarks.ToArray());
                 }
-
 
                 return initWatermarksEvent;
             }
@@ -1403,8 +1329,9 @@ namespace FlowtideDotNet.Base.Vertices
         /// <param name="newTime">The new logical stream execution time.</param>
         /// <param name="vertexHandler">The handler containing stream environment references like state client and metrics.</param>
         /// <param name="streamVersionInformation">Configuration tracking the overall version of stream changes.</param>
-        public Task Initialize(string name, long restoreTime, long newTime, IVertexHandler vertexHandler, StreamVersionInformation? streamVersionInformation)
+        public async Task Initialize(string name, long restoreTime, long newTime, IVertexHandler vertexHandler, StreamVersionInformation? streamVersionInformation)
         {
+            int generationId = Volatile.Read(ref _generationId);
             _memoryAllocator = vertexHandler.MemoryManager;
             _name = name;
             _streamName = vertexHandler.StreamName;
@@ -1509,7 +1436,15 @@ namespace FlowtideDotNet.Base.Vertices
             }
 #endif
 
-            return InitializeOrRestore(vertexHandler.StateClient);
+            var savedWatermarks = await vertexHandler.StateClient.GetOrCreateObjectStateAsync<InputWatermarks.SavedState>(InputWatermarks.StateName);
+            lock (_targetCheckpointLock)
+            {
+                if (Volatile.Read(ref _generationId) == generationId)
+                {
+                    _inputWatermarks.Restore(savedWatermarks);
+                }
+            }
+            await InitializeOrRestore(vertexHandler.StateClient);
         }
 
         protected void SetHealth(bool healthy)

@@ -23,7 +23,7 @@ public class MultipleInputSupersededInitWatermarkTests
         public string OperatorId => "op";
         public string StreamName => "stream";
         public IMeter Metrics { get; } = new FlowtideMeter(new Meter("target-round5"), new TagList(), () => "test");
-        public IStateManagerClient StateClient => null!;
+        public IStateManagerClient StateClient { get; } = new ObjectStateClientStub();
         public ILoggerFactory LoggerFactory => NullLoggerFactory.Instance;
         public IOperatorMemoryManager MemoryManager => null!;
         public void ScheduleCheckpoint(TimeSpan time, long? checkpointVersion) { }
@@ -121,11 +121,9 @@ public class MultipleInputSupersededInitWatermarkTests
             oldNames.Release();
             try { await oldActor.WaitAsync(Timeout); } catch (OperationCanceledException) { }
 
-            var current = (Watermark)type.GetField("_currentWatermark", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(vertex)!;
+            var current = ((InputWatermarks)type.GetField("_inputWatermarks", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(vertex)!).Current!;
             Assert.True(current.Watermarks.Keys.ToHashSet().SetEquals(new[] { "new" }),
                 $"Superseded init changed successor watermark names to: {string.Join(", ", current.Watermarks.Keys)}");
-            var targetNames = (IReadOnlySet<string>[])type.GetField("_targetWatermarkNames", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(vertex)!;
-            Assert.All(targetNames, names => Assert.True(names.SetEquals(new[] { "new" })));
         }
         finally
         {

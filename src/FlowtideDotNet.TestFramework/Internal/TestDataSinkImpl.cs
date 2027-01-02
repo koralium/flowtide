@@ -82,6 +82,8 @@ namespace FlowtideDotNet.TestFramework.Internal
 
         protected override async Task InitializeOrRestore(long restoreTime, IStateManagerClient stateManagerClient)
         {
+            // One from a run that failed released nothing in this one
+            watermarkRecieved = false;
             IBplusTreeComparer<ColumnRowReference, ColumnKeyStorageContainer> comparer =
                 _primaryKeyIndices != null && _primaryKeyIndices.Length > 0
                     ? new PrimaryKeyColumnComparer(_primaryKeyIndices)

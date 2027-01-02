@@ -11,7 +11,6 @@
 // limitations under the License.
 
 using System.Buffers;
-using System.Collections.Immutable;
 
 namespace FlowtideDotNet.Base.Vertices
 {
@@ -42,6 +41,11 @@ namespace FlowtideDotNet.Base.Vertices
                 value.BatchID = BatchId;
                 return value;
             }
+
+            public bool IsSame(SentValue? other)
+            {
+                return other is not null && other.TypeId == TypeId && other.BatchId == BatchId && other.Value.AsSpan().SequenceEqual(Value);
+            }
         }
 
         /// <summary>
@@ -54,13 +58,13 @@ namespace FlowtideDotNet.Base.Vertices
         /// <summary>
         /// A type without a serializer is left out, its numbering starts over after a restart.
         /// </summary>
-        public static SentWatermarks Create(ImmutableDictionary<string, SentValue> savedValues, ImmutableDictionary<string, AbstractWatermarkValue> sentValues, bool batchAfterWatermark)
+        public static SentWatermarks Create(IReadOnlyDictionary<string, SentValue> savedValues, IReadOnlyDictionary<string, AbstractWatermarkValue> sentValues, bool batchAfterWatermark)
         {
             var sentWatermarks = new SentWatermarks { BatchAfterWatermark = batchAfterWatermark, Values = new Dictionary<string, SentValue>(savedValues) };
             var writer = new ArrayBufferWriter<byte>();
             foreach (var kv in sentValues)
             {
-                if (WatermarkSerializeFactory.TryGetWatermarkSerializer(kv.Value.TypeId, out var serializer))
+                if (kv.Value is not null && WatermarkSerializeFactory.TryGetWatermarkSerializer(kv.Value.TypeId, out var serializer))
                 {
                     writer.Clear();
                     serializer.Serialize(kv.Value, writer);
