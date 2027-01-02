@@ -442,13 +442,13 @@ namespace FlowtideDotNet.Core.Tests.Operators.Write
             {
                 get
                 {
-                    var field = kind switch
+                    var checkpointField = kind switch
                     {
                         SinkKind.Console => typeof(ConsoleSink).GetField("_rowsCheckpoint", Private),
                         SinkKind.Simple => typeof(SimpleGroupedWriteOperator).GetField("m_modifiedCheckpoint", Private),
                         _ => typeof(ColumnGroupedWriteOperator).GetField("m_modifiedCheckpoint", Private)
                     };
-                    var checkpoint = field!.GetValue(_sink)!;
+                    var checkpoint = checkpointField!.GetValue(_sink)!;
                     return ((IObjectState<long>)checkpoint.GetType().GetField("_savedVersion", Private)!.GetValue(checkpoint)!).Value;
                 }
             }
