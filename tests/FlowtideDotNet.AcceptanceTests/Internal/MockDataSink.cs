@@ -136,6 +136,8 @@ namespace FlowtideDotNet.AcceptanceTests.Internal
                 _debugFileOpened = true;
             }
 #endif
+            // One from a run that failed released nothing in this one
+            watermarkRecieved = false;
             _tree = await stateManagerClient.GetOrCreateTree("sink", new BPlusTreeOptions<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>()
             {
                 Comparer = new ColumnComparer(writeRelation.OutputLength),

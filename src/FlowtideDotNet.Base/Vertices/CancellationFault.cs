@@ -14,6 +14,7 @@ using FlowtideDotNet.Base.Utils;
 using FlowtideDotNet.Storage.Exceptions;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Threading.Tasks.Dataflow;
 
 namespace FlowtideDotNet.Base.Vertices
 {
@@ -61,6 +62,28 @@ namespace FlowtideDotNet.Base.Vertices
                 }
                 return new FaultingEnumerable<TOutput>(vertex, cancellationToken, output);
             };
+        }
+
+        /// <summary>
+        /// For a task that nothing waits for, as the checkpoint in parallel mode: its failure is given to the block that the vertex completes with.
+        /// </summary>
+        public static async Task<TOutput> FaultBlock<TOutput>(IStreamVertex vertex, CancellationToken cancellationToken, IDataflowBlock block, Func<Task<TOutput>> func)
+        {
+            try
+            {
+                return await func().ConfigureAwait(false);
+            }
+            catch (OperationCanceledException e) when (IsStray(e, cancellationToken))
+            {
+                var failure = Create(vertex, e);
+                block.Fault(failure);
+                throw failure;
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                block.Fault(e);
+                throw;
+            }
         }
 
         // A commit given up by a stop is the engine's cancel

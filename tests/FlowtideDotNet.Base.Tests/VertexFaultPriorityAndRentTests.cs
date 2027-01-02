@@ -233,7 +233,7 @@ public class VertexFaultPriorityAndRentTests
         public string OperatorId => "op";
         public string StreamName => "review-a";
         public IMeter Metrics { get; } = new FlowtideMeter(new Meter("review-a"), new TagList(), () => "test");
-        public IStateManagerClient StateClient => null!;
+        public IStateManagerClient StateClient { get; } = new ObjectStateClientStub();
         public ILoggerFactory LoggerFactory => NullLoggerFactory.Instance;
         public IOperatorMemoryManager MemoryManager => null!;
         public void ScheduleCheckpoint(TimeSpan time, long? checkpointVersion) { }

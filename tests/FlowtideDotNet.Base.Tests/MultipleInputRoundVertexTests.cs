@@ -44,7 +44,7 @@ namespace FlowtideDotNet.Base.Tests
             // A name of its own: a build that writes the events of a vertex to a file names the file by it
             public string StreamName { get; } = $"stream-{Guid.NewGuid():N}";
             public IMeter Metrics { get; } = new FlowtideMeter(new Meter("test"), new TagList(), () => "test");
-            public IStateManagerClient StateClient => null!;
+            public IStateManagerClient StateClient { get; } = new ObjectStateClientStub();
             public ILoggerFactory LoggerFactory => NullLoggerFactory.Instance;
             public IOperatorMemoryManager MemoryManager => null!;
             public void ScheduleCheckpoint(TimeSpan time, long? checkpointVersion) { }
@@ -974,10 +974,10 @@ namespace FlowtideDotNet.Base.Tests
             public override Task DeleteAsync() => Task.CompletedTask;
         }
 
-        private async Task<(IStreamVertex Vertex, ITargetBlock<IStreamEvent>[] Targets, List<string> Events, Func<string, Task> WaitForEventAsync, BufferBlock<IStreamEvent> Collector)> SetupWatermarkVertex(bool useRoundVertex, int maxDop, int inputs = 2)
+        private async Task<(IStreamVertex Vertex, ITargetBlock<IStreamEvent>[] Targets, List<string> Events, Func<string, Task> WaitForEventAsync, BufferBlock<IStreamEvent> Collector)> SetupWatermarkVertex(bool useRoundVertex, int maxDop, StubVertexHandler? handler = null, int inputs = 2)
         {
             var collector = new BufferBlock<IStreamEvent>();
-            var handler = new StubVertexHandler();
+            handler ??= new StubVertexHandler();
             if (useRoundVertex)
             {
                 var v = new WatermarkTrackingRoundVertex(maxDop, inputs);
@@ -1306,6 +1306,250 @@ namespace FlowtideDotNet.Base.Tests
                 batch++;
             }
             second.Dispose();
+        }
+
+        private static async Task SendInitWatermarks(ITargetBlock<IStreamEvent>[] targets, params string[] names)
+        {
+            for (int i = 0; i < targets.Length; i++)
+            {
+                await targets[i].SendAsync(new InitWatermarksEvent(new HashSet<string> { names[i] }));
+            }
+        }
+
+        /// <summary>
+        /// Starts the vertex again from the state of its last checkpoint.
+        /// </summary>
+        private static async Task RestartVertex(IStreamVertex vertex, StubVertexHandler handler, List<string> events)
+        {
+            vertex.CreateBlock();
+            vertex.Link();
+            await vertex.Initialize("op", 1, 1, handler, null);
+            lock (events)
+            {
+                events.Clear();
+            }
+        }
+
+        private static LongWatermarkValue Value(long value, long batchId) => new LongWatermarkValue(value) { BatchID = batchId };
+
+        /// <summary>
+        /// A read that loaded before the checkpoint has nothing to send after the restart, the rows of the other one must still be released.
+        /// </summary>
+        [Theory]
+        [InlineData(true, 1)]
+        [InlineData(true, 2)]
+        [InlineData(false, 1)]
+        [InlineData(false, 2)]
+        public async Task RestartBetweenTheLoadsOfTwoReads_WaitsForTheReadThatIsBehindOnly(bool useRoundVertex, int maxDop)
+        {
+            var handler = new StubVertexHandler();
+            var (vertex, targets, events, waitForEventAsync, collector) = await SetupWatermarkVertex(useRoundVertex, maxDop, handler);
+            await SendInitWatermarks(targets, "users", "users");
+            Assert.IsType<InitWatermarksEvent>(await ReceiveWithTimeout(collector, vertex));
+
+            await targets[0].SendAsync(new Watermark("users", Value(1, 0)));
+            await waitForEventAsync("input_wm:0");
+            await targets[1].SendAsync(new Watermark("users", Value(1, 0)));
+            Assert.Equal(Value(1, 0), Assert.IsType<Watermark>(await ReceiveWithTimeout(collector, vertex)).Watermarks["users"]);
+            await targets[1].SendAsync(new Watermark("users", Value(2, 0)));
+            await waitForEventAsync("input_wm:1");
+            foreach (var target in targets)
+            {
+                await target.SendAsync(new Checkpoint(0, 1, 1));
+            }
+            // The first read has not reached the value, so nothing is sent on ahead of the checkpoint
+            Assert.IsType<Checkpoint>(await ReceiveWithTimeout(collector, vertex));
+
+            await RestartVertex(vertex, handler, events);
+            await SendInitWatermarks(targets, "users", "users");
+            Assert.IsType<InitWatermarksEvent>(await ReceiveWithTimeout(collector, vertex));
+            await targets[1].SendAsync(new Watermark("users", Value(3, 0)));
+            await waitForEventAsync("input_wm:1");
+            foreach (var target in targets)
+            {
+                await target.SendAsync(new InitialDataDoneEvent());
+            }
+            // Not a watermark, it would release the rows of one read without those of the other
+            Assert.IsType<InitialDataDoneEvent>(await ReceiveWithTimeout(collector, vertex));
+
+            foreach (var value in new[] { 2, 3 })
+            {
+                await targets[0].SendAsync(new Watermark("users", Value(value, 0)));
+                Assert.Equal(Value(value, 0), Assert.IsType<Watermark>(await ReceiveWithTimeout(collector, vertex)).Watermarks["users"]);
+            }
+        }
+
+        /// <summary>
+        /// The input that sent its watermark before the restart is known, so the first one after it has all values.
+        /// </summary>
+        [Theory]
+        [InlineData(true, 1)]
+        [InlineData(true, 2)]
+        [InlineData(false, 1)]
+        [InlineData(false, 2)]
+        public async Task FirstWatermarkAfterARestart_IsForwardedWithTheValuesOfAllInputs(bool useRoundVertex, int maxDop)
+        {
+            var handler = new StubVertexHandler();
+            var (vertex, targets, events, waitForEventAsync, collector) = await SetupWatermarkVertex(useRoundVertex, maxDop, handler);
+            await SendInitWatermarks(targets, "s0", "s1");
+            Assert.IsType<InitWatermarksEvent>(await ReceiveWithTimeout(collector, vertex));
+            await targets[0].SendAsync(new Watermark("s0", Value(10, 2)));
+            await waitForEventAsync("input_wm:0");
+            await targets[1].SendAsync(new Watermark("s1", Value(20, 0)));
+            Assert.IsType<Watermark>(await ReceiveWithTimeout(collector, vertex));
+            foreach (var target in targets)
+            {
+                await target.SendAsync(new Checkpoint(0, 1, 1));
+            }
+            Assert.IsType<Checkpoint>(await ReceiveWithTimeout(collector, vertex));
+
+            await RestartVertex(vertex, handler, events);
+            await SendInitWatermarks(targets, "s0", "s1");
+            Assert.IsType<InitWatermarksEvent>(await ReceiveWithTimeout(collector, vertex));
+            await targets[1].SendAsync(new InitialDataDoneEvent());
+            await waitForEventAsync("input_wm:1");
+            await targets[0].SendAsync(new Watermark("s0", Value(10, 2)));
+
+            var forwarded = Assert.IsType<Watermark>(await ReceiveWithTimeout(collector, vertex));
+            Assert.Equal(Value(10, 2), forwarded.Watermarks["s0"]);
+            Assert.Equal(Value(20, 0), forwarded.Watermarks["s1"]);
+        }
+
+        /// <summary>
+        /// Two reads that loaded the same rows at different times have split them in a different number of batches.
+        /// </summary>
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        public async Task ReadsThatCountedTheirBatchesDifferently_AreForwardedAtTheCheckpoint(bool useRoundVertex, bool restart)
+        {
+            var handler = new StubVertexHandler();
+            var (vertex, targets, events, waitForEventAsync, collector) = await SetupWatermarkVertex(useRoundVertex, 1, handler);
+            await SendInitWatermarks(targets, "users", "users");
+            Assert.IsType<InitWatermarksEvent>(await ReceiveWithTimeout(collector, vertex));
+
+            async Task<List<AbstractWatermarkValue>> ForwardedAheadOfCheckpoint()
+            {
+                foreach (var target in targets)
+                {
+                    await target.SendAsync(new Checkpoint(0, 1, 1));
+                }
+                var forwarded = new List<AbstractWatermarkValue>();
+                while (await ReceiveWithTimeout(collector, vertex) is Watermark watermark)
+                {
+                    forwarded.Add(watermark.Watermarks["users"]);
+                }
+                return forwarded;
+            }
+
+            await targets[0].SendAsync(new Watermark("users", Value(1, 0)));
+            await waitForEventAsync("input_wm:0");
+            await targets[1].SendAsync(new Watermark("users", Value(1, 0)));
+            Assert.IsType<Watermark>(await ReceiveWithTimeout(collector, vertex));
+
+            // The first read is done with the same rows at its first batch
+            await targets[1].SendAsync(new Watermark("users", Value(1, 1)));
+            await targets[1].SendAsync(new Watermark("users", Value(1, 2)));
+            Assert.Equal(new[] { Value(1, 2) }, await ForwardedAheadOfCheckpoint());
+            Assert.Empty(await ForwardedAheadOfCheckpoint());
+
+            if (restart)
+            {
+                await RestartVertex(vertex, handler, events);
+                await SendInitWatermarks(targets, "users", "users");
+                Assert.IsType<InitWatermarksEvent>(await ReceiveWithTimeout(collector, vertex));
+                foreach (var target in targets)
+                {
+                    await target.SendAsync(new InitialDataDoneEvent());
+                }
+                Assert.IsType<InitialDataDoneEvent>(await ReceiveWithTimeout(collector, vertex));
+                Assert.Empty(await ForwardedAheadOfCheckpoint());
+            }
+
+            // Both count on from the same number, the next batch waits for the other read again
+            await targets[0].SendAsync(new Watermark("users", Value(1, 1)));
+            await targets[1].SendAsync(new Watermark("users", Value(1, 3)));
+            Assert.Equal(Value(1, 3), Assert.IsType<Watermark>(await ReceiveWithTimeout(collector, vertex)).Watermarks["users"]);
+            Assert.Empty(await ForwardedAheadOfCheckpoint());
+
+            // A new value that only one read has reached waits, in both directions and also at a checkpoint
+            foreach (var (first, value) in new[] { (0, 2), (1, 3) })
+            {
+                await targets[first].SendAsync(new Watermark("users", Value(value, 0)));
+                Assert.Empty(await ForwardedAheadOfCheckpoint());
+                await targets[1 - first].SendAsync(new Watermark("users", Value(value, 0)));
+                Assert.Equal(Value(value, 0), Assert.IsType<Watermark>(await ReceiveWithTimeout(collector, vertex)).Watermarks["users"]);
+            }
+        }
+
+        /// <summary>
+        /// A load without rows sends no watermark, so a table that is empty has no value on either input and none of them is ahead in it.
+        /// </summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ASharedNameThatNoInputHasSent_DoesNotBlockTheAlignmentOfAnother(bool useRoundVertex)
+        {
+            var (vertex, targets, _, waitForEventAsync, collector) = await SetupWatermarkVertex(useRoundVertex, 1);
+            foreach (var target in targets)
+            {
+                await target.SendAsync(new InitWatermarksEvent(new HashSet<string> { "users", "flags" }));
+            }
+            Assert.IsType<InitWatermarksEvent>(await ReceiveWithTimeout(collector, vertex));
+
+            await targets[0].SendAsync(new Watermark("users", Value(1, 0)));
+            await waitForEventAsync("input_wm:0");
+            await targets[1].SendAsync(new Watermark("users", Value(1, 0)));
+            Assert.Equal(Value(1, 0), Assert.IsType<Watermark>(await ReceiveWithTimeout(collector, vertex)).Watermarks["users"]);
+
+            // The second read split the same rows in more batches, the first one never sends again
+            await targets[1].SendAsync(new Watermark("users", Value(1, 1)));
+            await targets[1].SendAsync(new Watermark("users", Value(1, 2)));
+            foreach (var target in targets)
+            {
+                await target.SendAsync(new Checkpoint(0, 1, 1));
+            }
+
+            var forwarded = Assert.IsType<Watermark>(await ReceiveWithTimeout(collector, vertex));
+            Assert.Equal(Value(1, 2), forwarded.Watermarks["users"]);
+            Assert.IsType<Checkpoint>(await ReceiveWithTimeout(collector, vertex));
+        }
+
+        /// <summary>
+        /// A full load whose filter passes no rows sends no watermark, so the other read of the same table is the only one with a value.
+        /// Without the restart its watermark is sent on at the initial data and releases its rows, the restart must not change that.
+        /// </summary>
+        [Theory]
+        [InlineData(true, 1)]
+        [InlineData(true, 2)]
+        [InlineData(false, 1)]
+        [InlineData(false, 2)]
+        public async Task WatermarkOfTheOnlyReadWithRowsIsSentOnAtTheInitialDataAfterARestart(bool useRoundVertex, int maxDop)
+        {
+            var handler = new StubVertexHandler();
+            var (vertex, targets, events, waitForEventAsync, collector) = await SetupWatermarkVertex(useRoundVertex, maxDop, handler);
+            await SendInitWatermarks(targets, "users", "users");
+            Assert.IsType<InitWatermarksEvent>(await ReceiveWithTimeout(collector, vertex));
+            await targets[0].SendAsync(new Watermark("users", Value(10, 0)));
+            await waitForEventAsync("input_wm:0");
+            // Before the InitialDataDone of the empty read, which is sent outside the checkpoint lock
+            foreach (var target in targets)
+            {
+                await target.SendAsync(new Checkpoint(0, 1, 1));
+            }
+            Assert.IsType<Checkpoint>(await ReceiveWithTimeout(collector, vertex));
+
+            await RestartVertex(vertex, handler, events);
+            await SendInitWatermarks(targets, "users", "users");
+            Assert.IsType<InitWatermarksEvent>(await ReceiveWithTimeout(collector, vertex));
+            foreach (var target in targets)
+            {
+                await target.SendAsync(new InitialDataDoneEvent());
+            }
+
+            Assert.IsType<Watermark>(await ReceiveWithTimeout(collector, vertex));
         }
 
         [Theory]
