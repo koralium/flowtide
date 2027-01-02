@@ -13,6 +13,7 @@ using FlowtideDotNet.AcceptanceTests.Entities;
 using FlowtideDotNet.AcceptanceTests.Internal;
 using FlowtideDotNet.Base;
 using FlowtideDotNet.Base.Engine;
+using FlowtideDotNet.Core.ColumnStore;
 using FlowtideDotNet.Core.ColumnStore.ObjectConverter.Resolvers;
 using FlowtideDotNet.Core.Optimizer;
 using FlowtideDotNet.Core.Sources.Generic;
@@ -176,8 +177,15 @@ namespace FlowtideDotNet.Core.Tests.GenericDataTests
         {
             private readonly Func<GenericDataSourceAsync<User>> _createSource;
             private readonly List<LongWatermarkValue> _watermarks = new List<LongWatermarkValue>();
+            private long _latestValue;
+            private long _publishedValue;
 
             public int ReadCount { get; private set; }
+
+            /// <summary>
+            /// The watermark value of the rows the sink last published.
+            /// </summary>
+            public long PublishedValue => Volatile.Read(ref _publishedValue);
 
             public SharedTableStream(List<FlowtideGenericObject<User>> users, string testName) : this(() => new SharedTableSource(users), testName)
             {
@@ -225,7 +233,14 @@ namespace FlowtideDotNet.Core.Tests.GenericDataTests
                     {
                         _watermarks.Add(users);
                     }
+                    _latestValue = users.Value;
                 }
+            }
+
+            protected override void OnDataUpdate(EventBatchData actualData)
+            {
+                base.OnDataUpdate(actualData);
+                Volatile.Write(ref _publishedValue, _latestValue);
             }
         }
 
@@ -418,7 +433,11 @@ namespace FlowtideDotNet.Core.Tests.GenericDataTests
             stream.WaitForUpdateDoesNotRequireDataChange(false);
 
             AddAllUsers(users, "After", 2);
-            await DeltaLoadUsers(stream);
+            // The empty read has sent no watermark, so its first batch is published if the other read loads later
+            while (stream.PublishedValue != 2)
+            {
+                await DeltaLoadUsers(stream);
+            }
 
             stream.AssertCurrentDataEqual(new[] { new { FirstName = "After", cnt = (long)UserCount } });
         }
