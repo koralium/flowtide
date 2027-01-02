@@ -768,16 +768,19 @@ namespace FlowtideDotNet.AcceptanceTests.Distributed
             _generator.Generate(300_000);
 
             // The backlog must actually spill; observe queue write events directly so Linux unlinked spill files count.
+            // The first page to spill is the oldest one, which the queue itself still holds and never reads back. All of
+            // the backlog spills more than 50 pages.
+            const int spilledPages = 10;
             var spillDeadline = Stopwatch.StartNew();
             while (spillDeadline.Elapsed < TimeSpan.FromSeconds(60))
             {
-                if (Volatile.Read(ref queueSpillWrites) > writesBeforePause)
+                if (Volatile.Read(ref queueSpillWrites) >= writesBeforePause + spilledPages)
                 {
                     break;
                 }
                 await Task.Delay(100);
             }
-            Assert.True(Volatile.Read(ref queueSpillWrites) > writesBeforePause, "The backlogged exchange queues never spilled to temporary storage, the spill serialization path was not exercised.");
+            Assert.True(Volatile.Read(ref queueSpillWrites) >= writesBeforePause + spilledPages, "The backlogged exchange queues never spilled to temporary storage, the spill serialization path was not exercised.");
 
             long readsBeforeResume = Volatile.Read(ref queueSpillReads);
             _stream.Substreams["substream_0"].Resume();
