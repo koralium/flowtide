@@ -40,6 +40,9 @@ namespace FlowtideDotNet.Connector.MongoDB.Internal
 
     internal class MongoDbSource : ColumnBatchReadBaseOperator
     {
+        // Moved documents are looked up in groups of this size, since each can be 16 MB
+        private const int MaxMovedDocuments = 16;
+
         private readonly FlowtideMongoDbSourceOptions _options;
         private readonly string _databaseName;
         private readonly string _collectionName;
@@ -221,27 +224,85 @@ namespace FlowtideDotNet.Connector.MongoDB.Internal
             ScheduleCheckpoint(TimeSpan.FromMilliseconds(1));
         }
 
-        // On a sharded collection an update that changes the shard key has no document, since it is looked up by the old key
-        private async Task<Dictionary<BsonValue, BsonDocument>?> FindMovedDocuments(IEnumerable<ChangeStreamDocument<BsonDocument>> changes, CancellationToken cancellationToken)
+        // A new shard key gives an update without a document, or a delete and an insert in any order if the shard is also new
+        private static bool MayHaveMoved(ChangeStreamDocument<BsonDocument> change)
         {
-            HashSet<BsonValue>? ids = null;
-            foreach (var change in changes)
+            return (change.OperationType == ChangeStreamOperationType.Update && change.FullDocument == null) ||
+                // A move is always done in a transaction, so other deletes need no lookup
+                (change.OperationType == ChangeStreamOperationType.Delete && change.BackingDocument.Contains("txnNumber"));
+        }
+
+        private async Task<bool> IsSharded(CancellationToken cancellationToken)
+        {
+            Debug.Assert(collection != null);
+
+            try
             {
-                // Only a sharded collection has more than the id in the key
-                if (change.OperationType == ChangeStreamOperationType.Update && change.FullDocument == null && change.DocumentKey.ElementCount > 1)
+                // The driver doesn't tell that it is a router when the connection is direct
+                var hello = await collection.Database.RunCommandAsync<BsonDocument>(new BsonDocument("hello", 1), cancellationToken: cancellationToken);
+                if (hello.GetValue("msg", "") != "isdbgrid")
                 {
-                    ids ??= new HashSet<BsonValue>();
-                    ids.Add(change.DocumentKey["_id"]);
+                    return false;
+                }
+                var stats = await collection.Database.RunCommandAsync<BsonDocument>(new BsonDocument("collStats", _collectionName), cancellationToken: cancellationToken);
+                return stats.GetValue("sharded", true).ToBoolean();
+            }
+            // Not allowed or not supported, an extra lookup is better than a lost row
+            catch (MongoCommandException)
+            {
+                return true;
+            }
+        }
+
+        // The changes in order, with the documents that had to be looked up for them
+        private async IAsyncEnumerable<(List<ChangeStreamDocument<BsonDocument>> Changes, Dictionary<BsonValue, BsonDocument>? MovedDocuments)> ReadChanges([EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            Debug.Assert(_cursor != null);
+
+            // Asked after the change stream is opened, so the answer is also right for a move that began before it
+            var sharded = await IsSharded(cancellationToken);
+            while (await _cursor.MoveNextAsync(cancellationToken))
+            {
+                var changes = new List<ChangeStreamDocument<BsonDocument>>();
+                HashSet<BsonValue>? ids = null;
+                // The same time for every group, so only the first lookup may have to wait for the shards to reach it
+                var lastChange = _cursor.Current.LastOrDefault()?.ClusterTime;
+                foreach (var change in _cursor.Current)
+                {
+                    changes.Add(change);
+                    // It can be sharded later. A document that lacks the shard key has only its id here, so one change can't tell.
+                    sharded = sharded || (change.BackingDocument.TryGetValue("documentKey", out var key) && key is BsonDocument { ElementCount: > 1 });
+                    if (sharded && MayHaveMoved(change))
+                    {
+                        ids ??= new HashSet<BsonValue>();
+                        ids.Add(change.DocumentKey["_id"]);
+                        if (ids.Count == MaxMovedDocuments)
+                        {
+                            yield return (changes, await FindMovedDocuments(ids, lastChange, cancellationToken));
+                            changes = new List<ChangeStreamDocument<BsonDocument>>();
+                            ids = null;
+                        }
+                    }
+                }
+                if (changes.Count > 0)
+                {
+                    yield return (changes, ids == null ? null : await FindMovedDocuments(ids, lastChange, cancellationToken));
                 }
             }
-            if (ids == null)
-            {
-                return null;
-            }
+        }
+
+        private async Task<Dictionary<BsonValue, BsonDocument>> FindMovedDocuments(HashSet<BsonValue> ids, BsonTimestamp? lastChange, CancellationToken cancellationToken)
+        {
+            Debug.Assert(_client != null);
+            Debug.Assert(collection != null);
+
             var documents = new Dictionary<BsonValue, BsonDocument>();
-            // Never older than the change, and can't be rolled back
+            var filter = Builders<BsonDocument>.Filter.In("_id", ids);
             var committed = collection.WithReadPreference(ReadPreference.Primary).WithReadConcern(ReadConcern.Majority);
-            using var cursor = await committed.FindAsync(Builders<BsonDocument>.Filter.In("_id", ids), cancellationToken: cancellationToken);
+            // Never older than the last change, or a deleted document could be found. It also can't be rolled back.
+            using var session = lastChange == null ? null : await _client.StartSessionAsync(new ClientSessionOptions() { CausalConsistency = true }, cancellationToken);
+            session?.AdvanceOperationTime(lastChange);
+            using var cursor = await (session == null ? committed.FindAsync(filter, cancellationToken: cancellationToken) : committed.FindAsync(session, filter, cancellationToken: cancellationToken));
             await cursor.ForEachAsync(document => documents[document["_id"]] = document, cancellationToken);
             return documents;
         }
@@ -257,10 +318,9 @@ namespace FlowtideDotNet.Connector.MongoDB.Internal
 
             var cancelTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, enumeratorCancellationToken);
 
-            while (await _cursor.MoveNextAsync(cancelTokenSource.Token))
+            await foreach (var (changes, movedDocuments) in ReadChanges(cancelTokenSource.Token))
             {
                 cancelTokenSource.Token.ThrowIfCancellationRequested();
-                var movedDocuments = await FindMovedDocuments(_cursor.Current, cancelTokenSource.Token);
                 await EnterCheckpointLock();
                 if (weights == null)
                 {
@@ -275,7 +335,7 @@ namespace FlowtideDotNet.Connector.MongoDB.Internal
 
                 BsonTimestamp? timestamp = default;
 
-                foreach (var doc in _cursor.Current)
+                foreach (var doc in changes)
                 {
                     // Get cluster time, or create a cluster time locally if it is not supported by the server
                     // This will be used as the watermark
@@ -335,17 +395,26 @@ namespace FlowtideDotNet.Connector.MongoDB.Internal
                             throw new InvalidOperationException("Document key does not contain _id field.");
                         }
 
-                        weights.Add(-1);
                         iterations!.Add(0);
-                        for (int i = 0; i < columns!.Length; i++)
+                        // The document still exists if it moved to another shard, and its insert may already have been read
+                        if (movedDocuments != null && movedDocuments.TryGetValue(doc.DocumentKey["_id"], out var movedDocument))
                         {
-                            if (i == _idFieldIndex)
+                            weights.Add(1);
+                            BsonDocumentToColumns(columns!, movedDocument);
+                        }
+                        else
+                        {
+                            weights.Add(-1);
+                            for (int i = 0; i < columns!.Length; i++)
                             {
-                                _bsonDocToColumns[i].AddToColumn(columns[i], doc.DocumentKey);
-                            }
-                            else
-                            {
-                                columns[i].Add(NullValue.Instance);
+                                if (i == _idFieldIndex)
+                                {
+                                    _bsonDocToColumns[i].AddToColumn(columns[i], doc.DocumentKey);
+                                }
+                                else
+                                {
+                                    columns[i].Add(NullValue.Instance);
+                                }
                             }
                         }
                     }

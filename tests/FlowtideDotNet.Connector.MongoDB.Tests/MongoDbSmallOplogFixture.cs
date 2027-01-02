@@ -37,9 +37,9 @@ namespace FlowtideDotNet.Connector.MongoDB.Tests
         }
 
         // Finds on the collection wait before they read, until it is turned off
-        public static Task<FailPoint> HoldFinds(MongoClient client, string collectionName)
+        public static Task<FailPoint> HoldFinds(MongoClient client, string collectionName, int skip = 0)
         {
-            return FailPoint.Start(client, "waitInFindBeforeMakingBatch", null, new BsonDocument("nss", $"test.{collectionName}"));
+            return FailPoint.Start(client, "waitInFindBeforeMakingBatch", null, new BsonDocument("nss", $"test.{collectionName}"), skip);
         }
 
         public sealed class FailPoint : IAsyncDisposable
@@ -55,13 +55,13 @@ namespace FlowtideDotNet.Connector.MongoDB.Tests
                 this.enteredBefore = enteredBefore;
             }
 
-            internal static async Task<FailPoint> Start(MongoClient client, string name, int? times, BsonDocument data)
+            internal static async Task<FailPoint> Start(MongoClient client, string name, int? times, BsonDocument data, int skip = 0)
             {
                 var admin = client.GetDatabase("admin");
                 var result = await admin.RunCommandAsync<BsonDocument>(new BsonDocument
                 {
                     { "configureFailPoint", name },
-                    { "mode", times.HasValue ? new BsonDocument("times", times.Value) : "alwaysOn" },
+                    { "mode", times.HasValue ? new BsonDocument("times", times.Value) : skip > 0 ? new BsonDocument("skip", skip) : "alwaysOn" },
                     { "data", data }
                 });
                 return new FailPoint(admin, name, result["count"].ToInt64());

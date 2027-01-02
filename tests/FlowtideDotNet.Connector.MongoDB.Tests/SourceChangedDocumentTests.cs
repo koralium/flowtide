@@ -91,6 +91,25 @@ namespace FlowtideDotNet.Connector.MongoDB.Tests
             Assert.Equal(1, await MongoDBFixture.CountFinds(mongoClient, "changed_while_stopped"));
         }
 
+        [Fact]
+        public async Task ADeleteInATransactionIsReadWithoutAQuery()
+        {
+            using var mongoClient = new MongoClient(mongoDBFixture.GetConnectionString());
+            var collection = mongoClient.GetDatabase("test").GetCollection<User>("deleted_in_transaction");
+            await using var stream = CreateStream("deleted_in_transaction");
+            await LoadUsers(stream, collection);
+
+            var deleted = stream.Users[0];
+            stream.DeleteUser(deleted);
+            using var session = await mongoClient.StartSessionAsync();
+            session.StartTransaction();
+            await collection.DeleteOneAsync(session, x => x.UserKey == deleted.UserKey);
+            await session.CommitTransactionAsync();
+            await stream.WaitForUpdate().WaitAsync(Timeout);
+            AssertUsers(stream, stream);
+            Assert.Equal(1, await MongoDBFixture.CountFinds(mongoClient, "deleted_in_transaction"));
+        }
+
         [Theory]
         [InlineData(BsonType.ObjectId)]
         [InlineData(BsonType.String)]
