@@ -890,5 +890,53 @@ namespace FlowtideDotNet.Base.Tests
                 await fp.DisposeAsync().AsTask().WaitAsync(Timeout);
             }
         }
+
+        // A stream can fail while a checkpoint is on its way round the loop. The restarted loop must
+        // not believe that it already sent its checkpoint, or no checkpoint ever completes again.
+        [Fact]
+        public async Task FixedPointVertex_RestartWhileCheckpointIsInLoop_SendsNextCheckpointIntoLoop()
+        {
+            var fp = new PassThroughFixedPointVertex(new ExecutionDataflowBlockOptions { BoundedCapacity = 4 });
+            var egressCollector = new BufferBlock<IStreamEvent>();
+            var loopCollector = new BufferBlock<IStreamEvent>();
+            fp.Setup("stream", "fp");
+            fp.EgressSource.LinkTo(egressCollector, new DataflowLinkOptions());
+            fp.LoopSource.LinkTo(loopCollector, new DataflowLinkOptions());
+            fp.CreateBlock();
+            fp.Link();
+            await fp.Initialize("fp", 0, 0, new StubVertexHandler(), null);
+
+            try
+            {
+                // The prepare comes back, so the checkpoint itself is sent into the loop, but it never returns.
+                Assert.True(await fp.IngressTarget.SendAsync(new Checkpoint(0, 1, 1)));
+                var firstPrepare = Assert.IsType<LockingEventPrepare>(await loopCollector.ReceiveAsync(Timeout));
+                Assert.True(await fp.FeedbackTarget.SendAsync(firstPrepare));
+                Assert.IsType<Checkpoint>(await loopCollector.ReceiveAsync(Timeout));
+
+                // Stop the failed run completely before the restart, as the stream does.
+                var failedRun = fp.Completion;
+                fp.Fault(new InvalidOperationException("stream failure"));
+                await Assert.ThrowsAnyAsync<Exception>(() => failedRun.WaitAsync(Timeout));
+                fp.CreateBlock();
+                fp.Link();
+
+                Assert.True(await fp.IngressTarget.SendAsync(new Checkpoint(1, 2, 2)));
+                var secondPrepare = Assert.IsType<LockingEventPrepare>(await loopCollector.ReceiveAsync(Timeout));
+                Assert.True(await fp.FeedbackTarget.SendAsync(secondPrepare));
+                var sentIntoLoop = Assert.IsType<Checkpoint>(await loopCollector.ReceiveAsync(Timeout));
+                Assert.Equal(2, sentIntoLoop.NewTime);
+
+                Assert.True(await fp.FeedbackTarget.SendAsync(sentIntoLoop));
+                var completed = Assert.IsType<Checkpoint>(await egressCollector.ReceiveAsync(Timeout));
+                Assert.Equal(2, completed.NewTime);
+            }
+            finally
+            {
+                fp.Fault(new InvalidOperationException("cleanup"));
+                try { await fp.Completion.WaitAsync(Timeout); } catch { }
+                await fp.DisposeAsync().AsTask().WaitAsync(Timeout);
+            }
+        }
     }
 }
