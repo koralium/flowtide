@@ -24,8 +24,8 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
 
         [LoggerMessage(
            EventId = 2,
-           Level = LogLevel.Warning,
-           Message = "Exception fetching changes, will try again in 5 seconds in stream: `{stream}`, operator: `{operatorId}`")]
+           Level = LogLevel.Error,
+           Message = "Exception fetching changes from sql server in stream: `{stream}`, operator: `{operatorId}`")]
         public static partial void ExceptionFetchingChanges(this ILogger logger, Exception e, string stream, string operatorId);
 
         [LoggerMessage(

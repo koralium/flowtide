@@ -112,7 +112,7 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
             try
             {
                 using var command = sqlConnection.CreateCommand();
-                command.CommandText = SqlServerUtils.CreateChangesSelectStatement(readRelation, primaryKeys);
+                command.CommandText = SqlServerUtils.CreateChangesSelectStatement(readRelation, _tableName, primaryKeys);
                 command.Parameters.Add(new SqlParameter("ChangeVersion", _state.Value.ChangeTrackingVersion));
                 using var reader = await command.ExecuteReaderAsync();
 
@@ -230,7 +230,7 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
         {
             Debug.Assert(sqlConnection != null);
             using var command = sqlConnection.CreateCommand();
-            command.CommandText = SqlServerUtils.CreateSelectStatementTop1(readRelation);
+            command.CommandText = SqlServerUtils.CreateSelectStatementTop1(readRelation, _tableName);
             using (var reader = await command.ExecuteReaderAsync())
             {
                 var columnSchema = await reader.GetColumnSchemaAsync();
@@ -296,7 +296,7 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
                 await output.EnterCheckpointLock();
 
                 // Get current change tracking version
-                _state.Value.ChangeTrackingVersion = await SqlServerUtils.GetLatestChangeVersion(sqlConnection, readRelation.NamedTable.Names);
+                _state.Value.ChangeTrackingVersion = await SqlServerUtils.GetLatestChangeVersion(sqlConnection, _tableName);
 
                 Dictionary<string, object> primaryKeyValues = new Dictionary<string, object>();
 
@@ -307,7 +307,7 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
                 {
                     try
                     {
-                        (cache, primaryKeyValues) = await SqlServerUtils.InitialSelect(readRelation, sqlConnection, primaryKeys, batchSize, primaryKeyValues, _streamEventCreator, filter, output.CancellationToken);
+                        (cache, primaryKeyValues) = await SqlServerUtils.InitialSelect(readRelation, _tableName, sqlConnection, primaryKeys, batchSize, primaryKeyValues, _streamEventCreator, filter, output.CancellationToken);
 
                         List<RowEvent> outdata = new List<RowEvent>();
 

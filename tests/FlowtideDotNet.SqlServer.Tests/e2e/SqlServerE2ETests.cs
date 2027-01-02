@@ -10,9 +10,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using FlowtideDotNet.AcceptanceTests.Internal;
 using FlowtideDotNet.Base;
 using FlowtideDotNet.Connector.SqlServer;
+using FlowtideDotNet.Core;
 using FlowtideDotNet.Substrait.Sql;
+using FlowtideDotNet.Substrait.Tests.SqlServer;
+using Microsoft.Data.SqlClient;
+using Polly;
+using Polly.Timeout;
+using System.Collections.Concurrent;
+using System.Data;
+using System.Diagnostics;
 using System.Text;
 
 namespace FlowtideDotNet.SqlServer.Tests.e2e
@@ -80,6 +89,177 @@ namespace FlowtideDotNet.SqlServer.Tests.e2e
                 }
             }
             Assert.Equal(1, count);
+        }
+
+        [Theory]
+        [InlineData("insert", "INSERT INTO {0} VALUES (1, 1, 3, 'third')", "first, second, third")]
+        [InlineData("update", "UPDATE {0} SET [name] = 'changed' WHERE [order] = 2", "first, changed")]
+        [InlineData("delete", "DELETE FROM {0} WHERE [order] = 1", "second")]
+        public async Task ChangesAreReadWhenKeyNamesNeedBrackets(string operation, string change, string expected)
+        {
+            var source = $"[test-db].[dbo].[key-names-{operation}]";
+            var destination = $"[test-db].[dbo].[key-names-{operation}-dest]";
+            var columns = "([the-key] [int], [line no] [int], [order] [int], [name] [nvarchar](50) NOT NULL, PRIMARY KEY ([the-key], [line no], [order]))";
+
+            await _fixture.RunCommand($"CREATE TABLE {source} {columns}");
+            await _fixture.RunCommand($"ALTER TABLE {source} ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF)");
+            await _fixture.RunCommand($"INSERT INTO {source} VALUES (1, 1, 1, 'first'), (1, 1, 2, 'second')");
+            await _fixture.RunCommand($"CREATE TABLE {destination} {columns}");
+
+            await using var testStream = new SqlServerTestStream($"{nameof(ChangesAreReadWhenKeyNamesNeedBrackets)}_{operation}", _fixture.ConnectionString);
+            testStream.RegisterTableProviders((builder) =>
+            {
+                builder.AddSqlServerProvider(() => _fixture.ConnectionString);
+            });
+            await testStream.StartStream($"INSERT INTO {destination} SELECT [the-key], [line no], [order], [name] FROM {source}");
+            Assert.Equal("first, second", await WaitForNames(testStream, destination, "first, second"));
+
+            await _fixture.RunCommand(string.Format(change, source));
+            Assert.Equal(expected, await WaitForNames(testStream, destination, expected));
+        }
+
+        [Fact]
+        public async Task AFailedQueryForChangesIsLogged()
+        {
+            await _fixture.RunCommand("CREATE TABLE [test-db].[dbo].[failed_changes] ([order] [int] PRIMARY KEY, [name] [nvarchar](50) NOT NULL)");
+            await _fixture.RunCommand("ALTER TABLE [test-db].[dbo].[failed_changes] ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF)");
+            await _fixture.RunCommand("INSERT INTO [test-db].[dbo].[failed_changes] VALUES (1, 'first')");
+            await _fixture.RunCommand("CREATE TABLE [test-db].[dbo].[failed_changes_dest] ([order] [int] PRIMARY KEY, [name] [nvarchar](50) NOT NULL)");
+
+            var logs = new RingBufferLoggerProvider();
+            await using var testStream = new SqlServerTestStream(nameof(AFailedQueryForChangesIsLogged), _fixture.ConnectionString);
+            testStream.AddLoggerProvider(logs);
+            testStream.RegisterTableProviders((builder) =>
+            {
+                builder.AddSqlServerProvider(() => _fixture.ConnectionString);
+            });
+            await testStream.StartStream("INSERT INTO [test-db].[dbo].[failed_changes_dest] SELECT [order], [name] FROM [test-db].[dbo].[failed_changes]");
+            Assert.Equal("first", await WaitForNames(testStream, "[test-db].[dbo].[failed_changes_dest]", "first"));
+
+            await _fixture.RunCommand("ALTER TABLE [test-db].[dbo].[failed_changes] DISABLE CHANGE_TRACKING");
+
+            var deadline = DateTime.UtcNow.AddSeconds(30);
+            while (logs.LinesContaining("Exception fetching changes").Count == 0 && DateTime.UtcNow < deadline)
+            {
+                await testStream.SchedulerTick();
+                await Task.Delay(50);
+            }
+            var lines = logs.LinesContaining("Exception fetching changes");
+            Assert.NotEmpty(lines);
+            Assert.Contains("[Error]", lines[0]);
+            Assert.Contains("Change tracking is not enabled on table", lines[0]);
+        }
+
+        [Fact]
+        public async Task StoppingDuringTheQueryForChangesLogsNoError()
+        {
+            var logs = new RingBufferLoggerProvider();
+            var testStream = await StartStreamReadingChanges("stopped_changes", logs, ResiliencePipeline.Empty);
+            using var connection = await HoldTheQueryForChanges(testStream, "stopped_changes");
+
+            // Shorter than the command timeout, which also ends the query
+            await testStream.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Empty(logs.LinesContaining("[Error]"));
+        }
+
+        /// <summary>
+        /// A timeout in the resilience pipeline also cancels the query, but the stream is not stopping.
+        /// </summary>
+        [Fact]
+        public async Task AQueryForChangesThatTimesOutIsLogged()
+        {
+            var logged = new LoggedLine("Exception fetching changes");
+            await using var testStream = await StartStreamReadingChanges("timed_out_changes", logged.Provider, new ResiliencePipelineBuilder().AddTimeout(TimeSpan.FromSeconds(2)).Build());
+            using var connection = await HoldTheQueryForChanges(testStream, "timed_out_changes");
+
+            Assert.Contains("[Error]", await logged.Wait());
+        }
+
+        /// <summary>
+        /// Starts a stream that has loaded the only row of the table.
+        /// </summary>
+        private async Task<SqlServerTestStream> StartStreamReadingChanges(string name, RingBufferLoggerProvider logs, ResiliencePipeline resiliencePipeline)
+        {
+            await _fixture.RunCommand($"CREATE TABLE [test-db].[dbo].[{name}] ([order] [int] PRIMARY KEY, [name] [nvarchar](50) NOT NULL)");
+            await _fixture.RunCommand($"ALTER TABLE [test-db].[dbo].[{name}] ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF)");
+            await _fixture.RunCommand($"INSERT INTO [test-db].[dbo].[{name}] VALUES (1, 'first')");
+            await _fixture.RunCommand($"CREATE TABLE [test-db].[dbo].[{name}_dest] ([order] [int] PRIMARY KEY, [name] [nvarchar](50) NOT NULL)");
+
+            var testStream = new SqlServerTestStream(name, new SqlServerSourceOptions
+            {
+                ConnectionStringFunc = () => _fixture.ConnectionString,
+                ResiliencePipeline = resiliencePipeline
+            });
+            testStream.AddLoggerProvider(logs);
+            testStream.RegisterTableProviders((builder) =>
+            {
+                builder.AddSqlServerProvider(() => _fixture.ConnectionString);
+            });
+            await testStream.StartStream($"INSERT INTO [test-db].[dbo].[{name}_dest] SELECT [order], [name] FROM [test-db].[dbo].[{name}]");
+            Assert.Equal("first", await WaitForNames(testStream, $"[test-db].[dbo].[{name}_dest]", "first"));
+            return testStream;
+        }
+
+        /// <summary>
+        /// Locks the table and waits until the query for changes waits for the lock, which the returned connection holds.
+        /// </summary>
+        private async Task<SqlConnection> HoldTheQueryForChanges(SqlServerTestStream testStream, string table)
+        {
+            var connection = new SqlConnection(_fixture.ConnectionString);
+            await connection.OpenAsync();
+            try
+            {
+                await LockTable(connection, table);
+
+                var deadline = DateTime.UtcNow.AddSeconds(30);
+                while (await CountQueriesWaitingFor(connection) == 0)
+                {
+                    Assert.True(DateTime.UtcNow < deadline, "The query for changes never started");
+                    await testStream.SchedulerTick();
+                    await Task.Delay(50);
+                }
+                return connection;
+            }
+            catch
+            {
+                connection.Dispose();
+                throw;
+            }
+        }
+
+        private Task<int> CountQueriesWaitingFor(SqlConnection connection)
+        {
+            return _fixture.ExecuteReader($"SELECT COUNT(*) FROM sys.dm_exec_requests WHERE blocking_session_id = {connection.ServerProcessId}", (reader) =>
+            {
+                reader.Read();
+                return reader.GetInt32(0);
+            });
+        }
+
+        /// <summary>
+        /// Waits until the names in key order are the expected ones, or until they have had time to arrive.
+        /// </summary>
+        private async Task<string> WaitForNames(SqlServerTestStream testStream, string table, string expected)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(30);
+            string names;
+            do
+            {
+                await testStream.SchedulerTick();
+                await Task.Delay(50);
+                names = await _fixture.ExecuteReader($"SELECT [name] FROM {table} ORDER BY [order]", (reader) =>
+                {
+                    var found = new List<string>();
+                    while (reader.Read())
+                    {
+                        found.Add(reader.GetString(0));
+                    }
+                    return string.Join(", ", found);
+                });
+            } while (names != expected && DateTime.UtcNow < deadline);
+
+            return names;
         }
 
         [Fact]
@@ -564,6 +744,138 @@ namespace FlowtideDotNet.SqlServer.Tests.e2e
             Assert.NotEmpty(exception.Message);
         }
 
+        private sealed record NullableKeyRow(int? A, int? B, int? C);
+
+        private sealed record LineRow(int? Order, int LineNo);
+
+        private sealed record NameRow(string Name, string? Note);
+
+        /// <summary>
+        /// Reads from SQL Server and keeps the result in memory.
+        /// </summary>
+        private sealed class SqlServerSourceTestStream(string testName, SqlServerSourceOptions options) : FlowtideTestStream(testName)
+        {
+            protected override void AddReadResolvers(IConnectorManager connectorManger)
+            {
+                connectorManger.AddSqlServerSource(options);
+            }
+        }
+
+        /// <summary>
+        /// Without a primary key all columns are the key. The first batch ends after 10000 of the 12000 rows, on a null in the column.
+        /// </summary>
+        [Theory]
+        [InlineData("table", "first")]
+        [InlineData("table", "middle")]
+        [InlineData("table", "last")]
+        [InlineData("view", "first")]
+        [InlineData("view", "middle")]
+        [InlineData("view", "last")]
+        [InlineData("partitioned", "first")]
+        [InlineData("partitioned", "middle")]
+        [InlineData("partitioned", "last")]
+        public async Task FullLoadReadsAllRowsAfterNullInAKeyColumn(string source, string nullColumn)
+        {
+            var values = nullColumn switch
+            {
+                "first" => "IIF(n <= 11000, NULL, n), n, 1",
+                "middle" => "1, IIF(n <= 11000, NULL, n), n",
+                _ => "1, IIF(n <= 10000, n, 10000), IIF(n <= 10000, NULL, n)"
+            };
+
+            await AssertFullLoadWithoutPrimaryKey($"null_key_{source}_{nullColumn}", source, "[a] [int] NULL, [b] [int] NULL, [c] [int] NULL", "[a], [b], [c]", values, 12000, (reader) =>
+            {
+                int? Value(int ordinal) => reader.IsDBNull(ordinal) ? null : reader.GetInt32(ordinal);
+
+                return new NullableKeyRow(Value(0), Value(1), Value(2));
+            });
+        }
+
+        /// <summary>
+        /// The collation ignores casing and trailing spaces, so rows 10000 to 10002 are equal where the first batch ends.
+        /// </summary>
+        [Theory]
+        [InlineData("table")]
+        [InlineData("view")]
+        [InlineData("partitioned")]
+        public async Task FullLoadReadsRowsThatAreEqualInTheCollation(string source)
+        {
+            var values = "CASE n WHEN 10000 THEN 'x' WHEN 10001 THEN 'X' WHEN 10002 THEN 'x ' WHEN 10003 THEN 'y' ELSE CONCAT('a', n) END, NULL";
+
+            await AssertFullLoadWithoutPrimaryKey($"equal_{source}", source, "[name] [nvarchar](20) COLLATE Latin1_General_100_CI_AS NOT NULL, [note] [nvarchar](20) NULL", "[name], [note]", values, 10003, (reader) => new NameRow(reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1)));
+        }
+
+        /// <summary>
+        /// The filter matches 12000 of the 24000 rows, and the query names an empty table.
+        /// </summary>
+        [Theory]
+        [InlineData("table")]
+        [InlineData("partitioned")]
+        public async Task FullLoadReadsAllFilteredRowsOfARenamedTable(string source)
+        {
+            await AssertFullLoadWithoutPrimaryKey($"filtered_{source}", source, "[order] [int] NULL, [line no] [int] NOT NULL", "[order], [line no]", "IIF(n <= 20000, NULL, n), n", 24000, (reader) => new LineRow(reader.IsDBNull(0) ? null : reader.GetInt32(0), reader.GetInt32(1)), "[line no] <= 11000 OR [line no] > 23000", renamed: true);
+        }
+
+        /// <summary>
+        /// Fills a table without a primary key with the values for n from 1 to the row count, and reads it from the source, which is table, view or partitioned.
+        /// </summary>
+        private async Task AssertFullLoadWithoutPrimaryKey<T>(string name, string source, string columnDefinitions, string columns, string values, int rowCount, Func<SqlDataReader, T> readRow, string? filter = null, bool renamed = false)
+        {
+            var table = $"[test-db].[dbo].[{name}]";
+            var storage = "";
+            if (source == "partitioned")
+            {
+                await _fixture.RunCommand($"CREATE PARTITION FUNCTION [{name}-function] (int) AS RANGE LEFT FOR VALUES (1)");
+                await _fixture.RunCommand($"CREATE PARTITION SCHEME {name}_scheme AS PARTITION [{name}-function] ALL TO ([PRIMARY])");
+                storage = $"ON {name}_scheme([the region])";
+            }
+            await _fixture.RunCommand($"CREATE TABLE {table} ({columnDefinitions}, [the region] [int] NOT NULL) {storage}");
+            await AssertIsPartitioned(table, source == "partitioned");
+            await _fixture.RunCommand($@"
+            WITH numbers AS (SELECT TOP ({rowCount}) CAST(ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS int) AS n FROM sys.all_columns x CROSS JOIN sys.all_columns y)
+            INSERT INTO {table} ({columns}, [the region]) SELECT {values}, 1 FROM numbers");
+
+            var readFrom = table;
+            if (source == "view")
+            {
+                await _fixture.RunCommand($"CREATE VIEW [dbo].[{name}_view] AS SELECT {columns} FROM {table}");
+                readFrom = $"[test-db].[dbo].[{name}_view]";
+            }
+            if (renamed)
+            {
+                readFrom = $"[test-db].[dbo].[{name}_original]";
+                await _fixture.RunCommand($"CREATE TABLE {readFrom} ({columnDefinitions})");
+            }
+            var where = filter == null ? "" : $"WHERE {filter}";
+
+            await using var testStream = new SqlServerSourceTestStream(name, new SqlServerSourceOptions
+            {
+                ConnectionStringFunc = () => _fixture.ConnectionString,
+                EnableFullReload = true,
+                AllowFullReloadOnTablesWithoutChangeTracking = true,
+                FullReloadInterval = TimeSpan.FromHours(1),
+                TableNameTransform = renamed ? _ => ["test-db", "dbo", name] : null
+            });
+            testStream.RegisterTableProviders((builder) =>
+            {
+                builder.AddSqlServerProvider(() => _fixture.ConnectionString);
+            });
+            await testStream.StartStream($"INSERT INTO output SELECT {columns} FROM {readFrom} {where}");
+            await testStream.WaitForUpdate().WaitAsync(TimeSpan.FromSeconds(60));
+
+            var expected = await _fixture.ExecuteReader($"SELECT {columns} FROM {table} {where}", (reader) =>
+            {
+                var rows = new List<T>();
+                while (reader.Read())
+                {
+                    rows.Add(readRow(reader));
+                }
+                return rows;
+            });
+            Assert.Equal(filter == null ? rowCount : 12000, expected.Count);
+            testStream.AssertCurrentDataEqual(expected);
+        }
+
         [Theory]
         [InlineData(true, null)]
         [InlineData(false, null)]
@@ -652,6 +964,355 @@ namespace FlowtideDotNet.SqlServer.Tests.e2e
 
             var exception = await Assert.ThrowsAsync<InvalidOperationException>(async () => await testStream.StartStream(plan));
             Assert.NotEmpty(exception.Message);
+        }
+
+        /// <summary>
+        /// A table that is not seen as partitioned is also read, but by the other source.
+        /// </summary>
+        private async Task AssertIsPartitioned(string table, bool expected = true)
+        {
+            using var connection = new SqlConnection(_fixture.ConnectionString);
+            await connection.OpenAsync();
+            var metadata = await SqlServerUtils.GetPartitionMetadata(connection, table.Replace("[", "").Replace("]", ""));
+            Assert.Equal(expected, metadata != null);
+        }
+
+        /// <summary>
+        /// The first partition has more rows than a batch, and with several lines per order the first batch ends inside an order.
+        /// </summary>
+        [Theory]
+        [InlineData("only_key", "[order_id]", "[order_id]", 12000, 16000, 1)]
+        [InlineData("last_key", "[order_id], [line_no]", "[line_no]", 3, 4000, 4)]
+        [InlineData("first_key", "[line_no], [order_id]", "[line_no]", 3, 4000, 4)]
+        public async Task FullLoadReadsAllRowsOfAPartitionedTable(string name, string primaryKey, string partitionColumn, int lastInFirstPartition, int orders, int linesPerOrder)
+        {
+            var source = $"[test-db].[dbo].[partitioned_{name}]";
+            var destination = $"[test-db].[dbo].[partitioned_{name}_dest]";
+
+            await _fixture.RunCommand($"CREATE PARTITION FUNCTION {name}_function (int) AS RANGE LEFT FOR VALUES ({lastInFirstPartition})");
+            await _fixture.RunCommand($"CREATE PARTITION SCHEME {name}_scheme AS PARTITION {name}_function ALL TO ([PRIMARY])");
+            await _fixture.RunCommand($"CREATE TABLE {source} ([order_id] [int], [line_no] [int], PRIMARY KEY ({primaryKey})) ON {name}_scheme({partitionColumn})");
+            await AssertIsPartitioned(source);
+            await _fixture.RunCommand($"ALTER TABLE {source} ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF)");
+            await _fixture.RunCommand($@"
+            WITH numbers AS (SELECT TOP ({orders}) CAST(ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS int) AS n FROM sys.all_columns a CROSS JOIN sys.all_columns b)
+            INSERT INTO {source} ([order_id], [line_no]) SELECT o.n, l.n FROM numbers o JOIN numbers l ON l.n <= {linesPerOrder}");
+            await _fixture.RunCommand($"CREATE TABLE {destination} ([order_id] [int], [line_no] [int], PRIMARY KEY ([order_id], [line_no]))");
+
+            Assert.Equal(0, await CountRowsNotLoaded($"{nameof(FullLoadReadsAllRowsOfAPartitionedTable)}_{name}", source, destination));
+        }
+
+        /// <summary>
+        /// Without a primary key all columns are the key, and the partition column can be null.
+        /// </summary>
+        [Fact]
+        public async Task FullLoadReadsAllRowsWithoutAPartitionValue()
+        {
+            var source = "[test-db].[dbo].[no_partition_value]";
+            var destination = "[test-db].[dbo].[no_partition_value_dest]";
+
+            await _fixture.RunCommand("CREATE PARTITION FUNCTION no_value_function (int) AS RANGE LEFT FOR VALUES (10)");
+            await _fixture.RunCommand("CREATE PARTITION SCHEME no_value_scheme AS PARTITION no_value_function ALL TO ([PRIMARY])");
+            await _fixture.RunCommand($"CREATE TABLE {source} ([line_no] [int] NULL, [order_id] [int] NOT NULL) ON no_value_scheme([line_no])");
+            await _fixture.RunCommand($"INSERT INTO {source} ([order_id]) SELECT TOP (12000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)) FROM sys.all_columns a CROSS JOIN sys.all_columns b");
+            await _fixture.RunCommand($"CREATE TABLE {destination} ([order_id] [int] PRIMARY KEY, [line_no] [int])");
+
+            Assert.Equal(0, await CountRowsNotLoaded(nameof(FullLoadReadsAllRowsWithoutAPartitionValue), source, destination));
+        }
+
+        /// <summary>
+        /// The connection of a partition must be returned before the pool is empty.
+        /// </summary>
+        [Fact]
+        public async Task FullLoadReadsAllRowsOfMorePartitionsThanConnections()
+        {
+            var source = "[test-db].[dbo].[many_partitions]";
+            var destination = "[test-db].[dbo].[many_partitions_dest]";
+
+            await _fixture.RunCommand("CREATE PARTITION FUNCTION many_function (int) AS RANGE LEFT FOR VALUES (1, 2, 3, 4, 5, 6, 7, 8, 9)");
+            await _fixture.RunCommand("CREATE PARTITION SCHEME many_scheme AS PARTITION many_function ALL TO ([PRIMARY])");
+            await _fixture.RunCommand($"CREATE TABLE {source} ([order_id] [int], [line_no] [int], PRIMARY KEY ([order_id], [line_no])) ON many_scheme([line_no])");
+            await _fixture.RunCommand($"INSERT INTO {source} ([order_id], [line_no]) VALUES (1, 1), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6), (1, 7), (1, 8), (1, 9), (1, 10)");
+            await _fixture.RunCommand($"CREATE TABLE {destination} ([order_id] [int], [line_no] [int], PRIMARY KEY ([order_id], [line_no]))");
+
+            Assert.Equal(0, await CountRowsNotLoaded(nameof(FullLoadReadsAllRowsOfMorePartitionsThanConnections), source, destination, maxConnections: 5));
+        }
+
+        /// <summary>
+        /// Waits until the destination has all rows, or until it has had time to get them.
+        /// </summary>
+        private async Task<int> CountRowsNotLoaded(string testName, string source, string destination, int maxConnections = 100)
+        {
+            // Longer than the test waits, a retry could otherwise find a connection that garbage collection returned
+            var connectionString = new SqlConnectionStringBuilder(_fixture.ConnectionString) { MaxPoolSize = maxConnections, ConnectTimeout = 120 }.ToString();
+            await using var testStream = new SqlServerTestStream(testName, new SqlServerSourceOptions
+            {
+                ConnectionStringFunc = () => connectionString,
+                EnableFullReload = true,
+                AllowFullReloadOnTablesWithoutChangeTracking = true,
+                FullReloadInterval = TimeSpan.FromHours(1)
+            }, new SqlServerSinkOptions
+            {
+                ConnectionStringFunc = () => _fixture.ConnectionString
+            });
+            testStream.RegisterTableProviders((builder) =>
+            {
+                builder.AddSqlServerProvider(() => _fixture.ConnectionString);
+            });
+            await testStream.StartStream($"INSERT INTO {destination} SELECT [order_id], [line_no] FROM {source}");
+
+            var deadline = DateTime.UtcNow.AddSeconds(30);
+            int missing;
+            do
+            {
+                await testStream.SchedulerTick();
+                await Task.Delay(50);
+                missing = await _fixture.ExecuteReader($"SELECT COUNT(*) FROM (SELECT [order_id], [line_no] FROM {source} EXCEPT SELECT [order_id], [line_no] FROM {destination}) m", (reader) =>
+                {
+                    reader.Read();
+                    return reader.GetInt32(0);
+                });
+            } while (missing > 0 && DateTime.UtcNow < deadline);
+
+            return missing;
+        }
+
+        /// <summary>
+        /// An xml column cannot be compared, so the query of the partition fails.
+        /// </summary>
+        [Fact]
+        public async Task AFailedPartitionQueryIsLogged()
+        {
+            await _fixture.RunCommand("CREATE PARTITION FUNCTION failed_query_function (int) AS RANGE LEFT FOR VALUES (10)");
+            await _fixture.RunCommand("CREATE PARTITION SCHEME failed_query_scheme AS PARTITION failed_query_function ALL TO ([PRIMARY])");
+            await _fixture.RunCommand("CREATE TABLE [test-db].[dbo].[failed_query] ([id] [int] PRIMARY KEY, [doc] [xml]) ON failed_query_scheme([id])");
+            await _fixture.RunCommand("ALTER TABLE [test-db].[dbo].[failed_query] ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF)");
+
+            var line = await WaitForErrorInFirstLoad("failed_query", "SELECT id FROM [test-db].[dbo].[failed_query] WHERE doc = 'a'", "Exception fetching initial data", _fixture.ConnectionString);
+
+            Assert.Contains("[Error]", line);
+            Assert.Contains("incompatible in the equal to operator", line);
+        }
+
+        /// <summary>
+        /// The second row fails when it is read, the connection must still be returned to the pool.
+        /// </summary>
+        [Theory]
+        [InlineData("")]
+        [InlineData("ON failed_read_scheme([id])")]
+        public async Task AFailedReadReturnsTheConnection(string storage)
+        {
+            var name = storage == "" ? "failed_read" : "failed_read_partitioned";
+            if (storage != "")
+            {
+                await _fixture.RunCommand("CREATE PARTITION FUNCTION failed_read_function (int) AS RANGE LEFT FOR VALUES (10)");
+                await _fixture.RunCommand("CREATE PARTITION SCHEME failed_read_scheme AS PARTITION failed_read_function ALL TO ([PRIMARY])");
+            }
+            await _fixture.RunCommand($"CREATE TABLE [test-db].[dbo].[{name}] ([id] [int] PRIMARY KEY, [divisor] [int] NOT NULL, [result] AS (1 / [divisor])) {storage}");
+            await _fixture.RunCommand($"ALTER TABLE [test-db].[dbo].[{name}] ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF)");
+            await _fixture.RunCommand($"INSERT INTO [test-db].[dbo].[{name}] ([id], [divisor]) VALUES (1, 1), (2, 0)");
+            var connectionString = new SqlConnectionStringBuilder(_fixture.ConnectionString) { ApplicationName = name }.ToString();
+            using var opened = new OpenedConnections(name);
+
+            await WaitForErrorInFirstLoad(name, $"SELECT id, result FROM [test-db].[dbo].[{name}]", "Divide by zero", connectionString);
+
+            Assert.NotEmpty(opened.Connections);
+            Assert.All(opened.Connections, connection => Assert.Equal(ConnectionState.Closed, connection.State));
+        }
+
+        /// <summary>
+        /// Keeps the connections that are opened, garbage collection can otherwise close one that the source forgot.
+        /// </summary>
+        private sealed class OpenedConnections : IObserver<DiagnosticListener>, IObserver<KeyValuePair<string, object?>>, IDisposable
+        {
+            private readonly string _applicationName;
+            private readonly ConcurrentQueue<IDisposable> _subscriptions = new();
+
+            public OpenedConnections(string applicationName)
+            {
+                _applicationName = applicationName;
+                _subscriptions.Enqueue(DiagnosticListener.AllListeners.Subscribe(this));
+            }
+
+            public ConcurrentQueue<SqlConnection> Connections { get; } = new();
+
+            public void OnNext(DiagnosticListener listener)
+            {
+                if (listener.Name == "SqlClientDiagnosticListener")
+                {
+                    _subscriptions.Enqueue(listener.Subscribe(this));
+                }
+            }
+
+            public void OnNext(KeyValuePair<string, object?> value)
+            {
+                if (value.Key == "Microsoft.Data.SqlClient.WriteConnectionOpenAfter"
+                    && value.Value?.GetType().GetProperty("Connection")?.GetValue(value.Value) is SqlConnection connection
+                    && new SqlConnectionStringBuilder(connection.ConnectionString).ApplicationName == _applicationName)
+                {
+                    Connections.Enqueue(connection);
+                }
+            }
+
+            public void OnCompleted()
+            {
+            }
+
+            public void OnError(Exception error)
+            {
+            }
+
+            public void Dispose()
+            {
+                foreach (var subscription in _subscriptions)
+                {
+                    subscription.Dispose();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Starts a stream, stops it when the text is logged, and returns what was logged.
+        /// </summary>
+        private async Task<string> WaitForErrorInFirstLoad(string testName, string query, string text, string connectionString)
+        {
+            var logged = new LoggedLine(text);
+            await using var testStream = new SqlServerSourceTestStream(testName, new SqlServerSourceOptions
+            {
+                ConnectionStringFunc = () => connectionString,
+                ResiliencePipeline = ResiliencePipeline.Empty
+            });
+            testStream.AddLoggerProvider(logged.Provider);
+            testStream.RegisterTableProviders((builder) =>
+            {
+                builder.AddSqlServerProvider(() => _fixture.ConnectionString);
+            });
+            await testStream.StartStream($"INSERT INTO output {query}");
+
+            return await logged.Wait();
+        }
+
+        /// <summary>
+        /// The first line with the text that is logged.
+        /// </summary>
+        private sealed class LoggedLine
+        {
+            private readonly TaskCompletionSource<string> _line = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public LoggedLine(string text)
+            {
+                Provider = new RingBufferLoggerProvider
+                {
+                    OnLine = line =>
+                    {
+                        if (line.Contains(text, StringComparison.Ordinal))
+                        {
+                            _line.TrySetResult(line);
+                        }
+                    }
+                };
+            }
+
+            public RingBufferLoggerProvider Provider { get; }
+
+            // Shorter than the command timeout, which also logs an error
+            public Task<string> Wait() => _line.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task StoppingDuringTheFirstLoadLogsNoError(bool partitioned)
+        {
+            var logs = new RingBufferLoggerProvider();
+            var (testStream, connection) = await StartFirstLoadOfALockedTable("stopped_query", partitioned, Timeout.InfiniteTimeSpan, logs);
+            using var _ = connection;
+
+            // Shorter than the command timeout, which also ends the query
+            await testStream.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Empty(logs.LinesContaining("[Error]"));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AFirstLoadThatTimesOutIsLogged(bool partitioned)
+        {
+            var logged = new LoggedLine("Exception fetching initial data");
+            var (testStream, connection) = await StartFirstLoadOfALockedTable("timed_out_query", partitioned, TimeSpan.FromSeconds(2), logged.Provider);
+            await using var _ = testStream;
+            using var __ = connection;
+
+            Assert.Contains("[Error]", await logged.Wait());
+        }
+
+        /// <summary>
+        /// Returns when the query of the first load waits for a lock on the table, which the returned connection holds.
+        /// </summary>
+        private async Task<(SqlServerSourceTestStream Stream, SqlConnection Connection)> StartFirstLoadOfALockedTable(string name, bool partitioned, TimeSpan queryTimeout, RingBufferLoggerProvider logs)
+        {
+            var storage = "";
+            if (partitioned)
+            {
+                name += "_partitioned";
+                storage = $"ON {name}_scheme([id])";
+                await _fixture.RunCommand($"CREATE PARTITION FUNCTION {name}_function (int) AS RANGE LEFT FOR VALUES (10)");
+                await _fixture.RunCommand($"CREATE PARTITION SCHEME {name}_scheme AS PARTITION {name}_function ALL TO ([PRIMARY])");
+            }
+            await _fixture.RunCommand($"CREATE TABLE [test-db].[dbo].[{name}] ([id] [int] PRIMARY KEY, [name] [nvarchar](50)) {storage}");
+            await _fixture.RunCommand($"ALTER TABLE [test-db].[dbo].[{name}] ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF)");
+            await _fixture.RunCommand($"INSERT INTO [test-db].[dbo].[{name}] ([id]) VALUES (1)");
+            await AssertIsPartitioned($"[test-db].[dbo].[{name}]", partitioned);
+
+            var connection = new SqlConnection(_fixture.ConnectionString);
+            await connection.OpenAsync();
+            var locking = new Lazy<Task>(() => LockTable(connection, name));
+            var testStream = new SqlServerSourceTestStream(name, new SqlServerSourceOptions
+            {
+                ConnectionStringFunc = () => _fixture.ConnectionString,
+                // Called right before the query, a stream cannot start on a locked table
+                ResiliencePipeline = new ResiliencePipelineBuilder().AddTimeout(new TimeoutStrategyOptions
+                {
+                    TimeoutGenerator = async _ =>
+                    {
+                        await locking.Value;
+                        return queryTimeout;
+                    }
+                }).Build()
+            });
+            testStream.AddLoggerProvider(logs);
+            testStream.RegisterTableProviders((builder) =>
+            {
+                builder.AddSqlServerProvider(() => _fixture.ConnectionString);
+            });
+            try
+            {
+                await testStream.StartStream($"INSERT INTO output SELECT id, name FROM [test-db].[dbo].[{name}]");
+
+                var deadline = DateTime.UtcNow.AddSeconds(30);
+                while (await CountQueriesWaitingFor(connection) == 0)
+                {
+                    Assert.True(DateTime.UtcNow < deadline, "The query never started");
+                    await Task.Delay(50);
+                }
+                return (testStream, connection);
+            }
+            catch
+            {
+                connection.Dispose();
+                await testStream.DisposeAsync();
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// The table is locked until the connection is closed.
+        /// </summary>
+        private static async Task LockTable(SqlConnection connection, string table)
+        {
+            using var update = new SqlCommand($"UPDATE [dbo].[{table}] WITH (TABLOCKX) SET [name] = 'locked'", connection, connection.BeginTransaction());
+            await update.ExecuteNonQueryAsync();
         }
 
         [Fact]
@@ -1575,5 +2236,109 @@ namespace FlowtideDotNet.SqlServer.Tests.e2e
             }
         }
 
+        /// <summary>
+        /// The connection opens another database, and with a transform the query names a table there with other rows.
+        /// </summary>
+        [Theory]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        [InlineData(true, false)]
+        public async Task ReadsATableInAnotherDatabase(bool partitioned, bool transformed)
+        {
+            var suffix = $"{(partitioned ? "partitioned" : "plain")}-{(transformed ? "transformed" : "direct")}";
+            var database = $"other-db-{suffix}";
+            var source = $"[{database}].[dbo].[renamed]";
+            var original = $"[test-db].[dbo].[original-{suffix}]";
+            var destination = $"[test-db].[dbo].[other-db-dest-{suffix}]";
+
+            await _fixture.RunCommand($"CREATE DATABASE [{database}]", false);
+            await _fixture.RunCommand($"ALTER DATABASE [{database}] SET CHANGE_TRACKING = ON (CHANGE_RETENTION = 2 DAYS, AUTO_CLEANUP = ON)", false);
+            if (partitioned)
+            {
+                await _fixture.RunCommand($"USE [{database}]; CREATE PARTITION FUNCTION other_db_function (int) AS RANGE LEFT FOR VALUES (10)", false);
+                await _fixture.RunCommand($"USE [{database}]; CREATE PARTITION SCHEME other_db_scheme AS PARTITION other_db_function ALL TO ([PRIMARY])", false);
+            }
+            await _fixture.RunCommand($"USE [{database}]; CREATE TABLE {source} ([id] [int], [region] [int], [name] [nvarchar](50) NOT NULL, PRIMARY KEY ([id], [region])){(partitioned ? " ON other_db_scheme([region])" : "")}", false);
+            await _fixture.RunCommand($"USE [{database}]; ALTER TABLE {source} ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF)", false);
+            await _fixture.RunCommand($"INSERT INTO {source} ([id], [region], [name]) VALUES (1, 10, 'first'), (2, 20, 'second')");
+            await AssertIsPartitioned(source, partitioned);
+            // The changes are not found with the version or the column types of this database
+            await _fixture.RunCommand($"CREATE TABLE [dbo].[newer-{suffix}] ([id] [int] PRIMARY KEY)");
+            await _fixture.RunCommand($"ALTER TABLE [dbo].[newer-{suffix}] ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF)");
+            await _fixture.RunCommand(string.Join(";", Enumerable.Range(1, 10).Select(id => $"INSERT INTO [dbo].[newer-{suffix}] VALUES ({id})")));
+            await _fixture.RunCommand($"CREATE TABLE {original} ([id] [bigint], [region] [int], [name] [nvarchar](50) NOT NULL, PRIMARY KEY ([id], [region]))");
+            await _fixture.RunCommand($"INSERT INTO {original} ([id], [region], [name]) VALUES (1, 10, 'original')");
+            await _fixture.RunCommand($"CREATE TABLE {destination} ([id] [int] PRIMARY KEY, [name] [nvarchar](50) NOT NULL)");
+
+            await using var testStream = new SqlServerTestStream($"{nameof(ReadsATableInAnotherDatabase)}_{suffix}", new SqlServerSourceOptions
+            {
+                ConnectionStringFunc = () => _fixture.ConnectionString,
+                TableNameTransform = transformed ? _ => [database, "dbo", "renamed"] : null
+            });
+            testStream.RegisterTableProviders((builder) =>
+            {
+                builder.AddSqlServerProvider(() => _fixture.ConnectionString);
+            });
+            await testStream.StartStream($"INSERT INTO {destination} SELECT id, name FROM {(transformed ? original : source)}");
+
+            await WaitForRows(testStream, destination, "1 first, 2 second");
+
+            await _fixture.RunCommand($"UPDATE {source} SET [name] = 'changed' WHERE [id] = 1; DELETE FROM {source} WHERE [id] = 2; INSERT INTO {source} ([id], [region], [name]) VALUES (3, 20, 'added')");
+            await WaitForRows(testStream, destination, "1 changed, 3 added");
+        }
+
+        /// <summary>
+        /// The transform adds the database and the schema.
+        /// </summary>
+        [Fact]
+        public async Task APartitionedTableCanBeNamedWithoutDatabaseAndSchema()
+        {
+            await _fixture.RunCommand("CREATE PARTITION FUNCTION short_name_function (int) AS RANGE LEFT FOR VALUES (10)");
+            await _fixture.RunCommand("CREATE PARTITION SCHEME short_name_scheme AS PARTITION short_name_function ALL TO ([PRIMARY])");
+            await _fixture.RunCommand("CREATE TABLE [dbo].[short_name] ([id] [int], [region] [int], [name] [nvarchar](50) NOT NULL, PRIMARY KEY ([id], [region])) ON short_name_scheme([region])");
+            await _fixture.RunCommand("ALTER TABLE [dbo].[short_name] ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = OFF)");
+            await _fixture.RunCommand("INSERT INTO [dbo].[short_name] ([id], [region], [name]) VALUES (1, 10, 'first'), (2, 20, 'second')");
+            await _fixture.RunCommand("CREATE TABLE [dbo].[short_name_dest] ([id] [int] PRIMARY KEY, [name] [nvarchar](50) NOT NULL)");
+
+            await using var testStream = new SqlServerTestStream(nameof(APartitionedTableCanBeNamedWithoutDatabaseAndSchema), new SqlServerSourceOptions
+            {
+                ConnectionStringFunc = () => _fixture.ConnectionString,
+                TableNameTransform = read => ["test-db", "dbo", .. read.NamedTable.Names]
+            });
+            await testStream.StartStream(@"
+                CREATE TABLE short_name (id int, name string);
+
+                INSERT INTO [test-db].[dbo].[short_name_dest]
+                SELECT id, name FROM short_name");
+
+            await WaitForRows(testStream, "[test-db].[dbo].[short_name_dest]", "1 first, 2 second");
+        }
+
+        private async Task WaitForRows(SqlServerTestStream testStream, string table, string expected)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(30);
+            while (true)
+            {
+                await testStream.SchedulerTick();
+                var actual = await _fixture.ExecuteReader($"SELECT [id], [name] FROM {table} ORDER BY [id]", (reader) =>
+                {
+                    var rows = new List<string>();
+                    while (reader.Read())
+                    {
+                        rows.Add($"{reader.GetInt32(0)} {reader.GetString(1)}");
+                    }
+                    return string.Join(", ", rows);
+                });
+                if (actual == expected)
+                {
+                    return;
+                }
+                if (DateTime.UtcNow > deadline)
+                {
+                    Assert.Equal(expected, actual);
+                }
+                await Task.Delay(50);
+            }
+        }
     }
 }

@@ -20,6 +20,7 @@ using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Substrait.Relations;
 using FlowtideDotNet.Substrait.Tests.SqlServer;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
 using Polly;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
@@ -40,6 +41,11 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
         protected Dictionary<string, int>? PrimaryKeyToOrdinal { get; private set; }
         protected List<int>? PrimaryKeyOrdinals { get; private set; }
 
+        /// <summary>
+        /// True for a view or a table without a primary key, where different rows can be equal in SQL Server, such as in casing.
+        /// </summary>
+        protected bool AllColumnsAreKey { get; private set; }
+
         // Indexed like PrimaryKeys, for typed pk parameters
         protected List<ColumnParameterType>? PrimaryKeyParameterTypes { get; private set; }
         protected List<Action<SqlDataReader, IColumn>>? ConvertFunctions { get; private set; }
@@ -55,7 +61,8 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
             ReadRelation = readRelation;
             var namedTable = Options.TableNameTransform?.Invoke(readRelation) ?? readRelation.NamedTable.Names;
             FullTableName = string.Join('.', namedTable);
-            _watermarks = [FullTableName];
+            // Sent watermarks have this name, not the transformed one
+            _watermarks = [readRelation.NamedTable.DotSeperated];
             _displayName = $"SqlServer-{FullTableName}";
 
             if (sourceOptions.IsChangeTrackingEnabled)
@@ -94,6 +101,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
             using var connection = new SqlConnection(Options.ConnectionStringFunc());
             await connection.OpenAsync();
 
+            AllColumnsAreKey = Options.IsView;
             if (Options.IsView)
             {
                 PrimaryKeys = ReadRelation.BaseSchema.Names;
@@ -108,6 +116,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                 {
                     Logger.NoPrimaryKeysOnTable(FullTableName, StreamName, Name);
                     PrimaryKeys = ReadRelation.BaseSchema.Names;
+                    AllColumnsAreKey = true;
                 }
             }
 
@@ -137,7 +146,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
             }
 
             using var command = connection.CreateCommand();
-            command.CommandText = SqlServerUtils.CreateSelectStatementTop1(ReadRelation);
+            command.CommandText = SqlServerUtils.CreateSelectStatementTop1(ReadRelation, FullTableName);
 
             using var reader = await command.ExecuteReaderAsync();
             var schema = await reader.GetColumnSchemaAsync();
@@ -171,7 +180,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
 
             Logger.SelectingChanges(FullTableName, StreamName, Name);
 
-            var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, enumeratorCancellationToken);
+            using var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, enumeratorCancellationToken);
             await EnterCheckpointLock();
 
             InitializeBatchCollections(out PrimitiveList<int> weights, out PrimitiveList<uint> iterations, out Column[] columns);
@@ -180,7 +189,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
             bool hasMore = false;
 
             var context = ResilienceContextPool.Shared.Get(linkedCancellation.Token);
-            var resilienceState = new DeltaLoadResilienceState(State, Options, ReadRelation, PrimaryKeys);
+            var resilienceState = new DeltaLoadResilienceState(State, Options, ReadRelation, FullTableName, PrimaryKeys, Logger, StreamName, Name, linkedCancellation.Token);
             var pipelineResult = await Options.ResiliencePipeline.ExecuteOutcomeAsync(static async (ctx, state) =>
             {
                 try
@@ -191,14 +200,20 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                     await connection.OpenAsync();
 
                     var command = connection.CreateCommand();
-                    command.CommandText = SqlServerUtils.CreateChangesSelectStatement(state.ReadRelation, state.PrimaryKeys);
+                    command.CommandText = SqlServerUtils.CreateChangesSelectStatement(state.ReadRelation, state.FullTableName, state.PrimaryKeys);
                     command.Parameters.AddWithValue("ChangeVersion", state.State.Value.ChangeTrackingVersion);
 
                     var reader = await command.ExecuteReaderAsync(ctx.CancellationToken);
                     return Outcome.FromResult(new ResilienceResult(reader, connection, command));
                 }
+                // A cancelled query can throw a SqlException
+                catch (Exception ex) when (state.StopToken.IsCancellationRequested)
+                {
+                    return Outcome.FromException<ResilienceResult>(new OperationCanceledException(ex.Message, ex, state.StopToken));
+                }
                 catch (Exception ex)
                 {
+                    state.Logger.ExceptionFetchingChanges(ex, state.StreamName, state.OperatorId);
                     return Outcome.FromException<ResilienceResult>(ex);
                 }
 
@@ -208,7 +223,8 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
 
             pipelineResult.ThrowIfException();
             Debug.Assert(pipelineResult.Result != null);
-            var reader = pipelineResult.Result.Reader;
+            await using var result = pipelineResult.Result;
+            var reader = result.Reader;
 
             var versionOrdinal = reader.GetOrdinal("SYS_CHANGE_VERSION");
             var operationOrdinal = reader.GetOrdinal("SYS_CHANGE_OPERATION");
@@ -252,8 +268,8 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                 }
             }
 
-            await pipelineResult.Result.DisposeAsync();
-
+            // Returns the connection before the last rows are sent
+            await result.DisposeAsync();
 
             if (weights.Count > 0)
             {
@@ -277,7 +293,6 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
             }
 
             ExitCheckpointLock();
-            linkedCancellation.Dispose();
         }
 
         protected void InitializeBatchCollections(out PrimitiveList<int> weights, out PrimitiveList<uint> iterations, out Column[] columns)
@@ -306,7 +321,12 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
             IObjectState<SqlServerState> State,
             SqlServerSourceOptions Options,
             ReadRelation ReadRelation,
-            List<string> PrimaryKeys)
+            string FullTableName,
+            List<string> PrimaryKeys,
+            ILogger Logger,
+            string StreamName,
+            string OperatorId,
+            CancellationToken StopToken)
         {
         }
 
@@ -314,9 +334,17 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
         {
             public async ValueTask DisposeAsync()
             {
-                await Reader.DisposeAsync();
-                await Connection.DisposeAsync();
-                await Command.DisposeAsync();
+                try
+                {
+                    // Without this, closing the reader reads all remaining rows
+                    Command.Cancel();
+                    await Reader.DisposeAsync();
+                }
+                finally
+                {
+                    await Connection.DisposeAsync();
+                    await Command.DisposeAsync();
+                }
             }
         }
     }
