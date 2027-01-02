@@ -15,6 +15,8 @@ The nuget package for the connector is:
 The MongoDB source allows a user to create a stream that reads data from MongoDB and any changes on the collection.
 The connector requires that change stream is enabled on the MongoDB instance to function.
 
+On a sharded cluster the user should be allowed to run the `collStats` command, which the built-in `read` role allows. Without it the source still gives the right result, but looks up more documents than it needs to.
+
 To add the *MongoDB source* add the following line to the *ConnectorManager*:
 
 ```csharp

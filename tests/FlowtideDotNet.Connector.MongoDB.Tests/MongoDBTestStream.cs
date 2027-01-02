@@ -34,6 +34,7 @@ namespace FlowtideDotNet.Connector.MongoDB.Tests
         private readonly KeepAliveMemoryFileProvider? stateFiles;
         private readonly TimeSpan fullReloadInterval;
         private readonly bool enableFullReload;
+        private readonly string? connectionString;
 
         public MongoDBTestStream(MongoDBFixture mongoDBFixture,
             string databaseName,
@@ -47,7 +48,8 @@ namespace FlowtideDotNet.Connector.MongoDB.Tests
             bool disableOperationTime = false,
             KeepAliveMemoryFileProvider? stateFiles = null,
             TimeSpan? fullReloadInterval = null,
-            bool enableFullReload = true) : base(testName)
+            bool enableFullReload = true,
+            string? connectionString = null) : base(testName)
         {
             this.mongoDBFixture = mongoDBFixture;
             this.databaseName = databaseName;
@@ -61,6 +63,7 @@ namespace FlowtideDotNet.Connector.MongoDB.Tests
             this.stateFiles = stateFiles;
             this.fullReloadInterval = fullReloadInterval ?? TimeSpan.FromMilliseconds(50);
             this.enableFullReload = enableFullReload;
+            this.connectionString = connectionString;
         }
 
         protected override IPersistentStorage CreatePersistentStorage(string testName, bool ignoreSameDataCheck)
@@ -76,7 +79,7 @@ namespace FlowtideDotNet.Connector.MongoDB.Tests
             {
                 connectorManger.AddMongoDbSource(new FlowtideMongoDbSourceOptions()
                 {
-                    ConnectionString = mongoDBFixture.GetConnectionString(),
+                    ConnectionString = connectionString ?? mongoDBFixture.GetConnectionString(),
                     DisableOperationTime = disableOperationTime,
                     EnableFullReloadForNonReplicaSets = enableFullReload,
                     FullReloadIntervalForNonReplicaSets = fullReloadInterval

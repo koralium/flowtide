@@ -38,9 +38,9 @@ namespace FlowtideDotNet.Connector.MongoDB.Tests
 
         }
 
-        protected MongoDBFixture(int port, string[] command, string? setupScript)
+        protected MongoDBFixture(int port, string[] command, string? setupScript, params int[] otherPorts)
         {
-            _mongoDbContainer = new ContainerBuilder("mongo:7.0")
+            _mongoDbContainer = otherPorts.Aggregate(new ContainerBuilder("mongo:7.0"), (builder, otherPort) => builder.WithPortBinding(otherPort, true))
                 .WithPortBinding(port, false)
                 .WithCommand(command)
                 .WithWaitStrategy(Wait.ForUnixContainer().UntilMessageIsLogged("Waiting for connections"))
@@ -52,7 +52,12 @@ namespace FlowtideDotNet.Connector.MongoDB.Tests
 
         public string GetConnectionString()
         {
-            return $"mongodb://localhost:{_mongoDbContainer.GetMappedPublicPort(port)}";
+            return GetConnectionString(port);
+        }
+
+        protected string GetConnectionString(int containerPort)
+        {
+            return $"mongodb://localhost:{_mongoDbContainer.GetMappedPublicPort(containerPort)}";
         }
 
         public static async Task<long> CountFinds(MongoClient client, string collectionName)
