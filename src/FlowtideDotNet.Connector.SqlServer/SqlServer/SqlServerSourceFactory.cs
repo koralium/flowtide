@@ -119,7 +119,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
 
             var isChangeTrackingEnabled = await SqlServerUtils.IsChangeTrackingEnabled(connection, fullName);
 
-            options.PartitionMetadata = await SqlServerUtils.GetPartitionMetadata(connection, readRelation);
+            options.PartitionMetadata = await SqlServerUtils.GetPartitionMetadata(connection, fullName);
 
             if (!isChangeTrackingEnabled)
             {

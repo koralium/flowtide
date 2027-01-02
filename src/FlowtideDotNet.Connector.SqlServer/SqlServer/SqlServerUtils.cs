@@ -489,7 +489,7 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
             };
         }
 
-        public static string CreateSelectStatementTop1(ReadRelation readRelation, int topLength = 1)
+        public static string CreateSelectStatementTop1(ReadRelation readRelation, string tableFullName, int topLength = 1)
         {
             StringBuilder stringBuilder = new StringBuilder();
 
@@ -498,38 +498,28 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
             stringBuilder.Append(string.Join(", ", readRelation.BaseSchema.Names.Select(x => $"[{x}]")));
 
             stringBuilder.Append(" FROM ");
-            stringBuilder.Append(string.Join(".", readRelation.NamedTable.Names.Select(x => $"[{x}]")));
+            stringBuilder.Append(QuoteTableName(tableFullName));
 
             return stringBuilder.ToString();
         }
 
-        public static string CreateInitialSelectStatement(ReadRelation readRelation)
-        {
-            StringBuilder stringBuilder = new StringBuilder();
-
-            stringBuilder.Append("SELECT ");
-
-            stringBuilder.Append(string.Join(", ", readRelation.BaseSchema.Names.Select(x => $"[{x}]")));
-
-            stringBuilder.Append(" FROM ");
-            stringBuilder.Append(string.Join(".", readRelation.NamedTable.Names.Select(x => $"[{x}]")));
-
-            return stringBuilder.ToString();
-        }
-
-        public static string CreateInitialPartitionedSelectStatement(ReadRelation readRelation, PartitionMetadata partitionMetadata, List<string> primaryKeys, int batchSize, bool includePkParameters, string? filter)
+        public static string CreateInitialPartitionedSelectStatement(ReadRelation readRelation, string tableFullName, PartitionMetadata partitionMetadata, List<string> primaryKeys, int batchSize, bool includePkParameters, string? filter, IReadOnlyDictionary<string, object>? primaryKeyValues = null, bool withTies = false)
         {
             var stringBuilder = new StringBuilder();
             var cols = string.Join(", ", readRelation.BaseSchema.Names.Select(x => $"[{x}]"));
-            var table = string.Join(".", readRelation.NamedTable.Names.Select(x => $"[{x}]"));
+            var table = QuoteTableName(tableFullName);
 
-            stringBuilder.AppendLine($"SELECT {cols}");
+            // The connection can be in another database, where the partition function is not found
+            var (database, _, _) = SplitTableName(tableFullName);
+            var partition = $"[{database}].$PARTITION.[{partitionMetadata.PartitionFunction}]([{partitionMetadata.PartitionColumn}]) = @PartitionId";
+
+            stringBuilder.AppendLine($"SELECT {(withTies ? $"TOP ({batchSize}) WITH TIES " : "")}{cols}");
             stringBuilder.AppendLine($"FROM {table}");
 
             string? filters = filter;
             if (includePkParameters)
             {
-                var pkFilters = GetInitialLoadWhereStatement(primaryKeys);
+                var pkFilters = GetInitialLoadWhereStatement(primaryKeys, primaryKeyValues);
 
                 if (filters != null)
                 {
@@ -543,35 +533,42 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
 
             if (filters != null)
             {
-                stringBuilder.AppendLine($"WHERE $PARTITION.{partitionMetadata.PartitionFunction}({partitionMetadata.PartitionColumn}) = @PartitionId AND {filters}");
+                stringBuilder.AppendLine($"WHERE {partition} AND {filters}");
             }
             else
             {
-                stringBuilder.AppendLine($"WHERE $PARTITION.{partitionMetadata.PartitionFunction}({partitionMetadata.PartitionColumn}) = @PartitionId");
+                stringBuilder.AppendLine($"WHERE {partition}");
             }
 
-            stringBuilder.AppendLine($"ORDER BY {string.Join(", ", primaryKeys)}");
-            stringBuilder.AppendLine($"OFFSET 0 ROWS FETCH NEXT {batchSize} ROWS ONLY");
+            stringBuilder.AppendLine($"ORDER BY {string.Join(", ", primaryKeys.Select(x => $"[{x}]"))}");
+            if (!withTies)
+            {
+                stringBuilder.AppendLine($"OFFSET 0 ROWS FETCH NEXT {batchSize} ROWS ONLY");
+            }
 
             return stringBuilder.ToString();
 
         }
 
-        public static string CreateInitialSelectStatement(ReadRelation readRelation, List<string> primaryKeys, int batchSize, bool includePkParameters, string? filter)
+        public static string CreateInitialSelectStatement(ReadRelation readRelation, string tableFullName, List<string> primaryKeys, int batchSize, bool includePkParameters, string? filter, IReadOnlyDictionary<string, object>? primaryKeyValues = null, bool withTies = false)
         {
             StringBuilder stringBuilder = new StringBuilder();
 
             stringBuilder.Append("SELECT ");
+            if (withTies)
+            {
+                stringBuilder.Append($"TOP ({batchSize}) WITH TIES ");
+            }
 
             stringBuilder.Append(string.Join(", ", readRelation.BaseSchema.Names.Select(x => $"[{x}]")));
 
             stringBuilder.Append(" FROM ");
-            stringBuilder.AppendLine(string.Join(".", readRelation.NamedTable.Names.Select(x => $"[{x}]")));
+            stringBuilder.AppendLine(QuoteTableName(tableFullName));
 
             string? filters = filter;
             if (includePkParameters)
             {
-                var pkFilters = GetInitialLoadWhereStatement(primaryKeys);
+                var pkFilters = GetInitialLoadWhereStatement(primaryKeys, primaryKeyValues);
 
                 if (filters != null)
                 {
@@ -591,7 +588,10 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
 
             string orderBys = string.Join(", ", primaryKeys.Select(x => $"[{x}]"));
             stringBuilder.AppendLine(" ORDER BY " + orderBys);
-            stringBuilder.AppendLine(" OFFSET 0 ROWS FETCH NEXT " + batchSize + " ROWS ONLY");
+            if (!withTies)
+            {
+                stringBuilder.AppendLine(" OFFSET 0 ROWS FETCH NEXT " + batchSize + " ROWS ONLY");
+            }
 
             return stringBuilder.ToString();
         }
@@ -615,7 +615,7 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
             return columnSchema;
         }
 
-        public static string CreateChangesSelectStatement(ReadRelation readRelation, List<string> primaryKeys)
+        public static string CreateChangesSelectStatement(ReadRelation readRelation, string tableFullName, List<string> primaryKeys)
         {
             StringBuilder stringBuilder = new StringBuilder();
 
@@ -636,7 +636,7 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
                         firstPrimaryKeyColumn = readRelation.BaseSchema.Names[i];
                     }
                     columnSelects.Add($"c.[{readRelation.BaseSchema.Names[i]}]");
-                    primaryKeyEquals.Add($"c.{readRelation.BaseSchema.Names[i]} = t.{readRelation.BaseSchema.Names[i]}");
+                    primaryKeyEquals.Add($"c.[{readRelation.BaseSchema.Names[i]}] = t.[{readRelation.BaseSchema.Names[i]}]");
                 }
                 else
                 {
@@ -657,13 +657,13 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
                 throw new InvalidOperationException("No primary key column");
             }
 
-            stringBuilder.Append(firstPrimaryKeyColumn);
+            stringBuilder.Append($"[{firstPrimaryKeyColumn}]");
             stringBuilder.Append(" IS NULL THEN 'D' ELSE 'U' END AS SYS_CHANGE_OPERATION");
             stringBuilder.Append(" from CHANGETABLE(CHANGES ");
-            stringBuilder.Append(string.Join(".", readRelation.NamedTable.Names.Select(x => $"[{x}]")));
+            stringBuilder.Append(QuoteTableName(tableFullName));
             stringBuilder.AppendLine(", @ChangeVersion) as c");
             stringBuilder.Append("LEFT JOIN ");
-            stringBuilder.Append(string.Join(".", readRelation.NamedTable.Names.Select(x => $"[{x}]")));
+            stringBuilder.Append(QuoteTableName(tableFullName));
             stringBuilder.AppendLine(" t");
             stringBuilder.Append("ON ");
             stringBuilder.AppendLine(joinCondition);
@@ -801,14 +801,10 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
             return await reader.ReadAsync();
         }
 
-        public static async Task<long> GetLatestChangeVersion(SqlConnection sqlConnection, IReadOnlyList<string> table)
+        public static async Task<long> GetLatestChangeVersion(SqlConnection sqlConnection, string tableFullName)
         {
             var originalDatabase = sqlConnection.Database;
-            var newDb = originalDatabase;
-            if (table.Count == 3)
-            {
-                newDb = table[0];
-            }
+            var (newDb, _, _) = SplitTableName(tableFullName);
             try
             {
                 if (newDb != originalDatabase)
@@ -1184,6 +1180,7 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
 
         public static async Task<(List<RowEvent>, Dictionary<string, object>)> InitialSelect(
             ReadRelation readRelation,
+            string tableFullName,
             SqlConnection sqlConnection,
             List<string> primaryKeys,
             int batchSize,
@@ -1196,11 +1193,11 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
 
             if (pkValues.Count == 0)
             {
-                command.CommandText = CreateInitialSelectStatement(readRelation, primaryKeys, batchSize, false, filter);
+                command.CommandText = CreateInitialSelectStatement(readRelation, tableFullName, primaryKeys, batchSize, false, filter);
             }
             else
             {
-                command.CommandText = CreateInitialSelectStatement(readRelation, primaryKeys, batchSize, true, filter);
+                command.CommandText = CreateInitialSelectStatement(readRelation, tableFullName, primaryKeys, batchSize, true, filter);
                 foreach (var pk in pkValues)
                 {
                     command.Parameters.Add(new SqlParameter(pk.Key, pk.Value));
@@ -1229,10 +1226,11 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
             return (outdata, pkValues);
         }
 
-        public static async Task<IEnumerable<int>> GetPartitionIds(SqlConnection connection, ReadRelation relation)
+        public static async Task<IEnumerable<int>> GetPartitionIds(SqlConnection connection, string tableFullName)
         {
-            var schema = relation.NamedTable.Names[1];
-            var tableName = relation.NamedTable.Names[2];
+            var (database, schema, tableName) = SplitTableName(tableFullName);
+
+            await connection.ChangeDatabaseAsync(database);
 
             var cmd = @"SELECT 
                     p.partition_number AS partition_id
@@ -1260,9 +1258,11 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
             return output;
         }
 
-        public static async Task<PartitionMetadata?> GetPartitionMetadata(SqlConnection connection, ReadRelation relation)
+        public static async Task<PartitionMetadata?> GetPartitionMetadata(SqlConnection connection, string tableFullName)
         {
-            GetSchemaAndName(relation, out var schema, out var tableName);
+            var (database, schema, tableName) = SplitTableName(tableFullName);
+
+            await connection.ChangeDatabaseAsync(database);
 
             var cmd = @"SELECT
                     ps.name AS partition_scheme,
@@ -1843,8 +1843,13 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
             };
         }
 
-        public static string? GetInitialLoadWhereStatement(List<string> primaryKeys)
+        /// <summary>
+        /// Finds the rows after the one with <paramref name="primaryKeyValues"/>, null is sorted first and is never true in a comparison.
+        /// </summary>
+        public static string? GetInitialLoadWhereStatement(List<string> primaryKeys, IReadOnlyDictionary<string, object>? primaryKeyValues = null)
         {
+            bool IsNull(string name) => primaryKeyValues != null && primaryKeyValues.TryGetValue(name, out var value) && value is DBNull;
+
             List<string> primaryKeyComparators = new List<string>();
             for (int i = 0; i < primaryKeys.Count; i++)
             {
@@ -1852,13 +1857,13 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
                 string pkValue = $"@pk{i}";
 
                 List<string> comparators = new List<string>();
-                comparators.Add("([" + pkName + "] > " + pkValue + ")");
+                comparators.Add(IsNull(pkName) ? "([" + pkName + "] IS NOT NULL)" : "([" + pkName + "] > " + pkValue + ")");
 
                 for (int k = i - 1; k >= 0; k--)
                 {
                     string innerPkName = primaryKeys[k];
                     String innerPkValue = $"@pk{k}";
-                    comparators.Add("([" + innerPkName + "] = " + innerPkValue + ")");
+                    comparators.Add(IsNull(innerPkName) ? "([" + innerPkName + "] IS NULL)" : "([" + innerPkName + "] = " + innerPkValue + ")");
                 }
 
                 if (comparators.Count == 1)
@@ -1924,27 +1929,21 @@ namespace FlowtideDotNet.Substrait.Tests.SqlServer
             return (int?)count ?? -1;
         }
 
-        private static void GetSchemaAndName(ReadRelation relation, out string schema, out string tableName)
+        private static string QuoteTableName(string tableFullName)
         {
-            if (relation.NamedTable.Names.Count > 3)
+            return string.Join(".", tableFullName.Split('.').Select(x => $"[{x}]"));
+        }
+
+        private static (string Database, string Schema, string Table) SplitTableName(string tableFullName)
+        {
+            var splitName = tableFullName.Split('.');
+
+            if (splitName.Length != 3)
             {
-                throw new InvalidOperationException("Incorrect number of sql table name parts");
+                throw new InvalidOperationException("Table name must contain database.schema.tablename");
             }
-            else if (relation.NamedTable.Names.Count == 3)
-            {
-                schema = relation.NamedTable.Names[1];
-                tableName = relation.NamedTable.Names[2];
-            }
-            else if (relation.NamedTable.Names.Count == 2)
-            {
-                schema = relation.NamedTable.Names[0];
-                tableName = relation.NamedTable.Names[1];
-            }
-            else
-            {
-                schema = "dbo";
-                tableName = relation.NamedTable.Names[0];
-            }
+
+            return (splitName[0], splitName[1], splitName[2]);
         }
     }
 }

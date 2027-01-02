@@ -46,7 +46,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
 
             Logger.SelectingAllData(FullTableName, StreamName, Name);
 
-            var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, enumeratorCancellationToken);
+            using var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, enumeratorCancellationToken);
 
             InitializeBatchCollections(out PrimitiveList<int> weights, out PrimitiveList<uint> iterations, out Column[] columns);
 
@@ -57,7 +57,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                 using var connection = new SqlConnection(Options.ConnectionStringFunc());
                 await connection.OpenAsync(linkedCancellation.Token);
                 
-                State.Value.ChangeTrackingVersion = await SqlServerUtils.GetLatestChangeVersion(connection, ReadRelation.NamedTable.Names);
+                State.Value.ChangeTrackingVersion = await SqlServerUtils.GetLatestChangeVersion(connection, FullTableName);
             }
             else if (!Options.IsChangeTrackingEnabled)
             {
@@ -77,16 +77,19 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                     State,
                     Options,
                     ReadRelation,
+                    FullTableName,
                     PrimaryKeys,
                     primaryKeyValues.Count > 0,
                     batchSize,
+                    AllColumnsAreKey,
                     Filter,
                     primaryKeyValues,
                     PrimaryKeyToOrdinal,
                     PrimaryKeyParameterTypes,
                     Logger,
                     StreamName,
-                    Name);
+                    Name,
+                    linkedCancellation.Token);
 
                 var pipelineResult = await Options.ResiliencePipeline.ExecuteOutcomeAsync(static async (ctx, state) =>
                 {
@@ -98,7 +101,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                         await connection.OpenAsync();
 
                         var command = connection.CreateCommand();
-                        command.CommandText = SqlServerUtils.CreateInitialSelectStatement(state.ReadRelation, state.PrimaryKeys, state.BatchSize, state.IncludePkParameters, state.Filter);
+                        command.CommandText = SqlServerUtils.CreateInitialSelectStatement(state.ReadRelation, state.FullTableName, state.PrimaryKeys, state.BatchSize, state.IncludePkParameters, state.Filter, state.PrimaryKeyValues, state.WithTies);
 
                         foreach (var pk in state.PrimaryKeyValues)
                         {
@@ -113,9 +116,10 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
 
                         return Outcome.FromResult(new ResilienceResult(reader, connection, command));
                     }
-                    catch (Exception ex) when (ex is OperationCanceledException && ctx.CancellationToken.IsCancellationRequested)
+                    // A cancelled query can throw a SqlException
+                    catch (Exception ex) when (state.StopToken.IsCancellationRequested)
                     {
-                        return Outcome.FromException<ResilienceResult>(ex);
+                        return Outcome.FromException<ResilienceResult>(new OperationCanceledException(ex.Message, ex, state.StopToken));
                     }
                     catch (Exception ex)
                     {
@@ -129,7 +133,8 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
 
                 pipelineResult.ThrowIfException();
                 Debug.Assert(pipelineResult.Result != null);
-                var reader = pipelineResult.Result.Reader;
+                await using var result = pipelineResult.Result;
+                var reader = result.Reader;
 
                 int elementCount = 0;
 
@@ -159,9 +164,8 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                     }
                 }
 
-                await pipelineResult.Result.DisposeAsync();
-
-                if (elementCount != batchSize)
+                // More than the batch size when rows are equal to the last
+                if (elementCount < batchSize)
                 {
                     break;
                 }
@@ -182,24 +186,25 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                     column.Dispose();
                 }
             }
-
-            linkedCancellation.Dispose();
         }
 
         private sealed record FullLoadResilienceState(
             IObjectState<SqlServerState> State,
             SqlServerSourceOptions Options,
             ReadRelation ReadRelation,
+            string FullTableName,
             List<string> PrimaryKeys,
             bool IncludePkParameters,
             int BatchSize,
+            bool WithTies,
             string? Filter,
             Dictionary<string, object> PrimaryKeyValues,
             Dictionary<string, int> PrimaryKeyToOrdinal,
             List<ColumnParameterType> PrimaryKeyParameterTypes,
             ILogger Logger,
             string StreamName,
-            string OperatorId)
+            string OperatorId,
+            CancellationToken StopToken)
         {
 
         }

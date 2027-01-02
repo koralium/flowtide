@@ -112,7 +112,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
             try
             {
                 using var command = sqlConnection.CreateCommand();
-                command.CommandText = SqlServerUtils.CreateChangesSelectStatement(readRelation, primaryKeys);
+                command.CommandText = SqlServerUtils.CreateChangesSelectStatement(readRelation, _tableName, primaryKeys);
                 command.Parameters.Add(new SqlParameter("ChangeVersion", _state.Value.ChangeTrackingVersion));
                 using var reader = await command.ExecuteReaderAsync();
 
@@ -192,7 +192,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
         {
             Debug.Assert(sqlConnection != null);
             using var command = sqlConnection.CreateCommand();
-            command.CommandText = SqlServerUtils.CreateSelectStatementTop1(readRelation);
+            command.CommandText = SqlServerUtils.CreateSelectStatementTop1(readRelation, _tableName);
             using (var reader = await command.ExecuteReaderAsync())
             {
                 var columnSchema = await reader.GetColumnSchemaAsync();
@@ -272,7 +272,7 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                 List<EventBatchWeighted> weightedBatches = new List<EventBatchWeighted>();
 
                 // Get current change tracking version
-                _state.Value.ChangeTrackingVersion = await SqlServerUtils.GetLatestChangeVersion(sqlConnection, readRelation.NamedTable.Names);
+                _state.Value.ChangeTrackingVersion = await SqlServerUtils.GetLatestChangeVersion(sqlConnection, _tableName);
 
                 Dictionary<string, object> primaryKeyValues = new Dictionary<string, object>();
 
@@ -285,11 +285,11 @@ namespace FlowtideDotNet.Connector.SqlServer.SqlServer
                         using var command = sqlConnection.CreateCommand();
                         if (primaryKeyValues.Count == 0)
                         {
-                            command.CommandText = SqlServerUtils.CreateInitialSelectStatement(readRelation, primaryKeys, batchSize, false, filter);
+                            command.CommandText = SqlServerUtils.CreateInitialSelectStatement(readRelation, _tableName, primaryKeys, batchSize, false, filter);
                         }
                         else
                         {
-                            command.CommandText = SqlServerUtils.CreateInitialSelectStatement(readRelation, primaryKeys, batchSize, true, filter);
+                            command.CommandText = SqlServerUtils.CreateInitialSelectStatement(readRelation, _tableName, primaryKeys, batchSize, true, filter);
                             foreach (var pk in primaryKeyValues)
                             {
                                 command.Parameters.Add(new SqlParameter(pk.Key, pk.Value));

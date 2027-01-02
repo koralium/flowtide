@@ -21,6 +21,9 @@ namespace FlowtideDotNet.Connector.SqlServer
     {
         public required Func<string> ConnectionStringFunc { get; set; }
 
+        /// <summary>
+        /// Returns the database, schema and name of the table to read, watermarks and lineage keep the name in the query.
+        /// </summary>
         public Func<ReadRelation, IReadOnlyList<string>>? TableNameTransform { get; set; }
 
         public bool UseDatabaseDefinedInConnectionStringOnly { get; set; }
