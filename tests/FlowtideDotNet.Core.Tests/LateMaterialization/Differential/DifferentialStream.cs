@@ -83,6 +83,19 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
         // Barriers passed when the last change was taken
         public int TakenAt = -1;
 
+        // The last watermark that was sent, a new process goes on from it
+        private long _watermark;
+
+        public long Watermark => Volatile.Read(ref _watermark);
+
+        public void SetSent(long watermark)
+        {
+            lock (Rows)
+            {
+                _watermark = Math.Max(_watermark, watermark);
+            }
+        }
+
         public void Load(params object?[][] rows)
         {
             lock (Rows)
@@ -137,6 +150,7 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
         {
             _table = table;
             _onTriggersRegistered = onTriggersRegistered;
+            _watermark = table.Watermark;
             // One row a page, so every release frees its page
             RowHeapOptions = new Core.Operators.LateMaterialization.RowHeapOptions() { PageTargetBytes = 1 };
         }
@@ -157,6 +171,12 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
         protected override ValueTask<List<int>> GetPrimaryKeyColumns() => ValueTask.FromResult(new List<int>() { 0 });
 
         protected override bool AppendOnly => _table.AppendOnly;
+
+        private long NextWatermark()
+        {
+            _table.SetSent(++_watermark);
+            return _watermark;
+        }
 
         private EventBatchWeighted Batch(IReadOnlyList<(object?[] row, int weight)> rows)
         {
@@ -213,7 +233,7 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
             }
             foreach (var part in rows.Chunk(_table.MaxBatch))
             {
-                yield return new ColumnReadEvent(Batch(part), ++_watermark);
+                yield return new ColumnReadEvent(Batch(part), NextWatermark());
             }
         }
 
@@ -243,7 +263,7 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
                         }
                         foreach (var part in rows.Chunk(_table.MaxBatch))
                         {
-                            yield return new DeltaReadEvent(Batch(part), _table.SuppressDeltaWatermarks ? null : new Watermark(_table.WatermarkName, LongWatermarkValue.Create(++_watermark)));
+                            yield return new DeltaReadEvent(Batch(part), _table.SuppressDeltaWatermarks ? null : new Watermark(_table.WatermarkName, LongWatermarkValue.Create(NextWatermark())));
                         }
                         // Counted last, a settle waits for it
                         Interlocked.Increment(ref _table.Sent);

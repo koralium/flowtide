@@ -44,6 +44,11 @@ namespace FlowtideDotNet.Base.Vertices
             /// What is added to the batch ids of each input.
             /// </summary>
             public List<Dictionary<string, long>> AddedBatchIds { get; set; } = [];
+
+            /// <summary>
+            /// Whether each input has sent rows after its last watermark. Null in a checkpoint from before this was saved.
+            /// </summary>
+            public List<bool>? HasRowsWithoutWatermark { get; set; }
         }
 
         // With the added batch ids
@@ -89,7 +94,10 @@ namespace FlowtideDotNet.Base.Vertices
             Current = null;
         }
 
-        public void Restore(IObjectState<SavedState> state)
+        /// <summary>
+        /// Gives back what the checkpoint had. An input that had rows without a watermark is marked in <paramref name="sentRows"/>.
+        /// </summary>
+        public void Restore(IObjectState<SavedState> state, bool[] sentRows)
         {
             _state = state;
             if (state.Value is { } saved && HasValuePerInput(saved.Inputs) && HasValuePerInput(saved.AddedBatchIds))
@@ -105,6 +113,10 @@ namespace FlowtideDotNet.Base.Vertices
                 {
                     _addedBatchIds[i] = saved.AddedBatchIds[i].ToImmutableDictionary();
                 }
+                if (saved.HasRowsWithoutWatermark?.Count == sentRows.Length)
+                {
+                    saved.HasRowsWithoutWatermark.CopyTo(sentRows);
+                }
             }
         }
 
@@ -116,15 +128,16 @@ namespace FlowtideDotNet.Base.Vertices
         /// <summary>
         /// Puts what is known now in the state, the caller commits it. Null when the vertex has not been initialized.
         /// </summary>
-        public IObjectState<SavedState>? PrepareSave()
+        public IObjectState<SavedState>? PrepareSave(bool[] sentRows, bool[] sentWatermark)
         {
             if (_state == null)
             {
                 return null;
             }
-            var state = new SavedState { HasReceived = _hasReceived };
+            var state = new SavedState { HasReceived = _hasReceived, HasRowsWithoutWatermark = [] };
             for (int i = 0; i < _inputs.Length; i++)
             {
+                state.HasRowsWithoutWatermark.Add(sentRows[i] && !sentWatermark[i]);
                 state.Inputs.Add(SentWatermarks.Create(_unread?.Inputs[i] ?? [], _inputs[i], false).Values);
                 state.AddedBatchIds.Add(new Dictionary<string, long>(_addedBatchIds[i]));
             }
@@ -308,9 +321,16 @@ namespace FlowtideDotNet.Base.Vertices
             return _received != null && !_forwardedInThisRun && !IsAnyInputAhead();
         }
 
-        private bool IsAnyInputAhead()
+        /// <summary>
+        /// Whether an input has sent a value that another input has not reached, it is sent on when that one does.
+        /// </summary>
+        public bool IsAnyInputAhead()
         {
-            foreach (var kv in Current!.Watermarks)
+            if (Current == null)
+            {
+                return false;
+            }
+            foreach (var kv in Current.Watermarks)
             {
                 if (!HasSameValues(kv.Key, out var highest) || !Equals(highest, kv.Value))
                 {

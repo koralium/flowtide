@@ -113,7 +113,7 @@ namespace FlowtideDotNet.Base.Vertices
         private bool singleReadSource;
         private readonly PauseGate _pauseGate = new PauseGate();
         private IMemoryAllocator? _memoryAllocator;
-        private bool _receivedInitialLoadDoneEvent;
+        private InitialDataDoneEvent? _receivedInitialLoadDoneEvent;
         private volatile CancellationTokenSource? _cancelToken = new CancellationTokenSource();
 
         /// <summary>
@@ -248,11 +248,11 @@ namespace FlowtideDotNet.Base.Vertices
             }
             else
             {
-                if (_receivedInitialLoadDoneEvent)
+                if (_receivedInitialLoadDoneEvent != null)
                 {
                     // If no watermark and we are in a checkpoint and we recieved an initial load done event, send it forward
-                    output.Add(new KeyValuePair<int, IStreamEvent>(0, new InitialDataDoneEvent()));
-                    _receivedInitialLoadDoneEvent = false;
+                    output.Add(new KeyValuePair<int, IStreamEvent>(0, _receivedInitialLoadDoneEvent));
+                    _receivedInitialLoadDoneEvent = null;
                 }
             }
 
@@ -334,7 +334,7 @@ namespace FlowtideDotNet.Base.Vertices
             _cancelToken = cts;
 
             singleReadSource = false;
-            _receivedInitialLoadDoneEvent = false;
+            _receivedInitialLoadDoneEvent = null;
             _waitingLockingEvent = null;
             _currentPrepareId = default;
             _messageCountSinceLockingEventPrepare = 0;
@@ -517,7 +517,11 @@ namespace FlowtideDotNet.Base.Vertices
                 }
                 if (r.Value is InitialDataDoneEvent initialDataDoneEvent)
                 {
-                    _receivedInitialLoadDoneEvent = true;
+                    // One from inside the loop says nothing about what is held back before it
+                    if (r.Key == 0)
+                    {
+                        _receivedInitialLoadDoneEvent = initialDataDoneEvent;
+                    }
                     return EmptyAsyncEnumerable<KeyValuePair<int, IStreamEvent>>.Instance;
                 }
                 throw new NotSupportedException();

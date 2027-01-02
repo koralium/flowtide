@@ -134,7 +134,7 @@ namespace FlowtideDotNet.Base.Tests
             public override Task Compact() => Task.CompletedTask;
             public override Task DeleteAsync() => Task.CompletedTask;
             protected override Task InitializeOrRestore(IStateManagerClient stateManagerClient) => Task.CompletedTask;
-            public override IAsyncEnumerable<string> OnRecieve(int targetId, string msg, long time) => EmptyAsyncEnumerable<string>.Instance;
+            public override IAsyncEnumerable<string> OnRecieve(int targetId, string msg, long time) => new SingleAsyncEnumerable<string>(msg);
 
             protected override async IAsyncEnumerable<string> OnWatermark(Watermark watermark)
             {
@@ -154,7 +154,7 @@ namespace FlowtideDotNet.Base.Tests
             public override Task Compact() => Task.CompletedTask;
             public override Task DeleteAsync() => Task.CompletedTask;
             protected override Task InitializeOrRestore(IStateManagerClient stateManagerClient) => Task.CompletedTask;
-            public override IAsyncEnumerable<string> OnRecieve(int targetId, string msg, long time) => EmptyAsyncEnumerable<string>.Instance;
+            public override IAsyncEnumerable<string> OnRecieve(int targetId, string msg, long time) => new SingleAsyncEnumerable<string>(msg);
 
             protected override async IAsyncEnumerable<string> OnWatermark(Watermark watermark)
             {
@@ -194,6 +194,32 @@ namespace FlowtideDotNet.Base.Tests
                 Assert.IsType<InitWatermarksEvent>(await Receive());
             }
 
+            /// <summary>
+            /// With a name for each input, as when they read different tables.
+            /// </summary>
+            public async Task StartWithTwoTables(IStateManagerClient client)
+            {
+                await Initialize(client);
+                await Send(0, new InitWatermarksEvent(new HashSet<string> { "a" }));
+                await Send(1, new InitWatermarksEvent(new HashSet<string> { "b" }));
+                Assert.IsType<InitWatermarksEvent>(await Receive());
+            }
+
+            public async Task SendRows(int input)
+            {
+                await Send(input, new StreamMessage<string>("row", 1));
+                Assert.IsType<StreamMessage<string>>(await Receive());
+            }
+
+            public Task SendWatermark(int input, long value) => Send(input, new Watermark(input == 0 ? "a" : "b", new LongWatermarkValue(value)));
+
+            public async Task ReceiveWatermark(long a, long? b)
+            {
+                var watermark = Assert.IsType<Watermark>(await Receive()).Watermarks;
+                Assert.Equal(new LongWatermarkValue(a), watermark["a"]);
+                Assert.Equal(b is { } value ? new LongWatermarkValue(value) : null, watermark["b"]);
+            }
+
             public Task SendUsers(int input, long value, long batchId = 0)
             {
                 return Send(input, new Watermark("users", new LongWatermarkValue(value) { BatchID = batchId }));
@@ -211,6 +237,11 @@ namespace FlowtideDotNet.Base.Tests
             }
 
             public Task<IStreamEvent> Receive() => _output.ReceiveAsync(Timeout);
+
+            public async Task ReceiveInitialDataDone(bool holdsWatermark)
+            {
+                Assert.Equal(holdsWatermark, Assert.IsType<InitialDataDoneEvent>(await Receive()).HoldsWatermark);
+            }
 
             public async Task ReceiveUsers(long value, long batchId = 0)
             {
@@ -307,7 +338,7 @@ namespace FlowtideDotNet.Base.Tests
             await oldInitialize.WaitAsync(Timeout);
 
             var state = (InputWatermarks)run.Vertex.GetType().BaseType!.GetField("_inputWatermarks", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(run.Vertex)!;
-            Assert.Empty(Assert.IsType<InputWatermarks.SavedState>(state.PrepareSave()!.Value).AddedBatchIds[0]);
+            Assert.Empty(Assert.IsType<InputWatermarks.SavedState>(state.PrepareSave([false, false], [false, false])!.Value).AddedBatchIds[0]);
         }
 
         [Theory]
@@ -373,12 +404,234 @@ namespace FlowtideDotNet.Base.Tests
             await run.Start(client);
             await run.SendUsers(0, 1);
             await run.SendUsers(1, 1, batchId: 2);
+            // No watermark to send, and an input that is a join sends nothing more
+            Assert.IsType<InitialDataDoneEvent>(await run.Receive());
             await run.SendToAll(new Checkpoint(0, 1, 1));
             await run.ReceiveUsers(1, batchId: 2);
             Assert.IsType<Checkpoint>(await run.Receive());
 
             await run.SendToAll(new InitialDataDoneEvent());
             await run.Checkpoint();
+        }
+
+        /// <summary>
+        /// Both vertices, one event at a time and in parallel.
+        /// </summary>
+        public static TheoryData<bool, int> Vertices => new() { { false, 1 }, { false, 2 }, { true, 1 }, { true, 2 } };
+
+        private static readonly InitialDataDoneEvent HoldsWatermark = new() { HoldsWatermark = true };
+
+        // Both inputs have sent their first rows, then the first one sends rows that wait for a watermark
+        private static async Task StartWithRowsThatWait(TestRun run, IStateManagerClient client)
+        {
+            await run.StartWithTwoTables(client);
+            await run.SendRows(0);
+            await run.SendWatermark(0, 1);
+            await run.SendRows(1);
+            await run.SendWatermark(1, 1);
+            await run.ReceiveWatermark(1, 1);
+            await run.SendRows(0);
+            await run.SendWatermark(1, 2);
+            await run.Checkpoint();
+        }
+
+        /// <summary>
+        /// The first input is a join that holds its watermark back. Its rows must wait after a restart too, also when the other input sends its watermark again.
+        /// </summary>
+        [Theory]
+        [MemberData(nameof(Vertices))]
+        public async Task RowsThatWaitForAWatermarkStillWaitAfterARestart(bool useRound, int maxDop)
+        {
+            var client = new ObjectStateClientStub();
+            await using var run = new TestRun(useRound, maxDop);
+            await StartWithRowsThatWait(run, client);
+
+            // The initial data ends with the input that waits. Rows after an event show that it has been handled
+            await run.StartWithTwoTables(client);
+            await run.Send(1, new InitialDataDoneEvent());
+            await run.SendRows(1);
+            await run.Send(0, HoldsWatermark);
+            // The operators after this one must not wait for it, but are told that a watermark comes
+            await run.ReceiveInitialDataDone(holdsWatermark: true);
+            await run.Checkpoint();
+
+            // It ends with a watermark that is sent again, what waits has been saved once more
+            await run.StartWithTwoTables(client);
+            await run.Send(0, HoldsWatermark);
+            await run.SendRows(0);
+            await run.SendWatermark(1, 2);
+            await run.ReceiveInitialDataDone(holdsWatermark: true);
+            await run.Checkpoint();
+
+            await run.SendWatermark(0, 2);
+            await run.ReceiveWatermark(2, 2);
+            await run.Checkpoint();
+
+            // No rows wait any more, even if the input holds a watermark
+            await run.StartWithTwoTables(client);
+            await run.Send(0, HoldsWatermark);
+            await run.Send(1, new InitialDataDoneEvent());
+            await run.ReceiveInitialDataDone(holdsWatermark: false);
+            await run.SendWatermark(1, 3);
+            await run.ReceiveWatermark(2, 3);
+        }
+
+        /// <summary>
+        /// An input that holds no watermark may never send one. That can be a source, or a join after it.
+        /// </summary>
+        [Theory]
+        [MemberData(nameof(Vertices))]
+        public async Task RowsDoNotWaitWhenNoWatermarkComes(bool useRound, int maxDop)
+        {
+            var client = new ObjectStateClientStub();
+            await using var run = new TestRun(useRound, maxDop);
+            await StartWithRowsThatWait(run, client);
+
+            await run.StartWithTwoTables(client);
+            await run.SendToAll(new InitialDataDoneEvent());
+            await run.ReceiveWatermark(1, 2);
+        }
+
+        /// <summary>
+        /// A join can send rows that wait for a watermark before the end of its first load after a restart, nothing about them was saved.
+        /// </summary>
+        [Theory]
+        [MemberData(nameof(Vertices))]
+        public async Task RowsOfTheFirstLoadAfterARestartWaitForTheirWatermark(bool useRound, int maxDop)
+        {
+            var client = new ObjectStateClientStub();
+            await using var run = new TestRun(useRound, maxDop);
+            await run.StartWithTwoTables(client);
+            await run.SendWatermark(0, 1);
+            await run.SendWatermark(1, 1);
+            await run.ReceiveWatermark(1, 1);
+            await run.Checkpoint();
+
+            await run.StartWithTwoTables(client);
+            await run.SendRows(0);
+            await run.Send(0, HoldsWatermark);
+            await run.SendWatermark(1, 2);
+            await run.ReceiveInitialDataDone(holdsWatermark: true);
+            await run.Send(1, new InitialDataDoneEvent());
+            await run.Checkpoint();
+            await run.SendWatermark(0, 2);
+            await run.ReceiveWatermark(2, 2);
+        }
+
+        /// <summary>
+        /// Two reads of a table: one has sent more than the other, the rows of it wait for the watermark that is held here.
+        /// </summary>
+        [Theory]
+        [MemberData(nameof(Vertices))]
+        public async Task AVertexTellsThatItHoldsAWatermark(bool useRound, int maxDop)
+        {
+            var client = new ObjectStateClientStub();
+            await using var run = new TestRun(useRound, maxDop);
+            await run.Start(client);
+            await run.SendUsers(0, 1);
+            await run.SendUsers(1, 1);
+            await run.ReceiveUsers(1);
+            await run.SendRows(0);
+            await run.SendUsers(0, 2);
+            await run.Checkpoint();
+
+            await run.Start(client);
+            await run.SendToAll(new InitialDataDoneEvent());
+            await run.ReceiveInitialDataDone(holdsWatermark: true);
+            await run.SendUsers(1, 2);
+            await run.ReceiveUsers(2);
+            await run.Checkpoint();
+
+            await run.Start(client);
+            await run.SendToAll(new InitialDataDoneEvent());
+            await run.ReceiveInitialDataDone(holdsWatermark: false);
+        }
+
+        /// <summary>
+        /// A source that never sends a watermark must not hold back the other input, also after a restart, and also not in the joins after this one.
+        /// </summary>
+        [Theory]
+        [MemberData(nameof(Vertices))]
+        public async Task AnInputThatNeverSendsAWatermarkIsNotWaitedFor(bool useRound, int maxDop)
+        {
+            var client = new ObjectStateClientStub();
+            await using var run = new TestRun(useRound, maxDop);
+            await run.StartWithTwoTables(client);
+            await run.SendRows(1);
+            await run.Checkpoint();
+
+            await run.StartWithTwoTables(client);
+            await run.SendRows(1);
+            await run.Send(1, new InitialDataDoneEvent());
+            await run.SendWatermark(0, 1);
+            await run.ReceiveWatermark(1, null);
+            await run.SendRows(1);
+            await run.Checkpoint();
+
+            await run.StartWithTwoTables(client);
+            await run.SendToAll(new InitialDataDoneEvent());
+            await run.ReceiveInitialDataDone(holdsWatermark: false);
+            await run.SendWatermark(0, 2);
+            await run.ReceiveWatermark(2, null);
+        }
+
+        private sealed class OlderSavedState
+        {
+            public List<Dictionary<string, SentWatermarks.SentValue>> Inputs { get; set; } = [];
+            public bool HasReceived { get; set; }
+            public Dictionary<string, SentWatermarks.SentValue>? Forwarded { get; set; }
+            public List<Dictionary<string, long>> AddedBatchIds { get; set; } = [];
+        }
+
+        /// <summary>
+        /// With real storage: an older version opens the checkpoint and saves its own, which does not say what waits. Nothing may be held back by that.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OlderAndNewerVersionsOpenTheCheckpointsOfEachOther(bool useRound)
+        {
+            var files = new MemoryFileProvider();
+            async Task WithStorage(Func<IStateManagerClient, Task> run)
+            {
+                using var manager = new StateManagerSync<object>(new StateManagerOptions
+                {
+                    PersistentStorage = new ReservoirPersistentStorage(new ReservoirStorageOptions { FileProvider = files })
+                }, NullLoggerFactory.Instance, new Meter("test"), "stream", GlobalMemoryManager.Instance);
+                await manager.InitializeAsync();
+                await run(manager.GetOrCreateClient("op"));
+                await manager.CheckpointAsync();
+            }
+
+            await using var run = new TestRun(useRound);
+            await WithStorage(client => StartWithRowsThatWait(run, client));
+            await WithStorage(async client =>
+            {
+                await run.StartWithTwoTables(client);
+                await run.Send(0, HoldsWatermark);
+                await run.Send(1, new InitialDataDoneEvent());
+                await run.ReceiveInitialDataDone(holdsWatermark: true);
+                await run.Checkpoint();
+            });
+            await WithStorage(async client =>
+            {
+                var state = await client.GetOrCreateObjectStateAsync<OlderSavedState>(InputWatermarks.StateName);
+                Assert.Equal(2, state.Value!.Inputs.Count);
+                Assert.True(state.Value.HasReceived);
+                // It sent the watermark on that was held back
+                state.Value.Forwarded = state.Value.Inputs.SelectMany(x => x).ToDictionary();
+                await state.Commit();
+            });
+            await WithStorage(async client =>
+            {
+                await run.StartWithTwoTables(client);
+                await run.Send(0, HoldsWatermark);
+                await run.Send(1, new InitialDataDoneEvent());
+                await run.ReceiveInitialDataDone(holdsWatermark: false);
+                await run.SendWatermark(1, 3);
+                await run.ReceiveWatermark(1, 3);
+                await run.Checkpoint();
+            });
         }
 
         /// <summary>

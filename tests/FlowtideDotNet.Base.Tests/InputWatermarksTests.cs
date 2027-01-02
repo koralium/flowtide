@@ -18,6 +18,8 @@ namespace FlowtideDotNet.Base.Tests
 {
     public class InputWatermarksTests
     {
+        private static bool[] NoRows => new bool[2];
+
         private sealed class CustomValue(int typeId, byte value) : AbstractWatermarkValue<CustomValue>
         {
             public byte Value { get; } = value;
@@ -45,14 +47,14 @@ namespace FlowtideDotNet.Base.Tests
         private static async Task<InputWatermarks> Start(ObjectStateClientStub client, params string[] names)
         {
             var watermarks = new InputWatermarks(2);
-            watermarks.Restore(await client.GetOrCreateObjectStateAsync<InputWatermarks.SavedState>(InputWatermarks.StateName));
+            watermarks.Restore(await client.GetOrCreateObjectStateAsync<InputWatermarks.SavedState>(InputWatermarks.StateName), NoRows);
             watermarks.SetNames([new HashSet<string>(names), new HashSet<string>(names)]);
             return watermarks;
         }
 
         private static async Task<InputWatermarks> Restart(ObjectStateClientStub client, InputWatermarks watermarks, params string[] names)
         {
-            await watermarks.PrepareSave()!.Commit();
+            await watermarks.PrepareSave(NoRows, NoRows)!.Commit();
             return await Start(client, names);
         }
 
@@ -116,13 +118,13 @@ namespace FlowtideDotNet.Base.Tests
         {
             var client = new ObjectStateClientStub();
             var watermarks = new InputWatermarks(2);
-            watermarks.Restore(await client.GetOrCreateObjectStateAsync<InputWatermarks.SavedState>(InputWatermarks.StateName));
+            watermarks.Restore(await client.GetOrCreateObjectStateAsync<InputWatermarks.SavedState>(InputWatermarks.StateName), NoRows);
             watermarks.SetNames([new HashSet<string> { "s0" }, new HashSet<string> { "s1" }]);
             watermarks.Update(0, new Watermark("s0", LongWatermarkValue.Create(10)));
-            await watermarks.PrepareSave()!.Commit();
+            await watermarks.PrepareSave(NoRows, NoRows)!.Commit();
 
             watermarks = new InputWatermarks(2);
-            watermarks.Restore(await client.GetOrCreateObjectStateAsync<InputWatermarks.SavedState>(InputWatermarks.StateName));
+            watermarks.Restore(await client.GetOrCreateObjectStateAsync<InputWatermarks.SavedState>(InputWatermarks.StateName), NoRows);
             watermarks.SetNames([new HashSet<string> { "s0" }, new HashSet<string> { "s1" }]);
             Assert.Equal(LongWatermarkValue.Create(10), watermarks.Take()!.Watermarks["s0"]);
             Assert.Null(watermarks.Take());
@@ -192,7 +194,7 @@ namespace FlowtideDotNet.Base.Tests
             watermarks.Update(0, new Watermark("orders", LongWatermarkValue.Create(5)));
             watermarks.Update(1, new Watermark("orders", LongWatermarkValue.Create(5)));
             Assert.NotNull(watermarks.Take());
-            var saved = watermarks.PrepareSave()!;
+            var saved = watermarks.PrepareSave(NoRows, NoRows)!;
             saved.Value!.Inputs[0]["users"] = Custom(12);
             saved.Value.Inputs[1]["users"] = Custom(10);
             saved.Value.Forwarded!["users"] = Custom(10);
@@ -219,7 +221,7 @@ namespace FlowtideDotNet.Base.Tests
             watermarks.Update(0, new Watermark("orders", LongWatermarkValue.Create(5)));
             watermarks.Update(1, new Watermark("orders", LongWatermarkValue.Create(5)));
             Assert.NotNull(watermarks.Take());
-            var saved = watermarks.PrepareSave()!;
+            var saved = watermarks.PrepareSave(NoRows, NoRows)!;
             saved.Value!.Inputs[0]["users"] = Custom(10);
             saved.Value.Inputs[1]["users"] = Custom(10);
             saved.Value.Forwarded!["users"] = Custom(10);
@@ -253,7 +255,7 @@ namespace FlowtideDotNet.Base.Tests
 
             WatermarkSerializeFactory.RegisterWatermarkType(TypeId, new CustomSerializer(TypeId));
             Assert.Null(watermarks.Take());
-            Assert.Equal(LongWatermarkValue.Create(1).TypeId, watermarks.PrepareSave()!.Value!.Forwarded!["users"].TypeId);
+            Assert.Equal(LongWatermarkValue.Create(1).TypeId, watermarks.PrepareSave(NoRows, NoRows)!.Value!.Forwarded!["users"].TypeId);
         }
 
         /// <summary>
@@ -265,7 +267,7 @@ namespace FlowtideDotNet.Base.Tests
             var client = new ObjectStateClientStub();
             await SaveCustomValue(client, 20905, 1);
 
-            var saved = (await Start(client, "orders")).PrepareSave()!.Value!;
+            var saved = (await Start(client, "orders")).PrepareSave(NoRows, NoRows)!.Value!;
             Assert.All(saved.Inputs, Assert.Empty);
             Assert.Empty(saved.Forwarded!);
         }
@@ -309,7 +311,7 @@ namespace FlowtideDotNet.Base.Tests
         [Fact]
         public void NothingIsSavedBeforeTheStateIsKnown()
         {
-            Assert.Null(new InputWatermarks(2).PrepareSave());
+            Assert.Null(new InputWatermarks(2).PrepareSave(NoRows, NoRows));
         }
     }
 }

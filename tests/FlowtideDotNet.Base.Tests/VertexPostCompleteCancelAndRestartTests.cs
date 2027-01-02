@@ -891,6 +891,48 @@ namespace FlowtideDotNet.Base.Tests
             }
         }
 
+        // The operators after the loop must go on waiting for a watermark that is held back before it.
+        [Fact]
+        public async Task FixedPointVertex_TellsThatAWatermarkIsHeldBack()
+        {
+            var fp = new PassThroughFixedPointVertex(new ExecutionDataflowBlockOptions { BoundedCapacity = 4 });
+            var egressCollector = new BufferBlock<IStreamEvent>();
+            var loopCollector = new BufferBlock<IStreamEvent>();
+            fp.Setup("stream", "fp");
+            fp.EgressSource.LinkTo(egressCollector, new DataflowLinkOptions());
+            fp.LoopSource.LinkTo(loopCollector, new DataflowLinkOptions());
+            fp.CreateBlock();
+            fp.Link();
+            await fp.Initialize("fp", 0, 0, new StubVertexHandler(), null);
+
+            try
+            {
+                Assert.True(await fp.IngressTarget.SendAsync(new InitialDataDoneEvent { HoldsWatermark = true }));
+                Assert.True(await fp.IngressTarget.SendAsync(new Checkpoint(0, 1, 1)));
+                var prepare = Assert.IsType<LockingEventPrepare>(await loopCollector.ReceiveAsync(Timeout));
+                // From a read inside the loop, it holds nothing
+                Assert.True(await fp.FeedbackTarget.SendAsync(new InitialDataDoneEvent()));
+                Assert.True(await fp.FeedbackTarget.SendAsync(prepare));
+                Assert.True(await fp.FeedbackTarget.SendAsync(Assert.IsType<Checkpoint>(await loopCollector.ReceiveAsync(Timeout))));
+
+                Assert.True(Assert.IsType<InitialDataDoneEvent>(await egressCollector.ReceiveAsync(Timeout)).HoldsWatermark);
+                Assert.IsType<Checkpoint>(await egressCollector.ReceiveAsync(Timeout));
+
+                // Also not after the event has been sent
+                Assert.True(await fp.FeedbackTarget.SendAsync(new InitialDataDoneEvent()));
+                Assert.True(await fp.IngressTarget.SendAsync(new Checkpoint(1, 2, 2)));
+                Assert.True(await fp.FeedbackTarget.SendAsync(Assert.IsType<LockingEventPrepare>(await loopCollector.ReceiveAsync(Timeout))));
+                Assert.True(await fp.FeedbackTarget.SendAsync(Assert.IsType<Checkpoint>(await loopCollector.ReceiveAsync(Timeout))));
+                Assert.IsType<Checkpoint>(await egressCollector.ReceiveAsync(Timeout));
+            }
+            finally
+            {
+                fp.Fault(new InvalidOperationException("cleanup"));
+                try { await fp.Completion.WaitAsync(Timeout); } catch { }
+                await fp.DisposeAsync().AsTask().WaitAsync(Timeout);
+            }
+        }
+
         // A stream can fail while a checkpoint is on its way round the loop. The restarted loop must
         // not believe that it already sent its checkpoint, or no checkpoint ever completes again.
         [Fact]
