@@ -130,7 +130,29 @@ namespace FlowtideDotNet.Storage.Spill
             bool advanceCursorOnOverflow = false,
             int filterPlacementClass = -1)
         {
+            return RunCollectorPass(
+                maxLiveBytesInclusive,
+                maxCandidates,
+                out hadMoreCandidates,
+                out _,
+                tryLockOnly,
+                maxExtentsToScan,
+                advanceCursorOnOverflow,
+                filterPlacementClass);
+        }
+
+        internal int RunCollectorPass(
+            int maxLiveBytesInclusive,
+            int maxCandidates,
+            out bool hadMoreCandidates,
+            out bool lockContended,
+            bool tryLockOnly = false,
+            int maxExtentsToScan = 0,
+            bool advanceCursorOnOverflow = false,
+            int filterPlacementClass = -1)
+        {
             hadMoreCandidates = false;
+            lockContended = false;
             if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _terminalFailure) != null || Volatile.Read(ref _recovering) != 0)
             {
                 return 0;
@@ -150,6 +172,7 @@ namespace FlowtideDotNet.Storage.Spill
                     Monitor.TryEnter(_collectorLock, ref lockTaken);
                     if (!lockTaken)
                     {
+                        lockContended = true;
                         return 0;
                     }
                 }
@@ -1027,9 +1050,11 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
-        private int RunTailEvacuationPass(int maxCandidates, bool tryLockOnly, ref int remainingCopyTiles, out int evacuatedExtent)
+        private int RunTailEvacuationPass(int maxCandidates, bool tryLockOnly, ref int remainingCopyTiles, out int evacuatedExtent, out bool lockContended, out bool skippedByCopyBudget)
         {
             evacuatedExtent = -1;
+            lockContended = false;
+            skippedByCopyBudget = false;
             if (remainingCopyTiles <= 0 || Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _terminalFailure) != null || Volatile.Read(ref _recovering) != 0)
             {
                 return 0;
@@ -1045,6 +1070,7 @@ namespace FlowtideDotNet.Storage.Spill
                     Monitor.TryEnter(_collectorLock, ref lockTaken);
                     if (!lockTaken)
                     {
+                        lockContended = true;
                         return 0;
                     }
                 }
@@ -1060,7 +1086,7 @@ namespace FlowtideDotNet.Storage.Spill
                     return 0;
                 }
 
-                return RunTailEvacuationPass_Locked(maxCandidates, collectEpoch, ref remainingCopyTiles, out evacuatedExtent);
+                return RunTailEvacuationPass_Locked(maxCandidates, collectEpoch, ref remainingCopyTiles, out evacuatedExtent, out skippedByCopyBudget);
             }
             catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException)
             {
@@ -1080,9 +1106,10 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
-        private int RunTailEvacuationPass_Locked(int maxCandidates, long collectEpoch, ref int remainingCopyTiles, out int evacuatedExtent)
+        private int RunTailEvacuationPass_Locked(int maxCandidates, long collectEpoch, ref int remainingCopyTiles, out int evacuatedExtent, out bool skippedByCopyBudget)
         {
             evacuatedExtent = -1;
+            skippedByCopyBudget = false;
             var victims = new List<SpillOffloadVictim>(maxCandidates);
             int victimCount = _tileAllocator.TryBeginEvacuateTailExtentTiles(maxCandidates, out int sourceExtent, victims);
             if (victimCount == 0)
@@ -1152,7 +1179,7 @@ namespace FlowtideDotNet.Storage.Spill
                     var kind = victims[i].Kind;
                     if (kind == SpillTileKind.RunStart || kind == SpillTileKind.Continuation)
                     {
-                        EvacuateRunTailVictim(victims, i, sourceExtent, collectEpoch, readBuf.Span, victimPinned, ref evacuatedTiles, ref remainingCopyTiles);
+                        EvacuateRunTailVictim(victims, i, sourceExtent, collectEpoch, readBuf.Span, victimPinned, ref evacuatedTiles, ref remainingCopyTiles, ref skippedByCopyBudget);
                     }
                     else if (kind == SpillTileKind.ScatterPart)
                     {
@@ -1441,7 +1468,8 @@ namespace FlowtideDotNet.Storage.Spill
             Span<byte> readTileSpan,
             Span<bool> victimPinned,
             ref int evacuatedTiles,
-            ref int remainingCopyTiles)
+            ref int remainingCopyTiles,
+            ref bool skippedByCopyBudget)
         {
             var victim = victims[victimIndex];
             var transport = Volatile.Read(ref _transport);
@@ -1501,6 +1529,12 @@ namespace FlowtideDotNet.Storage.Spill
 
             if (expectedTileCount > remainingCopyTiles)
             {
+                // Report pending maintenance only when a fresh tick's full copy budget can fit this Run,
+                // so a Run skipped after partial budget consumption is retried without spinning forever on oversized Runs.
+                if (expectedTileCount <= MaxIdleTailCopyTilesPerTick)
+                {
+                    skippedByCopyBudget = true;
+                }
                 return;
             }
 
@@ -2114,113 +2148,195 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
-        /// <summary>Trims idle native buffers, runs bounded collector and tail-evacuation passes, truncates trailing free extents, and signals idle remote compaction.</summary>
-        internal void IdleDeepClean()
+        /// <summary>
+        /// Trims idle native buffers, runs bounded collector and tail-evacuation passes, truncates trailing free extents,
+        /// and signals idle remote compaction. Returns <see langword="true"/> when follow-up idle maintenance remains
+        /// (such as chunks still flushing whose returned buffers will need trimming, collector or tail-evacuation work
+        /// that hit its per-tick budget, remaining trailing free extents, or active remote-tier idle compaction).
+        /// </summary>
+        internal bool IdleDeepClean()
         {
-            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _terminalFailure) != null || Volatile.Read(ref _recovering) != 0)
+            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _terminalFailure) != null)
             {
-                return;
+                return false;
+            }
+            if (Volatile.Read(ref _recovering) != 0)
+            {
+                // Transient recovery in progress: request another idle turn once recovery completes.
+                return true;
             }
 
             long idleEpoch = Volatile.Read(ref _recoveryEpoch);
+            bool hasMoreWork = false;
             try
             {
-                SealAnyOpenChunksAndWakeFlusher(forceFlushAll: true);
-                _chunkPool.TrimAllIdle();
-                _scratchPool.TrimAllIdle();
-
-                int threshold = (SpillTileAllocator.MaxPackedTileUsableBytes * DefaultCollectMaxLivePercent) / 100;
-                for (int pass = 0; pass < MaxIdleCollectPasses; pass++)
+                try
                 {
-                    long livePackedTiles = _tileAllocator.LivePackedTiles;
-                    if (livePackedTiles < 2)
+                    if (SealAnyOpenChunksAndWakeFlusher(forceFlushAll: true))
                     {
-                        break;
+                        hasMoreWork = true;
                     }
-                    long capacityBytes = livePackedTiles * SpillTileAllocator.MaxPackedTileUsableBytes;
-                    if (_tileAllocator.LivePackedBytes * 100 >= capacityBytes * DefaultCollectMaxLivePercent)
-                    {
-                        break;
-                    }
-                    int freed = RunCollectorPass(threshold, maxCandidates: 32, out bool hadMore, tryLockOnly: true, maxExtentsToScan: 0);
-                    if (freed <= 0 || !hadMore)
-                    {
-                        break;
-                    }
-                }
 
-                // Evacuate high-extent live tiles down into lower extents within a bounded copy budget.
-                int remainingTailCopyTiles = MaxIdleTailCopyTilesPerTick;
-                for (int pass = 0; pass < MaxIdleTailEvacuationPasses && remainingTailCopyTiles > 0; pass++)
-                {
-                    int moved = RunTailEvacuationPass(maxCandidates: 32, tryLockOnly: true, ref remainingTailCopyTiles, out int evacuatedExtent);
-                    if (evacuatedExtent > 0)
+                    int threshold = (SpillTileAllocator.MaxPackedTileUsableBytes * DefaultCollectMaxLivePercent) / 100;
+                    for (int pass = 0; pass < MaxIdleCollectPasses; pass++)
                     {
-                        _tileAllocator.ResetAllocationCursorsBelowExtent(evacuatedExtent);
-                    }
-                    if (moved <= 0)
-                    {
-                        break;
-                    }
-                }
-
-                if (_tileAllocator.GetTrailingFreeExtentCount() > 0)
-                {
-                    Exception? truncateError = null;
-                    lock (_fileLengthLock)
-                    {
-                        // Read _recoveryEpoch BEFORE checking _recovering with a full barrier (F45).
-                        long truncateEpoch = Volatile.Read(ref _recoveryEpoch);
-                        Interlocked.MemoryBarrier();
-                        if (Volatile.Read(ref _disposed) == 0 &&
-                            Volatile.Read(ref _terminalFailure) == null &&
-                            Volatile.Read(ref _recovering) == 0)
+                        long livePackedTiles = _tileAllocator.LivePackedTiles;
+                        if (livePackedTiles < 2)
                         {
-                            idleEpoch = truncateEpoch;
-                            // Drop _knownFileLength to 0 with a full fence BEFORE shrinking _tileAllocator so
-                            // any concurrent EnsureFileLengthForTile misses the unlocked fast path and serializes
-                            // on _fileLengthLock until _transport.SetLength completes (F1 / F26).
-                            long prevLength = Interlocked.Exchange(ref _knownFileLength, 0);
-                            long restoredLength = prevLength;
-                            try
-                            {
-                                if (_tileAllocator.TryTruncateTrailingFreeExtents(int.MaxValue, out long newFileLength))
-                                {
-                                    if (newFileLength < prevLength)
-                                    {
-                                        Volatile.Read(ref _transport).SetLength(newFileLength);
-                                        restoredLength = newFileLength;
-                                    }
-                                }
-                            }
-                            catch (ObjectDisposedException)
-                            {
-                                restoredLength = 0;
-                            }
-                            catch (Exception ex)
-                            {
-                                restoredLength = 0;
-                                truncateError = ex;
-                            }
-                            finally
-                            {
-                                Volatile.Write(ref _knownFileLength, restoredLength);
-                            }
+                            break;
+                        }
+                        long capacityBytes = livePackedTiles * SpillTileAllocator.MaxPackedTileUsableBytes;
+                        if (_tileAllocator.LivePackedBytes * 100 >= capacityBytes * DefaultCollectMaxLivePercent)
+                        {
+                            break;
+                        }
+                        int freed = RunCollectorPass(threshold, maxCandidates: 32, out bool hadMore, out bool collectorContended, tryLockOnly: true, maxExtentsToScan: 0);
+                        if (collectorContended)
+                        {
+                            hasMoreWork = true;
+                            break;
+                        }
+                        if (freed <= 0 || !hadMore)
+                        {
+                            break;
+                        }
+                        if (pass == MaxIdleCollectPasses - 1)
+                        {
+                            hasMoreWork = true;
                         }
                     }
 
-                    if (truncateError != null)
+                    // Evacuate high-extent live tiles down into lower extents within a bounded copy budget.
+                    int remainingTailCopyTiles = MaxIdleTailCopyTilesPerTick;
+                    for (int pass = 0; pass < MaxIdleTailEvacuationPasses && remainingTailCopyTiles > 0; pass++)
                     {
-                        TriggerTerminalFailure(truncateError, idleEpoch);
-                        _logger?.LogWarning(truncateError, "SpillStore IdleDeepClean truncation failed.");
+                        int moved = RunTailEvacuationPass(maxCandidates: 32, tryLockOnly: true, ref remainingTailCopyTiles, out int evacuatedExtent, out bool tailContended, out bool tailSkippedByCopyBudget);
+                        if (tailContended)
+                        {
+                            hasMoreWork = true;
+                            break;
+                        }
+                        if (evacuatedExtent > 0)
+                        {
+                            _tileAllocator.ResetAllocationCursorsBelowExtent(evacuatedExtent);
+                        }
+                        if (tailSkippedByCopyBudget || remainingTailCopyTiles <= 0)
+                        {
+                            hasMoreWork = true;
+                        }
+                        if (moved <= 0)
+                        {
+                            break;
+                        }
+                        if (pass == MaxIdleTailEvacuationPasses - 1)
+                        {
+                            hasMoreWork = true;
+                        }
+                    }
+
+                    if (_tileAllocator.GetTrailingFreeExtentCount() > 0)
+                    {
+                        Exception? truncateError = null;
+                        bool blockedByTransientReserve = false;
+                        lock (_fileLengthLock)
+                        {
+                            // Read _recoveryEpoch BEFORE checking _recovering with a full barrier (F45).
+                            long truncateEpoch = Volatile.Read(ref _recoveryEpoch);
+                            Interlocked.MemoryBarrier();
+                            if (Volatile.Read(ref _disposed) == 0 &&
+                                Volatile.Read(ref _terminalFailure) == null &&
+                                Volatile.Read(ref _recovering) == 0)
+                            {
+                                idleEpoch = truncateEpoch;
+                                // Drop _knownFileLength to 0 with a full fence BEFORE shrinking _tileAllocator so
+                                // any concurrent EnsureFileLengthForTile misses the unlocked fast path and serializes
+                                // on _fileLengthLock until _transport.SetLength completes (F1 / F26).
+                                long prevLength = Interlocked.Exchange(ref _knownFileLength, 0);
+                                long restoredLength = prevLength;
+                                try
+                                {
+                                    if (_tileAllocator.TryTruncateTrailingFreeExtents(int.MaxValue, out long newFileLength, out blockedByTransientReserve))
+                                    {
+                                        if (newFileLength < prevLength)
+                                        {
+                                            Volatile.Read(ref _transport).SetLength(newFileLength);
+                                            restoredLength = newFileLength;
+                                        }
+                                    }
+                                }
+                                catch (ObjectDisposedException)
+                                {
+                                    restoredLength = 0;
+                                }
+                                catch (Exception ex)
+                                {
+                                    restoredLength = 0;
+                                    truncateError = ex;
+                                }
+                                finally
+                                {
+                                    Volatile.Write(ref _knownFileLength, restoredLength);
+                                }
+                            }
+                        }
+
+                        if (truncateError != null)
+                        {
+                            TriggerTerminalFailure(truncateError, idleEpoch);
+                            _logger?.LogWarning(truncateError, "SpillStore IdleDeepClean truncation failed.");
+                        }
+                        else if (blockedByTransientReserve)
+                        {
+                            hasMoreWork = true;
+                        }
+                    }
+
+                    // A retired tile or Scatter record pinned by an active reader can keep a trailing extent
+                    // non-free (GetTrailingFreeExtentCount() == 0) until unpinned; keep idle cleanup pending.
+                    if (_tileAllocator.PinnedPendingReturnTiles > 0 || _scatterRegistry.RetiredPendingUnpinTiles > 0)
+                    {
+                        hasMoreWork = true;
+                    }
+
+                    // Query remote tier BEFORE the final pool trim so any concurrent remote work either
+                    // reports pending/in-flight here OR has already returned its scratch buffer before TrimAllIdle.
+                    if (_remoteTier?.OnIdleDeepClean() == true)
+                    {
+                        hasMoreWork = true;
+                    }
+                }
+                finally
+                {
+                    if (Volatile.Read(ref _disposed) == 0)
+                    {
+                        // Always trim pools AFTER collector/tail-evacuation/remote checks (even on exceptions)
+                        // so native scratch buffers (~1.25 MiB) are not left pooled before S3FifoTableSync parks.
+                        _chunkPool.TrimAllIdle();
+                        _scratchPool.TrimAllIdle();
                     }
                 }
 
-                _remoteTier?.OnIdleDeepClean();
+                if (_chunkPool.RetainedIdleBytes > 0 || _scratchPool.RetainedIdleBytes > 0)
+                {
+                    hasMoreWork = true;
+                }
+                if (!hasMoreWork)
+                {
+                    _remoteTier?.MarkIdleParked();
+                    // Re-check after setting _idleParked (full barrier) so a remote pass returning
+                    // scratch buffers between TrimAllIdle and MarkIdleParked cannot park untrimmed.
+                    if (_chunkPool.RetainedIdleBytes > 0 || _scratchPool.RetainedIdleBytes > 0)
+                    {
+                        _remoteTier?.ClearIdleParked();
+                        hasMoreWork = true;
+                    }
+                }
+                return hasMoreWork;
             }
             catch (ObjectDisposedException)
             {
                 // Expected when SpillStore is disposed concurrently with IdleDeepClean
+                return false;
             }
             catch (Exception ex)
             {
@@ -2229,6 +2345,15 @@ namespace FlowtideDotNet.Storage.Spill
                     TriggerTerminalFailure(ex, idleEpoch);
                 }
                 _logger?.LogWarning(ex, "SpillStore IdleDeepClean failed.");
+                return false;
+            }
+        }
+
+        internal void TrimScratchPoolIdle()
+        {
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                _scratchPool.TrimAllIdle();
             }
         }
     }

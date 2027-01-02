@@ -22,6 +22,7 @@ using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Storage.StateManager.Internal;
 using FlowtideDotNet.Storage.Tree;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics.Metrics;
@@ -137,11 +138,13 @@ namespace FlowtideDotNet.Storage.Tests
             var tempDir = Path.Combine(Path.GetTempPath(), $"flowtide_idle_trim_{emptyCache}_{Guid.NewGuid():N}");
             try
             {
+                var time = new FakeTimeProvider();
                 var options = new StateManagerOptions
                 {
                     PersistentStorage = storage,
                     CachePageCount = emptyCache ? 0 : 100,
                     MinCachePageCount = 0,
+                    TimeProvider = time,
                     TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = tempDir },
                     SerializeOptions = new StateSerializeOptions
                     {
@@ -180,11 +183,10 @@ namespace FlowtideDotNet.Storage.Tests
                 Assert.True(manager.CodecWorkspacePool.ActiveSlotCountForTests > 0);
                 Assert.True(manager.CodecWorkspacePool.CurrentBytes > 0);
 
-                // Drive S3FifoTableSync through idle passes without calling TrimIdle directly.
-                for (int pass = 0; pass < 1005 && manager.CodecWorkspacePool.ActiveSlotCountForTests > 0; pass++)
-                {
-                    await manager.CacheTable.ForceCleanup();
-                }
+                // Observe the post-commit hit baseline, then advance 10 s without hits to trigger idle deep clean.
+                await manager.CacheTable.ForceCleanup();
+                time.Advance(TimeSpan.FromSeconds(10));
+                await manager.CacheTable.ForceCleanup();
 
                 Assert.Equal(0, manager.CodecWorkspacePool.ActiveSlotCountForTests);
                 Assert.Equal(0, manager.CodecWorkspacePool.CurrentBytes);

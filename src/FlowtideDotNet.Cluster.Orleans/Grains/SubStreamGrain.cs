@@ -47,10 +47,17 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
         private readonly ILogger<SubStreamGrain> _logger;
         private readonly IGrainFactory _grainFactory;
         private readonly Action<string, string, IFlowtideStorageBuilder> _storageBuilder;
+        private sealed class BackgroundRunState
+        {
+            public volatile bool TickLoopEntered;
+        }
+
         private readonly FlowtideOrleansOptions _options;
         private Base.Engine.DataflowStream? _stream;
         private OrleansCommunicationFactory? _orleansCommunicationFactory;
         private CancellationTokenSource? _tickCancellation;
+        private Task? _tickLoopTask;
+        private BackgroundRunState? _backgroundRunState;
         // A migration is pending: the stream was handed off and must not restart here, the
         // migrated activation resumes it. Cleared by the reminder if the runtime skipped it.
         private bool _migrating;
@@ -198,14 +205,126 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
         // reminder or start could otherwise run a new stream over the same storage that the
         // teardown still works on.
         private Task? _teardownTask;
+        private bool _teardownIsDelete;
+        private int _pendingTeardownCount;
+        private int _pendingDeleteCount;
+        private long _teardownGeneration;
+        private (string StreamName, string SubstreamName, string PlanJson)? _pendingDeleteIdentity;
 
         public async Task StopStreamAsync()
         {
-            if (_teardownTask == null)
+            _teardownGeneration++;
+            _pendingTeardownCount++;
+            try
             {
-                _teardownTask = StopStreamCore();
+                while (_migrationTask is { IsCompleted: false } migration)
+                {
+                    try
+                    {
+                        await migration;
+                    }
+                    catch
+                    {
+                    }
+                }
+                if (_teardownTask == null ||
+                    (_teardownTask.IsCompleted && !_teardownTask.IsCompletedSuccessfully))
+                {
+                    // Stopping supersedes any settled migration handoff so a subsequent start on the
+                    // same activation rebuilds cleanly without announcing a stale clean handoff.
+                    _teardownTask = null;
+                    _teardownIsDelete = false;
+                    _migrating = false;
+                    _handoffCompletedCleanly = false;
+                    _teardownTask = StopStreamCore();
+                }
+                await AwaitTeardown();
             }
-            await AwaitTeardown();
+            finally
+            {
+                _pendingTeardownCount--;
+            }
+        }
+
+        private void CancelTickLoop()
+        {
+            var cts = _tickCancellation;
+            var loopTask = _tickLoopTask;
+            _tickCancellation = null;
+            _tickLoopTask = null;
+            _backgroundRunState = null;
+            if (cts == null)
+            {
+                return;
+            }
+            cts.Cancel();
+            if (loopTask == null || loopTask.IsCompleted)
+            {
+                cts.Dispose();
+            }
+            else
+            {
+                _ = loopTask.ContinueWith(
+                    static (t, state) =>
+                    {
+                        _ = t.Exception;
+                        ((CancellationTokenSource)state!).Dispose();
+                    },
+                    cts,
+                    TaskScheduler.Default);
+            }
+        }
+
+        private async Task CancelAndWaitTickLoopAsync(TimeSpan timeout, bool onlyWaitIfTickLoopEntered = false)
+        {
+            var cts = _tickCancellation;
+            var loopTask = _tickLoopTask;
+            var runState = _backgroundRunState;
+            _tickCancellation = null;
+            _tickLoopTask = null;
+            _backgroundRunState = null;
+            if (cts == null)
+            {
+                return;
+            }
+            cts.Cancel();
+            if (loopTask == null || loopTask.IsCompleted)
+            {
+                cts.Dispose();
+                return;
+            }
+            if (onlyWaitIfTickLoopEntered && runState != null && !runState.TickLoopEntered)
+            {
+                _ = loopTask.ContinueWith(
+                    static (t, state) =>
+                    {
+                        _ = t.Exception;
+                        ((CancellationTokenSource)state!).Dispose();
+                    },
+                    cts,
+                    TaskScheduler.Default);
+                return;
+            }
+            using var delayCts = new CancellationTokenSource();
+            var delayTask = Task.Delay(timeout, delayCts.Token);
+            var finished = await Task.WhenAny(loopTask, delayTask);
+            if (finished == loopTask)
+            {
+                delayCts.Cancel();
+                _ = loopTask.Exception;
+                cts.Dispose();
+            }
+            else
+            {
+                _ = loopTask.ContinueWith(
+                    static (t, state) =>
+                    {
+                        _ = t.Exception;
+                        ((CancellationTokenSource)state!).Dispose();
+                    },
+                    cts,
+                    TaskScheduler.Default);
+            }
         }
 
         private async Task StopStreamCore()
@@ -214,7 +333,23 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
             {
                 var stream = _stream;
                 _stream = null;
-                await stream.StopAsync();
+                // Cancel the startup/tick token FIRST so any background StartAsync in flight knows
+                // stop was requested, then stop the stream, drain any running tick loop, and always
+                // dispose the detached stream so a late StartAsync cannot leave an orphaned zombie.
+                _tickCancellation?.Cancel();
+                try
+                {
+                    await stream.StopAsync();
+                }
+                finally
+                {
+                    await CancelAndWaitTickLoopAsync(TimeSpan.FromSeconds(2), onlyWaitIfTickLoopEntered: true);
+                    await stream.DisposeAsync();
+                }
+            }
+            else
+            {
+                await CancelAndWaitTickLoopAsync(TimeSpan.FromSeconds(2), onlyWaitIfTickLoopEntered: true);
             }
             // Clear the communication factory and announced epochs now the stream is gone, so
             // a peer fetch that races in before deactivation takes FetchDataAsync's 'no stream
@@ -222,8 +357,15 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
             // exchange point. A restart rebuilds the factory and re-runs the handshake.
             _orleansCommunicationFactory = null;
             _peerFetchEpochs.Clear();
-            _tickCancellation?.Cancel();
-            _tickCancellation = null;
+            // Snapshot stream identity before ClearStateAsync() wipes _state.State so a concurrent
+            // DeleteStreamAsync() arriving before or during ClearStateAsync() can still rebuild
+            // the stream handle and delete persistent storage.
+            if (_state.State.StreamName != null &&
+                _state.State.SubstreamName != null &&
+                _state.State.PlanJson != null)
+            {
+                _pendingDeleteIdentity = (_state.State.StreamName, _state.State.SubstreamName, _state.State.PlanJson);
+            }
             var reminder = await this.GetReminder(KeepAliveReminderName);
             if (reminder != null)
             {
@@ -232,20 +374,72 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
             // Clear the grain state so a reactivation does not start the stream again, the
             // stream state itself stays in its storage and a new start resumes from it.
             await _state.ClearStateAsync();
-            DeactivateOnIdle();
+            if (_pendingDeleteCount == 0)
+            {
+                _pendingDeleteIdentity = null;
+                DeactivateOnIdle();
+            }
         }
 
         public async Task DeleteStreamAsync()
         {
-            if (_teardownTask == null)
+            _teardownGeneration++;
+            _pendingTeardownCount++;
+            _pendingDeleteCount++;
+            try
             {
-                // A reactivated grain may not have built the stream yet, the delete needs
-                // the instance to reach its state storage. Rebuilt before the teardown task
-                // is set, StartStream refuses while a teardown is in progress.
-                StartStream();
-                _teardownTask = DeleteStreamCore();
+                while (true)
+                {
+                    if (_migrationTask is { IsCompleted: false } migration)
+                    {
+                        try
+                        {
+                            await migration;
+                        }
+                        catch
+                        {
+                        }
+                        continue;
+                    }
+                    if (_teardownTask is { IsCompleted: false } existingTeardown && !_teardownIsDelete)
+                    {
+                        // A non-delete StopStreamCore is running; wait for it to finish stopping the
+                        // active stream (it snapshots _pendingDeleteIdentity before ClearStateAsync and
+                        // keeps the activation alive while _pendingDeleteCount > 0), then delete.
+                        try
+                        {
+                            await existingTeardown;
+                        }
+                        catch
+                        {
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                if (_teardownTask == null ||
+                    (_teardownTask.IsCompleted && (!_teardownIsDelete || !_teardownTask.IsCompletedSuccessfully)))
+                {
+                    // Clear any completed prior stop or faulted delete and any settled migration handoff
+                    // flags so BuildStream instantiates the stream handle and DeleteStreamCore deletes storage.
+                    _teardownTask = null;
+                    _teardownIsDelete = false;
+                    _migrating = false;
+                    _handoffCompletedCleanly = false;
+                    // A reactivated grain (or one whose state was just cleared by StopStreamCore) may not
+                    // have built the stream yet; build the stream instance without launching a background
+                    // start or tick loop so DeleteStreamCore can reach its state storage directly.
+                    BuildStream(allowPendingDeleteIdentity: true);
+                    _teardownIsDelete = true;
+                    _teardownTask = DeleteStreamCore();
+                }
+                await AwaitTeardown();
             }
-            await AwaitTeardown();
+            finally
+            {
+                _pendingDeleteCount--;
+                _pendingTeardownCount--;
+            }
         }
 
         private async Task DeleteStreamCore()
@@ -254,30 +448,35 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
             {
                 var stream = _stream;
                 _stream = null;
+                _tickCancellation?.Cancel();
                 // The engine handles delete in any state and completes when the state is
-                // deleted. The dispose runs even when the delete throws, an undisposed
-                // instance keeps storage handles that make every retry fail too.
+                // deleted. The tick loop is cancelled before disposal, and dispose runs even
+                // when the delete throws so storage handles are always released.
                 try
                 {
                     await stream.DeleteAsync();
                 }
                 finally
                 {
+                    await CancelAndWaitTickLoopAsync(TimeSpan.FromSeconds(2), onlyWaitIfTickLoopEntered: true);
                     await stream.DisposeAsync();
                 }
+            }
+            else
+            {
+                await CancelAndWaitTickLoopAsync(TimeSpan.FromSeconds(2), onlyWaitIfTickLoopEntered: true);
             }
             // See StopStreamCore: drop the communication factory and epochs so a racing peer
             // fetch hits the RequestorUnknown fast-path rather than the deleted exchange point.
             _orleansCommunicationFactory = null;
             _peerFetchEpochs.Clear();
-            _tickCancellation?.Cancel();
-            _tickCancellation = null;
             var reminder = await this.GetReminder(KeepAliveReminderName);
             if (reminder != null)
             {
                 await this.UnregisterReminder(reminder);
             }
             await _state.ClearStateAsync();
+            _pendingDeleteIdentity = null;
             DeactivateOnIdle();
         }
 
@@ -295,6 +494,7 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
                 if (ReferenceEquals(_teardownTask, teardown))
                 {
                     _teardownTask = null;
+                    _teardownIsDelete = false;
                 }
                 throw;
             }
@@ -303,6 +503,7 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
             if (ReferenceEquals(_teardownTask, teardown))
             {
                 _teardownTask = null;
+                _teardownIsDelete = false;
             }
         }
 
@@ -343,6 +544,10 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
         // fencing decision can be asserted without wiring up a live communication factory.
         internal bool TryGetAnnouncedFetchEpoch(string requestor, out long epoch) => _peerFetchEpochs.TryGetValue(requestor, out epoch);
 
+        // True while MigrateAsync itself is executing stop/dispose teardown on this activation.
+        private bool _migrationInProgress;
+        private Task? _migrationTask;
+
         public Task ReceiveReminder(string reminderName, TickStatus status)
         {
             // Delivering the reminder activates the grain, which resumes the stream when
@@ -352,6 +557,12 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
             var stream = _stream;
             if (stream == null)
             {
+                if (_migrationInProgress || _pendingTeardownCount > 0 || _teardownTask is { IsCompleted: false })
+                {
+                    // MigrateAsync or a queued/active teardown owns this activation; do not
+                    // start a second stream concurrently against the same persistent storage.
+                    return Task.CompletedTask;
+                }
                 if (_migrating)
                 {
                     // The runtime never moved the activation (e.g. placement picked the same
@@ -394,6 +605,7 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
 
         public override async Task OnDeactivateAsync(DeactivationReason reason, CancellationToken cancellationToken)
         {
+            await CancelAndWaitTickLoopAsync(TimeSpan.FromSeconds(2), onlyWaitIfTickLoopEntered: true);
             if (_stream != null)
             {
                 var stream = _stream;
@@ -407,8 +619,6 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
                 var disposeTask = stream.DisposeAsync().AsTask();
                 await Task.WhenAny(disposeTask, Task.Delay(TimeSpan.FromSeconds(5), cancellationToken));
             }
-            _tickCancellation?.Cancel();
-            _tickCancellation = null;
             await base.OnDeactivateAsync(reason, cancellationToken);
         }
 
@@ -417,46 +627,162 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
             // Must run here, in a normal reentrant call, not in OnDeactivateAsync: once
             // deactivation starts incoming calls queue for the next activation, so the peers
             // could no longer fetch or ack the stop barrier and the drain would never complete.
-            var stream = _stream;
-            if (stream != null && _teardownTask == null && !_migrating)
+            long teardownGeneration = _teardownGeneration;
+            bool teardownActiveAtEntry = _pendingTeardownCount > 0 || _teardownTask != null;
+            if (_migrationTask is { IsCompleted: false })
             {
-                _migrating = true;
-                try
+                // A concurrent MigrateAsync() must await the in-flight migration instead of
+                // calling MigrateOnIdle() mid-drain (which sets State=Deactivating and blocks peers).
+                while (_migrationTask is { IsCompleted: false } activeMigration)
                 {
-                    // Peers ack the final barrier, check failures before claiming clean.
-                    var failuresBeforeHandoff = Volatile.Read(ref _failureCount);
-                    var handoff = stream.StopAsync();
-                    // Last resort bound, above the default stop drain timeout.
-                    var finished = await Task.WhenAny(handoff, Task.Delay(TimeSpan.FromSeconds(60)));
-                    // Take ownership of the stream teardown either way: null it so a following
-                    // OnDeactivateAsync does not dispose it concurrently with the handoff's own
-                    // stop, which would race a checkpoint write against the dispose.
-                    _stream = null;
-                    _tickCancellation?.Cancel();
-                    _tickCancellation = null;
-                    if (finished == handoff && !handoff.IsFaulted && stream.State == Base.Engine.StreamStateValue.NotStarted &&
-                        Volatile.Read(ref _failureCount) == failuresBeforeHandoff)
+                    try
                     {
+                        await activeMigration;
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            else
+            {
+                var stream = _stream;
+                if (stream != null && _teardownTask == null && _pendingTeardownCount == 0 && !_migrating && !_migrationInProgress)
+                {
+                    var migration = RunMigrateAsync(stream);
+                    _migrationTask = migration;
+                    try
+                    {
+                        await migration;
+                    }
+                    finally
+                    {
+                        if (ReferenceEquals(_migrationTask, migration))
+                        {
+                            _migrationTask = null;
+                        }
+                    }
+                }
+            }
+            // Do not call MigrateOnIdle() when a stop or delete ran/was queued/is active or grain state was
+            // already cleared: calling MigrateOnIdle() transitions Orleans ActivationData to Deactivating,
+            // making teardown's DeactivateOnIdle() a no-op (migrating an empty [KeepAlive] grain or
+            // resurrecting a stream on transient delete failure) and blocking peer calls during active drains.
+            if (!teardownActiveAtEntry &&
+                _teardownGeneration == teardownGeneration &&
+                _teardownTask == null &&
+                _pendingTeardownCount == 0 &&
+                !_migrationInProgress &&
+                _state.RecordExists)
+            {
+                this.MigrateOnIdle();
+            }
+        }
+
+        private async Task RunMigrateAsync(Base.Engine.DataflowStream stream)
+        {
+            _migrating = true;
+            _migrationInProgress = true;
+            bool keepMigrating = false;
+            try
+            {
+                // Snapshot Running state and failure count BEFORE cancelling startup/tick token,
+                // and require stream.LastStopWasClean so Failure transitions (including races during
+                // failure notification) or timed-out faulted stops can never claim a clean handoff.
+                var wasRunning = stream.State == Base.Engine.StreamStateValue.Running;
+                var failuresBeforeHandoff = Volatile.Read(ref _failureCount);
+                _tickCancellation?.Cancel();
+                var handoff = stream.StopAsync();
+                // Last resort bound, above the default stop drain timeout.
+                Task finished;
+                using (var handoffDelayCts = new CancellationTokenSource())
+                {
+                    finished = await Task.WhenAny(handoff, Task.Delay(TimeSpan.FromSeconds(60), handoffDelayCts.Token));
+                    if (finished == handoff)
+                    {
+                        handoffDelayCts.Cancel();
+                    }
+                }
+                // Take ownership of the stream teardown either way: null it so a following
+                // OnDeactivateAsync does not dispose it concurrently with the handoff's own
+                // stop, which would race a checkpoint write against the dispose.
+                _stream = null;
+                await CancelAndWaitTickLoopAsync(TimeSpan.FromSeconds(2), onlyWaitIfTickLoopEntered: true);
+                if (wasRunning && finished == handoff && !handoff.IsFaulted &&
+                    stream.State == Base.Engine.StreamStateValue.NotStarted &&
+                    stream.LastStopWasClean &&
+                    Volatile.Read(ref _failureCount) == failuresBeforeHandoff)
+                {
+                    var disposeTask = stream.DisposeAsync().AsTask();
+                    using var disposeDelayCts = new CancellationTokenSource();
+                    if (await Task.WhenAny(disposeTask, Task.Delay(TimeSpan.FromSeconds(5), disposeDelayCts.Token)) == disposeTask)
+                    {
+                        disposeDelayCts.Cancel();
+                        await disposeTask;
                         _handoffCompletedCleanly = true;
-                        await stream.DisposeAsync();
+                        keepMigrating = true;
                         _logger.LogInformation("Substream {substream} completed its handoff stop and migrates cleanly.", this.GetPrimaryKeyString());
                     }
                     else
                     {
-                        // Stop did not finish, migrate unplanned, dispose once it settles.
-                        _logger.LogWarning("Substream {substream} could not complete its handoff stop, migrating through the recovery path instead.", this.GetPrimaryKeyString());
-                        _migrating = false;
+                        _ = ObserveBackgroundDisposeAsync(disposeTask);
+                        _logger.LogWarning("Substream {substream} timed out disposing its stream during handoff, migrating through the recovery path instead.", this.GetPrimaryKeyString());
+                    }
+                }
+                else
+                {
+                    // Stop did not finish cleanly, migrate unplanned; keep _migrating/_migrationInProgress
+                    // active across the bounded 5 s disposal wait so reentrant StartStreamAsync/ReceiveReminder
+                    // cannot construct a second stream concurrently against the same storage.
+                    _logger.LogWarning("Substream {substream} could not complete its handoff stop, migrating through the recovery path instead.", this.GetPrimaryKeyString());
+                    if (finished == handoff)
+                    {
+                        _ = handoff.Exception;
+                        var disposeTask = stream.DisposeAsync().AsTask();
+                        using var disposeDelayCts = new CancellationTokenSource();
+                        if (await Task.WhenAny(disposeTask, Task.Delay(TimeSpan.FromSeconds(5), disposeDelayCts.Token)) == disposeTask)
+                        {
+                            disposeDelayCts.Cancel();
+                            await disposeTask;
+                        }
+                        else
+                        {
+                            _ = ObserveBackgroundDisposeAsync(disposeTask);
+                        }
+                    }
+                    else
+                    {
                         _ = DisposeAfterHandoff(handoff, stream);
                     }
                 }
-                catch (Exception e)
+            }
+            catch (Exception e)
+            {
+                _handoffCompletedCleanly = false;
+                keepMigrating = false;
+                _logger.LogWarning(e, "Substream {substream} handoff stop failed, migrating through the recovery path instead.", this.GetPrimaryKeyString());
+            }
+            finally
+            {
+                _migrationInProgress = false;
+                if (!keepMigrating)
                 {
-                    _logger.LogWarning(e, "Substream {substream} handoff stop failed, migrating through the recovery path instead.", this.GetPrimaryKeyString());
                     _migrating = false;
                 }
             }
-            // Migrate once the current calls complete; the runtime rehydrates and OnActivate resumes.
-            this.MigrateOnIdle();
+        }
+
+        private async Task ObserveBackgroundDisposeAsync(Task disposeTask)
+        {
+            var substreamKey = this.GetPrimaryKeyString();
+            try
+            {
+                await disposeTask.ConfigureAwait(false);
+            }
+            catch (Exception e)
+            {
+                _logger.LogWarning(e, "Substream {substream} failed to dispose its stream after the handoff dispose bound elapsed.", substreamKey);
+            }
         }
 
         // Disposes a handed-off stream once its (possibly still running) handoff has settled,
@@ -579,7 +905,7 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
 
         public async Task StartStreamAsync(StartStreamMessage startStreamMessage)
         {
-            if (_teardownTask is { IsCompleted: false })
+            if (_teardownTask is { IsCompleted: false } || _pendingTeardownCount > 0)
             {
                 // The grain is reentrant, a start interleaving a running stop or delete at
                 // their await points would re-persist state and re-register the reminder
@@ -601,6 +927,7 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
                 return;
             }
 
+            _pendingDeleteIdentity = null;
             _state.State.PlanJson = startStreamMessage.PlanJson;
             _state.State.StreamName = startStreamMessage.StreamName;
             _state.State.SubstreamName = startStreamMessage.SubstreamName;
@@ -612,26 +939,29 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
             StartStream();
         }
 
-        private void StartStream()
+        private Base.Engine.DataflowStream? BuildStream(bool allowPendingDeleteIdentity = false)
         {
-            if (_stream != null || _teardownTask != null || _migrating ||
-                _state.State.StreamName == null || _state.State.PlanJson == null || _state.State.SubstreamName == null)
+            var streamName = _state.State.StreamName ?? (allowPendingDeleteIdentity ? _pendingDeleteIdentity?.StreamName : null);
+            var planJson = _state.State.PlanJson ?? (allowPendingDeleteIdentity ? _pendingDeleteIdentity?.PlanJson : null);
+            var substreamName = _state.State.SubstreamName ?? (allowPendingDeleteIdentity ? _pendingDeleteIdentity?.SubstreamName : null);
+            if (_stream != null || _teardownTask != null || _migrating || _migrationInProgress ||
+                streamName == null || planJson == null || substreamName == null)
             {
-                return;
+                return null;
             }
             // One-shot: the clean handoff only describes the state the previous activation
             // left behind, the next start after this one is an ordinary restart again.
             var announceCleanHandoff = _handoffCompletedCleanly;
             _handoffCompletedCleanly = false;
             ServiceCollection serviceCollection = new ServiceCollection();
-            serviceCollection.AddKeyedSingleton(_state.State.StreamName, new FileCacheOptions()
+            serviceCollection.AddKeyedSingleton(streamName, new FileCacheOptions()
             {
                 // Unique path per activation, after a silo failure a new activation can start
                 // while the old activations files are not released yet.
                 DirectoryPath = $"./temp/{this.GetPrimaryKeyString()}/{Guid.NewGuid():N}"
             });
-            var storageBuild = new FlowtideStorageBuilder(_state.State.StreamName, serviceCollection);
-            _storageBuilder(_state.State.StreamName, _state.State.SubstreamName, storageBuild);
+            var storageBuild = new FlowtideStorageBuilder(streamName, serviceCollection);
+            _storageBuilder(streamName, substreamName, storageBuild);
 
             var stateManagerOptions = storageBuild.Build(serviceCollection.BuildServiceProvider());
 
@@ -639,15 +969,15 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
             // the exact same plan. Each build deserializes its own fresh instance: building a
             // stream mutates the plan in place, so an instance must never be shared between
             // substreams or reused across builds.
-            var connectorManager = _connectorManagerFactory.Create(_state.State.StreamName);
-            var plan = new SubstraitDeserializer().Deserialize(_state.State.PlanJson);
+            var connectorManager = _connectorManagerFactory.Create(streamName);
+            var plan = new SubstraitDeserializer().Deserialize(planJson);
 
             FlowtideBuilder flowtideBuilder = new FlowtideBuilder(this.GetPrimaryKeyString());
             flowtideBuilder.AddPlan(plan, false);
             flowtideBuilder.AddConnectorManager(connectorManager);
             flowtideBuilder.WithStateOptions(stateManagerOptions);
 
-            _orleansCommunicationFactory = new OrleansCommunicationFactory(_state.State.StreamName, _grainFactory);
+            _orleansCommunicationFactory = new OrleansCommunicationFactory(streamName, _grainFactory);
             // Grain timers cannot be used, the stream re-registers triggers during failure
             // recovery outside any grain turn which fails with an activation access
             // violation. The default scheduler is ticked by a loop below instead.
@@ -666,36 +996,56 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
                     _lastFailure = e?.ToString() ?? "The stream was rolled back by a coordinated recovery.";
                 }
             });
-            if (_state.State.SubstreamName != null)
+            flowtideBuilder.SetDistributedOptions(new DistributedOptions(
+                substreamName,
+                new PullExchangeReadFactory(streamName, _grainFactory),
+                _orleansCommunicationFactory)
             {
-                flowtideBuilder.SetDistributedOptions(new DistributedOptions(
-                    _state.State.SubstreamName,
-                    new PullExchangeReadFactory(_state.State.StreamName, _grainFactory),
-                    _orleansCommunicationFactory)
-                {
-                    AnnounceCleanHandoff = announceCleanHandoff
-                });
-            }
+                AnnounceCleanHandoff = announceCleanHandoff
+            });
             // Applied last so user configuration can override the defaults set above.
-            _options.ConfigureBuilder?.Invoke(_state.State.StreamName, _state.State.SubstreamName!, flowtideBuilder);
+            _options.ConfigureBuilder?.Invoke(streamName, substreamName, flowtideBuilder);
 
             _stream = flowtideBuilder.Build();
             _agreementWaitTicks = 0;
-            var stream = _stream;
-            _tickCancellation = new CancellationTokenSource();
-            var tickToken = _tickCancellation.Token;
+            return _stream;
+        }
+
+        private void StartStream()
+        {
+            var stream = BuildStream();
+            if (stream == null)
+            {
+                return;
+            }
+            // Read the final scheduler off the built stream in case ConfigureBuilder replaced it.
+            var activeScheduler = stream.Scheduler as Base.Engine.DefaultStreamScheduler;
+            CancelTickLoop();
+            var cts = new CancellationTokenSource();
+            var runState = new BackgroundRunState();
+            _tickCancellation = cts;
+            _backgroundRunState = runState;
+            var tickToken = cts.Token;
             // Task.Run so the stream runs on the thread pool, Task.Factory.StartNew from a
             // grain turn would capture the activation scheduler and a single synchronous
             // wait in the stream would then block the whole activation.
             _lastFailure = null;
-            _ = Task.Run(async () =>
+            _tickLoopTask = Task.Run(async () =>
             {
+                if (tickToken.IsCancellationRequested)
+                {
+                    return;
+                }
                 try
                 {
-                    await stream.StartAsync();
+                    await stream.StartAsync().ConfigureAwait(false);
                 }
                 catch (Exception e)
                 {
+                    if (tickToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
                     // The task is fire and forget, without logging here the exception is
                     // never observed. The failure is also kept so GetStatusAsync can report
                     // why the stream did not start.
@@ -703,28 +1053,30 @@ namespace FlowtideDotNet.Cluster.Orleans.Grains
                     _logger.LogError(e, "Starting the stream for substream {substream} failed.", this.GetPrimaryKeyString());
                     return;
                 }
-                // Drive the schedulers trigger dispatch, StartAsync does not tick it and no
-                // recurring trigger would ever fire without the loop.
-                try
+                if (tickToken.IsCancellationRequested)
                 {
-                    using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(10));
-                    while (await timer.WaitForNextTickAsync(tickToken))
+                    // Stop or delete raced StartAsync; ensure an active non-disposed stream cannot stay running.
+                    if (stream.State != Base.Engine.StreamStateValue.NotStarted &&
+                        stream.State != Base.Engine.StreamStateValue.Deleted)
                     {
                         try
                         {
-                            await scheduler.Tick();
+                            await stream.StopAsync().ConfigureAwait(false);
                         }
-                        catch (Exception e)
+                        catch
                         {
-                            // A trigger dispatch can fail while the stream is failing over,
-                            // the tick loop must keep running for the restarted stream.
-                            _logger.LogDebug(e, "Trigger tick failed, retrying at the next tick.");
                         }
                     }
+                    return;
                 }
-                catch (OperationCanceledException)
+                if (activeScheduler == null)
                 {
+                    return;
                 }
+                runState.TickLoopEntered = true;
+                // Drive the scheduler's trigger dispatch on an event-driven loop; StartAsync does
+                // not tick it and no recurring trigger would ever fire without the loop.
+                await activeScheduler.RunTickLoopAsync(tickToken, _logger, swallowTickExceptions: true).ConfigureAwait(false);
             });
         }
     }

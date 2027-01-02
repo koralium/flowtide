@@ -1650,14 +1650,15 @@ namespace FlowtideDotNet.Storage.Spill
             return true;
         }
 
-        internal void SealAnyOpenChunksAndWakeFlusher(bool forceFlushAll = false)
+        internal bool SealAnyOpenChunksAndWakeFlusher(bool forceFlushAll = false)
         {
-            bool any = false;
+            bool signal = false;
+            bool flushesPending = false;
             lock (_storeLock)
             {
                 if (Volatile.Read(ref _disposed) != 0)
                 {
-                    return;
+                    return false;
                 }
                 if (forceFlushAll)
                 {
@@ -1667,18 +1668,20 @@ namespace FlowtideDotNet.Storage.Spill
                 {
                     if (SealOpenChunk_Locked(c))
                     {
-                        any = true;
+                        signal = true;
                     }
                 }
                 if (_flushQueue.Count > 0)
                 {
-                    any = true;
+                    signal = true;
                 }
+                flushesPending = signal || _flushingCount > 0;
             }
-            if (any)
+            if (signal)
             {
                 SignalFlusher();
             }
+            return flushesPending;
         }
 
         internal void OnEvictionPassEnded()

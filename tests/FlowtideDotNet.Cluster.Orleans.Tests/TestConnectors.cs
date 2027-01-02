@@ -245,6 +245,12 @@ namespace FlowtideDotNet.Cluster.Orleans.Tests
 
         public override Task DeleteAsync()
         {
+            // Sinks whose name starts with poison_delete fail deletion deterministically on every attempt,
+            // allowing tests to exercise failed-delete teardown without mutating global retry statics.
+            if (_sinkName.StartsWith("poison_delete", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"Poisoned sink {_sinkName} fails deletion.");
+            }
             return Task.CompletedTask;
         }
 

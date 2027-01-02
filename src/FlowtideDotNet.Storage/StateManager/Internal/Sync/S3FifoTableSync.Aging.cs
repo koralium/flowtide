@@ -123,10 +123,12 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         }
 
         /// <summary>
-        /// Reaps tombstones, then true when the live head aged out.
+        /// Reaps tombstones and atomically evicts the live main head only if it aged out (Frequency == 0)
+        /// and is not externally held (RentCount &lt;= 1). Leaves hot or held main heads untouched so
+        /// small-queue overflow never grinds down hot main pages ahead of cold small pages.
         /// Must be called under the queue lock.
         /// </summary>
-        private bool MainHeadHasAgedOut(ref int operationBudget)
+        private bool TryEvictAgedOutMainHead(List<EvictionCandidate> victims, ref int operationBudget)
         {
             while (m_mainQueue.Count > 0 && operationBudget > 0)
             {
@@ -135,7 +137,15 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 {
                     if (!head.Removed)
                     {
-                        return Volatile.Read(ref head.Frequency) == 0;
+                        if (Volatile.Read(ref head.Frequency) == 0 && head.Value.RentCount <= 1)
+                        {
+                            operationBudget--;
+                            m_mainQueue.Dequeue();
+                            head.Location = S3FifoQueueLocation.None;
+                            victims.Add(new EvictionCandidate(head, head.Version, fromSmallQueue: false));
+                            return true;
+                        }
+                        return false;
                     }
                     m_mainQueue.Dequeue();
                     head.Location = S3FifoQueueLocation.None;

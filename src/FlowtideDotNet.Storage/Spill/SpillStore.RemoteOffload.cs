@@ -1164,8 +1164,7 @@ namespace FlowtideDotNet.Storage.Spill
                     return RemoteWorkPassOutcome.StaleEpoch;
                 }
 
-                long headroom = remote.Directory.GetRemainingCompactionHeadroomBytes();
-                int maxOutputBytes = (int)Math.Min((long)remote.Directory.RemoteBlobTargetBytes, headroom);
+                int maxOutputBytes = (int)Math.Min(int.MaxValue, remote.Directory.GetCompactionMaxOutputBytes());
                 if (maxOutputBytes < SpillLayout.RecordHeaderSize)
                 {
                     return RemoteWorkPassOutcome.NoWork;

@@ -26,7 +26,10 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             // TransitionTo already fenced the run synchronously. A callback may await
             // this acknowledgement while it still owns a write claim or a dataflow block.
             // Recovery must run independently so it can wait for that callback to exit.
-            _context!.RequestVertexCancellation();
+            // Cancel trigger registrations immediately so an aborted StartStream waiting
+            // on a custom scheduler key gate exits and releases _inFlightStartInitGate.
+            _context!.CancelTriggerRegistration();
+            _context.RequestVertexCancellation();
             _context.ForEachVersionAgreement(agreement => agreement.AbortPendingOperations());
             lock (_lock)
             {
@@ -268,21 +271,33 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             {
                 // A start that failed from inside may still be finishing, the manager goes only after it.
                 await _context.WaitForStateManagerToSettle("Stop after failure");
-                // Dispose state
-                _context._stateManager.Dispose();
-                lock (_context._checkpointLock)
+                await _context._blockTeardownGate.WaitAsync().ConfigureAwait(false);
+                bool gateTransferred = false;
+                try
                 {
-                    _context.ClearSchedulingState_NoLock();
-                    // Check if any stop task source exist
-                    if (_context._stopTask != null)
+                    if (_context.IsDisposed)
                     {
-                        _context._stopTask.SetResult();
-                        _context._stopTask = null;
+                        return;
+                    }
+                    // Dispose state under _blockTeardownGate so it stays serialized with DisposeStreamAsync.
+                    _context._stateManager.Dispose();
+                    lock (_context._checkpointLock)
+                    {
+                        _context.ClearSchedulingState_NoLock();
+                    }
+                    // Transition to not started and detach _stopTask atomically under _blockTeardownGate so the
+                    // prior run session is cancelled, any stop-to-delete block recreation and partial cleanup
+                    // stay serialized against concurrent DeleteAsync/DisposeAsync, and callers observe NotStarted.
+                    gateTransferred = true;
+                    await _context.TransitionToNotStartedAndCompleteStop(this);
+                }
+                finally
+                {
+                    if (!gateTransferred)
+                    {
+                        _context._blockTeardownGate.Release();
                     }
                 }
-                // Transition to not started, the stream must not fall through and restart
-                // after honoring the stop.
-                await TransitionTo(StreamStateValue.NotStarted);
                 return;
             }
 

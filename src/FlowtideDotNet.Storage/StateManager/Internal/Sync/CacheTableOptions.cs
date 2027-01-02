@@ -46,6 +46,12 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         /// </summary>
         public bool AdaptiveSmallQueueSize { get; set; }
 
+        /// <summary>
+        /// Optional monotonic <see cref="System.TimeProvider"/> used by the cleanup loop and idle timing.
+        /// Defaults to <see cref="System.TimeProvider.System"/>.
+        /// </summary>
+        public TimeProvider? TimeProvider { get; set; }
+
         public string StreamName { get; }
 
         public ILogger Logger { get; }
@@ -55,7 +61,10 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
 
         /// <summary>
         /// Stream-level callback invoked when an idle deep clean completes, including when the cache is empty.
+        /// Returns <see langword="true"/> while follow-up idle maintenance remains (for example flushing open
+        /// spill chunks, multi-tick tail evacuation, or remote compaction) so the cleanup loop schedules
+        /// another idle pass rather than parking indefinitely.
         /// </summary>
-        public Action? IdleDeepClean { get; set; }
+        public Func<bool>? IdleDeepClean { get; set; }
     }
 }

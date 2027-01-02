@@ -355,6 +355,11 @@ namespace FlowtideDotNet.Storage.Spill
         private int _consecutiveDeleteFailures;
         private int _consecutiveCompactionFailures;
         private int _consecutiveLocalJournalFailures;
+        private int _remoteScratchWorkInFlight;
+        // 0 = clear (probe allowed), 1 = at-threshold recovery probe in flight, 2 = probe failed (latched off until activity/recovery).
+        private int _idleRecoveryProbeState;
+        private int _idleParked;
+        private int _trimScratchOnWorkerPark;
         private long _nextInitAttemptTickMs;
         private long _nextSweepAttemptTickMs;
         private long _nextUploadAttemptTickMs;
@@ -385,6 +390,7 @@ namespace FlowtideDotNet.Storage.Spill
         internal Action? OnBeforeDrainWaitForTests { get; set; }
         internal Action? OnWorkerWaitingOnPinsForTests { get; set; }
         internal Action<int>? OnBeforeWorkerWaitForTests { get; set; }
+        internal Action? OnAfterIdleWorkSnapshotForTests { get; set; }
         internal Func<ulong, CancellationToken, ValueTask>? OnBeforeOffloadUploadForTests { get; set; }
         internal Func<ulong, CancellationToken, ValueTask>? OnBeforeCompactionUploadForTests { get; set; }
         internal long NextCompactionAttemptTickMsForTests => Volatile.Read(ref _nextCompactionAttemptTickMs);
@@ -785,9 +791,48 @@ namespace FlowtideDotNet.Storage.Spill
             return false;
         }
 
+        private void ResetIdleRecoveryProbeFlag()
+        {
+            if (Volatile.Read(ref _idleRecoveryProbeState) != 0)
+            {
+                Interlocked.Exchange(ref _idleRecoveryProbeState, 0);
+            }
+        }
+
+        private void ClearIdleParkedOnForegroundActivity()
+        {
+            if (Volatile.Read(ref _idleParked) != 0)
+            {
+                Volatile.Write(ref _idleParked, 0);
+            }
+            if (Volatile.Read(ref _trimScratchOnWorkerPark) != 0)
+            {
+                Volatile.Write(ref _trimScratchOnWorkerPark, 0);
+            }
+        }
+
+        internal void MarkIdleParked()
+        {
+            // Full barrier so the worker's post-return read in RunTracked*PassAsync's finally
+            // pairs with IdleDeepClean's post-MarkIdleParked RetainedIdleBytes re-check.
+            Interlocked.Exchange(ref _idleParked, 1);
+        }
+
+        internal void ClearIdleParked()
+        {
+            if (Volatile.Read(ref _idleParked) != 0)
+            {
+                Interlocked.Exchange(ref _idleParked, 0);
+            }
+        }
+
+        private bool IsRemoteScratchWorkInFlight(bool priorSnapshot) =>
+            priorSnapshot || Volatile.Read(ref _remoteScratchWorkInFlight) > 0;
+
         public void EndPublish(uint slotId, uint expectedGeneration)
         {
             _directory.EndPublish(slotId, expectedGeneration, out bool enqueueDelete, out ulong fileId, out bool wokePinnedWaiters);
+            ResetIdleRecoveryProbeFlag();
             if (enqueueDelete)
             {
                 Interlocked.Increment(ref _pinWakeSequence);
@@ -816,7 +861,10 @@ namespace FlowtideDotNet.Storage.Spill
 
         public void ReleaseRecord(uint slotId, uint expectedGeneration, int frameBytes)
         {
+            // Do not clear _idleParked here: checkpoint commits free remote records without waking
+            // S3FifoTableSync's idle cleaner, so clearing _idleParked would strand worker scratch.
             bool released = _directory.ReleaseRecord(slotId, expectedGeneration, frameBytes, out bool enqueueDelete, out ulong fileId, out bool unpinnedSparseLive);
+            ResetIdleRecoveryProbeFlag();
             Debug.Assert(released || Volatile.Read(ref _disposed) != 0,
                 $"ReleaseRecord failed for slot {slotId} gen {expectedGeneration}.");
             if (enqueueDelete)
@@ -862,7 +910,13 @@ namespace FlowtideDotNet.Storage.Spill
 
         public void OnLocalTilesChanged()
         {
-            if (Volatile.Read(ref _disposed) != 0 || _options.DisableProactiveRemoteOffloadForTests)
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+            ClearIdleParkedOnForegroundActivity();
+            ResetIdleRecoveryProbeFlag();
+            if (_options.DisableProactiveRemoteOffloadForTests)
             {
                 return;
             }
@@ -873,16 +927,133 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
-        public void OnIdleDeepClean()
+        public bool OnIdleDeepClean()
         {
             if (Volatile.Read(ref _disposed) != 0)
             {
-                return;
+                return false;
             }
-            if (_directory.ShouldTriggerIdleCompaction())
+            if (Volatile.Read(ref _idleParked) != 0)
             {
+                Volatile.Write(ref _idleParked, 0);
+            }
+
+            // Keep idle cleanup alive while a scratch-renting remote pass is actively executing
+            // or while a queued idle compaction request has not yet been consumed by the worker,
+            // so S3FifoTableSync never parks before the worker's scratch buffer lease returns.
+            bool workInFlight = Volatile.Read(ref _remoteScratchWorkInFlight) > 0;
+            OnAfterIdleWorkSnapshotForTests?.Invoke();
+            bool hasPendingIdleRequest = Volatile.Read(ref _idleCompactionRequestSeq) > Volatile.Read(ref _idleCompactionHandledSeq);
+            if (!_initialized || !_uploadAdmissionOpen)
+            {
+                return IsRemoteScratchWorkInFlight(workInFlight);
+            }
+            if (Volatile.Read(ref _consecutiveDeleteFailures) >= _maxConsecutiveFailures)
+            {
+                if (hasPendingIdleRequest)
+                {
+                    SignalWorker();
+                    return true;
+                }
+                return IsRemoteScratchWorkInFlight(workInFlight);
+            }
+            if (!_directory.HasActionableIdleCompaction(HasPendingDeletesOrScan()))
+            {
+                // Re-check _remoteScratchWorkInFlight and hasPendingIdleRequest after directory eligibility:
+                // if the worker started after the entry snapshot and pinned all eligible candidates,
+                // HasActionableIdleCompaction returns false while compaction holds scratch buffers.
+                return hasPendingIdleRequest || IsRemoteScratchWorkInFlight(workInFlight);
+            }
+
+            // Do not permanently latch idle compaction off after transient provider or journal failures:
+            // once at the failure threshold, wait out the short (<= 1 s) failure backoff, dispatch one
+            // recovery probe while keeping cleanup pending until the probe finishes and its scratch is
+            // trimmed, and only latch off in the worker if the recovery probe actually fails without
+            // intervening healthy activity.
+            bool atFailureThreshold =
+                Volatile.Read(ref _consecutiveCompactionFailures) >= _maxConsecutiveFailures ||
+                Volatile.Read(ref _consecutiveLocalJournalFailures) >= _maxConsecutiveFailures;
+            if (atFailureThreshold)
+            {
+                if (hasPendingIdleRequest)
+                {
+                    SignalWorker();
+                    return true;
+                }
+                if (IsRemoteScratchWorkInFlight(workInFlight))
+                {
+                    return true;
+                }
+                if (Volatile.Read(ref _idleRecoveryProbeState) == 2)
+                {
+                    return false;
+                }
+                if (RemainingDelayMs(Volatile.Read(ref _nextCompactionAttemptTickMs)) > 0)
+                {
+                    if (_directory.ShouldTriggerProactiveCompaction())
+                    {
+                        Interlocked.Increment(ref _idleCompactionRequestSeq);
+                        SignalWorker();
+                    }
+                    return true;
+                }
                 Interlocked.Increment(ref _idleCompactionRequestSeq);
                 SignalWorker();
+                return true;
+            }
+
+            if (RemainingDelayMs(Volatile.Read(ref _nextCompactionAttemptTickMs)) > 0)
+            {
+                return true;
+            }
+
+            Interlocked.Increment(ref _idleCompactionRequestSeq);
+            SignalWorker();
+            return true;
+        }
+
+        private async ValueTask<RemoteWorkPassOutcome> RunTrackedCompactionPassAsync(
+            bool emergency,
+            bool deletesHealthy,
+            CancellationToken workerCt)
+        {
+            Interlocked.Increment(ref _remoteScratchWorkInFlight);
+            try
+            {
+                return await _store.RunRemoteCompactionPassAsync(this, emergency, deletesHealthy, workerCt).ConfigureAwait(false);
+            }
+            finally
+            {
+                // Only arm worker-park scratch trimming after SpillStore.IdleDeepClean has parked,
+                // avoiding repeated trimming of the shared foreground scratch pool on active stores.
+                if (Interlocked.CompareExchange(ref _idleParked, 0, 0) != 0)
+                {
+                    Volatile.Write(ref _trimScratchOnWorkerPark, 1);
+                }
+                Interlocked.Decrement(ref _remoteScratchWorkInFlight);
+            }
+        }
+
+        private async ValueTask<RemoteWorkPassOutcome> RunTrackedOffloadPassAsync(
+            bool emergency,
+            bool deletesHealthy,
+            bool compactionHealthy,
+            CancellationToken workerCt)
+        {
+            Interlocked.Increment(ref _remoteScratchWorkInFlight);
+            try
+            {
+                return await _store.RunRemoteOffloadPassAsync(this, emergency, deletesHealthy, compactionHealthy, workerCt).ConfigureAwait(false);
+            }
+            finally
+            {
+                // Only arm worker-park scratch trimming after SpillStore.IdleDeepClean has parked,
+                // avoiding repeated trimming of the shared foreground scratch pool on active stores.
+                if (Interlocked.CompareExchange(ref _idleParked, 0, 0) != 0)
+                {
+                    Volatile.Write(ref _trimScratchOnWorkerPark, 1);
+                }
+                Interlocked.Decrement(ref _remoteScratchWorkInFlight);
             }
         }
 
@@ -1150,6 +1321,8 @@ namespace FlowtideDotNet.Storage.Spill
         internal void RecordUploadSuccess(int bytes, bool movedAny)
         {
             Interlocked.Exchange(ref _consecutiveUploadFailures, 0);
+            Interlocked.Exchange(ref _consecutiveLocalJournalFailures, 0);
+            ResetIdleRecoveryProbeFlag();
             Volatile.Write(ref _nextUploadAttemptTickMs, 0);
             Interlocked.Add(ref _offloadBytesTotal, bytes);
             Interlocked.Increment(ref _offloadBlobsTotal);
@@ -1194,6 +1367,8 @@ namespace FlowtideDotNet.Storage.Spill
         internal void RecordCompactionSuccess(int bytes)
         {
             Interlocked.Exchange(ref _consecutiveCompactionFailures, 0);
+            Interlocked.Exchange(ref _consecutiveLocalJournalFailures, 0);
+            ResetIdleRecoveryProbeFlag();
             Volatile.Write(ref _nextCompactionAttemptTickMs, 0);
             Interlocked.Increment(ref _compactionBlobsTotal);
             Interlocked.Increment(ref _progressSequence);
@@ -1202,6 +1377,8 @@ namespace FlowtideDotNet.Storage.Spill
         internal void RecordCompactionRetireOnlyProgress()
         {
             Interlocked.Exchange(ref _consecutiveCompactionFailures, 0);
+            Interlocked.Exchange(ref _consecutiveLocalJournalFailures, 0);
+            ResetIdleRecoveryProbeFlag();
             Volatile.Write(ref _nextCompactionAttemptTickMs, 0);
             Interlocked.Increment(ref _progressSequence);
         }
@@ -1380,8 +1557,7 @@ namespace FlowtideDotNet.Storage.Spill
                         {
                             Volatile.Write(ref _pinBlockedAtSeq, -1);
                             long pinSeqBefore = Volatile.Read(ref _pinWakeSequence);
-                            var res = await _store.RunRemoteOffloadPassAsync(
-                                this,
+                            var res = await RunTrackedOffloadPassAsync(
                                 emergency: true,
                                 deletesEffectivelyHealthyForProbe,
                                 compactionHealthyForAdmission,
@@ -1417,7 +1593,7 @@ namespace FlowtideDotNet.Storage.Spill
                                     }
                                     else
                                     {
-                                        var cmp = await _store.RunRemoteCompactionPassAsync(this, emergency: true, deletesEffectivelyHealthyForProbe, workerCt).ConfigureAwait(false);
+                                        var cmp = await RunTrackedCompactionPassAsync(emergency: true, deletesEffectivelyHealthyForProbe, workerCt).ConfigureAwait(false);
                                         if (cmp == RemoteWorkPassOutcome.Progressed)
                                         {
                                             didWork = true;
@@ -1495,7 +1671,42 @@ namespace FlowtideDotNet.Storage.Spill
                             }
                             else
                             {
-                                var cmp = await _store.RunRemoteCompactionPassAsync(this, emergency: false, deletesHealthy, workerCt).ConfigureAwait(false);
+                                bool isAtThresholdRecoveryProbe = shouldCompactIdle &&
+                                    (Volatile.Read(ref _consecutiveCompactionFailures) >= _maxConsecutiveFailures ||
+                                     Volatile.Read(ref _consecutiveLocalJournalFailures) >= _maxConsecutiveFailures);
+                                if (isAtThresholdRecoveryProbe)
+                                {
+                                    Interlocked.Exchange(ref _idleRecoveryProbeState, 1);
+                                }
+                                RemoteWorkPassOutcome cmp;
+                                bool probeStateUpdated = false;
+                                try
+                                {
+                                    cmp = await RunTrackedCompactionPassAsync(
+                                        emergency: false,
+                                        deletesHealthy,
+                                        workerCt).ConfigureAwait(false);
+                                    if (isAtThresholdRecoveryProbe)
+                                    {
+                                        if (cmp == RemoteWorkPassOutcome.Failed)
+                                        {
+                                            // Latch to 2 only if no concurrent healthy activity reset 1 -> 0 while the probe ran.
+                                            Interlocked.CompareExchange(ref _idleRecoveryProbeState, 2, 1);
+                                        }
+                                        else
+                                        {
+                                            Interlocked.CompareExchange(ref _idleRecoveryProbeState, 0, 1);
+                                        }
+                                        probeStateUpdated = true;
+                                    }
+                                }
+                                finally
+                                {
+                                    if (isAtThresholdRecoveryProbe && !probeStateUpdated)
+                                    {
+                                        Interlocked.CompareExchange(ref _idleRecoveryProbeState, 0, 1);
+                                    }
+                                }
                                 if (cmp == RemoteWorkPassOutcome.Progressed)
                                 {
                                     didWork = true;
@@ -1506,11 +1717,11 @@ namespace FlowtideDotNet.Storage.Spill
                                 }
                                 else if (cmp == RemoteWorkPassOutcome.Failed)
                                 {
-                                    if (shouldCompactIdle && !shouldCompactProactive)
+                                    if (shouldCompactIdle)
                                     {
                                         AdvanceIdleCompactionHandledSeq(observedIdleSeq);
                                     }
-                                    else
+                                    if (shouldCompactProactive)
                                     {
                                         int rem = RemainingDelayMs(Volatile.Read(ref _nextCompactionAttemptTickMs));
                                         sleepMs = MergeSleepMs(sleepMs, rem > 0 ? rem : 25);
@@ -1541,8 +1752,7 @@ namespace FlowtideDotNet.Storage.Spill
                         }
                         else
                         {
-                            var res = await _store.RunRemoteOffloadPassAsync(
-                                this,
+                            var res = await RunTrackedOffloadPassAsync(
                                 emergency: false,
                                 deletesHealthy,
                                 compactionHealthyForAdmission,
@@ -1560,7 +1770,7 @@ namespace FlowtideDotNet.Storage.Spill
                                 }
                                 else
                                 {
-                                    var cmp = await _store.RunRemoteCompactionPassAsync(this, emergency: true, deletesHealthy, workerCt).ConfigureAwait(false);
+                                    var cmp = await RunTrackedCompactionPassAsync(emergency: true, deletesHealthy, workerCt).ConfigureAwait(false);
                                     if (cmp == RemoteWorkPassOutcome.Progressed)
                                     {
                                         didWork = true;
@@ -1603,9 +1813,24 @@ namespace FlowtideDotNet.Storage.Spill
                     continue;
                 }
 
-                if (emergencyActive && sleepMs < 0 && _store.TerminalFailure == null && HasActiveUnfaultedEmergencyRequest())
+                bool emergencyStillActive = emergencyActive && HasActiveUnfaultedEmergencyRequest();
+                if (emergencyStillActive && sleepMs < 0 && _store.TerminalFailure == null)
                 {
                     sleepMs = 50;
+                }
+
+                if (!emergencyStillActive &&
+                    Volatile.Read(ref _idleParked) != 0 &&
+                    Interlocked.Exchange(ref _trimScratchOnWorkerPark, 0) == 1)
+                {
+                    try
+                    {
+                        _store.TrimScratchPoolIdle();
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger?.LogWarning(ex, "Unexpected remote spill worker scratch trim error for stream '{StreamName}'.", _spillStreamName);
+                    }
                 }
 
                 OnBeforeWorkerWaitForTests?.Invoke(sleepMs);
@@ -1883,7 +2108,19 @@ namespace FlowtideDotNet.Storage.Spill
                     Interlocked.Increment(ref _progressSequence);
                     Interlocked.Increment(ref _pinWakeSequence);
                 }
-                Interlocked.Exchange(ref _consecutiveDeleteFailures, 0);
+                if (Interlocked.Exchange(ref _consecutiveDeleteFailures, 0) >= _maxConsecutiveFailures)
+                {
+                    ResetIdleRecoveryProbeFlag();
+                    if (Volatile.Read(ref _idleParked) != 0)
+                    {
+                        Volatile.Write(ref _trimScratchOnWorkerPark, 1);
+                    }
+                    if (_directory.HasActionableIdleCompaction(HasPendingDeletesOrScan()))
+                    {
+                        Interlocked.Increment(ref _idleCompactionRequestSeq);
+                        SignalWorker();
+                    }
+                }
                 return true;
             }
             finally
@@ -2389,6 +2626,7 @@ namespace FlowtideDotNet.Storage.Spill
             Interlocked.Exchange(ref _consecutiveDeleteFailures, 0);
             Interlocked.Exchange(ref _consecutiveCompactionFailures, 0);
             Interlocked.Exchange(ref _consecutiveLocalJournalFailures, 0);
+            ResetIdleRecoveryProbeFlag();
             Volatile.Write(ref _nextInitAttemptTickMs, 0);
             Volatile.Write(ref _nextSweepAttemptTickMs, 0);
             Volatile.Write(ref _nextUploadAttemptTickMs, 0);

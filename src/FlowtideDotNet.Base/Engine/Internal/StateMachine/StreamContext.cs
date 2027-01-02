@@ -46,6 +46,15 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
         internal readonly object _checkpointLock;
         internal readonly Dictionary<string, List<OperatorTrigger>> _triggers;
         internal readonly object _triggerLock;
+        private sealed class CustomScheduleKeyGate
+        {
+            public readonly SemaphoreSlim Semaphore = new SemaphoreSlim(1, 1);
+            public int ActiveUsers;
+            public bool DeferredClearRemoval;
+        }
+
+        private Dictionary<(string OperatorName, string TriggerName), CustomScheduleKeyGate>? _customScheduleKeyGates;
+        private CancellationTokenSource? _triggerRegistrationCts;
         internal readonly IStreamScheduler _streamScheduler;
         private readonly object _contextLock = new object();
         internal readonly StreamVersionInformation? _streamVersionInformation;
@@ -117,6 +126,8 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
 
         // Volatile, written and read under different locks.
         internal volatile StreamStateValue currentState;
+        // Per-run tick loop session, guarded by _contextLock. Cancelled on NotStarted/Deleting/Deleted/Dispose.
+        private RunLoopSession? _activeRunSession;
         // Volatile: written by stop/delete on caller threads, read by the state machine on its own
         // threads, often outside locks. The honoring points tolerate the check-then-act window by
         // re-checking at every safe point.
@@ -129,6 +140,9 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
 
         // A disposed context is terminal, volatile to avoid taking _contextLock
         private volatile bool _disposed;
+
+        // True only after a coordinated graceful stop finishes without faulting or timing out.
+        private volatile bool _lastStopWasClean;
 
         // Once a dispose has claimed the teardown
         private int _disposeClaimed;
@@ -207,6 +221,104 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
         /// Enables or disables trigger registration, used often during failures
         /// </summary>
         private bool _triggersEnabled = true;
+        // Monotonic trigger generation guarded by _triggerLock; incremented on cancel/clear so late
+        // scheduled dispatches from a prior run cannot execute in a successor run.
+        private long _triggerGeneration = 1;
+
+        private static readonly AsyncLocal<long> s_ambientRegistrationGeneration = new AsyncLocal<long>();
+        private static readonly AsyncLocal<long> s_ambientDispatchGeneration = new AsyncLocal<long>();
+
+        internal static long AmbientRegistrationGeneration => s_ambientRegistrationGeneration.Value;
+
+        internal static long SwapAmbientDispatchGeneration(long generation)
+        {
+            var previous = s_ambientDispatchGeneration.Value;
+            s_ambientDispatchGeneration.Value = generation;
+            return previous;
+        }
+
+        private sealed class RunLoopSession
+        {
+            private readonly object _gate = new object();
+            private CancellationTokenSource? _cts;
+            private Task? _loopTask;
+            private bool _cancelled;
+
+            public bool TryJoinOrStart(out Task? existingLoop, out TaskCompletionSource? ownedCompletion)
+            {
+                lock (_gate)
+                {
+                    if (_loopTask != null)
+                    {
+                        existingLoop = _loopTask;
+                        ownedCompletion = null;
+                        return false;
+                    }
+                    if (_cancelled)
+                    {
+                        existingLoop = null;
+                        ownedCompletion = null;
+                        return false;
+                    }
+                    ownedCompletion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _loopTask = ownedCompletion.Task;
+                    existingLoop = null;
+                    return true;
+                }
+            }
+
+            public CancellationToken AttachCancellation(out CancellationTokenSource? ownedCts)
+            {
+                lock (_gate)
+                {
+                    if (_cancelled)
+                    {
+                        ownedCts = null;
+                        return new CancellationToken(canceled: true);
+                    }
+                    _cts = new CancellationTokenSource();
+                    ownedCts = _cts;
+                    return _cts.Token;
+                }
+            }
+
+            public void Cancel()
+            {
+                CancellationTokenSource? cts;
+                lock (_gate)
+                {
+                    if (_cancelled)
+                    {
+                        return;
+                    }
+                    _cancelled = true;
+                    cts = _cts;
+                }
+                if (cts != null)
+                {
+                    try
+                    {
+                        cts.Cancel();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
+            }
+
+            public void DetachLoop(CancellationTokenSource? ownedCts)
+            {
+                lock (_gate)
+                {
+                    _loopTask = null;
+                    if (ReferenceEquals(_cts, ownedCts))
+                    {
+                        _cts = null;
+                    }
+                }
+                ownedCts?.Dispose();
+            }
+        }
 
         internal FlowtideDotNet.Storage.StateManager.StateManagerSync<StreamState> _stateManager;
         internal readonly ILogger<StreamContext> _logger;
@@ -406,35 +518,82 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
 
         internal bool IsCurrentState(StreamStateMachineState state) => !_disposed && ReferenceEquals(Volatile.Read(ref _state), state) && state.AllowsPublication;
 
+        internal bool IsCurrentStateInstance(StreamStateMachineState state)
+        {
+            lock (_contextLock)
+            {
+                return !_disposed && ReferenceEquals(_state, state);
+            }
+        }
+
+        internal bool IsCurrentStateInstanceVolatile(StreamStateMachineState state) =>
+            !_disposed && ReferenceEquals(Volatile.Read(ref _state), state);
+
         // True once disposed, the context is then terminal
         internal bool IsDisposed => _disposed;
 
-        private Task TransitionTo(StreamStateMachineState current, StreamStateMachineState state, StreamStateValue newValue)
-        {
-            StreamStateValue previous;
-            lock (_contextLock)
-            {
-                if (_disposed && newValue != StreamStateValue.NotStarted && newValue != StreamStateValue.Deleted)
-                {
-                    // A disposed stream only transitions to a resting state
-                    _logger.LogDebug("Ignoring the transition to {state} on stream {stream}, the stream has been disposed.", newValue, streamName);
-                    return Task.CompletedTask;
-                }
-                if (current != _state)
-                {
-                    // The calling state has already been replaced, for example a delete
-                    // transitioned away while the failure handling still had a transition
-                    // scheduled. A stale transition must not swap the state, and it must not
-                    // update the reported state or notify about a transition that never
-                    // happens.
-                    return Task.CompletedTask;
-                }
-                previous = currentState;
-                currentState = newValue;
-                this._state = state;
-                this._state.SetContext(this);
-            }
+        internal bool LastStopWasClean => _lastStopWasClean && !_disposed;
 
+        private (bool Transitioned, StreamStateValue Previous, RunLoopSession? CancelledSession) TrySwapState_NoLock(
+            StreamStateMachineState current,
+            StreamStateMachineState state,
+            StreamStateValue newValue,
+            RunLoopSession? incomingRunSession = null)
+        {
+            Debug.Assert(Monitor.IsEntered(_contextLock));
+            if (_disposed && newValue != StreamStateValue.NotStarted && newValue != StreamStateValue.Deleted)
+            {
+                // A disposed stream only transitions to a resting state
+                _logger.LogDebug("Ignoring the transition to {state} on stream {stream}, the stream has been disposed.", newValue, streamName);
+                return (false, currentState, null);
+            }
+            if (current != _state)
+            {
+                // The calling state has already been replaced, for example a delete
+                // transitioned away while the failure handling still had a transition
+                // scheduled. A stale transition must not swap the state, and it must not
+                // update the reported state or notify about a transition that never
+                // happens.
+                return (false, currentState, null);
+            }
+            var previous = currentState;
+            currentState = newValue;
+            RunLoopSession? cancelledSession = null;
+            if (newValue == StreamStateValue.Starting)
+            {
+                _lastStopWasClean = false;
+                if (incomingRunSession != null)
+                {
+                    cancelledSession = _activeRunSession;
+                    _activeRunSession = incomingRunSession;
+                }
+                else
+                {
+                    _activeRunSession ??= new RunLoopSession();
+                }
+            }
+            else if (newValue == StreamStateValue.Failure)
+            {
+                _lastStopWasClean = false;
+            }
+            else if (newValue == StreamStateValue.NotStarted ||
+                     newValue == StreamStateValue.Deleting ||
+                     newValue == StreamStateValue.Deleted)
+            {
+                if (newValue != StreamStateValue.NotStarted)
+                {
+                    _lastStopWasClean = false;
+                }
+                cancelledSession = _activeRunSession;
+                _activeRunSession = null;
+            }
+            this._state = state;
+            this._state.SetContext(this);
+            return (true, previous, cancelledSession);
+        }
+
+        private void NotifyStateChange(StreamStateValue newValue)
+        {
             if (_notificationReciever != null)
             {
                 try
@@ -447,7 +606,327 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                     // All errors are catched so notification reciever cant break the stream
                 }
             }
+        }
+
+        private Task TransitionTo(StreamStateMachineState current, StreamStateMachineState state, StreamStateValue newValue)
+        {
+            bool transitioned;
+            StreamStateValue previous;
+            RunLoopSession? cancelledSession;
+            lock (_contextLock)
+            {
+                (transitioned, previous, cancelledSession) = TrySwapState_NoLock(current, state, newValue);
+            }
+
+            cancelledSession?.Cancel();
+            if (!transitioned)
+            {
+                return Task.CompletedTask;
+            }
+
+            NotifyStateChange(newValue);
             return state.Initialize(previous);
+        }
+
+        /// <summary>
+        /// Completes a stop transition atomically under <c>_contextLock -&gt; _checkpointLock</c>, cancelling
+        /// the detached run session immediately after unlocking and before notifying listeners so a listener
+        /// awaiting <c>RunAsync</c> cannot deadlock. When a delete is already pending, transitions directly
+        /// into <see cref="StreamStateValue.Deleting"/> so a reentrant <c>NotStarted</c> listener cannot
+        /// steal the stream and hang <see cref="DeleteAsync"/>. Callers must hold <c>_blockTeardownGate</c>,
+        /// which this method releases before notifying listeners or exiting.
+        /// </summary>
+        internal async Task TransitionToNotStartedAndCompleteStop(
+            StreamStateMachineState current,
+            bool logStopped = false,
+            bool cleanStop = false)
+        {
+            bool gateStillHeld = true;
+            try
+            {
+                bool transitioned;
+                StreamStateValue previous;
+                RunLoopSession? cancelledSession;
+                TaskCompletionSource? detachedStopTask = null;
+                TaskCompletionSource? detachedDeleteTask = null;
+                bool deletePending;
+                StreamStateMachineState nextState;
+                Exception? recreateError = null;
+                List<IStreamVertex>? partiallyCreatedBlocks = null;
+
+                lock (_contextLock)
+                {
+                    lock (_checkpointLock)
+                    {
+                        deletePending = _deleteTask != null;
+                    }
+
+                    if (deletePending)
+                    {
+                        var deletingState = new DeletingStreamState();
+                        nextState = deletingState;
+                        (transitioned, previous, cancelledSession) = TrySwapState_NoLock(current, nextState, StreamStateValue.Deleting);
+                        if (transitioned)
+                        {
+                            _lastStopWasClean = false;
+                            SetStatus(StreamStatus.Deleting);
+                            lock (_checkpointLock)
+                            {
+                                detachedStopTask = _stopTask;
+                                _stopTask = null;
+                            }
+                            // Blocks were disposed by stopping/failure teardown; recreate them inside a guarded
+                            // region so any CreateBlock failure cannot orphan cancelledSession or detachedStopTask,
+                            // and any partially recreated blocks are cleaned up cleanly.
+                            var created = new List<IStreamVertex>();
+                            try
+                            {
+                                ForEachBlock((key, block) =>
+                                {
+                                    block.Setup(streamName, key);
+                                    block.CreateBlock();
+                                    created.Add(block);
+                                });
+                                lock (_blockClaimLock)
+                                {
+                                    _blockGeneration++;
+                                    _blocksCreated = 1;
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                recreateError = ex;
+                                if (created.Count > 0)
+                                {
+                                    partiallyCreatedBlocks = created;
+                                }
+                                lock (_checkpointLock)
+                                {
+                                    detachedDeleteTask = _deleteTask;
+                                    _deleteTask = null;
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        nextState = new NotStartedStreamState();
+                        (transitioned, previous, cancelledSession) = TrySwapState_NoLock(current, nextState, StreamStateValue.NotStarted);
+                        if (transitioned)
+                        {
+                            // Re-check current.AllowsPublication inside _contextLock atomically with the state
+                            // swap so a late OnFailure admitted just before the lock cannot publish a clean stop.
+                            _lastStopWasClean = cleanStop && current.AllowsPublication && !_disposed;
+                            SetStatus(StreamStatus.Stopped);
+                            lock (_checkpointLock)
+                            {
+                                detachedStopTask = _stopTask;
+                                _stopTask = null;
+                            }
+                        }
+                    }
+                }
+
+                cancelledSession?.Cancel();
+                if (!transitioned)
+                {
+                    return;
+                }
+
+                try
+                {
+                    if (deletePending)
+                    {
+                        if (logStopped)
+                        {
+                            _logger.StoppedStream(streamName);
+                        }
+                        if (partiallyCreatedBlocks != null)
+                        {
+                            await CleanupPartiallyCreatedBlocksCoreAsync(partiallyCreatedBlocks).ConfigureAwait(false);
+                        }
+                        // Release _blockTeardownGate before notifying Deleting or invoking DeletingStreamState.Initialize
+                        // so a Deleting listener calling DeleteAsync() or RunDeleteWithRetries() can acquire it cleanly.
+                        if (gateStillHeld)
+                        {
+                            gateStillHeld = false;
+                            _blockTeardownGate.Release();
+                        }
+                        if (recreateError != null)
+                        {
+                            NotifyStateChange(StreamStateValue.Deleting);
+                            detachedDeleteTask?.TrySetException(recreateError);
+                        }
+                        else
+                        {
+                            NotifyStateChange(StreamStateValue.Deleting);
+                            await nextState.Initialize(previous).ConfigureAwait(false);
+                        }
+                    }
+                    else
+                    {
+                        // Release _blockTeardownGate before notifying NotStarted so a listener synchronously
+                        // awaiting DeleteAsync() or a RunAsync()+DisposeAsync() host cannot deadlock.
+                        if (gateStillHeld)
+                        {
+                            gateStillHeld = false;
+                            _blockTeardownGate.Release();
+                        }
+                        NotifyStateChange(StreamStateValue.NotStarted);
+                        if (logStopped)
+                        {
+                            _logger.StoppedStream(streamName);
+                        }
+                    }
+                }
+                finally
+                {
+                    detachedStopTask?.TrySetResult();
+                }
+            }
+            finally
+            {
+                if (gateStillHeld)
+                {
+                    _blockTeardownGate.Release();
+                }
+            }
+        }
+
+        internal async Task CleanupPartiallyCreatedBlocksCoreAsync(List<IStreamVertex> createdBlocks)
+        {
+            foreach (var block in createdBlocks)
+            {
+                try
+                {
+                    block.Fault(new BlockStopException("Cleaning up partially created blocks after recreation failure."));
+                }
+                catch
+                {
+                }
+            }
+            foreach (var block in createdBlocks)
+            {
+                try
+                {
+                    await block.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        internal async Task RunWithSchedulerAsync(DefaultStreamScheduler streamScheduler)
+        {
+            // A pause that was refused while a stop or delete was pending must still apply
+            // to the next start, matching StartAsync.
+            if (_pauseMonitor?.CurrentValue.IsPaused == true)
+            {
+                Pause();
+            }
+
+            RunLoopSession? session = null;
+            TaskCompletionSource? loopCompletion = null;
+            Task? existingLoop = null;
+            StreamStateMachineState? startedState = null;
+            StreamStateValue previousState = default;
+            RunLoopSession? cancelledSession = null;
+            StreamStateMachineState? fallbackState = null;
+
+            lock (_contextLock)
+            {
+                if (_disposed || currentState == StreamStateValue.Deleted)
+                {
+                    return;
+                }
+
+                if (currentState == StreamStateValue.NotStarted)
+                {
+                    _wantedState = StreamStateValue.Running;
+                    Volatile.Write(ref _consecutiveFailures, 0);
+                    Volatile.Write(ref _checkpointVersionAtLastFailure, -1);
+
+                    var candidateSession = new RunLoopSession();
+                    candidateSession.TryJoinOrStart(out _, out loopCompletion);
+                    var nextState = new StartStreamState();
+                    var swap = TrySwapState_NoLock(_state!, nextState, StreamStateValue.Starting, incomingRunSession: candidateSession);
+                    if (!swap.Transitioned)
+                    {
+                        return;
+                    }
+                    session = candidateSession;
+                    startedState = nextState;
+                    previousState = swap.Previous;
+                    cancelledSession = swap.CancelledSession;
+                }
+                else if (currentState == StreamStateValue.Starting ||
+                         currentState == StreamStateValue.Running ||
+                         currentState == StreamStateValue.Failure)
+                {
+                    _activeRunSession ??= new RunLoopSession();
+                    if (_activeRunSession.TryJoinOrStart(out existingLoop, out loopCompletion))
+                    {
+                        session = _activeRunSession;
+                    }
+                }
+                else
+                {
+                    fallbackState = _state;
+                }
+            }
+
+            cancelledSession?.Cancel();
+
+            if (fallbackState != null)
+            {
+                await fallbackState.StartAsync().ConfigureAwait(false);
+                return;
+            }
+
+            if (existingLoop != null)
+            {
+                await existingLoop.ConfigureAwait(false);
+                return;
+            }
+
+            if (session == null || loopCompletion == null)
+            {
+                return;
+            }
+
+            CancellationTokenSource? ownedCts = null;
+            Exception? failure = null;
+            try
+            {
+                if (startedState != null)
+                {
+                    NotifyStateChange(StreamStateValue.Starting);
+                    await startedState.Initialize(previousState).ConfigureAwait(false);
+                }
+
+                var token = session.AttachCancellation(out ownedCts);
+                await streamScheduler.RunTickLoopAsync(token, _logger, swallowTickExceptions: true).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+                throw;
+            }
+            finally
+            {
+                session.DetachLoop(ownedCts);
+                if (failure != null)
+                {
+                    loopCompletion.TrySetException(failure);
+                    // Observe faulted completion when no joining RunAsync caller awaits loopCompletion.Task.
+                    _ = loopCompletion.Task.Exception;
+                }
+                else
+                {
+                    loopCompletion.TrySetResult();
+                }
+            }
         }
 
         // Swap and Initialize in one lock scope, a stop must not see Running before its placeholder.
@@ -492,9 +971,32 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
 
         public Task CallTrigger(string operatorName, string triggerName, object? state)
         {
+            var dispatchGeneration = s_ambientDispatchGeneration.Value;
+            if (dispatchGeneration != 0)
+            {
+                // Consume and clear immediately so child tasks or cross-stream calls inside operator handlers cannot inherit it.
+                s_ambientDispatchGeneration.Value = 0;
+                return CallScheduledTrigger(operatorName, triggerName, state, dispatchGeneration);
+            }
             lock (_contextLock)
             {
                 return _state!.CallTrigger(operatorName, triggerName, state);
+            }
+        }
+
+        internal Task CallScheduledTrigger(string operatorName, string triggerName, object? state, long ownerGeneration)
+        {
+            lock (_contextLock)
+            {
+                if (_disposed ||
+                    currentState == StreamStateValue.NotStarted ||
+                    currentState == StreamStateValue.Stopping ||
+                    currentState == StreamStateValue.Deleting ||
+                    currentState == StreamStateValue.Deleted)
+                {
+                    return Task.CompletedTask;
+                }
+                return CallTrigger_Internal(operatorName, triggerName, state, requiredGeneration: ownerGeneration);
             }
         }
 
@@ -540,11 +1042,15 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             return Task.CompletedTask;
         }
 
-        internal Task CallTrigger_Internal(string operatorName, string triggerName, object? state)
+        internal Task CallTrigger_Internal(string operatorName, string triggerName, object? state, long requiredGeneration = 0)
         {
             Task? task = null;
             lock (_triggerLock)
             {
+                if (requiredGeneration != 0 && (_triggerGeneration != requiredGeneration || !_triggersEnabled))
+                {
+                    return Task.CompletedTask;
+                }
                 if (_triggers.TryGetValue(triggerName, out var operatorTriggers) &&
                     operatorTriggers.Any(x => x.OperatorName == operatorName) &&
                     _blockLookup.TryGetValue(operatorName, out var vertex))
@@ -1056,46 +1562,373 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
 
         internal Task AddTrigger(string operatorName, string triggerName, TimeSpan? schedule = null)
         {
+            StreamStateMachineState state;
             lock (_contextLock)
             {
                 Debug.Assert(_state != null, nameof(_state));
-
-                return _state.AddTrigger(operatorName, triggerName, schedule);
+                state = _state;
             }
+            return state.AddTrigger(operatorName, triggerName, schedule);
         }
 
         internal Task AddTrigger_Internal(string operatorName, string triggerName, TimeSpan? schedule = null)
         {
-            lock (_triggerLock)
+            long registrationGeneration = 0;
+            bool shouldSchedule = false;
+            CancellationToken registrationAbortToken = default;
+
+            lock (_contextLock)
             {
-                if (!_triggersEnabled)
+                if (_disposed ||
+                    currentState == StreamStateValue.NotStarted ||
+                    currentState == StreamStateValue.Stopping ||
+                    currentState == StreamStateValue.Deleting ||
+                    currentState == StreamStateValue.Deleted)
                 {
                     return Task.CompletedTask;
                 }
-                if (!_triggers.TryGetValue(triggerName, out var list))
+
+                lock (_triggerLock)
                 {
-                    list = new List<OperatorTrigger>();
-                    _triggers.Add(triggerName, list);
-                }
-                if (!list.Any(x => x.OperatorName == operatorName))
-                {
-                    list.Add(new OperatorTrigger(operatorName, schedule));
-                    // Add this to stream scheduler
-                    if (schedule.HasValue)
+                    if (!_triggersEnabled)
                     {
-                        _streamScheduler.Schedule(triggerName, operatorName, schedule.Value);
+                        return Task.CompletedTask;
+                    }
+                    if (!_triggers.TryGetValue(triggerName, out var list))
+                    {
+                        list = new List<OperatorTrigger>();
+                        _triggers.Add(triggerName, list);
+                    }
+                    if (!list.Any(x => x.OperatorName == operatorName))
+                    {
+                        list.Add(new OperatorTrigger(operatorName, schedule));
+                        if (schedule.HasValue)
+                        {
+                            registrationGeneration = _triggerGeneration;
+                            shouldSchedule = true;
+                            if (!UsesDefaultGenerationRemoval)
+                            {
+                                _triggerRegistrationCts ??= new CancellationTokenSource();
+                                registrationAbortToken = _triggerRegistrationCts.Token;
+                            }
+                        }
                     }
                 }
+            }
+
+            if (shouldSchedule)
+            {
+                return RegisterScheduledTriggerAsync(operatorName, triggerName, schedule!.Value, registrationGeneration, registrationAbortToken);
             }
             return Task.CompletedTask;
         }
 
-        internal void CancelTriggerRegistration()
+        private bool UsesDefaultGenerationRemoval =>
+            _streamScheduler is DefaultStreamScheduler defaultScheduler &&
+            !DefaultStreamScheduler.HasRemoveScheduleOverride(defaultScheduler.GetType());
+
+        private CustomScheduleKeyGate AcquireCustomScheduleKeyGate(string operatorName, string triggerName)
         {
             lock (_triggerLock)
             {
-                _triggersEnabled = false;
+                _customScheduleKeyGates ??= new Dictionary<(string OperatorName, string TriggerName), CustomScheduleKeyGate>();
+                var key = (operatorName, triggerName);
+                if (!_customScheduleKeyGates.TryGetValue(key, out var gate))
+                {
+                    gate = new CustomScheduleKeyGate();
+                    _customScheduleKeyGates.Add(key, gate);
+                }
+                gate.ActiveUsers++;
+                return gate;
             }
+        }
+
+        private void ReleaseCustomScheduleKeyGate(string operatorName, string triggerName, CustomScheduleKeyGate gate)
+        {
+            bool disposeSemaphore = false;
+            lock (_triggerLock)
+            {
+                gate.ActiveUsers--;
+                if (gate.ActiveUsers == 0 &&
+                    _customScheduleKeyGates != null &&
+                    _customScheduleKeyGates.TryGetValue((operatorName, triggerName), out var current) &&
+                    ReferenceEquals(current, gate))
+                {
+                    _customScheduleKeyGates.Remove((operatorName, triggerName));
+                    disposeSemaphore = true;
+                }
+            }
+            if (disposeSemaphore)
+            {
+                gate.Semaphore.Dispose();
+            }
+        }
+
+        private async Task ReleaseCustomScheduleKeyGateHoldingSemaphoreAsync(
+            CustomScheduleKeyGate gate,
+            string triggerName,
+            string operatorName,
+            bool suppressRemovalException = false,
+            bool skipDeferredRemoval = false)
+        {
+            bool semaphoreReleased = false;
+            try
+            {
+                while (true)
+                {
+                    lock (_triggerLock)
+                    {
+                        if (skipDeferredRemoval || !gate.DeferredClearRemoval)
+                        {
+                            gate.DeferredClearRemoval = false;
+                            gate.Semaphore.Release();
+                            semaphoreReleased = true;
+                            return;
+                        }
+                        gate.DeferredClearRemoval = false;
+                    }
+
+                    try
+                    {
+                        await _streamScheduler.RemoveSchedule(triggerName, operatorName).ConfigureAwait(false);
+                        // gate.Semaphore was held exclusively across RemoveSchedule so no successor
+                        // Schedule could run; clear any concurrent DeferredClearRemoval on exit.
+                        skipDeferredRemoval = true;
+                    }
+                    catch (Exception ex) when (suppressRemovalException)
+                    {
+                        _logger.LogWarning(ex, "Deferred custom schedule removal failed for trigger {trigger} on operator {operator} of stream {stream}.", triggerName, operatorName, streamName);
+                    }
+                }
+            }
+            finally
+            {
+                if (!semaphoreReleased)
+                {
+                    lock (_triggerLock)
+                    {
+                        gate.DeferredClearRemoval = false;
+                        gate.Semaphore.Release();
+                    }
+                }
+            }
+        }
+
+        private async Task RegisterScheduledTriggerAsync(
+            string operatorName,
+            string triggerName,
+            TimeSpan schedule,
+            long registrationGeneration,
+            CancellationToken registrationAbortToken)
+        {
+            if (UsesDefaultGenerationRemoval)
+            {
+                await RegisterDefaultScheduledTriggerAsync((DefaultStreamScheduler)_streamScheduler, operatorName, triggerName, schedule, registrationGeneration).ConfigureAwait(false);
+                return;
+            }
+
+            // For custom IStreamScheduler implementations and DefaultStreamScheduler subclasses overriding
+            // RemoveSchedule, serialize Schedule and RemoveSchedule per (operator, trigger) key so
+            // a stale generation's cleanup can never collide with, delete, or duplicate a successor's registration.
+            var keyGate = AcquireCustomScheduleKeyGate(operatorName, triggerName);
+            try
+            {
+                try
+                {
+                    await keyGate.Semaphore.WaitAsync(registrationAbortToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (registrationAbortToken.IsCancellationRequested)
+                {
+                    RollbackTriggerRegistration(operatorName, triggerName, registrationGeneration);
+                    return;
+                }
+
+                bool suppressDeferredRemovalError = false;
+                bool skipDeferredRemoval = false;
+                try
+                {
+                    lock (_triggerLock)
+                    {
+                        if (_triggerGeneration != registrationGeneration || !_triggersEnabled)
+                        {
+                            suppressDeferredRemovalError = true;
+                            return;
+                        }
+                    }
+
+                    var previousGeneration = s_ambientRegistrationGeneration.Value;
+                    s_ambientRegistrationGeneration.Value = registrationGeneration;
+                    Task scheduleTask;
+                    try
+                    {
+                        scheduleTask = _streamScheduler.Schedule(triggerName, operatorName, schedule);
+                    }
+                    catch
+                    {
+                        suppressDeferredRemovalError = true;
+                        lock (_triggerLock)
+                        {
+                            keyGate.DeferredClearRemoval = true;
+                        }
+                        RollbackTriggerRegistration(operatorName, triggerName, registrationGeneration);
+                        throw;
+                    }
+                    finally
+                    {
+                        s_ambientRegistrationGeneration.Value = previousGeneration;
+                    }
+
+                    try
+                    {
+                        await scheduleTask.ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        suppressDeferredRemovalError = true;
+                        lock (_triggerLock)
+                        {
+                            keyGate.DeferredClearRemoval = true;
+                        }
+                        RollbackTriggerRegistration(operatorName, triggerName, registrationGeneration);
+                        throw;
+                    }
+
+                    bool invalidated;
+                    lock (_triggerLock)
+                    {
+                        invalidated = _triggerGeneration != registrationGeneration || !_triggersEnabled || keyGate.DeferredClearRemoval;
+                        if (invalidated)
+                        {
+                            keyGate.DeferredClearRemoval = false;
+                        }
+                    }
+                    if (invalidated)
+                    {
+                        try
+                        {
+                            await _streamScheduler.RemoveSchedule(triggerName, operatorName).ConfigureAwait(false);
+                            // keyGate.Semaphore was held exclusively across RemoveSchedule so no successor
+                            // Schedule ran; skip any DeferredClearRemoval set concurrently by ClearTriggers().
+                            skipDeferredRemoval = true;
+                        }
+                        catch
+                        {
+                            suppressDeferredRemovalError = true;
+                            throw;
+                        }
+                    }
+                }
+                finally
+                {
+                    await ReleaseCustomScheduleKeyGateHoldingSemaphoreAsync(
+                        keyGate,
+                        triggerName,
+                        operatorName,
+                        suppressRemovalException: suppressDeferredRemovalError,
+                        skipDeferredRemoval: skipDeferredRemoval).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                ReleaseCustomScheduleKeyGate(operatorName, triggerName, keyGate);
+            }
+        }
+
+        private async Task RegisterDefaultScheduledTriggerAsync(
+            DefaultStreamScheduler defaultScheduler,
+            string operatorName,
+            string triggerName,
+            TimeSpan schedule,
+            long registrationGeneration)
+        {
+            var previousGeneration = s_ambientRegistrationGeneration.Value;
+            s_ambientRegistrationGeneration.Value = registrationGeneration;
+            Task scheduleTask;
+            try
+            {
+                scheduleTask = _streamScheduler.Schedule(triggerName, operatorName, schedule);
+            }
+            catch
+            {
+                s_ambientRegistrationGeneration.Value = previousGeneration;
+                await RemoveDefaultScheduleOnFailureAsync(defaultScheduler, triggerName, operatorName, registrationGeneration).ConfigureAwait(false);
+                RollbackTriggerRegistration(operatorName, triggerName, registrationGeneration);
+                throw;
+            }
+            finally
+            {
+                s_ambientRegistrationGeneration.Value = previousGeneration;
+            }
+
+            try
+            {
+                await scheduleTask.ConfigureAwait(false);
+            }
+            catch
+            {
+                await RemoveDefaultScheduleOnFailureAsync(defaultScheduler, triggerName, operatorName, registrationGeneration).ConfigureAwait(false);
+                RollbackTriggerRegistration(operatorName, triggerName, registrationGeneration);
+                throw;
+            }
+
+            bool invalidated;
+            lock (_triggerLock)
+            {
+                invalidated = _triggerGeneration != registrationGeneration || !_triggersEnabled;
+            }
+            if (invalidated)
+            {
+                // A stop, failure, clear, or dispose raced Schedule outside locks; clean up only our own generation's schedule.
+                await defaultScheduler.RemoveScheduleIfGeneration(triggerName, operatorName, registrationGeneration).ConfigureAwait(false);
+            }
+        }
+
+        private async Task RemoveDefaultScheduleOnFailureAsync(
+            DefaultStreamScheduler defaultScheduler,
+            string triggerName,
+            string operatorName,
+            long registrationGeneration)
+        {
+            try
+            {
+                await defaultScheduler.RemoveScheduleIfGeneration(triggerName, operatorName, registrationGeneration).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to remove partial default schedule '{trigger}' for operator '{operator}' on stream '{stream}' after Schedule faulted.", triggerName, operatorName, streamName);
+            }
+        }
+
+        private void RollbackTriggerRegistration(string operatorName, string triggerName, long registrationGeneration)
+        {
+            lock (_triggerLock)
+            {
+                if (_triggerGeneration != registrationGeneration)
+                {
+                    return;
+                }
+                if (_triggers.TryGetValue(triggerName, out var list))
+                {
+                    list.RemoveAll(x => x.OperatorName == operatorName);
+                    if (list.Count == 0)
+                    {
+                        _triggers.Remove(triggerName);
+                    }
+                }
+            }
+        }
+
+        internal void CancelTriggerRegistration()
+        {
+            CancellationTokenSource? ctsToCancel;
+            lock (_triggerLock)
+            {
+                _triggersEnabled = false;
+                _triggerGeneration++;
+                ctsToCancel = _triggerRegistrationCts;
+                _triggerRegistrationCts = null;
+            }
+            ctsToCancel?.Cancel();
         }
 
         internal void EnableTriggerRegistration()
@@ -1113,22 +1946,86 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
 
         internal async Task ClearTriggers()
         {
-            List<Task> removeTriggerTasks = new List<Task>();
+            List<(string TriggerName, string OperatorName)>? toRemove = null;
+            CancellationTokenSource? ctsToCancel;
             lock (_triggerLock)
             {
-                foreach (var trigger in _triggers)
+                _triggerGeneration++;
+                ctsToCancel = _triggerRegistrationCts;
+                _triggerRegistrationCts = null;
+                if (_triggers.Count > 0)
                 {
-                    foreach (var val in trigger.Value)
+                    toRemove = new List<(string, string)>();
+                    foreach (var trigger in _triggers)
                     {
-                        if (val.Interval.HasValue)
+                        foreach (var val in trigger.Value)
                         {
-                            removeTriggerTasks.Add(_streamScheduler.RemoveSchedule(trigger.Key, val.OperatorName));
+                            if (val.Interval.HasValue)
+                            {
+                                toRemove.Add((trigger.Key, val.OperatorName));
+                            }
                         }
+                    }
+                    _triggers.Clear();
+                }
+            }
+
+            ctsToCancel?.Cancel();
+
+            if (toRemove != null && toRemove.Count > 0)
+            {
+                var useDefaultRemoval = UsesDefaultGenerationRemoval;
+                var removeTriggerTasks = new List<Task>(toRemove.Count);
+                foreach (var (triggerName, operatorName) in toRemove)
+                {
+                    removeTriggerTasks.Add(useDefaultRemoval
+                        ? _streamScheduler.RemoveSchedule(triggerName, operatorName)
+                        : RemoveCustomScheduleForClearAsync(operatorName, triggerName));
+                }
+                await Task.WhenAll(removeTriggerTasks).ConfigureAwait(false);
+            }
+        }
+
+        private async Task RemoveCustomScheduleForClearAsync(string operatorName, string triggerName)
+        {
+            var keyGate = AcquireCustomScheduleKeyGate(operatorName, triggerName);
+            try
+            {
+                bool acquired;
+                lock (_triggerLock)
+                {
+                    if (keyGate.Semaphore.Wait(0))
+                    {
+                        acquired = true;
+                        keyGate.DeferredClearRemoval = false;
+                    }
+                    else
+                    {
+                        // An in-flight operation already holds keyGate.Semaphore. Record the deferred removal
+                        // atomically under _triggerLock so the current holder executes RemoveSchedule strictly
+                        // serialized before releasing the gate — without deadlocking StopAsync/DisposeAsync
+                        // against a blocked custom Schedule or invoking RemoveSchedule concurrently.
+                        acquired = false;
+                        keyGate.DeferredClearRemoval = true;
+                    }
+                }
+
+                if (acquired)
+                {
+                    try
+                    {
+                        await _streamScheduler.RemoveSchedule(triggerName, operatorName).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        await ReleaseCustomScheduleKeyGateHoldingSemaphoreAsync(keyGate, triggerName, operatorName).ConfigureAwait(false);
                     }
                 }
             }
-            await Task.WhenAll(removeTriggerTasks);
-            _triggers.Clear();
+            finally
+            {
+                ReleaseCustomScheduleKeyGate(operatorName, triggerName, keyGate);
+            }
         }
 
         internal void EgressCheckpointDone(string name, ILockingEvent? lockingEvent)
@@ -1295,6 +2192,10 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             Task result;
             lock (_checkpointLock)
             {
+                if (_disposed)
+                {
+                    return Task.FromException(new ObjectDisposedException(nameof(DataflowStream), $"The stream `{streamName}` has been disposed."));
+                }
                 if (_deleteTask == null)
                 {
                     _deleteTask = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1307,7 +2208,10 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             Resume();
             lock (_contextLock)
             {
-                _ = _state!.DeleteAsync();
+                if (!_disposed)
+                {
+                    _ = _state!.DeleteAsync();
+                }
             }
             return result;
         }
@@ -1323,6 +2227,10 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             bool dispatchStop = false;
             lock (_checkpointLock)
             {
+                if (_disposed)
+                {
+                    return Task.FromException(new ObjectDisposedException(nameof(DataflowStream), $"The stream `{streamName}` has been disposed."));
+                }
                 if (_stopTask == null)
                 {
                     _stopTask = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1338,7 +2246,10 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                 Resume();
                 lock (_contextLock)
                 {
-                    _ = _state!.StopAsync();
+                    if (!_disposed)
+                    {
+                        _ = _state!.StopAsync();
+                    }
                 }
             }
             return result;
@@ -1392,6 +2303,14 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
         {
             // Marked first, a failing stream would otherwise restart forever
             _disposed = true;
+            _lastStopWasClean = false;
+            RunLoopSession? activeSession;
+            lock (_contextLock)
+            {
+                activeSession = _activeRunSession;
+                _activeRunSession = null;
+            }
+            activeSession?.Cancel();
             _disposeCancellation.Cancel();
             RequestVertexCancellation();
             // A message parked at a pause gate would hold block completion forever
@@ -1400,7 +2319,14 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             _wantedState = StreamStateValue.NotStarted;
 
             CancelTriggerRegistration();
-            await ClearTriggers();
+            try
+            {
+                await ClearTriggers();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Clearing scheduled triggers during dispose failed for stream {stream}.", streamName);
+            }
 
             lock (_checkpointLock)
             {
@@ -1444,11 +2370,13 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                 _stateManager.Dispose();
 
                 _streamMemoryManager.Dispose();
-
-                // Nothing is left to honor a pending stop or delete
-                FailTeardownWaiters(new ObjectDisposedException(nameof(DataflowStream), $"The stream `{streamName}` was disposed while a stop or delete was pending."));
             }
-            finally { _blockTeardownGate.Release(); }
+            finally
+            {
+                // Always fail pending teardown waiters even if block/state disposal throws.
+                FailTeardownWaiters(new ObjectDisposedException(nameof(DataflowStream), $"The stream `{streamName}` was disposed while a stop or delete was pending."));
+                _blockTeardownGate.Release();
+            }
 
         }
 

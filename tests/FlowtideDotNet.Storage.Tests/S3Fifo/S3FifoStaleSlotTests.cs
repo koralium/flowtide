@@ -181,10 +181,12 @@ namespace FlowtideDotNet.Storage.Tests.S3Fifo
         private sealed class AcceptAllHandler : ICacheEvictHandler
         {
             public int LastVictimCount;
+            public Action<List<(S3FifoCacheEntry, long)>>? OnEvict;
 
             public Task<int> Evict(List<(S3FifoCacheEntry, long)> valuesToEvict, bool isCleanup)
             {
                 LastVictimCount = valuesToEvict.Count;
+                OnEvict?.Invoke(valuesToEvict);
                 return Task.FromResult(valuesToEvict.Count);
             }
         }
@@ -195,16 +197,29 @@ namespace FlowtideDotNet.Storage.Tests.S3Fifo
             using var table = await S3FifoTestHelpers.CreateStoppedTable(32);
             var handler = new AcceptAllHandler();
             var cleanupStart = table.GetQueueShapeForTests().CleanupStart;
-            // 255 held victims per pass are requeued first and spend all but the one unit the ghost insert takes.
+            // 255 pages rented concurrently during Evict fail TryReclaimForEviction and are requeued first,
+            // spending all but the one unit the ghost insert takes.
             var held = new List<TestCacheObject>();
+            var heldIds = new HashSet<long>();
             long nextKey = 0;
             for (int i = 0; i < cleanupStart + 255; i++)
             {
                 var page = new TestCacheObject(nextKey);
-                Assert.True(page.TryRent());
                 held.Add(page);
+                heldIds.Add(nextKey);
                 table.Add(nextKey++, page, handler);
             }
+            var rentedDuringPass = new List<TestCacheObject>();
+            handler.OnEvict = victims =>
+            {
+                foreach (var (entry, _) in victims)
+                {
+                    if (heldIds.Contains(entry.Key) && entry.Value.TryRent())
+                    {
+                        rentedDuringPass.Add((TestCacheObject)entry.Value);
+                    }
+                }
+            };
             var samples = new List<(int Keys, int Records)>();
             try
             {
@@ -215,6 +230,11 @@ namespace FlowtideDotNet.Storage.Tests.S3Fifo
                     for (int pass = 0; !fresh.RemovedFromCache && pass < 4; pass++)
                     {
                         await table.ForceCleanup();
+                        foreach (var page in rentedDuringPass)
+                        {
+                            page.Return();
+                        }
+                        rentedDuringPass.Clear();
                         Assert.Equal(256, handler.LastVictimCount);
                     }
                     Assert.True(fresh.RemovedFromCache);
@@ -224,7 +244,7 @@ namespace FlowtideDotNet.Storage.Tests.S3Fifo
             }
             finally
             {
-                foreach (var page in held)
+                foreach (var page in rentedDuringPass)
                 {
                     page.Return();
                 }
@@ -344,19 +364,6 @@ namespace FlowtideDotNet.Storage.Tests.S3Fifo
             Assert.Equal(0, table.GetQueueCountsForTests().SmallStale);
         }
 
-        // Handles a set number of victims and declines the rest
-        private sealed class LimitedEvictHandler : ICacheEvictHandler
-        {
-            public int Accept = int.MaxValue;
-            public int LastVictimCount;
-
-            public Task<int> Evict(List<(S3FifoCacheEntry, long)> valuesToEvict, bool isCleanup)
-            {
-                LastVictimCount = valuesToEvict.Count;
-                return Task.FromResult(Math.Min(Accept, valuesToEvict.Count));
-            }
-        }
-
         [Fact]
         public async Task GhostInsertWithoutBudgetIsTrimmedWithinThePass()
         {
@@ -441,15 +448,25 @@ namespace FlowtideDotNet.Storage.Tests.S3Fifo
             var handler = new AcceptAllHandler();
             var capacity = table.GhostCapacityForTests;
             var cleanupStart = table.GetQueueShapeForTests().CleanupStart;
-            var held = new List<TestCacheObject>();
+            var heldIds = new HashSet<long>();
             long nextKey = 0;
             for (int i = 0; i < cleanupStart + 255; i++)
             {
                 var page = new TestCacheObject(nextKey);
-                Assert.True(page.TryRent());
-                held.Add(page);
+                heldIds.Add(nextKey);
                 table.Add(nextKey++, page, handler);
             }
+            var rentedDuringPass = new List<TestCacheObject>();
+            handler.OnEvict = victims =>
+            {
+                foreach (var (entry, _) in victims)
+                {
+                    if (heldIds.Contains(entry.Key) && entry.Value.TryRent())
+                    {
+                        rentedDuringPass.Add((TestCacheObject)entry.Value);
+                    }
+                }
+            };
             try
             {
                 for (int churn = 0; churn < 600; churn++)
@@ -460,6 +477,11 @@ namespace FlowtideDotNet.Storage.Tests.S3Fifo
                     for (int pass = 0; !fresh.RemovedFromCache && pass < 4; pass++)
                     {
                         await table.ForceCleanup();
+                        foreach (var page in rentedDuringPass)
+                        {
+                            page.Return();
+                        }
+                        rentedDuringPass.Clear();
                         Assert.Equal(256, handler.LastVictimCount);
                     }
                     Assert.True(fresh.RemovedFromCache);
@@ -478,7 +500,7 @@ namespace FlowtideDotNet.Storage.Tests.S3Fifo
             }
             finally
             {
-                foreach (var page in held)
+                foreach (var page in rentedDuringPass)
                 {
                     page.Return();
                 }

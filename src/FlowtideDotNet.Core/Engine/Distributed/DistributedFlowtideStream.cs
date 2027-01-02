@@ -26,6 +26,9 @@ namespace FlowtideDotNet.Core.Engine.Distributed
         private readonly object _tickLock = new object();
         private CancellationTokenSource? _tickCancellation;
         private Task? _tickLoop;
+        private Task? _cancellingTickLoop;
+        private bool _deleted;
+        private bool _disposed;
 
         internal DistributedFlowtideStream(string streamName, IReadOnlyDictionary<string, Base.Engine.DataflowStream> substreams, ILogger? logger)
         {
@@ -42,8 +45,8 @@ namespace FlowtideDotNet.Core.Engine.Distributed
         public IReadOnlyDictionary<string, Base.Engine.DataflowStream> Substreams => _substreams;
 
         /// <summary>
-        /// Test seam: whether the scheduler tick loop is armed. It runs while the stream is started
-        /// and is torn down on stop, so a stopped stream does not keep ticking or running a blocking GC.
+        /// Test seam: whether the scheduler tick loops are armed. They run while the stream is started
+        /// and are torn down on stop, so a stopped stream does not keep driving its schedulers.
         /// </summary>
         internal bool IsTickLoopRunning
         {
@@ -71,7 +74,12 @@ namespace FlowtideDotNet.Core.Engine.Distributed
         /// </summary>
         public async Task StartAsync()
         {
-            EnsureTickLoop();
+            if (!EnsureTickLoop())
+            {
+                // Permanently deleted stream: do not arm tick loops; delegate no-op StartAsync to substreams.
+                await Task.WhenAll(_substreams.Values.Select(x => x.StartAsync()));
+                return;
+            }
             try
             {
                 await Task.WhenAll(_substreams.Values.Select(x => x.StartAsync()));
@@ -87,9 +95,8 @@ namespace FlowtideDotNet.Core.Engine.Distributed
                 catch
                 {
                 }
-                // No substream runs after a failed start, the loop would keep ticking the
-                // stopped substreams and running a blocking GC every ten seconds. A retried
-                // start re-arms it.
+                // No substream runs after a failed start, tear down the loops cleanly. A retried
+                // start re-arms them.
                 await CancelTickLoopAsync();
                 throw;
             }
@@ -120,73 +127,68 @@ namespace FlowtideDotNet.Core.Engine.Distributed
         }
 
         /// <summary>
-        /// Drives the substream schedulers so recurring triggers fire; StartAsync does not tick them.
-        /// One loop runs for the lifetime of this instance, surviving stop and restart.
+        /// Drives each substream's <see cref="Base.Engine.DefaultStreamScheduler"/> on its own
+        /// independent event-driven loop so a paused or backpressured substream neither stalls nor
+        /// causes spinning on the others. Custom schedulers are managed externally.
         /// </summary>
-        private void EnsureTickLoop()
+        private bool EnsureTickLoop()
         {
             lock (_tickLock)
             {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (_deleted || AllSubstreamsDeleted())
+                {
+                    return false;
+                }
                 if (_tickCancellation != null)
                 {
-                    return;
+                    return true;
                 }
-                _tickCancellation = new CancellationTokenSource();
-                var token = _tickCancellation.Token;
-                _tickLoop = Task.Run(async () =>
+
+                List<Base.Engine.DefaultStreamScheduler>? defaultSchedulers = null;
+                foreach (var substream in _substreams.Values)
                 {
-                    using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(10));
-                    // Dispatches are not awaited inline: one into a paused or backpressured substream
-                    // can park, and it must not stall dispatch for the others. Tracked per substream
-                    // to bound it to one in flight each; a substream still dispatching is skipped.
-                    var inflightTicks = new Dictionary<string, Task>();
-                    long tickCount = 0;
-                    try
+                    if (substream.Scheduler is Base.Engine.DefaultStreamScheduler scheduler)
                     {
-                        while (await timer.WaitForNextTickAsync(token))
-                        {
-                            foreach (var substream in _substreams)
-                            {
-                                // Custom schedulers are managed externally by whoever configured them
-                                if (substream.Value.Scheduler is not Base.Engine.DefaultStreamScheduler scheduler)
-                                {
-                                    continue;
-                                }
-                                if (inflightTicks.TryGetValue(substream.Key, out var previous) && !previous.IsCompleted)
-                                {
-                                    continue;
-                                }
-                                inflightTicks[substream.Key] = TickScheduler(scheduler);
-                            }
-                            tickCount++;
-                            if (tickCount % 1000 == 0)
-                            {
-                                // Run garbage collection once every 10 seconds, the same
-                                // native memory pressure mitigation DataflowStream.RunAsync
-                                // performs for a single stream.
-                                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, true, true);
-                            }
-                        }
+                        defaultSchedulers ??= new List<Base.Engine.DefaultStreamScheduler>();
+                        defaultSchedulers.Add(scheduler);
                     }
-                    catch (OperationCanceledException)
-                    {
-                    }
-                });
+                }
+
+                if (defaultSchedulers == null)
+                {
+                    // All substreams use custom schedulers managed externally.
+                    return true;
+                }
+
+                var cts = new CancellationTokenSource();
+                _tickCancellation = cts;
+                var token = cts.Token;
+                var loops = new Task[defaultSchedulers.Count];
+                for (int i = 0; i < defaultSchedulers.Count; i++)
+                {
+                    var scheduler = defaultSchedulers[i];
+                    loops[i] = Task.Run(() => scheduler.RunTickLoopAsync(token, _logger, swallowTickExceptions: true));
+                }
+                _tickLoop = Task.WhenAll(loops);
+                return true;
             }
         }
 
-        private async Task TickScheduler(Base.Engine.DefaultStreamScheduler scheduler)
+        private bool AllSubstreamsDeleted()
         {
-            try
+            if (_substreams.Count == 0)
             {
-                await scheduler.Tick();
+                return false;
             }
-            catch (Exception e)
+            foreach (var substream in _substreams.Values)
             {
-                // A trigger dispatch can fail while a substream is failing over, the loop
-                // must keep ticking for the others.
-                _logger.LogDebug(e, "Trigger tick failed in stream {stream}, retrying at the next tick.", StreamName);
+                if (substream.State != Base.Engine.StreamStateValue.Deleted)
+                {
+                    return false;
+                }
             }
+            return true;
         }
 
         /// <summary>
@@ -196,12 +198,16 @@ namespace FlowtideDotNet.Core.Engine.Distributed
         /// </summary>
         public async Task StopAsync()
         {
-            await Task.WhenAll(_substreams.Values.Select(x => x.StopAsync()));
-            // Stop driving the schedulers now the substreams are idle. A stopped-but-not-
-            // disposed stream must not keep ticking its NotStarted substreams (each overdue
-            // trigger throws) and running a blocking full GC every 10 seconds. StartAsync's
-            // EnsureTickLoop restarts the loop on a restart.
-            await CancelTickLoopAsync();
+            try
+            {
+                await Task.WhenAll(_substreams.Values.Select(x => x.StopAsync()));
+            }
+            finally
+            {
+                // Stop driving the schedulers even if a substream stop threw. StartAsync's
+                // EnsureTickLoop restarts the loops on a restart.
+                await CancelTickLoopAsync();
+            }
         }
 
         /// <summary>
@@ -209,37 +215,120 @@ namespace FlowtideDotNet.Core.Engine.Distributed
         /// </summary>
         public async Task DeleteAsync()
         {
-            await Task.WhenAll(_substreams.Values.Select(x => x.DeleteAsync()));
-            await CancelTickLoopAsync();
+            try
+            {
+                await Task.WhenAll(_substreams.Values.Select(x => x.DeleteAsync()));
+                lock (_tickLock)
+                {
+                    _deleted = true;
+                }
+            }
+            finally
+            {
+                await CancelTickLoopAsync();
+            }
         }
 
         /// <summary>
-        /// Cancels and awaits the scheduler tick loop, bounded so a stuck trigger dispatch
-        /// cannot hang stop or dispose. A restart re-arms it through <see cref="StartAsync"/>.
+        /// Cancels and awaits the scheduler tick loops, bounded so a stuck trigger dispatch
+        /// cannot hang stop or dispose. Concurrent callers (e.g. DisposeAsync racing StopAsync)
+        /// await the same in-flight drain before disposing substreams.
         /// </summary>
-        private async Task CancelTickLoopAsync()
+        private Task CancelTickLoopAsync()
         {
+            CancellationTokenSource? cts;
             Task? tickLoop;
+            Task? priorCancel;
+            TaskCompletionSource cancelTcs;
+
             lock (_tickLock)
             {
-                _tickCancellation?.Cancel();
-                _tickCancellation?.Dispose();
+                if (_tickCancellation == null && _tickLoop == null)
+                {
+                    return _cancellingTickLoop ?? Task.CompletedTask;
+                }
+                cts = _tickCancellation;
                 _tickCancellation = null;
                 tickLoop = _tickLoop;
                 _tickLoop = null;
+                priorCancel = _cancellingTickLoop;
+                cancelTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _cancellingTickLoop = cancelTcs.Task;
             }
-            if (tickLoop != null)
+
+            return CompleteCancelTickLoopAsync(cts, tickLoop, priorCancel, cancelTcs);
+        }
+
+        private async Task CompleteCancelTickLoopAsync(
+            CancellationTokenSource? cts,
+            Task? tickLoop,
+            Task? priorCancel,
+            TaskCompletionSource cancelTcs)
+        {
+            try
             {
-                var finished = await Task.WhenAny(tickLoop, Task.Delay(TimeSpan.FromSeconds(5)));
-                if (finished != tickLoop)
+                if (cts != null)
                 {
-                    _logger.LogWarning("The trigger tick loop of stream {stream} did not stop within the timeout, a trigger dispatch is stuck and the loop is abandoned.", StreamName);
+                    cts.Cancel();
                 }
+                if (priorCancel != null)
+                {
+                    await priorCancel.ConfigureAwait(false);
+                }
+                if (tickLoop != null)
+                {
+                    using var delayCts = new CancellationTokenSource();
+                    var delayTask = Task.Delay(TimeSpan.FromSeconds(5), delayCts.Token);
+                    var finished = await Task.WhenAny(tickLoop, delayTask).ConfigureAwait(false);
+                    if (finished == tickLoop)
+                    {
+                        delayCts.Cancel();
+                        if (tickLoop.IsFaulted)
+                        {
+                            _logger.LogDebug(tickLoop.Exception, "The trigger tick loop of stream {stream} faulted during shutdown.", StreamName);
+                        }
+                        cts?.Dispose();
+                    }
+                    else
+                    {
+                        _logger.LogWarning("The trigger tick loop of stream {stream} did not stop within the timeout, a trigger dispatch is stuck and the loop is abandoned.", StreamName);
+                        if (cts != null)
+                        {
+                            _ = tickLoop.ContinueWith(
+                                static (t, state) =>
+                                {
+                                    _ = t.Exception;
+                                    ((CancellationTokenSource)state!).Dispose();
+                                },
+                                cts,
+                                TaskScheduler.Default);
+                        }
+                    }
+                }
+                else
+                {
+                    cts?.Dispose();
+                }
+            }
+            finally
+            {
+                lock (_tickLock)
+                {
+                    if (ReferenceEquals(_cancellingTickLoop, cancelTcs.Task))
+                    {
+                        _cancellingTickLoop = null;
+                    }
+                }
+                cancelTcs.TrySetResult();
             }
         }
 
         public async ValueTask DisposeAsync()
         {
+            lock (_tickLock)
+            {
+                _disposed = true;
+            }
             // Stop all substreams first, disposing them one by one would have live
             // substreams exchanging data with an already disposed one. The stop is bounded
             // by the drain timeout and dispose must always continue to the disposal.
@@ -250,7 +339,7 @@ namespace FlowtideDotNet.Core.Engine.Distributed
             catch
             {
             }
-            // Stop the tick loop BEFORE disposing the substreams, so it cannot drive a
+            // Stop the tick loops BEFORE disposing the substreams, so they cannot drive a
             // scheduler tick into a substream whose blocks are being completed and disposed.
             await CancelTickLoopAsync();
             // Disposed in parallel like start, stop and delete, the substreams can wait on

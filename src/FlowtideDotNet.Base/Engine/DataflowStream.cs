@@ -136,6 +136,12 @@ namespace FlowtideDotNet.Base.Engine
         public StreamStatus Status => streamContext.Status;
 
         /// <summary>
+        /// Gets a value indicating whether the most recent stop completed a coordinated graceful drain
+        /// without faulting or timing out. Cleared when the stream starts, fails, deletes, or disposes.
+        /// </summary>
+        public bool LastStopWasClean => streamContext.LastStopWasClean;
+
+        /// <summary>
         /// Gets the <see cref="IStreamScheduler"/> instance responsible for scheduling and firing
         /// registered trigger events within this stream.
         /// </summary>
@@ -164,19 +170,15 @@ namespace FlowtideDotNet.Base.Engine
         }
 
         /// <summary>
-        /// Starts the stream and drives the scheduler tick loop until the stream transitions to
-        /// <see cref="StreamStateValue.NotStarted"/>.
+        /// Starts the stream and drives the scheduler tick loop until the stream stops, is deleted,
+        /// or is disposed.
         /// </summary>
         /// <remarks>
         /// <para>
         /// This method is only active when the configured <see cref="IStreamScheduler"/> is a
-        /// <see cref="DefaultStreamScheduler"/>. It calls <see cref="StartAsync"/> internally,
-        /// then enters a 10 ms periodic timer loop that calls <c>Tick</c> on the scheduler to
-        /// dispatch any due trigger events.
-        /// </para>
-        /// <para>
-        /// A full garbage collection is performed once every 10 seconds (every 1000 ticks)
-        /// to manage native memory pressure from large stream workloads.
+        /// <see cref="DefaultStreamScheduler"/>. It starts the stream and drives an event-driven loop
+        /// that dispatches due triggers and parks with zero periodic wakeups while no triggers are due.
+        /// Concurrent calls for the same active run join the existing loop instead of spawning duplicates.
         /// </para>
         /// <para>
         /// When using a custom <see cref="IStreamScheduler"/>, use <see cref="StartAsync"/>
@@ -188,34 +190,7 @@ namespace FlowtideDotNet.Base.Engine
         {
             if (streamContext._streamScheduler is DefaultStreamScheduler streamScheduler)
             {
-#if DEBUG_WRITE
-                using var diagnosticsWriter = File.CreateText("diagnostics.txt");
-#endif
-                await StartAsync();
-                using PeriodicTimer periodicTimer = new PeriodicTimer(TimeSpan.FromMilliseconds(10));
-                int count = 0;
-                // A dispose leaves the state, so end the loop too
-                while (await periodicTimer.WaitForNextTickAsync() && State != StreamStateValue.NotStarted && !streamContext.IsDisposed)
-                {
-                    await streamScheduler.Tick();
-                    count++;
-
-                    if (count % 1000 == 0)
-                    {
-#if DEBUG_WRITE
-                        var graph = GetDiagnosticsGraph();
-                        var str = System.Text.Json.JsonSerializer.Serialize(graph, new System.Text.Json.JsonSerializerOptions()
-                        {
-                            WriteIndented = true
-                        });
-                        diagnosticsWriter.WriteLine(str);
-                        await diagnosticsWriter.FlushAsync();
-#endif
-                        // Run garbage collection once every 10 seconds
-                        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, true, true);
-                        count = 1;
-                    }
-                }
+                await streamContext.RunWithSchedulerAsync(streamScheduler).ConfigureAwait(false);
             }
         }
 

@@ -12,6 +12,7 @@
 
 using System.Runtime.CompilerServices;
 
+[assembly: InternalsVisibleTo("FlowtideDotNet.Base")]
 [assembly: InternalsVisibleTo("FlowtideDotNet.Core")]
 [assembly: InternalsVisibleTo("FlowtideDotNet.DependencyInjection")]
 [assembly: InternalsVisibleTo("FlowtideDotNet.Storage.Tests")]

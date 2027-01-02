@@ -11,6 +11,7 @@
 // limitations under the License.
 
 using FlowtideDotNet.Storage.StateManager.Internal.Sync;
+using Microsoft.Extensions.Time.Testing;
 
 namespace FlowtideDotNet.Storage.Tests.S3Fifo
 {
@@ -269,33 +270,30 @@ namespace FlowtideDotNet.Storage.Tests.S3Fifo
         }
 
         /// <summary>
-        /// An idle cache already at MinSize must not collect on every re-armed deep clean.
+        /// An idle cache already at MinSize must not collect again once the idle deep clean has run.
         /// </summary>
         [Fact]
         public async Task IdleCacheAtMinSizeDoesNotCollectOnEveryReArmedDeepClean()
         {
-            using var table = await S3FifoTestHelpers.CreateStoppedTable(100, minSize: 10);
+            var time = new FakeTimeProvider();
+            using var table = await S3FifoTestHelpers.CreateStoppedTable(100, minSize: 10, timeProvider: time);
             var handler = new TestEvictHandler();
             for (var i = 0; i < 20; i++)
             {
                 table.Add(i, new TestCacheObject(i), handler);
             }
 
-            // The first deep clean frees pages, so it may collect.
-            for (var i = 0; i < 1001 && table.Count > 10; i++)
-            {
-                await table.ForceCleanup();
-            }
+            // The first deep clean after 10 s without hits frees pages, so it may collect.
+            time.Advance(TimeSpan.FromSeconds(10));
+            await table.ForceCleanup();
             Assert.Equal(10, table.Count);
             var collectsAfterFirstDeepClean = table.CollectCallsForTests;
             Assert.Equal(1, collectsAfterFirstDeepClean);
 
-            // Still idle at the floor, the next re-arm frees nothing.
+            // Still idle at the floor, further idle time frees nothing and does not collect again.
             var evictionsAfterFirstDeepClean = handler.Evictions.Count;
-            for (var i = 0; i < 1001; i++)
-            {
-                await table.ForceCleanup();
-            }
+            time.Advance(TimeSpan.FromMinutes(1));
+            await table.ForceCleanup();
 
             Assert.Equal(10, table.Count);
             Assert.Equal(evictionsAfterFirstDeepClean, handler.Evictions.Count);
@@ -529,7 +527,8 @@ namespace FlowtideDotNet.Storage.Tests.S3Fifo
         [Fact]
         public async Task RecoveryDrainFeedsTheCollectGate()
         {
-            using var table = await S3FifoTestHelpers.CreateStoppedTable(100, minSize: 10);
+            var time = new FakeTimeProvider();
+            using var table = await S3FifoTestHelpers.CreateStoppedTable(100, minSize: 10, timeProvider: time);
             var handler = new TestEvictHandler();
             for (var i = 0; i < 20; i++)
             {
@@ -539,18 +538,14 @@ namespace FlowtideDotNet.Storage.Tests.S3Fifo
             table.ClearAndReturnRents();
             Assert.Equal(0, table.Count);
 
-            // Idle and empty for the whole threshold, one collect for the drained pages.
-            for (var i = 0; i < 1001; i++)
-            {
-                await table.ForceCleanup();
-            }
+            // Idle and empty for the 10 s window, one collect for the drained pages.
+            time.Advance(TimeSpan.FromSeconds(10));
+            await table.ForceCleanup();
             Assert.Equal(1, table.CollectCallsForTests);
 
-            // Nothing freed since, so the re-armed check stays quiet.
-            for (var i = 0; i < 1001; i++)
-            {
-                await table.ForceCleanup();
-            }
+            // Nothing freed since, so further idle time stays quiet.
+            time.Advance(TimeSpan.FromMinutes(1));
+            await table.ForceCleanup();
             Assert.Equal(1, table.CollectCallsForTests);
         }
 

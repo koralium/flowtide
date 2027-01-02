@@ -10,6 +10,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using FlowtideDotNet.Base.Engine;
+using FlowtideDotNet.Core.Engine;
 using FlowtideDotNet.DependencyInjection;
 using FlowtideDotNet.Storage.Persistence.Reservoir;
 using FlowtideDotNet.Storage.Persistence.Reservoir.Internal;
@@ -145,6 +147,32 @@ namespace FlowtideDotNet.Cluster.Orleans.Tests
             }
         }
 
+        private static readonly ConcurrentDictionary<string, IStreamScheduler> _testSchedulers = new();
+        private static readonly ConcurrentDictionary<string, Action<FlowtideBuilder>> _testBuilderCustomizers = new();
+
+        /// <summary>
+        /// Installs an explicit scheduler for a test stream through ConfigureBuilder without reflection or retaining builders.
+        /// </summary>
+        internal static void RegisterTestScheduler(string streamName, IStreamScheduler scheduler)
+        {
+            _testSchedulers[streamName] = scheduler;
+        }
+
+        internal static void UnregisterTestScheduler(string streamName)
+        {
+            _testSchedulers.TryRemove(streamName, out _);
+        }
+
+        internal static void RegisterTestBuilderCustomizer(string streamName, Action<FlowtideBuilder> customizer)
+        {
+            _testBuilderCustomizers[streamName] = customizer;
+        }
+
+        internal static void UnregisterTestBuilderCustomizer(string streamName)
+        {
+            _testBuilderCustomizers.TryRemove(streamName, out _);
+        }
+
         private static void ConfigureSilo(ISiloBuilder siloBuilder, Action<string, string, IFlowtideStorageBuilder> streamStateStorage, TimeSpan stopDrainTimeout)
         {
             siloBuilder.Services.AddLogging(logging =>
@@ -189,7 +217,18 @@ namespace FlowtideDotNet.Cluster.Orleans.Tests
                 connectors.AddSink(new TestDataSinkFactory("*"));
             }, streamStateStorage, options =>
             {
-                options.ConfigureBuilder = (streamName, substreamName, builder) => builder.SetStopDrainTimeout(stopDrainTimeout);
+                options.ConfigureBuilder = (streamName, substreamName, builder) =>
+                {
+                    builder.SetStopDrainTimeout(stopDrainTimeout);
+                    if (_testSchedulers.TryGetValue(streamName, out var scheduler))
+                    {
+                        builder.WithScheduler(scheduler);
+                    }
+                    if (_testBuilderCustomizers.TryGetValue(streamName, out var customizer))
+                    {
+                        customizer(builder);
+                    }
+                };
             });
         }
     }

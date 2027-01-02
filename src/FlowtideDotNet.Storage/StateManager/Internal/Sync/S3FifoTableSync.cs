@@ -63,7 +63,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         private const int CompactionMinimumStaleCount = 1024;
 
         /// <summary>
-        /// Cadence of the background cleanup pass.
+        /// Cadence of the background cleanup pass, it slows down while quiet.
         /// </summary>
         private const int CleanupIntervalMs = 10;
 
@@ -133,11 +133,11 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         private long m_smallQueueEvictions;
         private long m_oneHitWonders;
         private long m_lastSeenCacheHits;
-        private int m_sameCacheHitsCount;
         // Forced collections issued by this table, tests pin when a deep clean collects.
         private long m_collectCalls;
         // Pages freed since the last forced collection, an idle table with none does not collect.
         private long m_pagesFreedSinceCollect;
+        private readonly TimeProvider m_timeProvider;
 
         // Guards the gauge state below, callbacks run per listener thread.
         private readonly object m_metricsLock = new object();
@@ -173,6 +173,11 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             _fullLock = new SemaphoreSlim(1, 1);
             m_cleanupTokenSource = new CancellationTokenSource();
             this.tableOptions = tableOptions;
+            this.m_timeProvider = tableOptions.TimeProvider ?? TimeProvider.System;
+            var startTimestamp = m_timeProvider.GetTimestamp();
+            m_lastActivityTimestamp = startTimestamp;
+            m_lastHitChangeTimestamp = startTimestamp;
+            m_lastWakeTimestamp = startTimestamp;
             StartCleanupTask();
             RegisterMetrics();
         }
@@ -339,6 +344,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         /// </summary>
         public void ClearAndReturnRents()
         {
+            long freedBefore = Volatile.Read(ref m_pagesFreedSinceCollect);
             lock (m_queueLock)
             {
                 DrainQueueOnDispose(m_smallQueue);
@@ -348,6 +354,10 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                 m_smallStaleCount = 0;
                 m_mainStaleCount = 0;
                 Volatile.Write(ref m_count, 0);
+            }
+            if (Volatile.Read(ref m_pagesFreedSinceCollect) > freedBefore)
+            {
+                WakeCleanupTask();
             }
         }
 
@@ -361,6 +371,8 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             }
             while (true)
             {
+                bool shouldWake = false;
+                bool deleted = false;
                 // One hold over both locks, or the scan reads too early.
                 // Never block here, eviction holds it across a spill write.
                 lock (m_queueLock)
@@ -383,6 +395,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                                 entry.Value.Return();
                                 Interlocked.Decrement(ref m_count);
                                 Interlocked.Increment(ref m_pagesFreedSinceCollect);
+                                deleted = true;
                             }
                             // No removal from the middle, cleanup compacts the stale slot.
                             if (entry.Location == S3FifoQueueLocation.Small)
@@ -393,14 +406,33 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                             {
                                 m_mainStaleCount++;
                             }
-                            return;
+                            var stale = m_smallStaleCount + m_mainStaleCount;
+                            if (stale >= CompactionMinimumStaleCount)
+                            {
+                                var live = (m_smallQueue.Count + m_mainQueue.Count) - stale;
+                                if (stale >= live)
+                                {
+                                    shouldWake = true;
+                                }
+                            }
                         }
                         finally
                         {
                             Monitor.Exit(entry);
                         }
                     }
+                    else
+                    {
+                        goto retry;
+                    }
                 }
+                if ((shouldWake || deleted) && Volatile.Read(ref m_sleepState.Sleeping) != 0)
+                {
+                    WakeCleanupTask();
+                }
+                return;
+
+            retry:
                 DeleteContentionHookForTests?.Invoke(key);
                 // Wait for the entry lock with the queue lock dropped, then retry.
                 Monitor.Enter(entry);
@@ -467,6 +499,9 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
         public async Task Wait()
         {
             logger.LruTableIsFull(m_streamName);
+            Interlocked.Increment(ref m_activeWaiters);
+            // The waits below count on the normal pace.
+            WakeCleanupTask();
             try
             {
                 for (int pass = 0; pass < MaxWaitPassesWhenFull; pass++)
@@ -499,6 +534,10 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             catch (OperationCanceledException)
             {
                 // Dispose cancelled the parked wait, the stream is tearing down.
+            }
+            finally
+            {
+                Interlocked.Decrement(ref m_activeWaiters);
             }
             logger.LruTableNoLongerFull(m_streamName);
         }
@@ -606,6 +645,8 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             {
                 if (m_cache.TryGetValue(key, out var existing))
                 {
+                    bool updated = false;
+                    bool localHadSpillCopy = false;
                     lock (existing)
                     {
                         if (!existing.Removed)
@@ -618,16 +659,24 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                             if (consumeSpillFlag && existing.HasSpillCopy)
                             {
                                 existing.HasSpillCopy = false;
-                                hadSpillCopy = true;
+                                localHadSpillCopy = true;
                             }
-                            else
-                            {
-                                hadSpillCopy = false;
-                            }
-                            insertedNew = false;
-                            cacheEntry = existing;
-                            return full;
+                            updated = true;
                         }
+                    }
+                    if (updated)
+                    {
+                        // Full-fence update sequence pairs with Dekker Sleeping = 1 in WaitForNextPassAsync
+                        // and keeps continuous in-place update workloads from entering quiet rest.
+                        Interlocked.Increment(ref m_sleepState.UpdateSequence);
+                        if (Volatile.Read(ref m_sleepState.Sleeping) != 0)
+                        {
+                            WakeCleanupTask();
+                        }
+                        hadSpillCopy = localHadSpillCopy;
+                        insertedNew = false;
+                        cacheEntry = existing;
+                        return full;
                     }
                     // Removed by eviction, retry and insert a fresh entry.
                     continue;
@@ -741,6 +790,10 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
             }
 
             Interlocked.Increment(ref m_count);
+            if (Volatile.Read(ref m_sleepState.Sleeping) != 0)
+            {
+                WakeCleanupTask();
+            }
         }
 
         /// <summary>
@@ -861,7 +914,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                     m_cleanupTokenSource.Cancel();
                     // Parked gate waits wake now.
                     m_disposeTokenSource.Cancel();
-                    var cleanupTask = m_cleanupTask;
+                    var cleanupTask = Volatile.Read(ref m_cleanupTask);
                     while (cleanupTask != null)
                     {
                         try
@@ -872,7 +925,7 @@ namespace FlowtideDotNet.Storage.StateManager.Internal.Sync
                         {
                             // A faulted task rethrows on Wait, disposal swallows it.
                         }
-                        var successor = m_cleanupTask;
+                        var successor = Volatile.Read(ref m_cleanupTask);
                         if (ReferenceEquals(successor, cleanupTask))
                         {
                             break;

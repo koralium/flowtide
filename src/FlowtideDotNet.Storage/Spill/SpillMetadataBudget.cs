@@ -66,6 +66,22 @@ namespace FlowtideDotNet.Storage.Spill
         }
 
         /// <summary>
+        /// Returns <see langword="true"/> when <paramref name="bytes"/> can fit within the permanent
+        /// live metadata limit (ignoring transient reservations).
+        /// </summary>
+        public bool CanFitLive(long bytes)
+        {
+            if (bytes <= 0 || LimitBytes <= 0)
+            {
+                return true;
+            }
+            lock (_lock)
+            {
+                return bytes <= LimitBytes - _liveBytes;
+            }
+        }
+
+        /// <summary>
         /// Reserves permanent/live metadata bytes. Throws <see cref="SpillCapacityException"/> if the request
         /// cannot fit even with all transient bytes released; returns <c>false</c> if only transient holdings block it.
         /// </summary>

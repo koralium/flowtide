@@ -26,6 +26,7 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
 
         private readonly object _lock = new object();
         private Task? _deleteTask;
+        private bool _completed;
 
         public override Task AddTrigger(string operatorName, string triggerName, TimeSpan? schedule = null)
         {
@@ -55,6 +56,11 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
         public override Task Initialize(StreamStateValue previousState)
         {
             Debug.Assert(_context != null, nameof(_context));
+            // Check current state instance before taking locks to preserve _contextLock -> _checkpointLock/_lock ordering.
+            if (!_context.IsCurrentStateInstance(this))
+            {
+                return Task.CompletedTask;
+            }
             lock (_context._checkpointLock)
             {
                 _context.ClearSchedulingState_NoLock();
@@ -62,13 +68,23 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             // The delete supersedes a pause, the teardown must never park on the pause marker.
             lock (_lock)
             {
-                _context.SetStatus(StreamStatus.Deleting);
+                // Re-check under _lock so a Deleting listener or concurrent DeleteAsync that already
+                // finished deletion cannot have StreamStatus.Deleted clobbered or start a second delete.
+                if (_completed || !_context.IsCurrentStateInstanceVolatile(this))
+                {
+                    return Task.CompletedTask;
+                }
                 // A single task owns every attempt. It is only replaced once it has
                 // completed, so a concurrent delete or a retry can never start a second
                 // teardown running against the same blocks and state manager.
                 if (_deleteTask != null && !_deleteTask.IsCompleted)
                 {
                     return Task.CompletedTask;
+                }
+                _context.CancelTriggerRegistration();
+                if (_context.Status != StreamStatus.Deleting)
+                {
+                    _context.SetStatus(StreamStatus.Deleting);
                 }
                 _deleteTask = Task.Run(RunDeleteWithRetries);
             }
@@ -81,25 +97,19 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             Exception? lastError = null;
             for (int attempt = 1; attempt <= MaxDeleteAttempts; attempt++)
             {
+                if (_context.IsDisposed || !_context.IsCurrentStateInstance(this))
+                {
+                    return;
+                }
                 try
                 {
                     if (attempt > 1)
                     {
-                        // Wait, then re-create the blocks the previous attempt faulted and
-                        // disposed, delete needs live blocks. Dispose is not idempotent in
-                        // every operator, so retrying against disposed blocks would turn a
-                        // transient storage fault into a permanent failure. This is the same
-                        // precondition NotStartedStreamState.DeleteAsync establishes.
+                        // Wait before recreating blocks inside DeleteEntireStream under _blockTeardownGate.
                         await Task.Delay(DeleteRetryDelay);
-                        _context.ForEachBlock((key, block) =>
+                        if (_context.IsDisposed || !_context.IsCurrentStateInstance(this))
                         {
-                            block.Setup(_context.streamName, key);
-                            block.CreateBlock();
-                        });
-                        lock (_context._blockClaimLock)
-                        {
-                            _context._blockGeneration++;
-                            _context._blocksCreated = 1;
+                            return;
                         }
                     }
                     await DeleteEntireStream();
@@ -107,6 +117,10 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                 }
                 catch (Exception e)
                 {
+                    if (_context.IsDisposed || !_context.IsCurrentStateInstance(this))
+                    {
+                        return;
+                    }
                     lastError = e;
                     // A silently retried delete looks like a hung delete from the outside,
                     // every failed attempt is logged.
@@ -136,37 +150,102 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
         {
             Debug.Assert(_context != null, nameof(_context));
 
-            // The blocks are faulted, not completed: a delete can land on a pipeline with
-            // in flight data that has nowhere to go, and graceful completion then waits
-            // forever for a drain that cannot happen. Discarding is always correct here,
-            // the delete destroys all state anyway.
-            _context.ForEachBlock((key, block) =>
+            _context.CancelTriggerRegistration();
+            await _context.ClearTriggers();
+
+            bool completedDelete = false;
+            await _context._blockTeardownGate.WaitAsync();
+            try
             {
-                block.Fault(new BlockStopException("Faulting block due to stream deletion."));
-            });
+                if (_context.IsDisposed || !_context.IsCurrentStateInstance(this))
+                {
+                    return;
+                }
 
-            await _context.WaitForBlocksToComplete("Delete");
+                bool needsCreate;
+                lock (_context._blockClaimLock)
+                {
+                    needsCreate = _context._blocksCreated == 0;
+                }
+                if (needsCreate)
+                {
+                    var created = new List<Vertices.IStreamVertex>();
+                    try
+                    {
+                        _context.ForEachBlock((key, block) =>
+                        {
+                            block.Setup(_context.streamName, key);
+                            block.CreateBlock();
+                            created.Add(block);
+                        });
+                        lock (_context._blockClaimLock)
+                        {
+                            _context._blockGeneration++;
+                            _context._blocksCreated = 1;
+                        }
+                    }
+                    catch
+                    {
+                        await _context.CleanupPartiallyCreatedBlocksCoreAsync(created);
+                        throw;
+                    }
+                }
 
-            await _context.ForEachBlockAsync(async (key, block) =>
+                bool blocksClaimed;
+                lock (_context._blockClaimLock)
+                {
+                    blocksClaimed = _context._blocksCreated == 1;
+                    _context._blocksCreated = 0;
+                }
+
+                if (blocksClaimed)
+                {
+                    // The blocks are faulted, not completed: a delete can land on a pipeline with
+                    // in flight data that has nowhere to go, and graceful completion then waits
+                    // forever for a drain that cannot happen. Discarding is always correct here,
+                    // the delete destroys all state anyway.
+                    _context.ForEachBlock((key, block) =>
+                    {
+                        block.Fault(new BlockStopException("Faulting block due to stream deletion."));
+                    });
+
+                    await _context.WaitForBlocksToComplete("Delete");
+
+                    await _context.ForEachBlockAsync(async (key, block) =>
+                    {
+                        await block.DisposeAsync();
+                    });
+                }
+
+                // Call delete on all blocks
+                await _context.ForEachBlockAsync(async (key, block) =>
+                {
+                    await block.DeleteAsync();
+                });
+
+                await _context.WaitForStateManagerToSettle("Delete");
+                _context._stateManager.Dispose();
+
+                lock (_context._checkpointLock)
+                {
+                    _context.ClearSchedulingState_NoLock();
+                }
+
+                lock (_lock)
+                {
+                    _completed = true;
+                }
+                completedDelete = true;
+            }
+            finally
             {
-                await block.DisposeAsync();
-            });
-
-            // Call delete on all blocks
-            await _context.ForEachBlockAsync(async (key, block) =>
-            {
-                await block.DeleteAsync();
-            });
-
-            await _context.WaitForStateManagerToSettle("Delete");
-            _context._stateManager.Dispose();
-
-            lock (_context._checkpointLock)
-            {
-                _context.ClearSchedulingState_NoLock();
+                _context._blockTeardownGate.Release();
             }
 
-            await TransitionTo(StreamStateValue.Deleted);
+            if (completedDelete)
+            {
+                await TransitionTo(StreamStateValue.Deleted);
+            }
         }
 
         public override Task OnFailure()
@@ -206,21 +285,22 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
         public override Task StopAsync()
         {
             Debug.Assert(_context != null, nameof(_context));
-            Task? deleteTask;
+            bool canCompleteStop;
             lock (_lock)
             {
-                deleteTask = _deleteTask;
+                // Complete the stop immediately when no delete task is currently running (either before
+                // Initialize starts the first attempt, or after a previous delete explicitly gave up).
+                // While a delete task is running (or once deletion completed), DeletedStreamState or
+                // FailTeardownWaiters owns completing the stop task.
+                canCompleteStop = _deleteTask == null && !_completed;
             }
-            if (deleteTask != null && !deleteTask.IsCompleted)
+            if (!canCompleteStop)
             {
-                // A delete is running, a delete implies the stop. The deleted state completes
-                // the stop task together with the delete task when the delete has finished.
                 return Task.CompletedTask;
             }
-            // No delete is running, the give-up clears the field before waking us.
-            // The blocks are already faulted and disposed so the stop has nothing left to
-            // do, its task must be completed or the caller waits forever. Shares the
-            // checkpoint lock with the deleted state so only one of them completes it.
+            // No delete task is active (either Initialize has not started it yet or a prior attempt
+            // gave up). Complete the stop waiter now so callers (including Deleting listeners) do not
+            // wait forever; shares the checkpoint lock with DeletedStreamState so only one completes it.
             lock (_context._checkpointLock)
             {
                 if (_context._stopTask != null)

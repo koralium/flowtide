@@ -2376,6 +2376,12 @@ namespace FlowtideDotNet.Storage.Spill
         /// </summary>
         public bool TryTruncateTrailingFreeExtents(int maxExtentsToTrim, out long newFileLengthBytes)
         {
+            return TryTruncateTrailingFreeExtents(maxExtentsToTrim, out newFileLengthBytes, out _);
+        }
+
+        public bool TryTruncateTrailingFreeExtents(int maxExtentsToTrim, out long newFileLengthBytes, out bool blockedByTransientState)
+        {
+            blockedByTransientState = false;
             lock (_lock)
             {
                 int trimmed = 0;
@@ -2393,6 +2399,13 @@ namespace FlowtideDotNet.Storage.Spill
                         ((_reservedTiles > 0 || _activeEmergencyCollectorTiles > 0 || _inUseTiles > 0) &&
                          _freeTiles - extTiles < EmergencyReserveTiles))
                     {
+                        // Only report pending work when transient reservations, active collector batches, or
+                        // pinned retired tiles blocked truncation; a steady-state emergency-reserve extent
+                        // cannot be truncated while live tiles exist.
+                        if (_reservedTiles > 0 || _activeEmergencyCollectorTiles > 0 || _pinnedPendingReturnTiles > 0)
+                        {
+                            blockedByTransientState = true;
+                        }
                         break;
                     }
 

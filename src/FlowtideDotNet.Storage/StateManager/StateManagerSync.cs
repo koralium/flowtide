@@ -373,10 +373,10 @@ namespace FlowtideDotNet.Storage.StateManager
             }
         }
 
-        private void OnIdleDeepClean()
+        private bool OnIdleDeepClean()
         {
             m_codecWorkspacePool?.TrimIdle();
-            m_spillStore?.IdleDeepClean();
+            return m_spillStore?.IdleDeepClean() ?? false;
         }
 
         public ulong PageCommits => m_metadata != null ? Volatile.Read(ref m_metadata.PageCommits) : throw new InvalidOperationException("Manager must be initialized before getting page commits");
@@ -498,6 +498,7 @@ namespace FlowtideDotNet.Storage.StateManager
                     MinSize = options.MinCachePageCount,
                     DrainSmallQueueEarly = options.DrainSmallQueueEarly,
                     AdaptiveSmallQueueSize = options.AdaptiveSmallQueueSize,
+                    TimeProvider = options.TimeProvider,
                     IdleDeepClean = OnIdleDeepClean
                 });
             }
