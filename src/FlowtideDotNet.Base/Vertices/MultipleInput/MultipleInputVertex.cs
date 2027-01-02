@@ -87,6 +87,7 @@ namespace FlowtideDotNet.Base.Vertices
         private readonly InputWatermarks _inputWatermarks;
         private bool[]? _targetSentDataSinceLastWatermark;
         private bool[]? _targetSentWatermark;
+        private bool[]? _targetInitialDataDone;
         private bool _isInIteration = false;
 
         private ParallelSource<IStreamEvent>? _parallelSource;
@@ -188,15 +189,11 @@ namespace FlowtideDotNet.Base.Vertices
                 generationSentDataSinceLastWatermark = new bool[targetCount];
                 _targetSentDataSinceLastWatermark = generationSentDataSinceLastWatermark;
                 _targetSentWatermark = new bool[targetCount];
+                // All inputs have time to send their initial data before the first watermark is sent.
+                // If a target does not send any data, it will still send an InitialDataDoneEvent which will handle that input.
+                _targetInitialDataDone = new bool[targetCount];
                 _initialWatermarkSent = false;
                 _isInIteration = false;
-
-                for (int i = 0; i < generationSentDataSinceLastWatermark.Length; i++)
-                {
-                    // We set this to true for the initial data, so all inputs have time to send their initial data before the first watermark is sent.
-                    // If a target does not send any data, it will still send an InitialDataDoneEvent which will handle that input.
-                    generationSentDataSinceLastWatermark[i] = true;
-                }
             }
 
             var callerToken = executionDataflowBlockOptions.CancellationToken;
@@ -253,8 +250,7 @@ namespace FlowtideDotNet.Base.Vertices
                     }
                     if (r.Value is StreamMessage<T> streamMessage)
                     {
-                        Debug.Assert(_targetSentDataSinceLastWatermark != null);
-                        _targetSentDataSinceLastWatermark[r.Key] = true;
+                        generationSentDataSinceLastWatermark[r.Key] = true;
                         IAsyncEnumerable<T> enumerator;
                         try
                         {
@@ -644,24 +640,26 @@ namespace FlowtideDotNet.Base.Vertices
             {
                 return;
             }
-            if (!TryResolveInitialDataDone(targetId, generationId, out var toForward, out bool stale))
+            if (TryResolveInitialDataDone(targetId, initialDataDoneEvent, generationId, out var toForward, out var initialDataDone))
             {
-                if (!stale && !_isInIteration)
-                {
-                    await VertexOutput.EmitManyCheckedAsync(OnInputWatermark(targetId), outputBlock, _links.Count, _currentTime).ConfigureAwait(false);
-                }
+                await CompleteInputWatermarkSingleAsync(targetId, toForward, initialDataDone, outputBlock, generationId).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
+        /// Sends on the watermark if there is one, or else <paramref name="initialDataDone"/> when it was the last of the initial data.
+        /// </summary>
+        private async Task CompleteInputWatermarkSingleAsync(int targetId, Watermark? toForward, InitialDataDoneEvent? initialDataDone, BoundedOutputSource outputBlock, int generationId)
+        {
+            if (toForward != null)
+            {
+                await ForwardWatermarkSingleAsync(toForward, outputBlock, generationId).ConfigureAwait(false);
                 return;
             }
-            if (toForward == null)
+            if (!_isInIteration && await VertexOutput.EmitManyCheckedAsync(OnInputWatermark(targetId), outputBlock, _links.Count, _currentTime).ConfigureAwait(false) && initialDataDone != null)
             {
-                if (!await VertexOutput.EmitManyCheckedAsync(OnInputWatermark(targetId), outputBlock, _links.Count, _currentTime).ConfigureAwait(false))
-                {
-                    return;
-                }
-                await VertexOutput.SendEventAsync(outputBlock, initialDataDoneEvent).ConfigureAwait(false);
-                return;
+                await VertexOutput.SendEventAsync(outputBlock, initialDataDone).ConfigureAwait(false);
             }
-            await ForwardWatermarkSingleAsync(toForward, outputBlock, generationId).ConfigureAwait(false);
         }
 
         private async Task<bool> ForwardWatermarkSingleAsync(Watermark watermark, BoundedOutputSource outputBlock, int generationId)
@@ -679,39 +677,59 @@ namespace FlowtideDotNet.Base.Vertices
         }
 
         /// <summary>
-        /// Returns true when all inputs have their initial data, <paramref name="toForward"/> is null if there is no watermark to send on.
+        /// Returns false when the event belongs to an earlier run, otherwise what to send on as <see cref="TryUpdateWatermarks"/> does.
         /// </summary>
-        private bool TryResolveInitialDataDone(int targetId, int generationId, out Watermark? toForward, out bool stale)
+        private bool TryResolveInitialDataDone(int targetId, InitialDataDoneEvent initialDataDoneEvent, int generationId, out Watermark? toForward, out InitialDataDoneEvent? initialDataDone)
         {
             lock (_targetCheckpointLock)
             {
                 toForward = null;
+                initialDataDone = null;
                 if (Volatile.Read(ref _generationId) != generationId)
                 {
-                    stale = true;
                     return false;
                 }
-                stale = false;
                 Debug.Assert(_targetSentWatermark != null);
+                Debug.Assert(_targetInitialDataDone != null);
 
                 if (_initialWatermarkSent || _isInIteration)
                 {
-                    return false;
+                    return true;
                 }
 
-                _targetSentWatermark[targetId] = true;
-                if (!TryStartNextWatermark())
+                _targetInitialDataDone[targetId] = true;
+                if (!initialDataDoneEvent.HoldsWatermark)
                 {
-                    return false;
+                    // No watermark may come for its rows, also not for those from before a restart
+                    _targetSentWatermark[targetId] = true;
                 }
-                _initialWatermarkSent = true;
-                toForward = _inputWatermarks.Take();
+                if (TryStartNextWatermark())
+                {
+                    toForward = _inputWatermarks.Take();
+                    _initialWatermarkSent |= toForward != null;
+                }
+                initialDataDone = TryFinishInitialData();
                 return true;
             }
         }
 
         /// <summary>
-        /// Returns false when an input has sent data but not its watermark. Called under the lock.
+        /// Returns the event to send on the first time all inputs have their initial data. Called under the lock.
+        /// </summary>
+        private InitialDataDoneEvent? TryFinishInitialData()
+        {
+            Debug.Assert(_targetInitialDataDone != null);
+
+            if (_initialWatermarkSent || Array.IndexOf(_targetInitialDataDone, false) >= 0)
+            {
+                return null;
+            }
+            _initialWatermarkSent = true;
+            return new InitialDataDoneEvent { HoldsWatermark = HasDataWithoutWatermark() || _inputWatermarks.IsAnyInputAhead() };
+        }
+
+        /// <summary>
+        /// Returns false when an input has sent data but not its watermark, or has more initial data to send. Called under the lock.
         /// </summary>
         private bool TryStartNextWatermark()
         {
@@ -734,10 +752,11 @@ namespace FlowtideDotNet.Base.Vertices
         {
             Debug.Assert(_targetSentWatermark != null);
             Debug.Assert(_targetSentDataSinceLastWatermark != null);
+            Debug.Assert(_targetInitialDataDone != null);
 
             for (int i = 0; i < _targetSentDataSinceLastWatermark.Length; i++)
             {
-                if (_targetSentDataSinceLastWatermark[i] && !_targetSentWatermark[i])
+                if (!_targetInitialDataDone[i] || (_targetSentDataSinceLastWatermark[i] && !_targetSentWatermark[i]))
                 {
 #if DEBUG_WRITE
                     allInput?.WriteLine($"Not sending watermark because target {i} has sent data but not watermark since last watermark");
@@ -755,18 +774,9 @@ namespace FlowtideDotNet.Base.Vertices
             {
                 return;
             }
-            if (!TryUpdateWatermarks(targetId, watermark, generationId, out var toForward))
+            if (TryUpdateWatermarks(targetId, watermark, generationId, out var toForward, out var initialDataDone))
             {
-                return;
-            }
-            if (toForward != null)
-            {
-                await ForwardWatermarkSingleAsync(toForward, outputBlock, generationId).ConfigureAwait(false);
-                return;
-            }
-            if (!_isInIteration)
-            {
-                await VertexOutput.EmitManyCheckedAsync(OnInputWatermark(targetId), outputBlock, _links.Count, _currentTime).ConfigureAwait(false);
+                await CompleteInputWatermarkSingleAsync(targetId, toForward, initialDataDone, outputBlock, generationId).ConfigureAwait(false);
             }
         }
 
@@ -842,17 +852,20 @@ namespace FlowtideDotNet.Base.Vertices
 
         /// <summary>
         /// Returns false when the watermark belongs to an earlier run, <paramref name="toForward"/> is the watermark to send on if there is one.
+        /// <paramref name="initialDataDone"/> is the event to send if there is none and it was the last of the initial data.
         /// </summary>
-        private bool TryUpdateWatermarks(int targetId, Watermark watermark, int generationId, out Watermark? toForward)
+        private bool TryUpdateWatermarks(int targetId, Watermark watermark, int generationId, out Watermark? toForward, out InitialDataDoneEvent? initialDataDone)
         {
             lock (_targetCheckpointLock)
             {
                 toForward = null;
+                initialDataDone = null;
                 if (Volatile.Read(ref _generationId) != generationId)
                 {
                     return false;
                 }
                 Debug.Assert(_targetSentWatermark != null);
+                Debug.Assert(_targetInitialDataDone != null);
 
 #if DEBUG_WRITE
                 allInput?.WriteLine($"Watermark: {JsonSerializer.Serialize(watermark)} from target {targetId}");
@@ -860,6 +873,7 @@ namespace FlowtideDotNet.Base.Vertices
 #endif
 
                 _targetSentWatermark[targetId] = true;
+                _targetInitialDataDone[targetId] = true;
                 _inputWatermarks.Update(targetId, watermark);
 
                 if (_isInIteration || TryStartNextWatermark())
@@ -867,6 +881,7 @@ namespace FlowtideDotNet.Base.Vertices
                     toForward = _inputWatermarks.Take();
                     _initialWatermarkSent |= toForward != null;
                 }
+                initialDataDone = _isInIteration ? null : TryFinishInitialData();
                 return true;
             }
         }
@@ -916,22 +931,27 @@ namespace FlowtideDotNet.Base.Vertices
             {
                 yield break;
             }
-            if (!TryResolveInitialDataDone(targetId, generationId, out var toForward, out bool stale))
+            if (!TryResolveInitialDataDone(targetId, initialDataDoneEvent, generationId, out var toForward, out var initialDataDone))
             {
-                if (!stale && !_isInIteration)
+                yield break;
+            }
+            await foreach (var e in CompleteInputWatermark(targetId, toForward, initialDataDone, generationId))
+            {
+                yield return e;
+            }
+        }
+
+        private async IAsyncEnumerable<IStreamEvent> CompleteInputWatermark(int targetId, Watermark? toForward, InitialDataDoneEvent? initialDataDone, int generationId)
+        {
+            if (toForward != null)
+            {
+                await foreach (var e in ForwardWatermark(toForward, generationId))
                 {
-                    await foreach (var e in OnInputWatermark(targetId))
-                    {
-                        if (e is IRentable rentable)
-                        {
-                            rentable.Rent(_links.Count);
-                        }
-                        yield return new StreamMessage<T>(e, _currentTime);
-                    }
+                    yield return e;
                 }
                 yield break;
             }
-            if (toForward == null)
+            if (!_isInIteration)
             {
                 await foreach (var e in OnInputWatermark(targetId))
                 {
@@ -941,14 +961,10 @@ namespace FlowtideDotNet.Base.Vertices
                     }
                     yield return new StreamMessage<T>(e, _currentTime);
                 }
-                // If no watermark was sent, send an empty one
-                yield return initialDataDoneEvent;
-                yield break;
             }
-
-            await foreach (var e in ForwardWatermark(toForward, generationId))
+            if (initialDataDone != null && Volatile.Read(ref _generationId) == generationId)
             {
-                yield return e;
+                yield return initialDataDone;
             }
         }
 
@@ -974,29 +990,13 @@ namespace FlowtideDotNet.Base.Vertices
             {
                 yield break;
             }
-            if (!TryUpdateWatermarks(targetId, watermark, generationId, out var toForward))
+            if (!TryUpdateWatermarks(targetId, watermark, generationId, out var toForward, out var initialDataDone))
             {
                 yield break;
             }
-            // Only emit watermark when values changed
-            if (toForward != null)
+            await foreach (var e in CompleteInputWatermark(targetId, toForward, initialDataDone, generationId))
             {
-                await foreach (var e in ForwardWatermark(toForward, generationId))
-                {
-                    yield return e;
-                }
-                yield break;
-            }
-            if (!_isInIteration)
-            {
-                await foreach (var e in OnInputWatermark(targetId))
-                {
-                    if (e is IRentable rentable)
-                    {
-                        rentable.Rent(_links.Count);
-                    }
-                    yield return new StreamMessage<T>(e, _currentTime);
-                }
+                yield return e;
             }
         }
 
@@ -1043,7 +1043,9 @@ namespace FlowtideDotNet.Base.Vertices
                     {
                         return checkpointEvent;
                     }
-                    savedWatermarks = _inputWatermarks.PrepareSave();
+                    Debug.Assert(_targetSentDataSinceLastWatermark != null);
+                    Debug.Assert(_targetSentWatermark != null);
+                    savedWatermarks = _inputWatermarks.PrepareSave(_targetSentDataSinceLastWatermark, _targetSentWatermark);
                     _lastSeenCheckpointEvents = null;
                 }
                 if (savedWatermarks != null)
@@ -1441,7 +1443,8 @@ namespace FlowtideDotNet.Base.Vertices
             {
                 if (Volatile.Read(ref _generationId) == generationId)
                 {
-                    _inputWatermarks.Restore(savedWatermarks);
+                    Debug.Assert(_targetSentDataSinceLastWatermark != null);
+                    _inputWatermarks.Restore(savedWatermarks, _targetSentDataSinceLastWatermark);
                 }
             }
             await InitializeOrRestore(vertexHandler.StateClient);

@@ -23,5 +23,10 @@ namespace FlowtideDotNet.Base
     /// </remarks>
     internal class InitialDataDoneEvent : IStreamEvent
     {
+        /// <summary>
+        /// Whether a watermark is still held back before this point and comes later. Rows that wait for it must go on waiting, also after a restart.
+        /// Not sent to other substreams, a reader there reports its initial data as done on its own after a restart.
+        /// </summary>
+        public bool HoldsWatermark { get; init; }
     }
 }

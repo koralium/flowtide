@@ -663,5 +663,93 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
 
             Assert.Contains(stream.Failures, x => x != null && x.ToString().Contains("has column 0 in its primary key and the plan reads that column through a fetch"));
         }
+
+        // l joined with r, and that joined with x on the key of l. A third join or a union before the second one are more places to wait in
+        private static Plan JoinsInARow(bool withThirdJoin, bool withUnion)
+        {
+            static MergeJoinRelation Join(Relation left, string right, int leftKey) => new MergeJoinRelation()
+            {
+                Left = left,
+                Right = Read(right, false),
+                Type = JoinType.Left,
+                LeftKeys = [Field(leftKey)],
+                RightKeys = [Field(left.OutputLength)]
+            };
+            Relation input = Join(Read("l", false), "r", 1);
+            if (withUnion)
+            {
+                input = new SetRelation() { Inputs = [input, Join(Read("u", false), "v", 1)], Operation = SetOperation.UnionAll };
+            }
+            input = Join(input, "x", 0);
+            return withThirdJoin ? Write(Join(input, "y", 0), 16) : Write(input, 12);
+        }
+
+        // The second join waits for the watermark of the first when the stream stops, a restart must not forget it
+        [Theory]
+        [InlineData(false, false, false)]
+        [InlineData(false, false, true)]
+        [InlineData(true, false, false)]
+        [InlineData(true, false, true)]
+        [InlineData(false, true, false)]
+        [InlineData(false, true, true)]
+        public async Task AfterACrashRowsThatWaitBehindTwoJoinsStayHeld(bool withThirdJoin, bool withUnion, bool newProcess)
+        {
+            await using var pair = new DifferentialPair(
+                _ => JoinsInARow(withThirdJoin, withUnion),
+                () =>
+                [
+                    Shared("l", Row(1, 10, "l1", "a"), Row(2, 10, "l2", null), Row(3, 20, "l3", "c")),
+                    Shared("r", Row(10, 1, "r10", "x"), Row(20, 2, "r20", "y")),
+                    Table("u", Row(4, 30, "u4", "d")),
+                    Table("v", Row(30, 3, "v30", "z")),
+                    Table("x", Row(1, 100, "x1", "p"), Row(2, 200, "x2", "q"), Row(3, 300, "x3", "s")),
+                    Table("y", Row(1, 7, "y1", "t"), Row(2, 8, "y2", "t"), Row(3, 9, "y3", "t"))
+                ],
+                () => new DifferentialDestination() { Mode = ExecutionMode.OnWatermark });
+            List<string> Rows(string l1, string l2, string r20, string x3)
+            {
+                List<string> rows = [$"1|10|{l1}|a|10|1|r10|x|1|100|x1|p", $"2|10|{l2}|null|10|1|r10|x|2|200|x2|q", $"3|20|l3|c|20|2|{r20}|y|3|300|{x3}|s"];
+                if (withThirdJoin)
+                {
+                    rows = rows.Select((row, i) => $"{row}|{i + 1}|{i + 7}|y{i + 1}|t").ToList();
+                }
+                if (withUnion)
+                {
+                    rows.Add("4|30|u4|d|30|3|v30|z|null|null|null|null");
+                }
+                return rows;
+            }
+            var unchanged = Rows("l1", "l2", "r20", "x3");
+            await pair.StartAsync();
+            await pair.Expect([.. unchanged]);
+
+            // The first join holds the watermark back, r has not moved
+            pair.Change(tables => tables["l"].Upsert(Row(1, 10, "l1 changed", "a")));
+            await pair.SettleBoth();
+            // The second join gets a watermark of x while rows of the first wait for theirs
+            pair.Change(tables => tables["x"].Upsert(Row(3, 300, "x3 changed", "s")));
+            await pair.SettleBoth();
+            Assert.Equal(unchanged, pair.Plain.Result());
+
+            if (newProcess)
+            {
+                await pair.RestartAsync();
+            }
+            else
+            {
+                await FailAndRecover(pair);
+            }
+            // Only for a checkpoint to wait for, it moves neither join
+            pair.Change(tables => tables["l"].Upsert(Row(2, 10, "l2 changed", null)));
+            await pair.SettleBoth();
+            Assert.Equal(unchanged, pair.Plain.Result());
+            Assert.Equal(unchanged, pair.Hosted.Result());
+
+            pair.Change(tables => tables["r"].Upsert(Row(20, 2, "r20 changed", "y")));
+            await pair.SettleBoth();
+            var changed = Rows("l1 changed", "l2 changed", "r20 changed", "x3 changed");
+            Assert.Equal(changed, pair.Plain.Result());
+            Assert.Equal(changed, pair.Hosted.Result());
+        }
     }
 }
