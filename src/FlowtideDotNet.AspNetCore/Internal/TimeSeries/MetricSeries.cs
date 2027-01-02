@@ -116,6 +116,8 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
 
         internal int CacheCountForTests => _stateManager?.CacheTable.Count ?? -1;
 
+        internal long CacheSelectionLocksForTests => _stateManager!.CacheTable.SelectionLockAcquisitionsForTests;
+
         internal long CacheMissesForTests => (_client as SyncStateClient<IBPlusTreeNode, AppendTreeMetadata>)?.CacheMisses ?? 0;
 
         internal bool IsDisposedForTests => Volatile.Read(ref _disposed) != 0;
@@ -145,6 +147,9 @@ namespace FlowtideDotNet.AspNetCore.TimeSeries
                 {
                     MinCachePageCount = 0,
                     CachePageCount = _cachePageCount,
+                    // Every series holds its newest leaf page; below the eviction threshold keep resident pages
+                    // instead of early-draining the small queue.
+                    DrainSmallQueueEarly = false,
                     // Never checkpointed: the file cache store, as before
                     PersistentStorage = persistentStorage,
                     SpillStoreOptions = new SpillStoreOptions()

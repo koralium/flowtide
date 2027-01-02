@@ -949,36 +949,113 @@ namespace FlowtideDotNet.Storage.Spill
         {
             lock (_lock)
             {
-                if (_disposed || _activeBlobCount == 0 || _totalSlots == 0)
-                {
-                    return false;
-                }
-                long liveAllocated = _allocatedBytes - _deletingBytes;
-                if (liveAllocated <= 0 || liveAllocated <= (2L * _liveBytes))
-                {
-                    return false;
-                }
+                return ShouldTriggerIdleCompaction_Locked();
+            }
+        }
 
-                int sparseUnpinnedCount = 0;
-                long sparseDeadBytes = 0;
+        public long GetCompactionMaxOutputBytes()
+        {
+            lock (_lock)
+            {
+                if (_disposed)
+                {
+                    return 0;
+                }
+                return ComputeCompactionMaxOutputBytes_Locked();
+            }
+        }
+
+        private long ComputeCompactionMaxOutputBytes_Locked()
+        {
+            long headroom = MaxRemoteBytes < 0
+                ? long.MaxValue
+                : Math.Max(0, MaxRemoteBytes - _allocatedBytes - _inFlightUploadBytes);
+            return Math.Min((long)RemoteBlobTargetBytes, headroom);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool IsCompactionCandidate_Locked(ref RemoteBlobSlot slot, bool emergency, long maxOutputBytes)
+        {
+            if (slot.State != RemoteBlobSlotState.Live ||
+                slot.PinCount != 0 ||
+                slot.LiveRecords <= 0 ||
+                slot.LiveBytes > maxOutputBytes)
+            {
+                return false;
+            }
+            return emergency ? slot.LiveBytes < slot.TotalBytes : slot.LiveBytes <= slot.TotalBytes / 2;
+        }
+
+        /// <summary>
+        /// Returns true only when idle compaction is triggered AND a slot can be allocated AND either pending/in-flight
+        /// deletes can free headroom or at least one eligible unpinned sparse blob fits within the current compaction
+        /// output budget. Prevents idle polling loops from spinning forever on uncompactable remote blobs.
+        /// </summary>
+        public bool HasActionableIdleCompaction(bool hasPendingDeletesOrScan)
+        {
+            lock (_lock)
+            {
+                if (!ShouldTriggerIdleCompaction_Locked())
+                {
+                    return false;
+                }
+                if (hasPendingDeletesOrScan || _deletingBytes > 0)
+                {
+                    return true;
+                }
+                if (_freeSlots.Count == 0 &&
+                    !_metadataBudget.CanFitLive(SpillMetadataBudget.PredictAllocatedBytes(ExtentSizeBytes)))
+                {
+                    return false;
+                }
+                long maxOutputBytes = ComputeCompactionMaxOutputBytes_Locked();
+                if (maxOutputBytes < SpillLayout.RecordHeaderSize)
+                {
+                    return false;
+                }
                 for (int i = 0; i < _totalSlots; i++)
                 {
                     ref var slot = ref GetSlotRef_Locked((uint)i);
-                    if (slot.State == RemoteBlobSlotState.Live &&
-                        slot.PinCount == 0 &&
-                        slot.LiveRecords > 0 &&
-                        slot.LiveBytes <= slot.TotalBytes / 2)
+                    if (IsCompactionCandidate_Locked(ref slot, emergency: false, maxOutputBytes))
                     {
-                        sparseUnpinnedCount++;
-                        sparseDeadBytes += slot.TotalBytes - slot.LiveBytes;
-                        if (sparseUnpinnedCount >= 2 || sparseDeadBytes >= SpillLayout.TileSizeBytes)
-                        {
-                            return true;
-                        }
+                        return true;
                     }
                 }
                 return false;
             }
+        }
+
+        private bool ShouldTriggerIdleCompaction_Locked()
+        {
+            if (_disposed || _activeBlobCount == 0 || _totalSlots == 0)
+            {
+                return false;
+            }
+            long liveAllocated = _allocatedBytes - _deletingBytes;
+            if (liveAllocated <= 0 || liveAllocated <= (2L * _liveBytes))
+            {
+                return false;
+            }
+
+            int sparseUnpinnedCount = 0;
+            long sparseDeadBytes = 0;
+            for (int i = 0; i < _totalSlots; i++)
+            {
+                ref var slot = ref GetSlotRef_Locked((uint)i);
+                if (slot.State == RemoteBlobSlotState.Live &&
+                    slot.PinCount == 0 &&
+                    slot.LiveRecords > 0 &&
+                    slot.LiveBytes <= slot.TotalBytes / 2)
+                {
+                    sparseUnpinnedCount++;
+                    sparseDeadBytes += slot.TotalBytes - slot.LiveBytes;
+                    if (sparseUnpinnedCount >= 2 || sparseDeadBytes >= SpillLayout.TileSizeBytes)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         public void SnapshotTrackedBlobsForDispose(List<(uint SlotId, uint Generation, ulong FileId)> output)
@@ -1046,11 +1123,7 @@ namespace FlowtideDotNet.Storage.Spill
                     for (int i = 0; i < _totalSlots; i++)
                     {
                         ref var slot = ref GetSlotRef_Locked((uint)i);
-                        if (slot.State != RemoteBlobSlotState.Live || slot.PinCount != 0 || slot.LiveRecords <= 0 || slot.LiveBytes > maxOutputBytes)
-                        {
-                            continue;
-                        }
-                        if (emergency ? slot.LiveBytes < slot.TotalBytes : slot.LiveBytes <= slot.TotalBytes / 2)
+                        if (IsCompactionCandidate_Locked(ref slot, emergency, maxOutputBytes))
                         {
                             eligibleCount++;
                         }
@@ -1066,11 +1139,7 @@ namespace FlowtideDotNet.Storage.Spill
                     for (int i = 0; i < _totalSlots; i++)
                     {
                         ref var slot = ref GetSlotRef_Locked((uint)i);
-                        if (slot.State != RemoteBlobSlotState.Live || slot.PinCount != 0 || slot.LiveRecords <= 0 || slot.LiveBytes > maxOutputBytes)
-                        {
-                            continue;
-                        }
-                        if (emergency ? slot.LiveBytes < slot.TotalBytes : slot.LiveBytes <= slot.TotalBytes / 2)
+                        if (IsCompactionCandidate_Locked(ref slot, emergency, maxOutputBytes))
                         {
                             poolBuf[idx++] = new RemoteCompactionCandidate((uint)i, slot.Generation, slot.FileId, slot.TotalBytes, slot.LiveBytes, slot.PlacementClass);
                         }

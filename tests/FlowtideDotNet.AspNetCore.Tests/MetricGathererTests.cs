@@ -186,6 +186,46 @@ namespace FlowtideDotNet.AspNetCore.Tests
         }
 
         /// <summary>
+        /// Every series holds its newest leaf page; below the eviction threshold (DrainSmallQueueEarly = false)
+        /// idle passes do zero selection work and zero spill writes, and even above capacity held leaves are
+        /// skipped during selection with zero wasted spill writes.
+        /// </summary>
+        [Fact]
+        public async Task IdleCacheWithHeldSeriesLeavesDoesZeroEvictionWorkAndZeroSpillWrites()
+        {
+            using var series = new MetricSeries(CreateOptions());
+            await series.Initialize();
+            await series.StopCacheCleanupTaskForTestsAsync();
+            for (int i = 0; i < 300; i++)
+            {
+                await series.SetValueToSerie("flowtide_metric", new Dictionary<string, string>() { { "operator", i.ToString() } }, 1000, i);
+            }
+
+            var before = series.CacheSelectionLocksForTests;
+            for (int i = 0; i < 100; i++)
+            {
+                await series.ForceCacheCleanupForTestsAsync();
+            }
+
+            Assert.Equal(0, series.CacheSelectionLocksForTests - before);
+            Assert.Equal(300, series.CacheCountForTests);
+            Assert.Equal(0, series.SpilledPageCountForTests);
+            Assert.Equal(0, series.SpillStoreLivePackedBytesForTests);
+
+            // Push past the 700-page eviction threshold with 800 held leaves: selection skips RentCount > 1
+            // so zero held leaves are serialized or spilled.
+            for (int i = 300; i < 800; i++)
+            {
+                await series.SetValueToSerie("flowtide_metric", new Dictionary<string, string>() { { "operator", i.ToString() } }, 1000, i);
+            }
+
+            await series.ForceCacheCleanupForTestsAsync();
+            Assert.Equal(800, series.CacheCountForTests);
+            Assert.Equal(0, series.SpilledPageCountForTests);
+            Assert.Equal(0, series.SpillStoreLivePackedBytesForTests);
+        }
+
+        /// <summary>
         /// A client that stops reading must not block other queries.
         /// </summary>
         [Theory]

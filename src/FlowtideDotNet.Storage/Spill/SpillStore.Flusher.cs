@@ -252,7 +252,6 @@ namespace FlowtideDotNet.Storage.Spill
                         {
                             bool startedAsync = false;
                             bool deferredHandled = false;
-                            bool flushedSynchronously = false;
                             bool canceled = false;
                             PendingChunkFlush? slot = null;
                             try
@@ -317,7 +316,13 @@ namespace FlowtideDotNet.Storage.Spill
                                         slot.Reset();
                                         freeSlots.Push(slot);
                                         slot = null;
-                                        flushedSynchronously = startResult.FlushedLive;
+                                        if (startResult.FlushedLive && Volatile.Read(ref _terminalFailure) == null && Volatile.Read(ref _recovering) == 0)
+                                        {
+                                            // Notify collector/remote BEFORE DecrementFlushingCount_Locked so IdleDeepClean
+                                            // cannot observe _flushingCount == 0 and park before OnLocalTilesChanged runs.
+                                            TryTriggerBackgroundCollectionSafe(flushEpoch);
+                                            _remoteTier?.OnLocalTilesChanged();
+                                        }
                                     }
                                 }
                             }
@@ -367,11 +372,6 @@ namespace FlowtideDotNet.Storage.Spill
                             if (canceled)
                             {
                                 break;
-                            }
-                            if (flushedSynchronously && Volatile.Read(ref _terminalFailure) == null && Volatile.Read(ref _recovering) == 0)
-                            {
-                                TryTriggerBackgroundCollectionSafe(flushEpoch);
-                                _remoteTier?.OnLocalTilesChanged();
                             }
                             continue;
                         }
@@ -543,7 +543,7 @@ namespace FlowtideDotNet.Storage.Spill
                     long slotEpoch = slot.FlushEpoch;
                     try
                     {
-                        CompletePendingChunkFlush(slot, token, out _);
+                        CompletePendingChunkFlush(slot, token, notifyAfterFlush: false);
                     }
                     catch (Exception ex)
                     {
@@ -731,8 +731,6 @@ namespace FlowtideDotNet.Storage.Spill
         private bool DrainCompletedFlushes(List<PendingChunkFlush> inFlight, Stack<PendingChunkFlush> freeSlots, CancellationToken token)
         {
             bool completedAny = false;
-            bool flushedAnyLive = false;
-            long lastLiveEpoch = -1;
             for (int i = inFlight.Count - 1; i >= 0; i--)
             {
                 var slot = inFlight[i];
@@ -742,12 +740,7 @@ namespace FlowtideDotNet.Storage.Spill
                     long slotEpoch = slot.FlushEpoch;
                     try
                     {
-                        CompletePendingChunkFlush(slot, token, out bool flushedLive);
-                        if (flushedLive)
-                        {
-                            flushedAnyLive = true;
-                            lastLiveEpoch = slotEpoch;
-                        }
+                        CompletePendingChunkFlush(slot, token, notifyAfterFlush: true);
                     }
                     catch (Exception ex)
                     {
@@ -763,11 +756,6 @@ namespace FlowtideDotNet.Storage.Spill
                     }
                     completedAny = true;
                 }
-            }
-            if (flushedAnyLive && Volatile.Read(ref _terminalFailure) == null && Volatile.Read(ref _recovering) == 0)
-            {
-                TryTriggerBackgroundCollectionSafe(lastLiveEpoch);
-                _remoteTier?.OnLocalTilesChanged();
             }
             return completedAny;
         }
@@ -1272,11 +1260,11 @@ namespace FlowtideDotNet.Storage.Spill
             }
         }
 
-        private void CompletePendingChunkFlush(PendingChunkFlush slot, CancellationToken token, out bool flushedLive)
+        private void CompletePendingChunkFlush(PendingChunkFlush slot, CancellationToken token, bool notifyAfterFlush)
         {
             var chunk = slot.Chunk!;
             var writeTask = slot.WriteTask!;
-            flushedLive = false;
+            bool flushedLive = false;
             bool epochValid = Volatile.Read(ref _recoveryEpoch) == slot.FlushEpoch && Volatile.Read(ref _recovering) == 0;
             try
             {
@@ -1351,6 +1339,13 @@ namespace FlowtideDotNet.Storage.Spill
                         {
                             chunk.State = SpillChunkState.Retired;
                             RetireChunk(chunk);
+                            if (notifyAfterFlush && flushedLive && Volatile.Read(ref _terminalFailure) == null && Volatile.Read(ref _recovering) == 0)
+                            {
+                                // Notify collector/remote BEFORE DecrementFlushingCount_Locked so IdleDeepClean
+                                // cannot observe _flushingCount == 0 and park before OnLocalTilesChanged runs.
+                                TryTriggerBackgroundCollectionSafe(slot.FlushEpoch);
+                                _remoteTier?.OnLocalTilesChanged();
+                            }
                         }
                         finally
                         {

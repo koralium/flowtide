@@ -2724,5 +2724,1864 @@ namespace FlowtideDotNet.Storage.Tests.Spill
 
             Assert.Equal(0L, streamMem.GetAllocatedMemory());
         }
+
+        [Fact]
+        public async Task IdleDeepClean_TrailingFreeExtentHeldForEmergencyReserve_ReturnsFalseSoCacheCanPark()
+        {
+            using var streamMem = new StreamMemoryManager("spill_idle_reserve_park");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            var transport = new InMemoryFaultRawFileTransport(alignment: 4096, enforceAlignment: true);
+
+            using (var store = new SpillStore(alloc, new SpillStoreOptions(), spillFilePath: null, transportOverride: transport))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.Committing))
+            {
+                byte[] payload = SpillStoreTestHelpers.MakePattern(240 * 1024, seed: 7, multiplier: 13);
+                for (int i = 0; i < 250; i++)
+                {
+                    handle.WriteDirect(i, new SerializableObject(new SpillTestPayload(payload), serializer));
+                }
+                await store.FlushAllAsync();
+
+                Assert.Equal(250L, store.TileAllocator.InUseTiles);
+                Assert.Equal(512L, store.TileAllocator.TotalTiles);
+                Assert.Equal(1, store.TileAllocator.GetTrailingFreeExtentCount());
+
+                _ = store.IdleDeepClean();
+                bool hasMore = store.IdleDeepClean();
+                Assert.False(hasMore, "SpillStore.IdleDeepClean returned true forever for an un-truncatable emergency-reserve trailing extent.");
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task IdleDeepClean_SingleTickTailEvacuation_TrimsScratchBuffersBeforeParking()
+        {
+            using var streamMem = new StreamMemoryManager("spill_idle_scratch_trim_before_park");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            var transport = new InMemoryFaultRawFileTransport(alignment: 4096, enforceAlignment: true);
+
+            using (var store = new SpillStore(alloc, new SpillStoreOptions(), spillFilePath: null, transportOverride: transport))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.Committing))
+            {
+                const int pageCount = 520;
+                byte[] filler = SpillStoreTestHelpers.MakePattern(240 * 1024, seed: 5, multiplier: 17);
+                byte[] survivorBytes = SpillStoreTestHelpers.MakeKeyStampedPayload(pageCount - 1, 1, 240 * 1024);
+
+                for (int i = 0; i < pageCount - 1; i++)
+                {
+                    handle.WriteDirect(i, new SerializableObject(new SpillTestPayload(filler), serializer));
+                }
+                handle.WriteDirect(pageCount - 1, new SerializableObject(new SpillTestPayload(survivorBytes), serializer));
+                await store.FlushAllAsync();
+
+                for (int i = 0; i < pageCount - 1; i++)
+                {
+                    handle.Free(i);
+                }
+                Assert.Equal(1L, store.TileAllocator.InUseTiles);
+
+                bool hasMore = store.IdleDeepClean();
+                Assert.False(hasMore);
+                Assert.Equal(0L, store.ScratchPool.RetainedIdleBytes);
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task IdleDeepClean_UncompactableHeadroomCappedRemoteBlobs_ReturnsFalseSoCacheCanPark()
+        {
+            using var streamMem = new StreamMemoryManager("spill_idle_uncompactable_remote");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            using var provider = new MemoryFileProvider();
+
+            using (var store = new SpillStore(alloc, new SpillStoreOptions
+            {
+                RemoteStorageProvider = provider,
+                RemoteBlobTargetBytesForTests = 256 * 1024,
+                MaxRemoteBytes = 340 * 1024,
+                DisableProactiveRemoteOffloadForTests = true
+            }, spillFilePath: null, transportOverride: new InMemoryFaultRawFileTransport(4096)))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.EphemeralTree))
+            {
+                await store.InitializeRemoteAsync();
+                var remote = store.RemoteTier!;
+
+                long keyId = 1;
+                var blobFirstKeys = new long[2];
+                for (int b = 0; b < 2; b++)
+                {
+                    blobFirstKeys[b] = keyId;
+                    for (int r = 0; r < 4; r++)
+                    {
+                        byte[] payload = SpillStoreTestHelpers.MakeKeyStampedPayload(keyId, 1, 39 * 1024);
+                        handle.Write(keyId, 1, new SerializableObject(new SpillTestPayload(payload), serializer));
+                        keyId++;
+                    }
+                    await store.FlushAllAsync();
+                    Assert.Equal(RemoteWorkPassOutcome.Progressed,
+                        await store.RunRemoteOffloadPassAsync(remote, emergency: true, deletesHealthy: true, compactionHealthy: true, CancellationToken.None));
+                }
+
+                for (int b = 0; b < 2; b++)
+                {
+                    for (long k = blobFirstKeys[b] + 1; k < blobFirstKeys[b] + 4; k++)
+                    {
+                        handle.Free(k);
+                    }
+                }
+                Assert.True(remote.Directory.GetRemainingCompactionHeadroomBytes() < 39 * 1024);
+
+                _ = store.IdleDeepClean();
+                await WaitUntilAsync(() => !remote.HasPendingIdleCompactionForTests, TimeSpan.FromSeconds(5));
+
+                bool hasMore = store.IdleDeepClean();
+                Assert.False(hasMore, "SpillStore.IdleDeepClean returned true forever for uncompactable headroom-capped remote blobs.");
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task IdleDeepClean_ContendedCollectorReportsPendingMaintenance()
+        {
+            using var streamMem = new StreamMemoryManager("spill_idle_contended_collector");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            var transport = new InMemoryFaultRawFileTransport(alignment: 4096, enforceAlignment: true);
+
+            using (var store = new SpillStore(alloc, new SpillStoreOptions(), spillFilePath: null, transportOverride: transport))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.Committing))
+            {
+                var filler = SpillStoreTestHelpers.MakePattern(240 * 1024, seed: 5, multiplier: 17);
+                for (var i = 0; i < 260; i++)
+                {
+                    handle.WriteDirect(i, new SerializableObject(new SpillTestPayload(filler), serializer));
+                }
+                await store.FlushAllAsync();
+                for (var i = 0; i < 259; i++)
+                {
+                    handle.Free(i);
+                }
+                Assert.Equal(1L, store.TileAllocator.InUseTiles);
+                Assert.True(store.TileAllocator.TotalTiles > SpillLayout.TilesPerExtent);
+
+                var collectorLock = typeof(SpillStore).GetField("_collectorLock",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(store)!;
+                using var lockHeld = new ManualResetEventSlim();
+                using var releaseLock = new ManualResetEventSlim();
+                var owner = Task.Run(() =>
+                {
+                    lock (collectorLock)
+                    {
+                        lockHeld.Set();
+                        releaseLock.Wait();
+                    }
+                });
+                bool pending;
+                try
+                {
+                    Assert.True(lockHeld.Wait(TimeSpan.FromSeconds(5)));
+                    pending = store.IdleDeepClean();
+                }
+                finally
+                {
+                    releaseLock.Set();
+                    await owner;
+                }
+
+                Assert.True(pending, "Contended tail evacuation must request another idle maintenance turn.");
+                store.IdleDeepClean();
+                Assert.Equal(SpillLayout.TilesPerExtent, store.TileAllocator.TotalTiles);
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task IdleDeepClean_TailEvacuationSkippedRunByRemainingCopyBudget_ReportsPendingMaintenance()
+        {
+            using var streamMem = new StreamMemoryManager("spill_idle_run_budget_skip");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            var transport = new InMemoryFaultRawFileTransport(alignment: 4096, enforceAlignment: true);
+
+            using (var store = new SpillStore(alloc, new SpillStoreOptions(), spillFilePath: null, transportOverride: transport))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.Committing))
+            {
+                byte[] packedPayload = SpillStoreTestHelpers.MakePattern(240 * 1024, seed: 3, multiplier: 19);
+                byte[] runPayload = SpillStoreTestHelpers.MakePattern(400 * 1024, seed: 9, multiplier: 23);
+
+                for (int i = 0; i < 256 + 63; i++)
+                {
+                    handle.WriteDirect(i, new SerializableObject(new SpillTestPayload(packedPayload), serializer));
+                }
+                await store.FlushAllAsync();
+                handle.WriteDirect(1000, new SerializableObject(new SpillTestPayload(runPayload), serializer));
+                await store.FlushAllAsync();
+
+                Assert.True(handle.Table.TryGet(1000, out var runEntry));
+                Assert.Equal(SpillRecordClass.Run, runEntry.RecordClass);
+                Assert.True(runEntry.Location >= (uint)(SpillLayout.TilesPerExtent + 63));
+
+                for (int i = 0; i < 100; i++)
+                {
+                    handle.Free(i);
+                }
+                Assert.True(store.TileAllocator.TotalTiles > SpillLayout.TilesPerExtent);
+
+                bool hasMore = store.IdleDeepClean();
+                Assert.True(store.TileAllocator.TotalTiles > SpillLayout.TilesPerExtent);
+                Assert.True(hasMore,
+                    "IdleDeepClean returned false after skipping a 2-tile Run due to remaining 1-tile copy budget.");
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task IdleDeepClean_InFlightRemoteCompactionKeepsMaintenancePendingUntilScratchReturns()
+        {
+            using var streamMem = new StreamMemoryManager("spill_idle_remote_inflight");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            using var provider = new MemoryFileProvider();
+            using var store = new SpillStore(alloc, new SpillStoreOptions
+            {
+                RemoteStorageProvider = provider,
+                RemoteBlobTargetBytesForTests = 512 * 1024,
+                DisableProactiveRemoteOffloadForTests = true
+            }, spillFilePath: null, transportOverride: new InMemoryFaultRawFileTransport(4096));
+            using var handle = store.CreateTreeHandle(SpillPlacementClass.EphemeralTree);
+            await store.InitializeRemoteAsync();
+            var remote = store.RemoteTier!;
+            long key = 1;
+            for (var blob = 0; blob < 2; blob++)
+            {
+                var first = key;
+                for (var record = 0; record < 14; record++, key++)
+                {
+                    var payload = SpillStoreTestHelpers.MakeKeyStampedPayload(key, 1, 16 * 1024);
+                    handle.Write(key, 1, new SerializableObject(new SpillTestPayload(payload), serializer));
+                }
+                await store.FlushAllAsync();
+                Assert.Equal(RemoteWorkPassOutcome.Progressed, await store.RunRemoteOffloadPassAsync(
+                    remote, emergency: true, deletesHealthy: true, compactionHealthy: true, CancellationToken.None));
+                for (var freed = first + 1; freed < key; freed++)
+                {
+                    handle.Free(freed);
+                }
+            }
+
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            remote.OnBeforeCompactionUploadForTests = (_, token) =>
+            {
+                entered.TrySetResult();
+                return new ValueTask(release.Task.WaitAsync(token));
+            };
+
+            bool pending;
+            try
+            {
+                Assert.True(store.IdleDeepClean());
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.True(remote.HasPendingIdleCompactionForTests);
+                Assert.False(remote.Directory.ShouldTriggerIdleCompaction());
+                Assert.True(store.ScratchPool.InUseBytes >= 512 * 1024);
+                pending = store.IdleDeepClean();
+            }
+            finally
+            {
+                release.TrySetResult();
+            }
+
+            await WaitUntilAsync(() => remote.CompactionBlobsTotal >= 1 &&
+                remote.Directory.ActiveBlobCount == 1 && remote.Directory.DeletingBytes == 0,
+                TimeSpan.FromSeconds(10));
+            remote.OnBeforeCompactionUploadForTests = null;
+            Assert.True(store.ScratchPool.RetainedIdleBytes >= 512 * 1024);
+            Assert.True(pending, "An in-flight idle compaction must keep cleanup alive until its scratch lease returns.");
+        }
+
+        [Fact]
+        public async Task IdleDeepClean_RemoteCompactionFailuresAtThreshold_DoNotDisableLaterIdleCompaction()
+        {
+            using var streamMem = new StreamMemoryManager("spill_idle_remote_failure_latch");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            using var provider = new ToggleWriteFaultMemoryProvider();
+
+            using (var store = new SpillStore(alloc, new SpillStoreOptions
+            {
+                RemoteStorageProvider = provider,
+                RemoteBlobTargetBytesForTests = 512 * 1024,
+                DisableProactiveRemoteOffloadForTests = true,
+                RemoteMaxConsecutiveFailuresForTests = 1
+            }, spillFilePath: null, transportOverride: new InMemoryFaultRawFileTransport(4096)))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.EphemeralTree))
+            {
+                await store.InitializeRemoteAsync();
+                var remote = store.RemoteTier!;
+
+                long keyId = 1;
+                for (int blobIdx = 0; blobIdx < 3; blobIdx++)
+                {
+                    long firstKey = keyId;
+                    for (int r = 0; r < 10; r++)
+                    {
+                        byte[] payload = SpillStoreTestHelpers.MakeKeyStampedPayload(keyId, 1, 16 * 1024);
+                        handle.Write(keyId, 1, new SerializableObject(new SpillTestPayload(payload), serializer));
+                        keyId++;
+                    }
+                    await store.FlushAllAsync();
+                    Assert.Equal(
+                        RemoteWorkPassOutcome.Progressed,
+                        await store.RunRemoteOffloadPassAsync(remote, emergency: true, deletesHealthy: true, compactionHealthy: true, CancellationToken.None));
+                    for (long k = firstKey + 1; k < keyId; k++)
+                    {
+                        handle.Free(k);
+                    }
+                }
+
+                using var parkedAfterFailure = new ManualResetEventSlim(false);
+                int writesBefore = provider.WriteAttempts;
+                provider.FailWrites = true;
+                remote.OnBeforeWorkerWaitForTests = _ =>
+                {
+                    if (provider.WriteAttempts > writesBefore && remote.Directory.DeletingBytes == 0)
+                    {
+                        parkedAfterFailure.Set();
+                    }
+                };
+                store.IdleDeepClean();
+                Assert.True(parkedAfterFailure.Wait(TimeSpan.FromSeconds(10)));
+                remote.OnBeforeWorkerWaitForTests = null;
+                Assert.Equal(3L, remote.Directory.ActiveBlobCount);
+
+                provider.FailWrites = false;
+                remote.SetNextCompactionAttemptTickMsForTests(0);
+                store.IdleDeepClean();
+
+                await WaitUntilAsync(
+                    () => remote.Directory.ActiveBlobCount == 1 && remote.Directory.DeletingBytes == 0,
+                    TimeSpan.FromSeconds(10));
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task IdleDeepClean_RecoveryProbeAfterCompactionFailureThreshold_KeepsMaintenancePendingUntilScratchIsTrimmed()
+        {
+            using var streamMem = new StreamMemoryManager("spill_idle_recovery_probe_scratch");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            using var provider = new ToggleWriteFaultMemoryProvider();
+
+            using (var store = new SpillStore(alloc, new SpillStoreOptions
+            {
+                RemoteStorageProvider = provider,
+                RemoteBlobTargetBytesForTests = 512 * 1024,
+                DisableProactiveRemoteOffloadForTests = true,
+                RemoteMaxConsecutiveFailuresForTests = 1
+            }, spillFilePath: null, transportOverride: new InMemoryFaultRawFileTransport(4096)))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.EphemeralTree))
+            {
+                await store.InitializeRemoteAsync();
+                var remote = store.RemoteTier!;
+
+                long keyId = 1;
+                for (int blobIdx = 0; blobIdx < 3; blobIdx++)
+                {
+                    long firstKey = keyId;
+                    for (int r = 0; r < 10; r++)
+                    {
+                        byte[] payload = SpillStoreTestHelpers.MakeKeyStampedPayload(keyId, 1, 16 * 1024);
+                        handle.Write(keyId, 1, new SerializableObject(new SpillTestPayload(payload), serializer));
+                        keyId++;
+                    }
+                    await store.FlushAllAsync();
+                    Assert.Equal(
+                        RemoteWorkPassOutcome.Progressed,
+                        await store.RunRemoteOffloadPassAsync(remote, emergency: true, deletesHealthy: true, compactionHealthy: true, CancellationToken.None));
+                    for (long k = firstKey + 1; k < keyId; k++)
+                    {
+                        handle.Free(k);
+                    }
+                }
+
+                using var parkedAfterFailure = new ManualResetEventSlim(false);
+                int writesBefore = provider.WriteAttempts;
+                provider.FailWrites = true;
+                remote.OnBeforeWorkerWaitForTests = _ =>
+                {
+                    if (provider.WriteAttempts > writesBefore && remote.Directory.DeletingBytes == 0)
+                    {
+                        parkedAfterFailure.Set();
+                    }
+                };
+                store.IdleDeepClean();
+                Assert.True(parkedAfterFailure.Wait(TimeSpan.FromSeconds(10)));
+                remote.OnBeforeWorkerWaitForTests = null;
+
+                provider.FailWrites = false;
+                remote.SetNextCompactionAttemptTickMsForTests(0);
+
+                bool pending = store.IdleDeepClean();
+
+                await WaitUntilAsync(
+                    () => remote.Directory.ActiveBlobCount == 1 && remote.Directory.DeletingBytes == 0,
+                    TimeSpan.FromSeconds(10));
+
+                Assert.True(pending || store.ScratchPool.RetainedIdleBytes == 0,
+                    $"IdleDeepClean returned pending={pending} before the queued recovery probe ran, leaving {store.ScratchPool.RetainedIdleBytes} B permanently stranded in ScratchPool.");
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task RecoveryProbeKeepsCleanupPendingBeforeCompactionWorkerStarts()
+        {
+            using var memory = new StreamMemoryManager("spill_idle_probe_pending");
+            var allocator = memory.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            using var provider = new MemoryFileProvider();
+            using (var store = new SpillStore(allocator, new SpillStoreOptions
+            {
+                RemoteStorageProvider = provider,
+                RemoteBlobTargetBytesForTests = 512 * 1024,
+                DisableProactiveRemoteOffloadForTests = true,
+                RemoteMaxConsecutiveFailuresForTests = 1
+            }, spillFilePath: null, transportOverride: new InMemoryFaultRawFileTransport(4096)))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.EphemeralTree))
+            {
+                await store.InitializeRemoteAsync();
+                var remote = store.RemoteTier!;
+                long key = 1;
+                for (int blob = 0; blob < 2; blob++)
+                {
+                    long first = key;
+                    for (int record = 0; record < 14; record++, key++)
+                    {
+                        var payload = SpillStoreTestHelpers.MakeKeyStampedPayload(key, 1, 16 * 1024);
+                        handle.Write(key, 1, new SerializableObject(new SpillTestPayload(payload), serializer));
+                    }
+                    await store.FlushAllAsync();
+                    Assert.Equal(RemoteWorkPassOutcome.Progressed, await store.RunRemoteOffloadPassAsync(
+                        remote, emergency: true, deletesHealthy: true, compactionHealthy: true, CancellationToken.None));
+                    for (long freed = first + 1; freed < key; freed++) handle.Free(freed);
+                }
+                remote.RecordCompactionFailure(new IOException("previous provider failure"));
+                remote.SetNextCompactionAttemptTickMsForTests(0);
+                using var workerParked = new ManualResetEventSlim();
+                using var releaseWorker = new ManualResetEventSlim();
+                var uploadEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseUpload = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                remote.OnBeforeWorkerWaitForTests = _ =>
+                {
+                    workerParked.Set();
+                    if (!releaseWorker.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("worker release");
+                };
+                remote.OnBeforeCompactionUploadForTests = (_, token) =>
+                {
+                    uploadEntered.TrySetResult();
+                    return new ValueTask(releaseUpload.Task.WaitAsync(token));
+                };
+                bool pending;
+                try
+                {
+                    remote.SignalWorker();
+                    Assert.True(workerParked.Wait(TimeSpan.FromSeconds(10)));
+                    pending = store.IdleDeepClean();
+                    Assert.True(remote.HasPendingIdleCompactionForTests);
+                    remote.OnBeforeWorkerWaitForTests = null;
+                    releaseWorker.Set();
+                    await uploadEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+                finally
+                {
+                    remote.OnBeforeWorkerWaitForTests = null;
+                    releaseWorker.Set();
+                    releaseUpload.TrySetResult();
+                }
+                await WaitUntilAsync(
+                    () => remote.CompactionBlobsTotal >= 1 && remote.Directory.ActiveBlobCount == 1 && remote.Directory.DeletingBytes == 0 && store.ScratchPool.RetainedIdleBytes >= 512 * 1024,
+                    TimeSpan.FromSeconds(10));
+                Assert.True(store.ScratchPool.RetainedIdleBytes >= 512 * 1024);
+                Assert.True(pending,
+                    "Recovery probe was queued after sampling compactionInFlight=false; returning false lets cleanup park before the scratch lease returns.");
+            }
+            Assert.Equal(0L, memory.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task IdleDeepClean_TailEvacuationPartialPackedVictimExhaustingCopyBudget_ReportsPendingMaintenance()
+        {
+            using var streamMem = new StreamMemoryManager("spill_idle_partial_packed_budget");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            var transport = new InMemoryFaultRawFileTransport(alignment: 4096, enforceAlignment: true);
+
+            using (var store = new SpillStore(alloc, new SpillStoreOptions(), spillFilePath: null, transportOverride: transport))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.Committing))
+            {
+                byte[] dense240 = SpillStoreTestHelpers.MakePattern(240 * 1024, seed: 3, multiplier: 19);
+                byte[] med100 = SpillStoreTestHelpers.MakePattern(100 * 1024, seed: 5, multiplier: 13);
+                byte[] p120 = SpillStoreTestHelpers.MakePattern(120 * 1024, seed: 7, multiplier: 11);
+                byte[] p110 = SpillStoreTestHelpers.MakePattern(110 * 1024, seed: 11, multiplier: 17);
+                byte[] p40 = SpillStoreTestHelpers.MakePattern(40 * 1024, seed: 13, multiplier: 23);
+
+                long key = 0;
+                for (int i = 0; i < 256 + 62; i++)
+                {
+                    handle.WriteDirect(key++, new SerializableObject(new SpillTestPayload(dense240), serializer));
+                }
+                for (int i = 0; i < 2; i++)
+                {
+                    handle.WriteDirect(key++, new SerializableObject(new SpillTestPayload(med100), serializer));
+                    await store.FlushAllAsync();
+                }
+
+                handle.Write(key++, 1, new SerializableObject(new SpillTestPayload(p120), serializer));
+                handle.Write(key++, 1, new SerializableObject(new SpillTestPayload(p40), serializer));
+                await store.FlushAllAsync();
+
+                handle.Write(key++, 1, new SerializableObject(new SpillTestPayload(p110), serializer));
+                handle.Write(key++, 1, new SerializableObject(new SpillTestPayload(p40), serializer));
+                await store.FlushAllAsync();
+
+                handle.Write(key++, 1, new SerializableObject(new SpillTestPayload(med100), serializer));
+                handle.Write(key++, 1, new SerializableObject(new SpillTestPayload(p40), serializer));
+                await store.FlushAllAsync();
+
+                for (long i = 0; i < 100; i++)
+                {
+                    handle.Free(i);
+                }
+                Assert.True(store.TileAllocator.TotalTiles > SpillLayout.TilesPerExtent);
+
+                bool hasMore = store.IdleDeepClean();
+                Assert.True(store.TileAllocator.TotalTiles > SpillLayout.TilesPerExtent);
+                Assert.True(hasMore,
+                    "IdleDeepClean returned false after pass 2 exhausted remainingTailCopyTiles to 0 without emptying a multi-record packed victim.");
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task IdleDeepClean_PinnedRetiredTileInTrailingExtent_ReportsPendingMaintenance()
+        {
+            using var streamMem = new StreamMemoryManager("spill_idle_pinned_tail_pending");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            var transport = new InMemoryFaultRawFileTransport(alignment: 4096, enforceAlignment: true);
+
+            using (var store = new SpillStore(alloc, new SpillStoreOptions(), spillFilePath: null, transportOverride: transport))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.Committing))
+            {
+                const int pageCount = 520;
+                byte[] filler = SpillStoreTestHelpers.MakePattern(240 * 1024, seed: 9, multiplier: 17);
+                byte[] survivorBytes = SpillStoreTestHelpers.MakeKeyStampedPayload(pageCount - 1, 1, 240 * 1024);
+
+                for (int i = 0; i < pageCount - 1; i++)
+                {
+                    handle.WriteDirect(i, new SerializableObject(new SpillTestPayload(filler), serializer));
+                }
+                handle.WriteDirect(pageCount - 1, new SerializableObject(new SpillTestPayload(survivorBytes), serializer));
+                await store.FlushAllAsync();
+
+                for (int i = 0; i < pageCount - 1; i++)
+                {
+                    handle.Free(i);
+                }
+
+                Assert.True(handle.Table.TryGet(pageCount - 1, out var beforeEntry));
+                uint pinnedTile = beforeEntry.Location;
+                Assert.True(pinnedTile >= 2 * SpillLayout.TilesPerExtent);
+                Assert.True(store.TileAllocator.TryPinLiveTile(pinnedTile, out uint pinnedGen));
+
+                bool hasMore;
+                try
+                {
+                    hasMore = store.IdleDeepClean();
+                    Assert.Equal(1L, store.TileAllocator.PinnedPendingReturnTiles);
+                    Assert.True(store.TileAllocator.TotalTiles >= 768);
+                }
+                finally
+                {
+                    store.TileAllocator.UnpinTile(pinnedTile, pinnedGen);
+                }
+
+                Assert.True(hasMore,
+                    "IdleDeepClean returned false while a RetiredPendingUnpin tile blocked truncating Extent 2 (GetTrailingFreeExtentCount returned 0).");
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public void HasActionableIdleCompaction_FullDirectoryAtMetadataCapWithPendingDelete_ReturnsTrue()
+        {
+            using var streamMem = new StreamMemoryManager("spill_remote_dir_meta_cap_delete");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            long singleExtentBytes = SpillMetadataBudget.PredictAllocatedBytes(SpillRemoteBlobDirectory.ExtentSizeBytes);
+            var metadataBudget = new SpillMetadataBudget(singleExtentBytes);
+
+            using var dir = new SpillRemoteBlobDirectory(
+                alloc,
+                metadataBudget,
+                maxRemoteBytes: -1,
+                remoteBlobTargetBytes: 64 * 1024);
+
+            var slots = new (uint SlotId, uint Gen)[SpillRemoteBlobDirectory.SlotsPerExtent];
+            for (int i = 0; i < slots.Length; i++)
+            {
+                var outcome = dir.TryReserveUploadSlot(
+                    blobBytes: 64 * 1024,
+                    isCompaction: false,
+                    deletesHealthy: true,
+                    compactionHealthy: true,
+                    placementClass: 0,
+                    out uint slotId,
+                    out uint gen,
+                    out _,
+                    out _);
+                Assert.Equal(RemoteReservationOutcome.Reserved, outcome);
+                dir.PublishSlot(slotId, gen, totalBytes: 64 * 1024, liveBytes: 64 * 1024, liveRecords: 4);
+                dir.EndPublish(slotId, gen, out _, out _, out _);
+                slots[i] = (slotId, gen);
+            }
+
+            for (int i = 0; i < slots.Length - 1; i++)
+            {
+                for (int r = 0; r < 3; r++)
+                {
+                    Assert.True(dir.ReleaseRecord(slots[i].SlotId, slots[i].Gen, 16 * 1024, out _, out _));
+                }
+            }
+            bool lastEnqueuedDelete = false;
+            for (int r = 0; r < 4; r++)
+            {
+                Assert.True(dir.ReleaseRecord(slots[^1].SlotId, slots[^1].Gen, 16 * 1024, out bool enq, out _));
+                lastEnqueuedDelete |= enq;
+            }
+            Assert.True(lastEnqueuedDelete);
+            Assert.True(dir.DeletingBytes > 0);
+            Assert.False(metadataBudget.CanFitLive(singleExtentBytes));
+
+            Assert.True(dir.HasActionableIdleCompaction(hasPendingDeletesOrScan: true),
+                "HasActionableIdleCompaction checked metadata extent growth before pending deletes, parking idle compaction permanently even though completing slot 127's delete frees a slot.");
+        }
+
+        [Fact]
+        public void MetadataCapWithQueuedDeletesKeepsActionableIdleCompactionPending()
+        {
+            using var memory = new StreamMemoryManager("spill_remote_metadata_delete");
+            var allocator = memory.CreateOperatorMemoryManager("directory");
+            var budget = new SpillMetadataBudget(SpillMetadataBudget.PredictAllocatedBytes(SpillRemoteBlobDirectory.ExtentSizeBytes));
+            using var directory = new SpillRemoteBlobDirectory(allocator, budget,
+                maxRemoteBytes: -1, remoteBlobTargetBytes: 512 * 1024, maxDeletionDebtBytes: 64 * 1024 * 1024);
+            var slots = new (uint Slot, uint Generation)[SpillRemoteBlobDirectory.SlotsPerExtent];
+            for (int i = 0; i < slots.Length; i++)
+            {
+                Assert.Equal(RemoteReservationOutcome.Reserved, directory.TryReserveUploadSlot(1024, false, true, true, 0,
+                    out var slot, out var generation, out _, out _));
+                slots[i] = (slot, generation);
+                if (i < 2)
+                {
+                    directory.PublishSlot(slot, generation, 1024, 100, 1);
+                    directory.EndPublish(slot, generation, out _, out _, out _);
+                }
+                else
+                {
+                    Assert.True(directory.RetireUploadingSlotToDeleting(slot, generation, out _));
+                }
+            }
+            Assert.True(directory.ShouldTriggerIdleCompaction());
+            Assert.Equal(RemoteReservationOutcome.Declined, directory.TryReserveUploadSlot(200, true, true, true, 0,
+                out _, out _, out _, out _));
+            bool pendingWhileDeletesQueued = directory.HasActionableIdleCompaction(hasPendingDeletesOrScan: true);
+            Assert.True(directory.CompleteDelete(slots[2].Slot, slots[2].Generation));
+            Assert.True(directory.HasActionableIdleCompaction(hasPendingDeletesOrScan: true));
+            Assert.True(pendingWhileDeletesQueued,
+                "A healthy queued delete will recycle a directory slot, so the metadata cap is transient and cleanup must not park.");
+        }
+
+        [Fact]
+        public async Task IdleDeepClean_PersistentCompactionFailure_ProbesOnceAfterBackoffThenParks()
+        {
+            using var streamMem = new StreamMemoryManager("spill_idle_persistent_failure_park");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            using var provider = new ToggleWriteFaultMemoryProvider();
+
+            using (var store = new SpillStore(alloc, new SpillStoreOptions
+            {
+                RemoteStorageProvider = provider,
+                RemoteBlobTargetBytesForTests = 512 * 1024,
+                DisableProactiveRemoteOffloadForTests = true,
+                RemoteMaxConsecutiveFailuresForTests = 1
+            }, spillFilePath: null, transportOverride: new InMemoryFaultRawFileTransport(4096)))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.EphemeralTree))
+            {
+                await store.InitializeRemoteAsync();
+                var remote = store.RemoteTier!;
+
+                long keyId = 1;
+                for (int blobIdx = 0; blobIdx < 3; blobIdx++)
+                {
+                    long firstKey = keyId;
+                    for (int r = 0; r < 10; r++)
+                    {
+                        byte[] payload = SpillStoreTestHelpers.MakeKeyStampedPayload(keyId, 1, 16 * 1024);
+                        handle.Write(keyId, 1, new SerializableObject(new SpillTestPayload(payload), serializer));
+                        keyId++;
+                    }
+                    await store.FlushAllAsync();
+                    Assert.Equal(
+                        RemoteWorkPassOutcome.Progressed,
+                        await store.RunRemoteOffloadPassAsync(remote, emergency: true, deletesHealthy: true, compactionHealthy: true, CancellationToken.None));
+                    for (long k = firstKey + 1; k < keyId; k++)
+                    {
+                        handle.Free(k);
+                    }
+                }
+
+                // Trigger initial compaction failure reaching threshold (1).
+                using var parkedAfterFirstFail = new ManualResetEventSlim(false);
+                int writesBefore = provider.WriteAttempts;
+                provider.FailWrites = true;
+                remote.OnBeforeWorkerWaitForTests = _ =>
+                {
+                    if (provider.WriteAttempts > writesBefore && remote.Directory.DeletingBytes == 0)
+                    {
+                        parkedAfterFirstFail.Set();
+                    }
+                };
+                store.IdleDeepClean();
+                Assert.True(parkedAfterFirstFail.Wait(TimeSpan.FromSeconds(10)));
+                remote.OnBeforeWorkerWaitForTests = null;
+
+                // While failure backoff is still active, IdleDeepClean keeps one follow-up turn alive so the probe isn't dropped.
+                remote.SetNextCompactionAttemptTickMsForTests(Environment.TickCount64 + 60_000);
+                Assert.True(store.IdleDeepClean());
+
+                // Once backoff expires, IdleDeepClean dispatches a single recovery probe and keeps cleanup pending.
+                remote.SetNextCompactionAttemptTickMsForTests(0);
+                using var parkedAfterProbeFail = new ManualResetEventSlim(false);
+                int writesBeforeProbe = provider.WriteAttempts;
+                remote.OnBeforeWorkerWaitForTests = _ =>
+                {
+                    if (provider.WriteAttempts > writesBeforeProbe && !remote.HasPendingIdleCompactionForTests)
+                    {
+                        parkedAfterProbeFail.Set();
+                    }
+                };
+                Assert.True(store.IdleDeepClean());
+                Assert.True(parkedAfterProbeFail.Wait(TimeSpan.FromSeconds(10)));
+                remote.OnBeforeWorkerWaitForTests = null;
+
+                // Now that the recovery probe failed with the provider still broken, IdleDeepClean trims scratch and parks.
+                remote.SetNextCompactionAttemptTickMsForTests(0);
+                Assert.False(store.IdleDeepClean());
+                Assert.Equal(0L, store.ScratchPool.RetainedIdleBytes);
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task IdleDeepClean_SnapshotBeforeWorkerPinsCandidates_DoesNotParkBeforeScratchReturns()
+        {
+            using var memory = new StreamMemoryManager("spill_idle_snapshot_race");
+            var allocator = memory.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            using var provider = new MemoryFileProvider();
+            using (var store = new SpillStore(allocator, new SpillStoreOptions
+            {
+                RemoteStorageProvider = provider,
+                MaxRemoteBytes = 1024 * 1024,
+                DisableProactiveRemoteOffloadForTests = true
+            }, spillFilePath: null, transportOverride: new InMemoryFaultRawFileTransport(4096)))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.EphemeralTree))
+            {
+                await store.InitializeRemoteAsync();
+                var remote = store.RemoteTier!;
+                long key = 1;
+                for (int blob = 0; blob < 2; blob++)
+                {
+                    long first = key;
+                    for (int record = 0; record < 14; record++, key++)
+                    {
+                        var payload = SpillStoreTestHelpers.MakeKeyStampedPayload(key, 1, 16 * 1024);
+                        handle.Write(key, 1, new SerializableObject(new SpillTestPayload(payload), serializer));
+                    }
+                    await store.FlushAllAsync();
+                    Assert.Equal(RemoteWorkPassOutcome.Progressed, await store.RunRemoteOffloadPassAsync(
+                        remote, emergency: true, deletesHealthy: true, compactionHealthy: true, CancellationToken.None));
+                    for (long freed = first + 1; freed < key; freed++) handle.Free(freed);
+                }
+
+                using var workerParked = new ManualResetEventSlim();
+                using var releaseWorker = new ManualResetEventSlim();
+                using var uploadEntered = new ManualResetEventSlim();
+                var releaseUpload = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                remote.OnBeforeWorkerWaitForTests = _ =>
+                {
+                    workerParked.Set();
+                    if (!releaseWorker.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("worker release");
+                };
+                remote.OnBeforeCompactionUploadForTests = (_, token) =>
+                {
+                    uploadEntered.Set();
+                    return new ValueTask(releaseUpload.Task.WaitAsync(token));
+                };
+                bool pending;
+                try
+                {
+                    remote.SignalWorker();
+                    Assert.True(workerParked.Wait(TimeSpan.FromSeconds(10)));
+                    Assert.True(remote.OnIdleDeepClean());
+                    Assert.True(remote.HasPendingIdleCompactionForTests);
+                    remote.OnAfterIdleWorkSnapshotForTests = () =>
+                    {
+                        remote.OnBeforeWorkerWaitForTests = null;
+                        releaseWorker.Set();
+                        Assert.True(uploadEntered.Wait(TimeSpan.FromSeconds(10)));
+                    };
+
+                    pending = store.IdleDeepClean();
+                    Assert.False(remote.Directory.HasActionableIdleCompaction(hasPendingDeletesOrScan: false));
+                }
+                finally
+                {
+                    remote.OnAfterIdleWorkSnapshotForTests = null;
+                    remote.OnBeforeWorkerWaitForTests = null;
+                    releaseWorker.Set();
+                    releaseUpload.TrySetResult();
+                }
+                await WaitUntilAsync(
+                    () => remote.CompactionBlobsTotal >= 1 && remote.Directory.ActiveBlobCount == 1 && remote.Directory.DeletingBytes == 0 && store.ScratchPool.RetainedIdleBytes >= 512 * 1024,
+                    TimeSpan.FromSeconds(10));
+                Assert.True(pending,
+                    "Idle cleanup sampled no in-flight work, then the worker pinned every candidate; the stale snapshot let it park before the scratch lease returned.");
+            }
+            Assert.Equal(0L, memory.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task IdleDeepClean_PinnedRetiredScatterInTrailingExtent_ReportsPendingMaintenance()
+        {
+            using var streamMem = new StreamMemoryManager("spill_idle_pinned_scatter_tail");
+            var alloc = streamMem.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            var transport = new InMemoryFaultRawFileTransport(alignment: 4096, enforceAlignment: true);
+
+            using (var store = new SpillStore(alloc, new SpillStoreOptions(), spillFilePath: null, transportOverride: transport))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.Committing))
+            {
+                byte[] filler = SpillStoreTestHelpers.MakePattern(240 * 1024, seed: 19, multiplier: 29);
+                for (int i = 0; i < SpillLayout.TilesPerExtent; i++)
+                {
+                    handle.WriteDirect(i, new SerializableObject(new SpillTestPayload(filler), serializer));
+                }
+                await store.FlushAllAsync();
+
+                const long scatterKey = 80_000;
+                const int scatterTiles = 10;
+                byte[] scatterData = SpillStoreTestHelpers.MakeKeyStampedPayload(scatterKey, 1, scatterTiles * SpillLayout.MaxPackedPayloadBytes);
+                handle.WriteDirect(scatterKey, new SerializableObject(new SpillTestPayload(scatterData), serializer));
+                await store.FlushAllAsync();
+
+                Assert.True(handle.Table.TryGet(scatterKey, out var beforeEntry));
+                Assert.Equal(SpillRecordClass.Scatter, beforeEntry.RecordClass);
+                Assert.Equal(SpillLocationKind.Scatter, beforeEntry.LocationKind);
+
+                for (int i = 0; i < SpillLayout.TilesPerExtent; i++)
+                {
+                    handle.Free(i);
+                }
+
+                Assert.True(store.ScatterRegistry.TryPin(beforeEntry.Location, beforeEntry.Offset, out var scatterPin));
+                bool hasMore;
+                try
+                {
+                    hasMore = store.IdleDeepClean();
+                    Assert.True(store.ScatterRegistry.RetiredPendingUnpinTiles > 0);
+                    Assert.Equal(0L, store.TileAllocator.PinnedPendingReturnTiles);
+                    Assert.True(store.TileAllocator.TotalTiles >= 2 * SpillLayout.TilesPerExtent);
+                }
+                finally
+                {
+                    scatterPin!.Dispose();
+                }
+
+                Assert.True(store.TileAllocator.GetTrailingFreeExtentCount() >= 1);
+                Assert.True(hasMore,
+                    "IdleDeepClean returned false while a reader-pinned retired Scatter record (RetiredPendingUnpinTiles > 0) blocked truncating the trailing extent.");
+            }
+
+            Assert.Equal(0L, streamMem.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task IdleDeepClean_RecoveryProbeDiscardedByTransientPin_DoesNotPermanentlyLatchCompactionOff()
+        {
+            using var memory = new StreamMemoryManager("spill_idle_probe_transient_pin");
+            var allocator = memory.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            using var provider = new MemoryFileProvider();
+
+            using (var store = new SpillStore(allocator, new SpillStoreOptions
+            {
+                RemoteStorageProvider = provider,
+                RemoteBlobTargetBytesForTests = 512 * 1024,
+                DisableProactiveRemoteOffloadForTests = true,
+                RemoteMaxConsecutiveFailuresForTests = 1
+            }, spillFilePath: null, transportOverride: new InMemoryFaultRawFileTransport(4096)))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.EphemeralTree))
+            {
+                await store.InitializeRemoteAsync();
+                var remote = store.RemoteTier!;
+
+                var survivingKeys = new List<long>();
+                long key = 1;
+                for (int blob = 0; blob < 2; blob++)
+                {
+                    long first = key;
+                    survivingKeys.Add(first);
+                    for (int record = 0; record < 14; record++, key++)
+                    {
+                        var payload = SpillStoreTestHelpers.MakeKeyStampedPayload(key, 1, 16 * 1024);
+                        handle.Write(key, 1, new SerializableObject(new SpillTestPayload(payload), serializer));
+                    }
+                    await store.FlushAllAsync();
+                    Assert.Equal(RemoteWorkPassOutcome.Progressed, await store.RunRemoteOffloadPassAsync(
+                        remote, emergency: true, deletesHealthy: true, compactionHealthy: true, CancellationToken.None));
+                    for (long freed = first + 1; freed < key; freed++)
+                    {
+                        handle.Free(freed);
+                    }
+                }
+
+                remote.RecordCompactionFailure(new IOException("transient failure"));
+                remote.SetNextCompactionAttemptTickMsForTests(0);
+
+                using var workerAtWait = new ManualResetEventSlim();
+                using var releaseWorker = new ManualResetEventSlim();
+                remote.OnBeforeWorkerWaitForTests = _ =>
+                {
+                    workerAtWait.Set();
+                    if (!releaseWorker.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("worker release");
+                };
+
+                var pinnedSlots = new List<(uint SlotId, uint Gen)>();
+                try
+                {
+                    remote.SignalWorker();
+                    Assert.True(workerAtWait.Wait(TimeSpan.FromSeconds(10)));
+
+                    Assert.True(store.IdleDeepClean());
+                    Assert.True(remote.HasPendingIdleCompactionForTests);
+
+                    foreach (long k in survivingKeys)
+                    {
+                        Assert.True(handle.Table.TryGet(k, out var entry));
+                        Assert.Equal(SpillLocationKind.RemoteBlob, entry.LocationKind);
+                        Assert.True(remote.TryPin(entry.Location, entry.ChunkGeneration, out _, out _));
+                        pinnedSlots.Add((entry.Location, entry.ChunkGeneration));
+                    }
+
+                    using var workerConsumedAndParked = new ManualResetEventSlim();
+                    remote.OnBeforeWorkerWaitForTests = sleepMs =>
+                    {
+                        if (sleepMs < 0 && !remote.HasPendingIdleCompactionForTests)
+                        {
+                            workerConsumedAndParked.Set();
+                        }
+                    };
+                    releaseWorker.Set();
+                    Assert.True(workerConsumedAndParked.Wait(TimeSpan.FromSeconds(10)));
+                    remote.OnBeforeWorkerWaitForTests = null;
+                }
+                finally
+                {
+                    remote.OnBeforeWorkerWaitForTests = null;
+                    releaseWorker.Set();
+                    foreach (var (slotId, gen) in pinnedSlots)
+                    {
+                        remote.Unpin(slotId, gen, signalWorkerOnSparseLive: false);
+                    }
+                }
+
+                Assert.Equal(2, remote.Directory.ActiveBlobCount);
+                Assert.Equal(0L, remote.CompactionBlobsTotal);
+                Assert.True(store.IdleDeepClean(),
+                    "IdleDeepClean permanently latched idle compaction off after a recovery probe was discarded by a transient pin without ever probing the provider.");
+            }
+
+            Assert.Equal(0L, memory.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task IdleDeepClean_ProactiveSoftOffloadFinishingAfterIdlePark_TrimsScratchOnWorkerPark()
+        {
+            using var memory = new StreamMemoryManager("spill_idle_proactive_offload_scratch");
+            var allocator = memory.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            using var provider = new MemoryFileProvider();
+
+            using (var store = new SpillStore(allocator, new SpillStoreOptions
+            {
+                RemoteStorageProvider = provider,
+                RemoteBlobTargetBytesForTests = 512 * 1024,
+                LocalOffloadTargetBytes = 256 * 1024,
+                DisableProactiveRemoteOffloadForTests = false
+            }, spillFilePath: null, transportOverride: new InMemoryFaultRawFileTransport(4096)))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.EphemeralTree))
+            {
+                await store.InitializeRemoteAsync();
+                var remote = store.RemoteTier!;
+
+                using var workerPaused = new ManualResetEventSlim();
+                using var releaseWorker = new ManualResetEventSlim();
+                remote.OnBeforeWorkerWaitForTests = _ =>
+                {
+                    workerPaused.Set();
+                    if (!releaseWorker.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("worker release");
+                };
+
+                try
+                {
+                    remote.SignalWorker();
+                    Assert.True(workerPaused.Wait(TimeSpan.FromSeconds(10)));
+
+                    byte[] payload = SpillStoreTestHelpers.MakePattern(200 * 1024, seed: 41, multiplier: 13);
+                    for (int k = 1; k <= 4; k++)
+                    {
+                        handle.Write(k, 1, new SerializableObject(new SpillTestPayload(payload), serializer));
+                    }
+                    await store.FlushAllAsync();
+
+                    bool hasMore = store.IdleDeepClean();
+                    Assert.False(hasMore);
+
+                    using var workerParkedAfterOffload = new ManualResetEventSlim();
+                    int observedSleepMs = int.MinValue;
+                    remote.OnBeforeWorkerWaitForTests = sleepMs =>
+                    {
+                        observedSleepMs = sleepMs;
+                        if (sleepMs < 0)
+                        {
+                            workerParkedAfterOffload.Set();
+                        }
+                    };
+                    releaseWorker.Set();
+                    remote.SignalWorker();
+                    Assert.True(workerParkedAfterOffload.Wait(TimeSpan.FromSeconds(10)),
+                        $"Worker did not park (last sleepMs={observedSleepMs}, activeBlobs={remote.Directory.ActiveBlobCount}, localInUse={store.LocalInUseBytes}).");
+                    remote.OnBeforeWorkerWaitForTests = null;
+                }
+                finally
+                {
+                    remote.OnBeforeWorkerWaitForTests = null;
+                    releaseWorker.Set();
+                }
+
+                Assert.True(remote.Directory.ActiveBlobCount >= 1,
+                    $"Expected proactive soft offload to create >= 1 remote blob (localInUse={store.LocalInUseBytes}, uploadAdmission={remote.IsUploadAdmissionOpen}).");
+                Assert.Equal(0L, store.ScratchPool.RetainedIdleBytes);
+            }
+
+            Assert.Equal(0L, memory.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task ActiveProactiveOffload_WorkerPark_DoesNotTrimForegroundScratchPool()
+        {
+            using var memory = new StreamMemoryManager("spill_active_proactive_offload_scratch");
+            var allocator = memory.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            using var provider = new MemoryFileProvider();
+
+            using (var store = new SpillStore(allocator, new SpillStoreOptions
+            {
+                RemoteStorageProvider = provider,
+                RemoteBlobTargetBytesForTests = 512 * 1024,
+                LocalOffloadTargetBytes = 256 * 1024,
+                DisableProactiveRemoteOffloadForTests = false
+            }, spillFilePath: null, transportOverride: new InMemoryFaultRawFileTransport(4096)))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.EphemeralTree))
+            {
+                await store.InitializeRemoteAsync();
+                var remote = store.RemoteTier!;
+
+                using var workerPaused = new ManualResetEventSlim();
+                using var releaseWorker = new ManualResetEventSlim();
+                remote.OnBeforeWorkerWaitForTests = _ =>
+                {
+                    workerPaused.Set();
+                    if (!releaseWorker.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("worker release");
+                };
+
+                long retainedBeforeOffload;
+                long retainedAtPark = -1;
+                try
+                {
+                    remote.SignalWorker();
+                    Assert.True(workerPaused.Wait(TimeSpan.FromSeconds(10)));
+
+                    byte[] payload = SpillStoreTestHelpers.MakePattern(200 * 1024, seed: 41, multiplier: 13);
+                    for (int k = 1; k <= 4; k++)
+                    {
+                        handle.Write(k, 1, new SerializableObject(new SpillTestPayload(payload), serializer));
+                    }
+                    await store.FlushAllAsync();
+                    retainedBeforeOffload = store.ScratchPool.RetainedIdleBytes;
+
+                    using var workerParkedAfterOffload = new ManualResetEventSlim();
+                    remote.OnBeforeWorkerWaitForTests = sleepMs =>
+                    {
+                        if (sleepMs < 0)
+                        {
+                            retainedAtPark = store.ScratchPool.RetainedIdleBytes;
+                            workerParkedAfterOffload.Set();
+                        }
+                    };
+                    releaseWorker.Set();
+                    remote.SignalWorker();
+                    Assert.True(workerParkedAfterOffload.Wait(TimeSpan.FromSeconds(10)), "The worker did not park after the proactive offload.");
+                    remote.OnBeforeWorkerWaitForTests = null;
+                }
+                finally
+                {
+                    remote.OnBeforeWorkerWaitForTests = null;
+                    releaseWorker.Set();
+                }
+
+                Assert.True(remote.Directory.ActiveBlobCount >= 1, "Expected the proactive soft offload to run and create a remote blob.");
+                Assert.True(retainedBeforeOffload > 0, "Precondition: foreground writes leave warm scratch buffers pooled.");
+                Assert.True(retainedAtPark > 0,
+                    $"An active-path proactive offload pass trimmed the shared foreground scratch pool on park (retained before={retainedBeforeOffload}, at park={retainedAtPark}).");
+            }
+
+            Assert.Equal(0L, memory.GetAllocatedMemory());
+        }
+
+        private sealed class FailSingleFileIdMemoryProvider : MemoryFileProvider, FlowtideDotNet.Storage.Persistence.Reservoir.IReservoirStorageProvider
+        {
+            private long _failFileId;
+
+            public ulong FailFileId
+            {
+                get => (ulong)Volatile.Read(ref _failFileId);
+                set => Volatile.Write(ref _failFileId, (long)value);
+            }
+
+            public new Task WriteDataFileAsync(ulong fileId, ulong crc64, int size, bool isBundled, System.IO.Pipelines.PipeReader data, CancellationToken cancellationToken = default)
+            {
+                ulong target = FailFileId;
+                if (target != 0 && fileId == target)
+                {
+                    return Task.FromException(new IOException($"Simulated stale in-flight probe failure for file {fileId}."));
+                }
+                return base.WriteDataFileAsync(fileId, crc64, size, isBundled, data, cancellationToken);
+            }
+        }
+
+        [Fact]
+        public async Task IdleDeepClean_ActivityDuringInFlightFailingRecoveryProbe_DoesNotLatchCompactionOff()
+        {
+            using var memory = new StreamMemoryManager("spill_idle_probe_inflight_activity");
+            var allocator = memory.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            using var provider = new FailSingleFileIdMemoryProvider();
+
+            using (var store = new SpillStore(allocator, new SpillStoreOptions
+            {
+                RemoteStorageProvider = provider,
+                RemoteBlobTargetBytesForTests = 512 * 1024,
+                DisableProactiveRemoteOffloadForTests = true,
+                RemoteMaxConsecutiveFailuresForTests = 1
+            }, spillFilePath: null, transportOverride: new InMemoryFaultRawFileTransport(4096)))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.EphemeralTree))
+            {
+                await store.InitializeRemoteAsync();
+                var remote = store.RemoteTier!;
+
+                long key = 1;
+                for (int blob = 0; blob < 2; blob++)
+                {
+                    long first = key;
+                    for (int record = 0; record < 14; record++, key++)
+                    {
+                        var payload = SpillStoreTestHelpers.MakeKeyStampedPayload(key, 1, 16 * 1024);
+                        handle.Write(key, 1, new SerializableObject(new SpillTestPayload(payload), serializer));
+                    }
+                    await store.FlushAllAsync();
+                    Assert.Equal(RemoteWorkPassOutcome.Progressed, await store.RunRemoteOffloadPassAsync(
+                        remote, emergency: true, deletesHealthy: true, compactionHealthy: true, CancellationToken.None));
+                    for (long freed = first + 1; freed < key; freed++)
+                    {
+                        handle.Free(freed);
+                    }
+                }
+
+                remote.RecordCompactionFailure(new IOException("initial transient outage"));
+                remote.SetNextCompactionAttemptTickMsForTests(0);
+
+                var probeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var releaseProbe = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                remote.OnBeforeCompactionUploadForTests = (fileId, token) =>
+                {
+                    provider.FailFileId = fileId;
+                    probeEntered.TrySetResult();
+                    return new ValueTask(releaseProbe.Task.WaitAsync(token));
+                };
+
+                try
+                {
+                    Assert.True(store.IdleDeepClean());
+                    await probeEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+                    long freshFirst = key;
+                    for (int record = 0; record < 14; record++, key++)
+                    {
+                        var payload = SpillStoreTestHelpers.MakeKeyStampedPayload(key, 1, 16 * 1024);
+                        handle.Write(key, 1, new SerializableObject(new SpillTestPayload(payload), serializer));
+                    }
+                    await store.FlushAllAsync();
+                    Assert.Equal(RemoteWorkPassOutcome.Progressed, await store.RunRemoteOffloadPassAsync(
+                        remote, emergency: true, deletesHealthy: true, compactionHealthy: true, CancellationToken.None));
+                    for (long freed = freshFirst + 1; freed < key; freed++)
+                    {
+                        handle.Free(freed);
+                    }
+
+                    using var workerParked = new ManualResetEventSlim();
+                    remote.OnBeforeWorkerWaitForTests = sleepMs =>
+                    {
+                        if (sleepMs < 0 && !remote.HasPendingIdleCompactionForTests)
+                        {
+                            workerParked.Set();
+                        }
+                    };
+                    remote.OnBeforeCompactionUploadForTests = null;
+                    releaseProbe.TrySetResult();
+                    Assert.True(workerParked.Wait(TimeSpan.FromSeconds(10)));
+                    remote.OnBeforeWorkerWaitForTests = null;
+                }
+                finally
+                {
+                    remote.OnBeforeCompactionUploadForTests = null;
+                    remote.OnBeforeWorkerWaitForTests = null;
+                    releaseProbe.TrySetResult();
+                }
+
+                provider.FailFileId = 0;
+                remote.SetNextCompactionAttemptTickMsForTests(0);
+                Assert.True(store.IdleDeepClean(),
+                    "A stale failing recovery probe unconditionally latched idle compaction off after concurrent healthy write/release activity ran while the probe was in flight.");
+            }
+
+            Assert.Equal(0L, memory.GetAllocatedMemory());
+        }
+
+        private sealed class SplitDeleteBatchProvider : MemoryFileProvider
+        {
+            private int _deleteCalls;
+            public readonly TaskCompletionSource SecondDeleteEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public readonly TaskCompletionSource ReleaseSecondDelete = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public readonly TaskCompletionSource ThirdDeleteEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public readonly TaskCompletionSource ReleaseThirdDelete = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public override async Task DeleteDataFileAsync(ulong fileId, CancellationToken cancellationToken = default)
+            {
+                int call = Interlocked.Increment(ref _deleteCalls);
+                if (call == 1)
+                {
+                    throw new IOException("Simulated failure on first delete in concurrent batch.");
+                }
+                if (call == 2)
+                {
+                    SecondDeleteEntered.TrySetResult();
+                    await ReleaseSecondDelete.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                else if (call == 3)
+                {
+                    ThirdDeleteEntered.TrySetResult();
+                    await ReleaseThirdDelete.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                await base.DeleteDataFileAsync(fileId, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        [Fact]
+        public async Task IdleDeepClean_DeleteFailureDuringQueuedIdleRequestAndTransientPin_DoesNotStrandScratchOnPark()
+        {
+            using var memory = new StreamMemoryManager("spill_idle_delete_batch_pin_scratch");
+            var allocator = memory.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            using var provider = new SplitDeleteBatchProvider();
+
+            using (var store = new SpillStore(allocator, new SpillStoreOptions
+            {
+                RemoteStorageProvider = provider,
+                RemoteBlobTargetBytesForTests = 512 * 1024,
+                DisableProactiveRemoteOffloadForTests = true,
+                RemoteMaxConsecutiveFailuresForTests = 1
+            }, spillFilePath: null, transportOverride: new InMemoryFaultRawFileTransport(4096)))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.EphemeralTree))
+            {
+                await store.InitializeRemoteAsync();
+                var remote = store.RemoteTier!;
+
+                var survivingKeys = new List<long>();
+                var deadBlobRanges = new List<(long Start, long End)>();
+                long key = 1;
+                for (int blob = 0; blob < 5; blob++)
+                {
+                    long first = key;
+                    for (int record = 0; record < 14; record++, key++)
+                    {
+                        var payload = SpillStoreTestHelpers.MakeKeyStampedPayload(key, 1, 16 * 1024);
+                        handle.Write(key, 1, new SerializableObject(new SpillTestPayload(payload), serializer));
+                    }
+                    await store.FlushAllAsync();
+                    Assert.Equal(RemoteWorkPassOutcome.Progressed, await store.RunRemoteOffloadPassAsync(
+                        remote, emergency: true, deletesHealthy: true, compactionHealthy: true, CancellationToken.None));
+                    if (blob < 2)
+                    {
+                        survivingKeys.Add(first);
+                        for (long freed = first + 1; freed < key; freed++)
+                        {
+                            handle.Free(freed);
+                        }
+                    }
+                    else
+                    {
+                        deadBlobRanges.Add((first, key));
+                    }
+                }
+
+                using var workerPaused = new ManualResetEventSlim();
+                using var releaseWorker = new ManualResetEventSlim();
+                remote.OnBeforeWorkerWaitForTests = _ =>
+                {
+                    workerPaused.Set();
+                    if (!releaseWorker.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("worker release");
+                };
+
+                var pinnedSlots = new List<(uint SlotId, uint Gen)>();
+                bool hasMoreDuringDeleteOutage;
+                try
+                {
+                    remote.SignalWorker();
+                    Assert.True(workerPaused.Wait(TimeSpan.FromSeconds(10)));
+
+                    foreach (var (start, end) in deadBlobRanges)
+                    {
+                        for (long k = start; k < end; k++)
+                        {
+                            handle.Free(k);
+                        }
+                    }
+
+                    Assert.True(store.IdleDeepClean());
+                    Assert.True(remote.HasPendingIdleCompactionForTests);
+
+                    remote.OnBeforeWorkerWaitForTests = null;
+                    releaseWorker.Set();
+
+                    await Task.WhenAll(provider.SecondDeleteEntered.Task, provider.ThirdDeleteEntered.Task).WaitAsync(TimeSpan.FromSeconds(10));
+                    await WaitUntilAsync(() => remote.FailuresTotal >= 1, TimeSpan.FromSeconds(10));
+
+                    hasMoreDuringDeleteOutage = store.IdleDeepClean();
+
+                    foreach (long k in survivingKeys)
+                    {
+                        Assert.True(handle.Table.TryGet(k, out var entry));
+                        Assert.Equal(SpillLocationKind.RemoteBlob, entry.LocationKind);
+                        Assert.True(remote.TryPin(entry.Location, entry.ChunkGeneration, out _, out _));
+                        pinnedSlots.Add((entry.Location, entry.ChunkGeneration));
+                    }
+
+                    provider.ReleaseSecondDelete.TrySetResult();
+                    await WaitUntilAsync(() => remote.DeleteBlobsTotal >= 1, TimeSpan.FromSeconds(10));
+
+                    using var workerParked = new ManualResetEventSlim();
+                    remote.OnBeforeWorkerWaitForTests = sleepMs =>
+                    {
+                        if (sleepMs < 0 && remote.CompactionBlobsTotal >= 1 && remote.Directory.DeletingBytes == 0)
+                        {
+                            workerParked.Set();
+                        }
+                    };
+
+                    foreach (var (slotId, gen) in pinnedSlots)
+                    {
+                        remote.Unpin(slotId, gen, signalWorkerOnSparseLive: true);
+                    }
+                    pinnedSlots.Clear();
+                    provider.ReleaseThirdDelete.TrySetResult();
+
+                    Assert.True(workerParked.Wait(TimeSpan.FromSeconds(10)));
+                    remote.OnBeforeWorkerWaitForTests = null;
+                }
+                finally
+                {
+                    remote.OnBeforeWorkerWaitForTests = null;
+                    releaseWorker.Set();
+                    provider.ReleaseSecondDelete.TrySetResult();
+                    provider.ReleaseThirdDelete.TrySetResult();
+                    foreach (var (slotId, gen) in pinnedSlots)
+                    {
+                        remote.Unpin(slotId, gen, signalWorkerOnSparseLive: false);
+                    }
+                }
+
+                Assert.True(remote.CompactionBlobsTotal >= 1);
+                Assert.True(hasMoreDuringDeleteOutage || store.ScratchPool.RetainedIdleBytes == 0L,
+                    $"IdleDeepClean returned false during delete failure while an idle request remained queued (hasMore={hasMoreDuringDeleteOutage}), and the worker subsequently compacted and parked with {store.ScratchPool.RetainedIdleBytes} bytes stranded in ScratchPool.");
+            }
+
+            Assert.Equal(0L, memory.GetAllocatedMemory());
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task IdleDeepClean_OverlappedAsyncFlusherPostZeroOnLocalTilesChanged_DoesNotClearIdleParkedAndStrandScratch(bool forceAsyncWriteCompletion)
+        {
+            using var memory = new StreamMemoryManager("spill_idle_overlapped_flusher_scratch_" + forceAsyncWriteCompletion);
+            var allocator = memory.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            using var provider = new MemoryFileProvider();
+            using var transport = new InMemoryFaultRawFileTransport(
+                alignment: 4096,
+                enforceAlignment: true,
+                supportsOverlappedAsyncReads: true,
+                supportsOverlappedAsyncWrites: true);
+            if (forceAsyncWriteCompletion)
+            {
+                transport.BeforeAsyncWriteHook = async (_, _, _) => await Task.Yield();
+            }
+
+            using (var store = new SpillStore(allocator, new SpillStoreOptions
+            {
+                RemoteStorageProvider = provider,
+                RemoteBlobTargetBytesForTests = 512 * 1024,
+                LocalOffloadTargetBytes = 256 * 1024,
+                DisableProactiveRemoteOffloadForTests = false
+            }, spillFilePath: null, transportOverride: transport))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.EphemeralTree))
+            {
+                await store.InitializeRemoteAsync();
+                var remote = store.RemoteTier!;
+
+                // Hold the remote worker before Tick 1 so OnLocalTilesChanged() (which now fires before
+                // DecrementFlushingCount_Locked) cannot finish offloading before workerParkedAfterOffload is armed.
+                using var workerPaused = new ManualResetEventSlim(false);
+                using var releaseWorker = new ManualResetEventSlim(false);
+                remote.OnBeforeWorkerWaitForTests = _ =>
+                {
+                    workerPaused.Set();
+                    if (!releaseWorker.Wait(TimeSpan.FromSeconds(10)))
+                    {
+                        throw new TimeoutException("worker release");
+                    }
+                };
+
+                // Pause FlusherLoopAsync right after _flushingCount drops to 0.
+                var flusherAtZero = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var releaseFlusher = new ManualResetEventSlim(false);
+                using var flusherQueueEmpty = new ManualResetEventSlim(false);
+                int gateOnce = 1;
+                store.OnAfterFlushingCountZeroForTests = () =>
+                {
+                    if (Interlocked.Exchange(ref gateOnce, 0) == 1)
+                    {
+                        flusherAtZero.TrySetResult();
+                        if (!releaseFlusher.Wait(TimeSpan.FromSeconds(10)))
+                        {
+                            throw new TimeoutException("flusher release");
+                        }
+                    }
+                };
+
+                bool hasMoreAfterFlushingZero;
+                try
+                {
+                    remote.SignalWorker();
+                    Assert.True(workerPaused.Wait(TimeSpan.FromSeconds(10)), "Expected remote worker to pause before Tick 1.");
+
+                    // Write 3 x 200 KiB Packed records (~600 KiB) into a single open 1 MiB chunk so it stays unsealed until IdleDeepClean().
+                    byte[] payload = SpillStoreTestHelpers.MakePattern(200 * 1024, seed: 73, multiplier: 17);
+                    for (int k = 1; k <= 3; k++)
+                    {
+                        handle.Write(k, 1, new SerializableObject(new SpillTestPayload(payload), serializer));
+                    }
+
+                    // Tick 1 seals the open chunk and wakes FlusherLoopAsync.
+                    Assert.True(store.IdleDeepClean());
+                    await flusherAtZero.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+                    // Tick 2 runs while FlusherLoopAsync has dropped _flushingCount to 0 and parks (_idleParked = 1).
+                    hasMoreAfterFlushingZero = store.IdleDeepClean();
+
+                    // Release FlusherLoopAsync and confirm it completes its post-zero loop cleanly without clearing _idleParked.
+                    store.OnAfterFlushQueueEmptyBeforeNotifyForTests = () => flusherQueueEmpty.Set();
+                    releaseFlusher.Set();
+                    Assert.True(flusherQueueEmpty.Wait(TimeSpan.FromSeconds(10)), "Expected flusher to reach queue-empty state.");
+
+                    using var workerParkedAfterOffload = new ManualResetEventSlim(false);
+                    remote.OnBeforeWorkerWaitForTests = sleepMs =>
+                    {
+                        if (sleepMs < 0 && remote.Directory.ActiveBlobCount >= 1)
+                        {
+                            workerParkedAfterOffload.Set();
+                        }
+                    };
+
+                    // Release the remote worker so proactive soft offload runs and parks; scratch must be trimmed.
+                    releaseWorker.Set();
+                    remote.SignalWorker();
+                    Assert.True(workerParkedAfterOffload.Wait(TimeSpan.FromSeconds(10)), "Expected remote worker to complete proactive offload and park.");
+                    remote.OnBeforeWorkerWaitForTests = null;
+                }
+                finally
+                {
+                    store.OnAfterFlushingCountZeroForTests = null;
+                    store.OnAfterFlushQueueEmptyBeforeNotifyForTests = null;
+                    remote.OnBeforeWorkerWaitForTests = null;
+                    releaseFlusher.Set();
+                    releaseWorker.Set();
+                }
+
+                Assert.True(remote.Directory.ActiveBlobCount >= 1, "Expected proactive soft offload to create a remote blob.");
+                Assert.True(hasMoreAfterFlushingZero || store.ScratchPool.RetainedIdleBytes == 0L,
+                    $"IdleDeepClean parked after _flushingCount reached 0 (hasMore={hasMoreAfterFlushingZero}), then FlusherLoopAsync left {store.ScratchPool.RetainedIdleBytes} bytes permanently stranded in ScratchPool.");
+            }
+
+            Assert.Equal(0L, memory.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task IdleDeepClean_LateFlusherNotificationDoesNotClearParkedScratchTrim()
+        {
+            using var memory = new StreamMemoryManager("spill_idle_late_flusher_notification");
+            var allocator = memory.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            using var provider = new MemoryFileProvider();
+            using (var store = new SpillStore(allocator, new SpillStoreOptions
+            {
+                RemoteStorageProvider = provider,
+                RemoteBlobTargetBytesForTests = 512 * 1024,
+                LocalOffloadTargetBytes = 256 * 1024,
+                DisableProactiveRemoteOffloadForTests = false
+            }, spillFilePath: null, transportOverride: new InMemoryFaultRawFileTransport(4096,
+                supportsOverlappedAsyncReads: true, supportsOverlappedAsyncWrites: true)))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.EphemeralTree))
+            {
+                await store.InitializeRemoteAsync();
+                var remote = store.RemoteTier!;
+                using var workerPaused = new ManualResetEventSlim();
+                using var releaseWorker = new ManualResetEventSlim();
+                using var flusherAtZero = new ManualResetEventSlim();
+                using var releaseFlusher = new ManualResetEventSlim();
+                using var flusherNotified = new ManualResetEventSlim();
+                using var workerParked = new ManualResetEventSlim();
+                remote.OnBeforeWorkerWaitForTests = _ =>
+                {
+                    workerPaused.Set();
+                    if (!releaseWorker.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("worker release");
+                };
+                Task? flushing = null;
+                try
+                {
+                    remote.SignalWorker();
+                    Assert.True(workerPaused.Wait(TimeSpan.FromSeconds(10)));
+                    byte[] payload = SpillStoreTestHelpers.MakePattern(200 * 1024, seed: 41, multiplier: 13);
+                    for (int k = 1; k <= 4; k++)
+                    {
+                        handle.Write(k, 1, new SerializableObject(new SpillTestPayload(payload), serializer));
+                    }
+                    store.OnAfterFlushingCountZeroForTests = () =>
+                    {
+                        flusherAtZero.Set();
+                        if (!releaseFlusher.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("flusher release");
+                    };
+                    flushing = store.FlushAllAsync();
+                    Assert.True(flusherAtZero.Wait(TimeSpan.FromSeconds(10)));
+
+                    Assert.False(store.IdleDeepClean());
+                    Assert.Equal(0L, store.ScratchPool.RetainedIdleBytes);
+
+                    store.OnAfterFlushingCountZeroForTests = null;
+                    store.OnAfterFlushQueueEmptyBeforeNotifyForTests = () => flusherNotified.Set();
+                    releaseFlusher.Set();
+                    await flushing.WaitAsync(TimeSpan.FromSeconds(10));
+                    Assert.True(flusherNotified.Wait(TimeSpan.FromSeconds(10)));
+                    remote.OnBeforeWorkerWaitForTests = sleepMs =>
+                    {
+                        if (sleepMs < 0 && remote.Directory.ActiveBlobCount >= 1) workerParked.Set();
+                    };
+                    releaseWorker.Set();
+                    remote.SignalWorker();
+                    Assert.True(workerParked.Wait(TimeSpan.FromSeconds(10)));
+                    Assert.Equal(0L, store.ScratchPool.RetainedIdleBytes);
+                }
+                finally
+                {
+                    store.OnAfterFlushingCountZeroForTests = null;
+                    store.OnAfterFlushQueueEmptyBeforeNotifyForTests = null;
+                    remote.OnBeforeWorkerWaitForTests = null;
+                    releaseFlusher.Set();
+                    releaseWorker.Set();
+                    if (flushing != null) await flushing.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+            }
+            Assert.Equal(0L, memory.GetAllocatedMemory());
+        }
+
+        private sealed class PersistentFailPlusGatedDeleteProvider : MemoryFileProvider
+        {
+            private long _alwaysFailFileId;
+            private long _failOnceFileId;
+            private int _failOnceTriggered;
+            private int _thirdDeleteSeen;
+            public readonly TaskCompletionSource TwoFailuresSeen = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public readonly TaskCompletionSource ThirdDeleteEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public readonly TaskCompletionSource ReleaseThirdDelete = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public override async Task DeleteDataFileAsync(ulong fileId, CancellationToken cancellationToken = default)
+            {
+                long alwaysFail = Volatile.Read(ref _alwaysFailFileId);
+                if (alwaysFail == 0 && Interlocked.CompareExchange(ref _alwaysFailFileId, (long)fileId, 0) == 0)
+                {
+                    alwaysFail = (long)fileId;
+                }
+                else
+                {
+                    alwaysFail = Volatile.Read(ref _alwaysFailFileId);
+                }
+                if ((ulong)alwaysFail == fileId)
+                {
+                    throw new IOException($"Simulated persistent delete failure for file {fileId}.");
+                }
+
+                long failOnce = Volatile.Read(ref _failOnceFileId);
+                if (failOnce == 0 && Interlocked.CompareExchange(ref _failOnceFileId, (long)fileId, 0) == 0)
+                {
+                    failOnce = (long)fileId;
+                }
+                else
+                {
+                    failOnce = Volatile.Read(ref _failOnceFileId);
+                }
+                if ((ulong)failOnce == fileId && Interlocked.Exchange(ref _failOnceTriggered, 1) == 0)
+                {
+                    TwoFailuresSeen.TrySetResult();
+                    throw new IOException($"Simulated transient delete failure for file {fileId}.");
+                }
+
+                if ((ulong)failOnce != fileId && Interlocked.Exchange(ref _thirdDeleteSeen, 1) == 0)
+                {
+                    ThirdDeleteEntered.TrySetResult();
+                    await ReleaseThirdDelete.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                await base.DeleteDataFileAsync(fileId, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        [Fact]
+        public async Task IdleDeepClean_DeleteRecoveryCompactionWithOngoingDeleteRetryBackoff_DoesNotStrandScratchWhileIdleParked()
+        {
+            using var memory = new StreamMemoryManager("spill_idle_delete_retry_backoff_scratch");
+            var allocator = memory.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            using var provider = new PersistentFailPlusGatedDeleteProvider();
+
+            using (var store = new SpillStore(allocator, new SpillStoreOptions
+            {
+                RemoteStorageProvider = provider,
+                RemoteBlobTargetBytesForTests = 512 * 1024,
+                DisableProactiveRemoteOffloadForTests = true,
+                RemoteMaxConsecutiveFailuresForTests = 2
+            }, spillFilePath: null, transportOverride: new InMemoryFaultRawFileTransport(4096)))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.EphemeralTree))
+            {
+                await store.InitializeRemoteAsync();
+                var remote = store.RemoteTier!;
+
+                var deadBlobRanges = new List<(long Start, long End)>();
+                long key = 1;
+                for (int blob = 0; blob < 5; blob++)
+                {
+                    long first = key;
+                    for (int record = 0; record < 14; record++, key++)
+                    {
+                        var payload = SpillStoreTestHelpers.MakeKeyStampedPayload(key, 1, 16 * 1024);
+                        handle.Write(key, 1, new SerializableObject(new SpillTestPayload(payload), serializer));
+                    }
+                    await store.FlushAllAsync();
+                    Assert.Equal(RemoteWorkPassOutcome.Progressed, await store.RunRemoteOffloadPassAsync(
+                        remote, emergency: true, deletesHealthy: true, compactionHealthy: true, CancellationToken.None));
+                    if (blob < 2)
+                    {
+                        for (long freed = first + 1; freed < key; freed++)
+                        {
+                            handle.Free(freed);
+                        }
+                    }
+                    else
+                    {
+                        deadBlobRanges.Add((first, key));
+                    }
+                }
+
+                long retainedDuringDeleteBackoff = -1;
+                try
+                {
+                    foreach (var (start, end) in deadBlobRanges)
+                    {
+                        for (long k = start; k < end; k++)
+                        {
+                            handle.Free(k);
+                        }
+                    }
+
+                    // D1 (always fails) and D2 (fails once) push _consecutiveDeleteFailures to 2 while D3 is paused in the same batch.
+                    await Task.WhenAll(provider.TwoFailuresSeen.Task, provider.ThirdDeleteEntered.Task).WaitAsync(TimeSpan.FromSeconds(10));
+                    await WaitUntilAsync(() => remote.FailuresTotal >= 2, TimeSpan.FromSeconds(10));
+
+                    // With delete failure threshold hit and no queued idle request, IdleDeepClean parks (_idleParked = 1).
+                    Assert.False(store.IdleDeepClean());
+
+                    using var waitingWithBackoffAfterCompaction = new ManualResetEventSlim(false);
+                    remote.OnBeforeWorkerWaitForTests = sleepMs =>
+                    {
+                        if (sleepMs > 0 &&
+                            remote.CompactionBlobsTotal >= 1 &&
+                            !remote.HasPendingIdleCompactionForTests)
+                        {
+                            retainedDuringDeleteBackoff = store.ScratchPool.RetainedIdleBytes;
+                            waitingWithBackoffAfterCompaction.Set();
+                        }
+                    };
+
+                    // Release D3: its success resets _consecutiveDeleteFailures = 0 and triggers idle compaction,
+                    // while D1 keeps retrying with sleepMs > 0 so the worker never hits sleepMs < 0 to trim scratch.
+                    provider.ReleaseThirdDelete.TrySetResult();
+                    Assert.True(waitingWithBackoffAfterCompaction.Wait(TimeSpan.FromSeconds(10)),
+                        "Expected compaction to complete after delete recovery and worker to enter delete-retry backoff wait.");
+                    remote.OnBeforeWorkerWaitForTests = null;
+                }
+                finally
+                {
+                    remote.OnBeforeWorkerWaitForTests = null;
+                    provider.ReleaseThirdDelete.TrySetResult();
+                }
+
+                Assert.True(remote.CompactionBlobsTotal >= 1);
+                Assert.True(retainedDuringDeleteBackoff == 0L,
+                    $"Worker completed compaction while _idleParked == 1, but gated scratch trimming on sleepMs < 0 so {retainedDuringDeleteBackoff} bytes stayed stranded in ScratchPool during ongoing delete retry backoff.");
+            }
+
+            Assert.Equal(0L, memory.GetAllocatedMemory());
+        }
+
+        [Fact]
+        public async Task IdleDeepClean_ForegroundRemoteFreeAfterIdlePark_StillTrimsScratchOnWorkerPark()
+        {
+            using var memory = new StreamMemoryManager("spill_idle_park_foreground_remote_free");
+            var allocator = memory.CreateOperatorMemoryManager("spill");
+            var serializer = new SpillTestPayloadSerializer();
+            using var provider = new MemoryFileProvider();
+
+            using (var store = new SpillStore(allocator, new SpillStoreOptions
+            {
+                RemoteStorageProvider = provider,
+                RemoteBlobTargetBytesForTests = 512 * 1024,
+                LocalOffloadTargetBytes = 256 * 1024,
+                DisableProactiveRemoteOffloadForTests = false
+            }, spillFilePath: null, transportOverride: new InMemoryFaultRawFileTransport(4096)))
+            using (var handle = store.CreateTreeHandle(SpillPlacementClass.EphemeralTree))
+            {
+                await store.InitializeRemoteAsync();
+                var remote = store.RemoteTier!;
+
+                using var workerPaused = new ManualResetEventSlim();
+                using var releaseWorker = new ManualResetEventSlim();
+                remote.OnBeforeWorkerWaitForTests = _ =>
+                {
+                    workerPaused.Set();
+                    if (!releaseWorker.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("worker release");
+                };
+
+                try
+                {
+                    remote.SignalWorker();
+                    Assert.True(workerPaused.Wait(TimeSpan.FromSeconds(10)));
+
+                    // A remote-resident record, freed later from the foreground.
+                    const long remoteKey = 100;
+                    var small = SpillStoreTestHelpers.MakeKeyStampedPayload(remoteKey, 1, 16 * 1024);
+                    handle.Write(remoteKey, 1, new SerializableObject(new SpillTestPayload(small), serializer));
+                    await store.FlushAllAsync();
+                    Assert.Equal(RemoteWorkPassOutcome.Progressed, await store.RunRemoteOffloadPassAsync(
+                        remote, emergency: true, deletesHealthy: true, compactionHealthy: true, CancellationToken.None));
+                    Assert.True(handle.Table.TryGet(remoteKey, out var remoteEntry));
+                    Assert.Equal(SpillLocationKind.RemoteBlob, remoteEntry.LocationKind);
+
+                    // Local data above the soft target, offloaded by the worker once it is released.
+                    byte[] payload = SpillStoreTestHelpers.MakePattern(200 * 1024, seed: 41, multiplier: 13);
+                    for (int k = 1; k <= 4; k++)
+                    {
+                        handle.Write(k, 1, new SerializableObject(new SpillTestPayload(payload), serializer));
+                    }
+                    await store.FlushAllAsync();
+
+                    Assert.False(store.IdleDeepClean(), "Precondition: the cache cleaner parks.");
+
+                    // Foreground release after the park (a checkpoint commit freeing a spilled page).
+                    handle.Free(remoteKey);
+
+                    using var workerParkedAfterOffload = new ManualResetEventSlim();
+                    int observedSleepMs = int.MinValue;
+                    remote.OnBeforeWorkerWaitForTests = sleepMs =>
+                    {
+                        observedSleepMs = sleepMs;
+                        if (sleepMs < 0)
+                        {
+                            workerParkedAfterOffload.Set();
+                        }
+                    };
+                    releaseWorker.Set();
+                    remote.SignalWorker();
+                    Assert.True(workerParkedAfterOffload.Wait(TimeSpan.FromSeconds(10)),
+                        $"Worker did not park (last sleepMs={observedSleepMs}, activeBlobs={remote.Directory.ActiveBlobCount}, localInUse={store.LocalInUseBytes}).");
+                    remote.OnBeforeWorkerWaitForTests = null;
+                }
+                finally
+                {
+                    remote.OnBeforeWorkerWaitForTests = null;
+                    releaseWorker.Set();
+                }
+
+                Assert.True(remote.Directory.ActiveBlobCount >= 1,
+                    $"Expected the proactive soft offload to create a remote blob (localInUse={store.LocalInUseBytes}).");
+                Assert.Equal(0L, store.ScratchPool.RetainedIdleBytes);
+            }
+
+            Assert.Equal(0L, memory.GetAllocatedMemory());
+        }
     }
 }

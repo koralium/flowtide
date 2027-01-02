@@ -34,6 +34,10 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
         public override Task DeleteAsync()
         {
             Debug.Assert(_context != null, nameof(_context));
+            if (!_context.IsCurrentStateInstance(this))
+            {
+                return Task.CompletedTask;
+            }
 
             // Blocks must be created before delete can be called
             _context.ForEachBlock((key, block) =>
@@ -61,6 +65,10 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
         public override Task Initialize(StreamStateValue previousState)
         {
             Debug.Assert(_context != null, nameof(_context));
+            if (!_context.IsCurrentStateInstance(this))
+            {
+                return Task.CompletedTask;
+            }
             _context.SetStatus(StreamStatus.Stopped);
 
             // A delete requested while the stream was stopping is honored now that the stop

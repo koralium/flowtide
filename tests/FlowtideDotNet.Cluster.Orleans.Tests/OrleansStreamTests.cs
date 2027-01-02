@@ -10,6 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using FlowtideDotNet.AcceptanceTests.Internal;
 using FlowtideDotNet.Core.Optimizer;
 using FlowtideDotNet.Core.Optimizer.DistributedMode;
 using FlowtideDotNet.Cluster.Orleans.Interfaces;
@@ -116,6 +117,177 @@ namespace FlowtideDotNet.Cluster.Orleans.Tests
             await WaitForResult("filter_out", expected, TimeSpan.FromSeconds(60));
 
             await streamGrain.StopStreamAsync();
+        }
+
+        [Fact]
+        public async Task GrainLoopSleepsUntilTriggers()
+        {
+            const string name = "orleans_test_tick_loop";
+            var scheduler = new FlowtideDotNet.Base.Engine.DefaultStreamScheduler();
+            OrleansClusterFixtureBase.RegisterTestScheduler(name, scheduler);
+            var streamGrain = _fixture.Cluster.GrainFactory.GetGrain<IStreamGrain>(name);
+            try
+            {
+                // VALUES source registers no recurring trigger so the grain stream is genuinely idle.
+                // Injecting the scheduler via ConfigureBuilder also verifies SubStreamGrain drives the
+                // final built scheduler rather than an overwritten pre-hook instance.
+                await streamGrain.StartStreamAsync(new StartStreamRequest(@"
+                    INSERT INTO tick_loop_out SELECT * FROM (VALUES (1), (2));", substreamCount: 1));
+                try
+                {
+                    var deadline = DateTime.UtcNow.AddSeconds(60);
+                    while (true)
+                    {
+                        var status = await streamGrain.GetStatusAsync();
+                        if (status.IsStarted && status.Substreams.Count == 1 &&
+                            status.Substreams[0].State == FlowtideDotNet.Base.Engine.StreamStateValue.Running)
+                        {
+                            break;
+                        }
+                        Assert.True(DateTime.UtcNow < deadline, "Substream grain did not reach Running.");
+                        await Task.Delay(50);
+                    }
+
+                    await TickLoopProbe.AssertSleepsUntilTriggers(scheduler);
+                }
+                finally
+                {
+                    await streamGrain.StopStreamAsync();
+                }
+
+                // After StopStreamAsync, the grain's tick loop must be cancelled and must not tick again.
+                var ticksAfterStop = scheduler.TicksForTests;
+                await scheduler.Schedule("post_stop", "probe", TimeSpan.FromMilliseconds(20));
+                try
+                {
+                    await Task.Delay(150);
+                    Assert.Equal(ticksAfterStop, scheduler.TicksForTests);
+                }
+                finally
+                {
+                    await scheduler.RemoveSchedule("post_stop", "probe");
+                }
+            }
+            finally
+            {
+                OrleansClusterFixtureBase.UnregisterTestScheduler(name);
+            }
+        }
+
+        private sealed class SecondCallGatedPauseMonitor : Microsoft.Extensions.Options.IOptionsMonitor<FlowtideDotNet.Base.FlowtidePauseOptions>, IDisposable
+        {
+            private readonly FlowtideDotNet.Base.FlowtidePauseOptions _options = new();
+            private int _calls;
+            public readonly ManualResetEventSlim Gate = new(false);
+            public readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public FlowtideDotNet.Base.FlowtidePauseOptions CurrentValue
+            {
+                get
+                {
+                    // Call 1 is StreamContext ctor during Build(); call 2 is StreamContext.StartAsync() inside SubStreamGrain's Task.Run.
+                    if (Interlocked.Increment(ref _calls) == 2)
+                    {
+                        Entered.TrySetResult();
+                        Gate.Wait(TimeSpan.FromSeconds(30));
+                    }
+                    return _options;
+                }
+            }
+
+            public FlowtideDotNet.Base.FlowtidePauseOptions Get(string? name) => _options;
+            public IDisposable? OnChange(Action<FlowtideDotNet.Base.FlowtidePauseOptions, string?> listener) => null;
+            public void Dispose() => Gate.Dispose();
+        }
+
+        private sealed class RunningStateListener : FlowtideDotNet.Base.Engine.IStreamStateChangeListener
+        {
+            public readonly TaskCompletionSource ReachedRunning = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public void OnStreamStateChange(FlowtideDotNet.Base.Engine.StreamStateChangeNotification notification)
+            {
+                if (notification.State == FlowtideDotNet.Base.Engine.StreamStateValue.Running)
+                {
+                    ReachedRunning.TrySetResult();
+                }
+            }
+        }
+
+        [Fact]
+        public async Task RapidStopBeforeBackgroundStartDoesNotLeaveZombieRunningStream()
+        {
+            const string name = "orleans_test_zombie_start_race";
+            using var monitor = new SecondCallGatedPauseMonitor();
+            var listener = new RunningStateListener();
+            OrleansClusterFixtureBase.RegisterTestBuilderCustomizer(name, builder =>
+            {
+                builder.WithPauseMonitor(monitor);
+                builder.WithStateChangeListener(listener);
+            });
+            var streamGrain = _fixture.Cluster.GrainFactory.GetGrain<IStreamGrain>(name);
+            Task? stopTask = null;
+            try
+            {
+                await streamGrain.StartStreamAsync(new StartStreamRequest(@"
+                    INSERT INTO zombie_race_out SELECT * FROM (VALUES (1), (2));", substreamCount: 1));
+
+                await monitor.Entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+
+                stopTask = streamGrain.StopStreamAsync();
+                // Allow a buggy stop that doesn't wait for the in-flight start to complete before releasing the gate,
+                // while a fixed stop that disposes immediately completes right away.
+                await Task.WhenAny(stopTask, Task.Delay(TimeSpan.FromSeconds(2)));
+                monitor.Gate.Set();
+                await stopTask.WaitAsync(TimeSpan.FromSeconds(15));
+
+                var zombieStarted = await Task.WhenAny(listener.ReachedRunning.Task, Task.Delay(TimeSpan.FromSeconds(2)))
+                    == listener.ReachedRunning.Task;
+                Assert.False(zombieStarted, "SubStreamGrain started an orphaned zombie Running stream after StopStreamAsync completed.");
+            }
+            finally
+            {
+                monitor.Gate.Set();
+                if (stopTask != null)
+                {
+                    try { await stopTask.WaitAsync(TimeSpan.FromSeconds(15)); } catch { }
+                }
+                OrleansClusterFixtureBase.UnregisterTestBuilderCustomizer(name);
+            }
+        }
+
+        [Fact]
+        public async Task FailedDeleteStillCancelsTickLoop()
+        {
+            const string name = "orleans_test_failed_delete_cancels_loop";
+            var scheduler = new FlowtideDotNet.Base.Engine.DefaultStreamScheduler();
+            OrleansClusterFixtureBase.RegisterTestScheduler(name, scheduler);
+            var streamGrain = _fixture.Cluster.GrainFactory.GetGrain<IStreamGrain>(name);
+            try
+            {
+                await streamGrain.StartStreamAsync(new StartStreamRequest(@"
+                    INSERT INTO poison_delete_loop_out SELECT * FROM (VALUES (1), (2));", substreamCount: 1));
+                await WaitForResult("poison_delete_loop_out", new List<long> { 1, 2 }, TimeSpan.FromSeconds(30));
+
+                // Sink name starting with poison_delete fails every DeletingStreamState attempt without mutating
+                // process-global DeletingStreamState retry statics.
+                await Assert.ThrowsAsync<InvalidOperationException>(() => streamGrain.DeleteStreamAsync().WaitAsync(TimeSpan.FromSeconds(45)));
+
+                // Even though DeleteStreamAsync threw, SubStreamGrain.DeleteStreamCore must have cancelled the tick loop.
+                var ticksAfterFailedDelete = scheduler.TicksForTests;
+                await scheduler.Schedule("post_fail_delete", "probe", TimeSpan.FromMilliseconds(20));
+                try
+                {
+                    await Task.Delay(150);
+                    Assert.Equal(ticksAfterFailedDelete, scheduler.TicksForTests);
+                }
+                finally
+                {
+                    await scheduler.RemoveSchedule("post_fail_delete", "probe");
+                }
+            }
+            finally
+            {
+                OrleansClusterFixtureBase.UnregisterTestScheduler(name);
+            }
         }
 
         private async Task StartAndExpect(string name, string sql, List<long> expected)

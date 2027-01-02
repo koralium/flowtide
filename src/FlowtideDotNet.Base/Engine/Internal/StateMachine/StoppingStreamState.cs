@@ -441,6 +441,7 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
             // On the graceful path the stop commit already completed and this is a no-op.
             await _context.WaitForStateManagerToSettle("Stop teardown");
 
+            bool gateTransferred = false;
             await _context._blockTeardownGate.WaitAsync();
             try
             {
@@ -514,26 +515,34 @@ namespace FlowtideDotNet.Base.Engine.Internal.StateMachine
                     _context.ClearSchedulingState_NoLock();
                 }
 
-                await TransitionTo(StreamStateValue.NotStarted);
-                _context._logger.StoppedStream(_context.streamName);
-
-                lock (_context._checkpointLock)
+                // Remove all scheduled triggers before teardown completes so no old schedules leak across a stop.
+                _context.CancelTriggerRegistration();
+                try
                 {
-                    if (_context._stopTask != null)
-                    {
-                        _context._stopTask.SetResult();
-                        _context._stopTask = null;
-                    }
+                    await _context.ClearTriggers();
+                }
+                catch (Exception ex)
+                {
+                    _context._logger.LogWarning(ex, "Clearing scheduled triggers during stop failed for stream {stream}.", _context.streamName);
+                }
+
+                gateTransferred = true;
+                await _context.TransitionToNotStartedAndCompleteStop(this, logStopped: true, cleanStop: !faultBlocks && AllowsPublication);
+            }
+            finally
+            {
+                if (!gateTransferred)
+                {
+                    _context._blockTeardownGate.Release();
                 }
             }
-            finally { _context._blockTeardownGate.Release(); }
-
         }
 
         public override Task Initialize(StreamStateValue previousState)
         {
             Debug.Assert(_context != null);
             // The stop supersedes a pause, the drain must never park on the pause marker.
+            _context.CancelTriggerRegistration();
             _context.SetStatus(StreamStatus.Stopping);
             _context._logger.StoppingStream(_context.streamName);
             // Monotonic clock, a wall clock step during the drain would extend or cut the

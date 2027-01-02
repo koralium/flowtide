@@ -21,6 +21,7 @@ using FlowtideDotNet.Storage.StateManager.Internal.Sync;
 using FlowtideDotNet.Storage.Tree;
 using FlowtideDotNet.Storage.Tree.Internal;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
 using System.Diagnostics.Metrics;
 
 namespace FlowtideDotNet.Storage.Tests
@@ -79,6 +80,7 @@ namespace FlowtideDotNet.Storage.Tests
             var directory = Path.Combine(Path.GetTempPath(), $"btree_routing_{Guid.NewGuid():N}");
             try
             {
+                var time = new FakeTimeProvider();
                 using var persist = new FileCachePersistentStorage(new FileCacheOptions { DirectoryPath = Path.Combine(directory, "p") });
                 using var meter = new Meter($"btree_routing_{Guid.NewGuid():N}");
                 using var manager = new StateManagerSync<StateManagerMetadata>(new StateManagerOptions
@@ -86,6 +88,7 @@ namespace FlowtideDotNet.Storage.Tests
                     PersistentStorage = persist,
                     CachePageCount = 64,
                     MinCachePageCount = 0,
+                    TimeProvider = time,
                     TemporaryStorageOptions = new FileCacheOptions { DirectoryPath = Path.Combine(directory, "t") }
                 }, NullLoggerFactory.Instance, meter, "btree_routing", GlobalMemoryManager.Instance);
                 await manager.InitializeAsync();
@@ -105,7 +108,10 @@ namespace FlowtideDotNet.Storage.Tests
                 long oldRoot = tree.m_stateClient.Metadata!.Root;
                 Assert.True(tree.m_stateClient.Metadata.Depth > 0);
 
-                for (int i = 0; i < 1100; i++) await manager.CacheTable.ForceCleanup();
+                // Observe hits, then advance past the 10 s monotonic idle deep-clean window to evict the cached root.
+                await manager.CacheTable.ForceCleanup();
+                time.Advance(TimeSpan.FromSeconds(10));
+                await manager.CacheTable.ForceCleanup();
                 Assert.False(tree.TryRouteSingleLevelBatchFromCache(-1,
                     Array.Empty<(long, ReadOnlyMemory<byte>, int, int)>(),
                     new List<(int, long, long, int, int)>(), null,

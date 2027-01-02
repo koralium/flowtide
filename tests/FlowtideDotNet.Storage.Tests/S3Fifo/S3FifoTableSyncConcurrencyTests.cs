@@ -569,5 +569,123 @@ namespace FlowtideDotNet.Storage.Tests.S3Fifo
             Assert.True(allObjects.Count > 1, "The key was never evicted and re-added, storm did not exercise the race");
             AssertCleanAccounting(allObjects);
         }
+
+        /// <summary>
+        /// Concurrent producers hammering Add, update, Wait, and Delete across repeated sleep/wake
+        /// transitions and eviction-handler fault restarts must enter rest, wake cleanly on activity,
+        /// recover from handler faults, and preserve exact reference accounting.
+        /// </summary>
+        [Fact]
+        public async Task ConcurrentSleepWakeAndErrorRestartStorm()
+        {
+            var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+            using var table = S3FifoTestHelpers.CreateRunningTable(maxSize: 32, minSize: 0, timeProvider: time);
+            var waitCount = await table.WaitForCleanupWaitAsync(0).WaitAsync(TimeSpan.FromSeconds(5));
+            var evictCount = 0;
+            var handler = new TestEvictHandler
+            {
+                OnEvict = (_, _) =>
+                {
+                    if (Interlocked.Increment(ref evictCount) % 17 == 0)
+                    {
+                        throw new InvalidOperationException("transient eviction error");
+                    }
+                }
+            };
+            var allObjects = new ConcurrentQueue<TestCacheObject>();
+            var failures = new ConcurrentQueue<Exception>();
+            var observedSleep = false;
+            var observedWake = false;
+
+            // Alternate active concurrent bursts (driving evictions, Wait(), and fault restarts) with quiet
+            // intervals (driving real Sleeping = 1 rest and wake transitions) across multiple cycles.
+            for (var cycle = 0; cycle < 3; cycle++)
+            {
+                var targetEvicts = Volatile.Read(ref evictCount) + 12;
+                using var burstStop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+                Func<Task> Producer(int id) => async () =>
+                {
+                    long baseKey = (cycle * 10_000L) + (id * 1000L);
+                    int iter = 0;
+                    while (!burstStop.IsCancellationRequested)
+                    {
+                        for (int k = 0; k < 20; k++)
+                        {
+                            var key = baseKey + k;
+                            if (table.TryRead(key, out var existing))
+                            {
+                                table.Add(key, existing!, handler);
+                                existing!.Return();
+                            }
+                            else
+                            {
+                                var obj = new TestCacheObject(key);
+                                allObjects.Enqueue(obj);
+                                if (table.Add(key, obj, handler))
+                                {
+                                    await table.Wait();
+                                }
+                            }
+                        }
+                        if ((++iter % 3) == 0)
+                        {
+                            for (int k = 0; k < 10; k++)
+                            {
+                                table.Delete(baseKey + k);
+                            }
+                        }
+                        await Task.Yield();
+                    }
+                };
+
+                var clockDriver = Task.Run(async () =>
+                {
+                    while (!burstStop.IsCancellationRequested)
+                    {
+                        var beforeWait = table.CleanupWaitCountForTests;
+                        time.Advance(TimeSpan.FromMilliseconds(10));
+                        await Task.WhenAny(table.WaitForCleanupWaitAsync(beforeWait), Task.Delay(10));
+                        if (Volatile.Read(ref evictCount) >= targetEvicts)
+                        {
+                            burstStop.Cancel();
+                            break;
+                        }
+                    }
+                });
+
+                await RunAll(failures, Producer(1), Producer(2), Producer(3), Producer(4));
+                await clockDriver;
+
+                // Drain down below cleanupStart and advance past QuietBeforeRestDelay so the table genuinely sleeps.
+                for (var step = 0; step < 30 && !table.IsRestingForTests; step++)
+                {
+                    var currentWait = table.CleanupWaitCountForTests;
+                    time.Advance(step < 10 ? TimeSpan.FromMilliseconds(10) : TimeSpan.FromSeconds(1));
+                    waitCount = await table.WaitForCleanupWaitAsync(currentWait).WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                if (table.IsRestingForTests)
+                {
+                    observedSleep = true;
+                }
+
+                // Refresh waitCount immediately before waking from rest so an already-resting table does not use a stale count.
+                var waitBeforeWake = table.CleanupWaitCountForTests;
+                var wakeObj = new TestCacheObject(900_000 + cycle);
+                allObjects.Enqueue(wakeObj);
+                table.Add(900_000 + cycle, wakeObj, handler);
+                if (!table.IsRestingForTests)
+                {
+                    observedWake = true;
+                }
+                waitCount = await table.WaitForCleanupWaitAsync(waitBeforeWake).WaitAsync(TimeSpan.FromSeconds(5));
+            }
+
+            table.Dispose();
+            Assert.True(observedSleep, "Expected cleanup loop to actually enter resting/sleep state between bursts.");
+            Assert.True(observedWake, "Expected producer activity to wake the resting cleanup loop.");
+            Assert.True(Volatile.Read(ref evictCount) >= 17, "Expected fault restarts during the storm.");
+            AssertCleanAccounting(allObjects);
+        }
     }
 }
