@@ -844,6 +844,19 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Base.Engine.DataflowStream.IsWaitingForConnectedStreams
   nameWithType: DataflowStream.IsWaitingForConnectedStreams
+- uid: FlowtideDotNet.Base.Engine.DataflowStream.LastStopWasClean
+  name: LastStopWasClean
+  href: api/FlowtideDotNet.Base.Engine.DataflowStream.html#FlowtideDotNet_Base_Engine_DataflowStream_LastStopWasClean
+  commentId: P:FlowtideDotNet.Base.Engine.DataflowStream.LastStopWasClean
+  fullName: FlowtideDotNet.Base.Engine.DataflowStream.LastStopWasClean
+  nameWithType: DataflowStream.LastStopWasClean
+- uid: FlowtideDotNet.Base.Engine.DataflowStream.LastStopWasClean*
+  name: LastStopWasClean
+  href: api/FlowtideDotNet.Base.Engine.DataflowStream.html#FlowtideDotNet_Base_Engine_DataflowStream_LastStopWasClean_
+  commentId: Overload:FlowtideDotNet.Base.Engine.DataflowStream.LastStopWasClean
+  isSpec: "True"
+  fullName: FlowtideDotNet.Base.Engine.DataflowStream.LastStopWasClean
+  nameWithType: DataflowStream.LastStopWasClean
 - uid: FlowtideDotNet.Base.Engine.DataflowStream.Pause
   name: Pause()
   href: api/FlowtideDotNet.Base.Engine.DataflowStream.html#FlowtideDotNet_Base_Engine_DataflowStream_Pause
@@ -1324,6 +1337,15 @@ references:
   fullName.vb: FlowtideDotNet.Base.Engine.DefaultStreamScheduler.New()
   nameWithType: DefaultStreamScheduler.DefaultStreamScheduler()
   nameWithType.vb: DefaultStreamScheduler.New()
+- uid: FlowtideDotNet.Base.Engine.DefaultStreamScheduler.#ctor(System.TimeProvider)
+  name: DefaultStreamScheduler(TimeProvider)
+  href: api/FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html#FlowtideDotNet_Base_Engine_DefaultStreamScheduler__ctor_System_TimeProvider_
+  commentId: M:FlowtideDotNet.Base.Engine.DefaultStreamScheduler.#ctor(System.TimeProvider)
+  name.vb: New(TimeProvider)
+  fullName: FlowtideDotNet.Base.Engine.DefaultStreamScheduler.DefaultStreamScheduler(System.TimeProvider)
+  fullName.vb: FlowtideDotNet.Base.Engine.DefaultStreamScheduler.New(System.TimeProvider)
+  nameWithType: DefaultStreamScheduler.DefaultStreamScheduler(TimeProvider)
+  nameWithType.vb: DefaultStreamScheduler.New(TimeProvider)
 - uid: FlowtideDotNet.Base.Engine.DefaultStreamScheduler.#ctor*
   name: DefaultStreamScheduler
   href: api/FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html#FlowtideDotNet_Base_Engine_DefaultStreamScheduler__ctor_
@@ -1392,6 +1414,19 @@ references:
   isSpec: "True"
   fullName: FlowtideDotNet.Base.Engine.DefaultStreamScheduler.Tick
   nameWithType: DefaultStreamScheduler.Tick
+- uid: FlowtideDotNet.Base.Engine.DefaultStreamScheduler.UsesAdaptiveTicking
+  name: UsesAdaptiveTicking
+  href: api/FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html#FlowtideDotNet_Base_Engine_DefaultStreamScheduler_UsesAdaptiveTicking
+  commentId: P:FlowtideDotNet.Base.Engine.DefaultStreamScheduler.UsesAdaptiveTicking
+  fullName: FlowtideDotNet.Base.Engine.DefaultStreamScheduler.UsesAdaptiveTicking
+  nameWithType: DefaultStreamScheduler.UsesAdaptiveTicking
+- uid: FlowtideDotNet.Base.Engine.DefaultStreamScheduler.UsesAdaptiveTicking*
+  name: UsesAdaptiveTicking
+  href: api/FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html#FlowtideDotNet_Base_Engine_DefaultStreamScheduler_UsesAdaptiveTicking_
+  commentId: Overload:FlowtideDotNet.Base.Engine.DefaultStreamScheduler.UsesAdaptiveTicking
+  isSpec: "True"
+  fullName: FlowtideDotNet.Base.Engine.DefaultStreamScheduler.UsesAdaptiveTicking
+  nameWithType: DefaultStreamScheduler.UsesAdaptiveTicking
 - uid: FlowtideDotNet.Base.Engine.ICheckFailureListener
   name: ICheckFailureListener
   href: api/FlowtideDotNet.Base.Engine.ICheckFailureListener.html

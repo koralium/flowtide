@@ -92,7 +92,7 @@
 
   <h1 id="FlowtideDotNet_Base_Engine_IStreamScheduler" data-uid="FlowtideDotNet.Base.Engine.IStreamScheduler" class="text-break">
     <span dir="auto">Interface IStreamScheduler</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/IStreamScheduler.cs/#L41"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/IStreamScheduler.cs/#L42"><i class="bi bi-code-slash"></i></a>
   </h1>
 
   <div class="facts text-secondary">
@@ -138,7 +138,8 @@ Implementations are free to use any timing mechanism — for example a backgroun
 <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.threading.timer">Timer</a>, a hosted service, or Quartz.NET — as long as they
 ultimately call <a class="xref" href="FlowtideDotNet.Base.Engine.IStreamTriggerCaller.html#FlowtideDotNet_Base_Engine_IStreamTriggerCaller_CallTrigger_System_String_System_Object_">CallTrigger(string, object?)</a> when a trigger is due.
 <a class="xref" href="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html">DefaultStreamScheduler</a> uses a priority-queue approach driven externally by
-<a class="xref" href="FlowtideDotNet.Base.Engine.DataflowStream.html#FlowtideDotNet_Base_Engine_DataflowStream_RunAsync">RunAsync()</a>'s 10 ms periodic tick loop.
+<a class="xref" href="FlowtideDotNet.Base.Engine.DataflowStream.html#FlowtideDotNet_Base_Engine_DataflowStream_RunAsync">RunAsync()</a>'s event-driven tick loop, which parks until the next
+trigger is due and wakes immediately on schedule changes or shutdown.
 </p>
 </div>
 
@@ -151,7 +152,7 @@ ultimately call <a class="xref" href="FlowtideDotNet.Base.Engine.IStreamTriggerC
 
   <h3 id="FlowtideDotNet_Base_Engine_IStreamScheduler_Initialize_FlowtideDotNet_Base_Engine_IStreamTriggerCaller_" data-uid="FlowtideDotNet.Base.Engine.IStreamScheduler.Initialize(FlowtideDotNet.Base.Engine.IStreamTriggerCaller)">
     <span dir="auto">Initialize(IStreamTriggerCaller)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/IStreamScheduler.cs/#L56"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/IStreamScheduler.cs/#L57"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Connects this scheduler to the stream engine and prepares it to begin dispatching triggers.</p>
@@ -191,7 +192,7 @@ correct operator vertices.</p>
 
   <h3 id="FlowtideDotNet_Base_Engine_IStreamScheduler_RemoveSchedule_System_String_System_String_" data-uid="FlowtideDotNet.Base.Engine.IStreamScheduler.RemoveSchedule(System.String,System.String)">
     <span dir="auto">RemoveSchedule(string, string)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/IStreamScheduler.cs/#L87"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/IStreamScheduler.cs/#L88"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Removes a previously registered trigger schedule so that it is no longer dispatched.</p>
@@ -240,7 +241,7 @@ a stream that restarts more often than the interval never runs it.</p>
 
   <h3 id="FlowtideDotNet_Base_Engine_IStreamScheduler_Schedule_System_String_System_String_System_TimeSpan_" data-uid="FlowtideDotNet.Base.Engine.IStreamScheduler.Schedule(System.String,System.String,System.TimeSpan)">
     <span dir="auto">Schedule(string, string, TimeSpan)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/IStreamScheduler.cs/#L72"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/IStreamScheduler.cs/#L73"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Registers a recurring trigger that the scheduler should dispatch at the specified interval.</p>
@@ -292,7 +293,7 @@ must ensure that <a class="xref" href="FlowtideDotNet.Base.Engine.IStreamTrigger
 </article>
 
         <div class="contribution d-print-none">
-          <a href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/IStreamScheduler.cs/#L41" class="edit-link">Edit this page</a>
+          <a href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/IStreamScheduler.cs/#L42" class="edit-link">Edit this page</a>
         </div>
 
 

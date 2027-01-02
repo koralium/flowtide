@@ -92,7 +92,7 @@
 
   <h1 id="FlowtideDotNet_Base_Engine_DefaultStreamScheduler" data-uid="FlowtideDotNet.Base.Engine.DefaultStreamScheduler" class="text-break">
     <span dir="auto">Class DefaultStreamScheduler</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/DefaultStreamScheduler.cs/#L41"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/DefaultStreamScheduler.cs/#L54"><i class="bi bi-code-slash"></i></a>
   </h1>
 
   <div class="facts text-secondary">
@@ -159,24 +159,31 @@ to stream operators at configurable recurring intervals.</p>
 
   <h2 id="FlowtideDotNet_Base_Engine_DefaultStreamScheduler_remarks">Remarks</h2>
   <div class="markdown level0 remarks"><p>
-Scheduling is backed by a min-heap priority queue keyed on the next UTC fire time, together with a
-dictionary that maps each <code>{operatorName}.{triggerName}</code> key to its current registration.
-When <a class="xref" href="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html#FlowtideDotNet_Base_Engine_DefaultStreamScheduler_Schedule_System_String_System_String_System_TimeSpan_">Schedule(string, string, TimeSpan)</a> is called, the trigger's first fire time is set to
-<code>DateTime.UtcNow + interval</code> and the entry is enqueued, unless the same trigger was removed
-and is still in the queue with the same interval, then it keeps its time. On each <a class="xref" href="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html#FlowtideDotNet_Base_Engine_DefaultStreamScheduler_Tick">Tick()</a> call,
-all entries whose fire time is in the past are dequeued, re-enqueued at the next interval, and
-dispatched via the <a class="xref" href="FlowtideDotNet.Base.Engine.IStreamTriggerCaller.html">IStreamTriggerCaller</a> supplied at <a class="xref" href="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html#FlowtideDotNet_Base_Engine_DefaultStreamScheduler_Initialize_FlowtideDotNet_Base_Engine_IStreamTriggerCaller_">Initialize(IStreamTriggerCaller)</a>.
+Scheduling is backed by a monotonic min-heap priority queue keyed on the next fire timestamp,
+together with a dictionary mapping each <code>(operatorName, triggerName)</code> pair to its active
+registration. When <a class="xref" href="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html#FlowtideDotNet_Base_Engine_DefaultStreamScheduler_Schedule_System_String_System_String_System_TimeSpan_">Schedule(string, string, TimeSpan)</a> is called, the trigger's first fire time is set to
+<code>now + interval</code> on the scheduler's <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.timeprovider">TimeProvider</a> (unless the same trigger was
+removed with the same interval and has not been expired by a tick, in which case it keeps its
+previous due time so streams restarting faster than the interval still fire it) and any active
+tick loop is woken immediately if the new trigger is earlier than its current sleep target. On
+each <a class="xref" href="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html#FlowtideDotNet_Base_Engine_DefaultStreamScheduler_Tick">Tick()</a> call, all entries due at or before the tick's monotonic snapshot are
+dequeued, re-enqueued at their next interval, and dispatched via the
+<a class="xref" href="FlowtideDotNet.Base.Engine.IStreamTriggerCaller.html">IStreamTriggerCaller</a> supplied at <a class="xref" href="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html#FlowtideDotNet_Base_Engine_DefaultStreamScheduler_Initialize_FlowtideDotNet_Base_Engine_IStreamTriggerCaller_">Initialize(IStreamTriggerCaller)</a>.
 </p>
 <p>
 <a class="xref" href="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html#FlowtideDotNet_Base_Engine_DefaultStreamScheduler_Tick">Tick()</a> is not called automatically; it must be driven externally. When using
-<a class="xref" href="FlowtideDotNet.Base.Engine.DataflowStream.html#FlowtideDotNet_Base_Engine_DataflowStream_RunAsync">RunAsync()</a>, the stream's internal 10 ms periodic loop calls
-<a class="xref" href="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html#FlowtideDotNet_Base_Engine_DefaultStreamScheduler_Tick">Tick()</a> on every iteration. Custom <a class="xref" href="FlowtideDotNet.Base.Engine.IStreamScheduler.html">IStreamScheduler</a> implementations
+<a class="xref" href="FlowtideDotNet.Base.Engine.DataflowStream.html#FlowtideDotNet_Base_Engine_DataflowStream_RunAsync">RunAsync()</a>, <code>DistributedFlowtideStream</code>, or Orleans substream
+grains, an event-driven loop sleeps until the next trigger is due (and parks indefinitely with
+zero periodic wakeups when no triggers are scheduled), waking immediately on <a class="xref" href="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html#FlowtideDotNet_Base_Engine_DefaultStreamScheduler_Schedule_System_String_System_String_System_TimeSpan_">Schedule(string, string, TimeSpan)</a>,
+<a class="xref" href="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html#FlowtideDotNet_Base_Engine_DefaultStreamScheduler_RemoveSchedule_System_String_System_String_">RemoveSchedule(string, string)</a>, or cancellation. Custom <a class="xref" href="FlowtideDotNet.Base.Engine.IStreamScheduler.html">IStreamScheduler</a> implementations
 or hosting scenarios that call <a class="xref" href="FlowtideDotNet.Base.Engine.DataflowStream.html#FlowtideDotNet_Base_Engine_DataflowStream_StartAsync">StartAsync()</a> directly are responsible
 for driving <a class="xref" href="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html#FlowtideDotNet_Base_Engine_DefaultStreamScheduler_Tick">Tick()</a> at the desired resolution.
 </p>
 <p>
 All public members are declared <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/keywords/virtual">virtual</a> so that derived classes can override
-individual scheduling behaviours without replacing the entire implementation.
+individual scheduling behaviours without replacing the entire implementation. Subclasses that do
+not override <a class="xref" href="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html#FlowtideDotNet_Base_Engine_DefaultStreamScheduler_UsesAdaptiveTicking">UsesAdaptiveTicking</a> are ticked at the fixed <code>10 ms</code> cadence so
+custom <a class="xref" href="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html#FlowtideDotNet_Base_Engine_DefaultStreamScheduler_Tick">Tick()</a> overrides continue to run on schedule.
 </p>
 </div>
 
@@ -189,7 +196,7 @@ individual scheduling behaviours without replacing the entire implementation.
 
   <h3 id="FlowtideDotNet_Base_Engine_DefaultStreamScheduler__ctor" data-uid="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.#ctor">
     <span dir="auto">DefaultStreamScheduler()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/DefaultStreamScheduler.cs/#L51"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/DefaultStreamScheduler.cs/#L114"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Initializes a new instance of <a class="xref" href="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html">DefaultStreamScheduler</a> with an empty schedule.</p>
@@ -212,6 +219,80 @@ individual scheduling behaviours without replacing the entire implementation.
 
 
 
+  <a id="FlowtideDotNet_Base_Engine_DefaultStreamScheduler__ctor_" data-uid="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.#ctor*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Base_Engine_DefaultStreamScheduler__ctor_System_TimeProvider_" data-uid="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.#ctor(System.TimeProvider)">
+    <span dir="auto">DefaultStreamScheduler(TimeProvider)</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/DefaultStreamScheduler.cs/#L124"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>Initializes a new instance of <a class="xref" href="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html">DefaultStreamScheduler</a> using the specified
+monotonic <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.timeprovider">TimeProvider</a>.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">public DefaultStreamScheduler(TimeProvider timeProvider)</code></pre>
+  </div>
+
+  <h4 class="section">Parameters</h4>
+  <dl class="parameters">
+    <dt><code>timeProvider</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.timeprovider">TimeProvider</a></dt>
+    <dd><p>The time provider used for monotonic scheduling and timer creation.</p>
+</dd>
+  </dl>
+
+
+
+
+
+
+
+
+
+
+
+
+  <h2 class="section" id="properties">Properties
+</h2>
+
+
+  <a id="FlowtideDotNet_Base_Engine_DefaultStreamScheduler_UsesAdaptiveTicking_" data-uid="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.UsesAdaptiveTicking*" data-overload></a>
+
+  <h3 id="FlowtideDotNet_Base_Engine_DefaultStreamScheduler_UsesAdaptiveTicking" data-uid="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.UsesAdaptiveTicking">
+    <span dir="auto">UsesAdaptiveTicking</span>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/DefaultStreamScheduler.cs/#L140"><i class="bi bi-code-slash"></i></a>
+  </h3>
+
+  <div class="markdown level1 summary"><p>Indicates whether the built-in tick loop may sleep until the next scheduled trigger instead of
+polling at the fixed 10 ms cadence. Defaults to <a href="https://learn.microsoft.com/dotnet/csharp/language-reference/builtin-types/bool">true</a> only for the exact
+<a class="xref" href="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html">DefaultStreamScheduler</a> type so subclasses overriding <a class="xref" href="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html#FlowtideDotNet_Base_Engine_DefaultStreamScheduler_Tick">Tick()</a> keep
+running at the fixed cadence unless they opt in. Derived classes overriding this property
+should return a constant value for the lifetime of an instance.</p>
+</div>
+  <div class="markdown level1 conceptual"></div>
+
+  <div class="codewrapper">
+    <pre><code class="lang-csharp hljs">protected virtual bool UsesAdaptiveTicking { get; }</code></pre>
+  </div>
+
+
+
+
+
+  <h4 class="section">Property Value</h4>
+  <dl class="parameters">
+    <dt><a class="xref" href="https://learn.microsoft.com/dotnet/api/system.boolean">bool</a></dt>
+    <dd></dd>
+  </dl>
+
+
+
+
+
+
+
+
   <h2 class="section" id="methods">Methods
 </h2>
 
@@ -220,7 +301,7 @@ individual scheduling behaviours without replacing the entire implementation.
 
   <h3 id="FlowtideDotNet_Base_Engine_DefaultStreamScheduler_Initialize_FlowtideDotNet_Base_Engine_IStreamTriggerCaller_" data-uid="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.Initialize(FlowtideDotNet.Base.Engine.IStreamTriggerCaller)">
     <span dir="auto">Initialize(IStreamTriggerCaller)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/DefaultStreamScheduler.cs/#L87"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/DefaultStreamScheduler.cs/#L154"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Connects this scheduler to the stream engine, supplying the caller used to dispatch
@@ -259,7 +340,7 @@ to the stream. Must be called before <a class="xref" href="FlowtideDotNet.Base.E
 
   <h3 id="FlowtideDotNet_Base_Engine_DefaultStreamScheduler_RemoveSchedule_System_String_System_String_" data-uid="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.RemoveSchedule(System.String,System.String)">
     <span dir="auto">RemoveSchedule(string, string)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/DefaultStreamScheduler.cs/#L102"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/DefaultStreamScheduler.cs/#L174"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Removes a previously registered trigger schedule so that it is no longer dispatched.</p>
@@ -294,8 +375,10 @@ to the stream. Must be called before <a class="xref" href="FlowtideDotNet.Base.E
 
 
   <h4 class="section" id="FlowtideDotNet_Base_Engine_DefaultStreamScheduler_RemoveSchedule_System_String_System_String__remarks">Remarks</h4>
-  <div class="markdown level1 remarks"><p>The registration is only marked as removed. It stays in the priority queue and is silently dropped
-when it is dequeued during <a class="xref" href="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html#FlowtideDotNet_Base_Engine_DefaultStreamScheduler_Tick">Tick()</a>, unless it has been scheduled again with the same interval.</p>
+  <div class="markdown level1 remarks"><p>Removes the active registration, remembers its remaining due deadline in case it is
+scheduled again with the same interval before expiring on a tick, immediately discards
+the queue when no schedules remain, compacts stale queue entries when dead entries exceed
+live entries, and wakes any active tick loop when the next due deadline changed.</p>
 </div>
 
 
@@ -305,7 +388,7 @@ when it is dequeued during <a class="xref" href="FlowtideDotNet.Base.Engine.Defa
 
   <h3 id="FlowtideDotNet_Base_Engine_DefaultStreamScheduler_Schedule_System_String_System_String_System_TimeSpan_" data-uid="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.Schedule(System.String,System.String,System.TimeSpan)">
     <span dir="auto">Schedule(string, string, TimeSpan)</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/DefaultStreamScheduler.cs/#L131"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/DefaultStreamScheduler.cs/#L265"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Registers a recurring trigger that will be dispatched at the specified interval.</p>
@@ -325,7 +408,7 @@ when it is dequeued during <a class="xref" href="FlowtideDotNet.Base.Engine.Defa
     <dd><p>The name of the operator that owns the trigger.</p>
 </dd>
     <dt><code>interval</code> <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.timespan">TimeSpan</a></dt>
-    <dd><p>The recurring interval at which the trigger should fire.</p>
+    <dd><p>The positive recurring interval at which the trigger should fire.</p>
 </dd>
   </dl>
 
@@ -343,13 +426,14 @@ when it is dequeued during <a class="xref" href="FlowtideDotNet.Base.Engine.Defa
 
 
   <h4 class="section" id="FlowtideDotNet_Base_Engine_DefaultStreamScheduler_Schedule_System_String_System_String_System_TimeSpan__remarks">Remarks</h4>
-  <div class="markdown level1 remarks"><p>The trigger is enqueued immediately with a first fire time of <code>DateTime.UtcNow + interval</code>.
-A removed trigger that is still in the queue with the same interval keeps its time instead, so a
-stream that restarts more often than the interval still runs it.
-On each subsequent fire, it is automatically re-enqueued at <code>DateTime.UtcNow + interval</code>
-from the moment it was dispatched. The combined key <code>{operatorName}.{triggerName}</code> must be
-unique; registering a key that has not been removed will throw a <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.argumentexception">ArgumentException</a> from the
-underlying dictionary.</p>
+  <div class="markdown level1 remarks"><p>The trigger is enqueued immediately with a first fire time of <code>now + interval</code> on the
+scheduler's monotonic <a class="xref" href="https://learn.microsoft.com/dotnet/api/system.timeprovider">TimeProvider</a>. A removed trigger scheduled again with the
+same interval before its remembered deadline expires on a tick keeps its previous due time,
+so a stream that restarts more often than the interval still runs it. On each subsequent fire,
+it is automatically re-enqueued at <code>now + interval</code> from the moment it was dequeued. The
+pair <code>(operatorName, triggerName)</code> must be unique; registering a duplicate key throws
+<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.argumentexception">ArgumentException</a>. Non-positive intervals throw
+<a class="xref" href="https://learn.microsoft.com/dotnet/api/system.argumentoutofrangeexception">ArgumentOutOfRangeException</a>.</p>
 </div>
 
 
@@ -359,7 +443,7 @@ underlying dictionary.</p>
 
   <h3 id="FlowtideDotNet_Base_Engine_DefaultStreamScheduler_Tick" data-uid="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.Tick">
     <span dir="auto">Tick()</span>
-  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/DefaultStreamScheduler.cs/#L173"><i class="bi bi-code-slash"></i></a>
+  <a class="header-action link-secondary" title="View Source" href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/DefaultStreamScheduler.cs/#L382"><i class="bi bi-code-slash"></i></a>
   </h3>
 
   <div class="markdown level1 summary"><p>Checks the schedule queue and dispatches all triggers whose fire time has passed.</p>
@@ -386,18 +470,14 @@ underlying dictionary.</p>
 
   <h4 class="section" id="FlowtideDotNet_Base_Engine_DefaultStreamScheduler_Tick_remarks">Remarks</h4>
   <div class="markdown level1 remarks"><p>
-Each overdue trigger is dequeued, re-enqueued at <code>DateTime.UtcNow + interval</code> to
-schedule its next recurrence, and then dispatched via <a class="xref" href="FlowtideDotNet.Base.Engine.IStreamTriggerCaller.html#FlowtideDotNet_Base_Engine_IStreamTriggerCaller_CallTrigger_System_String_System_Object_">CallTrigger(string, object?)</a>.
-If the trigger has been removed via <a class="xref" href="FlowtideDotNet.Base.Engine.DefaultStreamScheduler.html#FlowtideDotNet_Base_Engine_DefaultStreamScheduler_RemoveSchedule_System_String_System_String_">RemoveSchedule(string, string)</a> since it was enqueued,
-it is silently discarded without being dispatched.
-</p>
-<p>
-The lock is released around each <code>CallTrigger</code> invocation so that scheduling operations
-from other threads can proceed while the trigger handler executes.
+A single monotonic timestamp is captured at the start of the tick so every trigger due at or
+before that instant is dispatched at most once per call. Each due trigger is dequeued,
+re-enqueued at <code>now + interval</code>, and dispatched via <a class="xref" href="FlowtideDotNet.Base.Engine.IStreamTriggerCaller.html#FlowtideDotNet_Base_Engine_IStreamTriggerCaller_CallTrigger_System_String_System_String_System_Object_">CallTrigger(string, string, object?)</a>
+outside the scheduler lock. Removed schedules are silently discarded.
 </p>
 <p>
 This method must be called externally to advance the scheduler. When using
-<a class="xref" href="FlowtideDotNet.Base.Engine.DataflowStream.html#FlowtideDotNet_Base_Engine_DataflowStream_RunAsync">RunAsync()</a>, it is called automatically inside the 10 ms timer loop.
+<a class="xref" href="FlowtideDotNet.Base.Engine.DataflowStream.html#FlowtideDotNet_Base_Engine_DataflowStream_RunAsync">RunAsync()</a>, it is driven automatically by the event-driven tick loop.
 </p>
 </div>
 
@@ -408,7 +488,7 @@ This method must be called externally to advance the scheduler. When using
 </article>
 
         <div class="contribution d-print-none">
-          <a href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/DefaultStreamScheduler.cs/#L41" class="edit-link">Edit this page</a>
+          <a href="https://github.com/koralium/flowtide/blob/main/src/FlowtideDotNet.Base/Engine/DefaultStreamScheduler.cs/#L54" class="edit-link">Edit this page</a>
         </div>
 
 
