@@ -18,6 +18,7 @@ using FlowtideDotNet.Core.Utils;
 using FlowtideDotNet.Storage.Serializers;
 using FlowtideDotNet.Storage.StateManager;
 using FlowtideDotNet.Storage.Tree;
+using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Threading.Tasks.Dataflow;
 
@@ -70,6 +71,7 @@ namespace FlowtideDotNet.Core.Operators.Write
         private MetadataResult? m_metadataResult;
         private IBPlusTree<RowEvent, int, ListKeyContainer<RowEvent>, ListValueContainer<int>>? m_modified;
         private bool m_hasModified;
+        private readonly ChangedKeyCheckpoint m_modifiedCheckpoint = new ChangedKeyCheckpoint();
         private readonly ExecutionMode m_executionMode;
         private IObjectState<SimpleWriteState>? _state;
         private Watermark? _latestWatermark;
@@ -84,22 +86,25 @@ namespace FlowtideDotNet.Core.Operators.Write
         protected override async Task Checkpoint(long checkpointTime)
         {
             Debug.Assert(_state?.Value != null);
+            Debug.Assert(m_modified != null);
             if (m_executionMode == ExecutionMode.OnCheckpoint ||
                 (m_executionMode == ExecutionMode.Hybrid && !_state.Value.SentInitialData))
             {
                 await SendData();
             }
             await _state.Commit();
+            await m_modifiedCheckpoint.Commit(m_modified, m_hasModified, CurrentCheckpointId);
         }
 
         private async Task SendData()
         {
-            Debug.Assert(_latestWatermark != null);
             Debug.Assert(m_modified != null);
             if (m_hasModified)
             {
+                // A checkpoint can send before the first watermark after a start
+                var watermark = _latestWatermark ?? new Watermark(ImmutableDictionary<string, AbstractWatermarkValue>.Empty);
                 var rowIterator = GetChangedRows();
-                await UploadChanges(rowIterator, _latestWatermark, CancellationToken);
+                await UploadChanges(rowIterator, watermark, CancellationToken);
                 await m_modified.Clear();
                 m_hasModified = false;
             }
@@ -277,7 +282,8 @@ namespace FlowtideDotNet.Core.Operators.Write
                     KeySerializer = new KeyListSerializer<RowEvent>(new StreamEventBPlusTreeSerializer()),
                     MemoryAllocator = MemoryAllocator
                 });
-            await m_modified.Clear();
+            // Keys that waited for their watermark at the checkpoint still wait
+            m_hasModified = await m_modifiedCheckpoint.Restore(m_modified, stateManagerClient, restoreTime);
 
             if (FetchExistingData && !_state!.Value.SentInitialData)
             {

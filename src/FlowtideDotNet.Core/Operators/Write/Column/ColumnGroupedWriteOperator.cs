@@ -58,6 +58,7 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
         /// </summary>
         private IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>? m_existingData;
         private bool m_hasModified;
+        private readonly ChangedKeyCheckpoint m_modifiedCheckpoint = new ChangedKeyCheckpoint();
         // The output tree is written a batch at a time
         private IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>? _treeInserter;
         private IBPlusTreeBulkInserter<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>? _stagedTreeInserter;
@@ -367,9 +368,8 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             _keyColumns = new IColumn[treeKeyColumns.Count];
             Array.Fill<IColumn>(_keyColumns, AlwaysNullColumn.Instance);
             _keyBatch = new EventBatchData(_keyColumns);
-            // The changed keys are gone, nothing waits to be sent
-            m_hasModified = false;
-            await m_modified.Clear();
+            // Keys that waited for their watermark at the checkpoint still wait
+            m_hasModified = await m_modifiedCheckpoint.Restore(m_modified, stateManagerClient, restoreTime);
 
             List<KeyValuePair<int, ReferenceSegment?>> referenceColumns = new List<KeyValuePair<int, ReferenceSegment?>>();
             for (int i = 0; i < m_primaryKeyColumns.Count; i++)
@@ -591,6 +591,7 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
         {
             Debug.Assert(m_hasSentInitialData != null);
             Debug.Assert(m_tree != null);
+            Debug.Assert(m_modified != null);
             if (UsesBackgroundSend)
             {
                 await WaitForBackgroundSend();
@@ -611,6 +612,7 @@ namespace FlowtideDotNet.Core.Operators.Write.Column
             await CommitTreeLayout();
             await m_hasSentInitialData.Commit();
             await m_tree.Commit();
+            await m_modifiedCheckpoint.Commit(m_modified, m_hasModified, CurrentCheckpointId);
         }
 
         protected abstract void Checkpoint(long checkpointTime);

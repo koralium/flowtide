@@ -299,8 +299,43 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
             }
         }
 
+        [Theory]
+        [InlineData(ExecutionMode.OnCheckpoint)]
+        [InlineData(ExecutionMode.OnWatermark)]
+        [InlineData(ExecutionMode.Hybrid)]
+        public async Task AfterACrashWithUnsentRowsTheSinkWritesWhatThePlainSinkWrites(ExecutionMode mode)
+        {
+            await using var pair = new DifferentialPair(
+                Join,
+                () =>
+                [
+                    Shared("l", Row(1, 10, "l1", "a"), Row(2, 10, "l2", null), Row(3, 20, "l3", "c")),
+                    Shared("r", Row(10, 1, "r10", "x"), Row(20, 2, "r20", "y"))
+                ],
+                () => new DifferentialDestination() { Mode = mode });
+            await pair.StartAsync();
+            await pair.Expect("1|10|l1|a|10|1|r10|x", "2|10|l2|null|10|1|r10|x", "3|20|l3|c|20|2|r20|y");
+
+            pair.Change(tables => tables["l"].Upsert(Row(1, 10, "l1 changed", "a")));
+            await pair.SettleBoth();
+            Assert.Equal(pair.Plain.Result(), pair.Hosted.Result());
+            bool unsent = !pair.Plain.Result().Contains("1|10|l1 changed|a|10|1|r10|x");
+
+            await FailAndRecover(pair);
+            pair.Change(tables => tables["r"].Upsert(Row(20, 2, "r20 changed", "y")));
+            await pair.SettleBoth();
+
+            // Only a checkpoint sends rows whose watermark is held back
+            Assert.Equal(mode != ExecutionMode.OnCheckpoint, unsent);
+            Assert.Contains("1|10|l1 changed|a|10|1|r10|x", pair.Plain.Result());
+            Assert.Contains("3|20|l3|c|20|2|r20 changed|y", pair.Hosted.Result());
+            Assert.Equal(pair.Plain.Result(), pair.Hosted.Result());
+            Assert.Equal(pair.Plain.Destination!.Operations.Order(StringComparer.Ordinal), pair.Hosted.Destination!.Operations.Order(StringComparer.Ordinal));
+        }
+
+        // A join must not take its first watermark after a restart as progress of the side that holds the rows back
         [Fact]
-        public async Task AfterACrashWithUnsentRowsTheSinkWritesWhatThePlainSinkWrites()
+        public async Task AfterACrashWithUnsentRowsAChangeOfTheSameSideKeepsThemHeld()
         {
             await using var pair = new DifferentialPair(
                 Join,
@@ -315,17 +350,26 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
 
             pair.Change(tables => tables["l"].Upsert(Row(1, 10, "l1 changed", "a")));
             await pair.SettleBoth();
-            Assert.Equal(pair.Plain.Result(), pair.Hosted.Result());
-            bool unsent = !pair.Plain.Result().Contains("1|10|l1 changed|a|10|1|r10|x");
+            // Without a crash, a second change of the same side keeps both held
+            pair.Change(tables => tables["l"].Upsert(Row(3, 20, "l3 changed", "c")));
+            await pair.SettleBoth();
+            Assert.DoesNotContain("1|10|l1 changed|a|10|1|r10|x", pair.Plain.Result());
+            Assert.DoesNotContain("3|20|l3 changed|c|20|2|r20|y", pair.Plain.Result());
 
             await FailAndRecover(pair);
-            pair.Change(tables => tables["r"].Upsert(Row(20, 2, "r20 changed", "y")));
+            pair.Change(tables => tables["l"].Upsert(Row(2, 10, "l2 changed", null)));
             await pair.SettleBoth();
 
-            Assert.True(unsent, "The change of one read was sent although its watermark was held back.");
-            Assert.Contains("3|20|l3|c|20|2|r20 changed|y", pair.Hosted.Result());
-            Assert.Equal(pair.Plain.Result(), pair.Hosted.Result());
-            Assert.Equal(pair.Plain.Destination!.Operations.Order(StringComparer.Ordinal), pair.Hosted.Destination!.Operations.Order(StringComparer.Ordinal));
+            // The side that holds the watermark back has not moved
+            string[] unchanged = ["1|10|l1|a|10|1|r10|x", "2|10|l2|null|10|1|r10|x", "3|20|l3|c|20|2|r20|y"];
+            Assert.Equal(unchanged, pair.Plain.Result());
+            Assert.Equal(unchanged, pair.Hosted.Result());
+
+            pair.Change(tables => tables["r"].Upsert(Row(20, 2, "r20 changed", "y")));
+            await pair.SettleBoth();
+            string[] expected = ["1|10|l1 changed|a|10|1|r10|x", "2|10|l2 changed|null|10|1|r10|x", "3|20|l3 changed|c|20|2|r20 changed|y"];
+            Assert.Equal(expected, pair.Plain.Result());
+            Assert.Equal(expected, pair.Hosted.Result());
         }
 
         [Fact]
@@ -352,6 +396,49 @@ namespace FlowtideDotNet.Core.Tests.LateMaterialization.Differential
 
             Assert.True(unsent);
             string[] expected = ["1|10|l1 changed|a|10|1|r10 changed|x", "2|10|l2|null|10|1|r10 changed|x", "3|20|l3|c|20|2|r20|y"];
+            Assert.Equal(expected, pair.Plain.Result());
+            Assert.Equal(expected, pair.Hosted.Result());
+            Assert.Equal(pair.Plain.Destination!.Operations.Order(StringComparer.Ordinal), pair.Hosted.Destination!.Operations.Order(StringComparer.Ordinal));
+        }
+
+        [Theory]
+        [InlineData(ExecutionMode.OnWatermark, false)]
+        [InlineData(ExecutionMode.OnWatermark, true)]
+        [InlineData(ExecutionMode.Hybrid, true)]
+        public async Task HeldDeletesAreWrittenAfterARestart(ExecutionMode mode, bool newProcess)
+        {
+            await using var pair = new DifferentialPair(
+                Join,
+                () =>
+                [
+                    Shared("l", Row(1, 10, "l1", "a"), Row(2, 10, "l2", null), Row(3, 20, "l3", "c")),
+                    Shared("r", Row(10, 1, "r10", "x"), Row(20, 2, "r20", "y"))
+                ],
+                () => new DifferentialDestination() { Mode = mode });
+            await pair.StartAsync();
+            await pair.Expect("1|10|l1|a|10|1|r10|x", "2|10|l2|null|10|1|r10|x", "3|20|l3|c|20|2|r20|y");
+
+            pair.Change(tables =>
+            {
+                tables["l"].Upsert(Row(1, 10, "l1 changed", "a"));
+                tables["l"].Delete(2);
+            });
+            await pair.SettleBoth();
+            Assert.Contains("2|10|l2|null|10|1|r10|x", pair.Plain.Result());
+            Assert.Contains("2|10|l2|null|10|1|r10|x", pair.Hosted.Result());
+
+            if (newProcess)
+            {
+                await pair.RestartAsync();
+            }
+            else
+            {
+                await FailAndRecover(pair);
+            }
+            pair.Change(tables => tables["r"].Upsert(Row(20, 2, "r20 changed", "y")));
+            await pair.SettleBoth();
+
+            string[] expected = ["1|10|l1 changed|a|10|1|r10|x", "3|20|l3|c|20|2|r20 changed|y"];
             Assert.Equal(expected, pair.Plain.Result());
             Assert.Equal(expected, pair.Hosted.Result());
             Assert.Equal(pair.Plain.Destination!.Operations.Order(StringComparer.Ordinal), pair.Hosted.Destination!.Operations.Order(StringComparer.Ordinal));

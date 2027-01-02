@@ -13,6 +13,7 @@
 using FlowtideDotNet.Base;
 using FlowtideDotNet.Base.Vertices;
 using FlowtideDotNet.Core.ColumnStore.TreeStorage;
+using FlowtideDotNet.Core.Operators.Write;
 using FlowtideDotNet.Storage.Memory;
 using FlowtideDotNet.Storage.Serializers;
 using FlowtideDotNet.Storage.StateManager;
@@ -29,7 +30,9 @@ namespace FlowtideDotNet.Core.Sinks
     {
         private readonly WriteRelation writeRelation;
         private IBPlusTree<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>? _tree;
-        private bool m_initialDataSent;
+        private IObjectState<bool>? _initialDataSent;
+        private bool _hasRows;
+        private readonly ChangedKeyCheckpoint _rowsCheckpoint = new ChangedKeyCheckpoint();
 
         public ConsoleSink(WriteRelation writeRelation, ExecutionDataflowBlockOptions executionDataflowBlockOptions) : base(executionDataflowBlockOptions)
         {
@@ -37,6 +40,9 @@ namespace FlowtideDotNet.Core.Sinks
         }
 
         public override string DisplayName => "Console";
+
+        // Replaced by tests
+        protected virtual TextWriter Output => Console.Out;
 
         public override Task Compact()
         {
@@ -50,7 +56,8 @@ namespace FlowtideDotNet.Core.Sinks
 
         protected override async Task InitializeOrRestore(long restoreTime, IStateManagerClient stateManagerClient)
         {
-            _tree = await stateManagerClient.GetOrCreateTree("tree", new BPlusTreeOptions<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>()
+            // Not "tree": older versions open that one without clearing it, and would print the saved rows at every start
+            _tree = await stateManagerClient.GetOrCreateTree("waiting_rows", new BPlusTreeOptions<ColumnRowReference, int, ColumnKeyStorageContainer, PrimitiveListValueContainer<int>>()
             {
                 Comparer = new ColumnComparer(writeRelation.OutputLength),
                 KeySerializer = new ColumnStoreSerializer(writeRelation.OutputLength, MemoryAllocator),
@@ -58,15 +65,26 @@ namespace FlowtideDotNet.Core.Sinks
                 UseByteBasedPageSizes = true,
                 ValueSerializer = new PrimitiveListValueContainerSerializer<int>(MemoryAllocator)
             });
+            _initialDataSent = await stateManagerClient.GetOrCreateObjectStateAsync<bool>("initialDataSent");
+            // Rows that waited for their watermark at the checkpoint still wait
+            _hasRows = await _rowsCheckpoint.Restore(_tree, stateManagerClient, restoreTime);
         }
 
         protected override async Task<object> OnCheckpoint(long checkpointTime)
         {
-            if (!m_initialDataSent)
+            Debug.Assert(_tree != null);
+            Debug.Assert(_initialDataSent != null);
+
+            if (!_initialDataSent.Value)
             {
                 await WriteData();
-                m_initialDataSent = true;
+                // Saved, or a new process prints waiting rows at its first checkpoint
+                _initialDataSent.Value = true;
+                await _initialDataSent.Commit();
             }
+            // Rows can have cancelled each other out
+            _hasRows = _hasRows && await _tree.HasKeys();
+            await _rowsCheckpoint.Commit(_tree, _hasRows, CurrentCheckpointId);
             return new object();
         }
 
@@ -80,6 +98,7 @@ namespace FlowtideDotNet.Core.Sinks
             Debug.Assert(_tree != null);
 
             var consoleTable = new ConsoleTable(writeRelation.TableSchema.Names.Prepend("Weight").ToArray());
+            consoleTable.Options.OutputTo = Output;
 
             using var iterator = _tree.CreateIterator();
             await iterator.SeekFirst();
@@ -119,6 +138,7 @@ namespace FlowtideDotNet.Core.Sinks
             consoleTable.Write(Format.Default);
             consoleTable.Rows.Clear();
             await _tree.Clear();
+            _hasRows = false;
         }
 
 
@@ -126,6 +146,7 @@ namespace FlowtideDotNet.Core.Sinks
         {
             Debug.Assert(_tree != null);
 
+            _hasRows |= msg.Data.Count > 0;
             for (int i = 0; i < msg.Data.Count; i++)
             {
                 var row = new ColumnRowReference()
